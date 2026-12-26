@@ -524,3 +524,4 @@ Open all folders in Files = Otwieraj wszystkie foldery w Plikach
 Also from other programs, as long as this runs = Także z innych programów, dopóki ten działa
 Windows keeps space for its taskbar = Windows trzyma miejsce na swój pasek zadań
 Set the taskbar position to Bottom to get it back = Ustaw położenie paska zadań na dół, aby je odzyskać
+Something went wrong = Coś poszło nie tak
