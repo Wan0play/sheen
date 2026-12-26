@@ -140,12 +140,38 @@ pub struct Palette {
     /// The opaque fallback when Windows' transparency effects are off.
     pub solid: Color,
     pub rim: Color,
+    /// How strongly the accent lights the edges and the surroundings of the glass, 0–1.
+    pub lit: f32,
     pub good: Color,
     pub warn: Color,
     pub bad: Color,
 }
 
 impl Palette {
+    pub fn lit(mut self, how: f32) -> Self {
+        self.lit = if how.is_finite() { how.clamp(0.0, 1.0) } else { 0.0 };
+        self
+    }
+    /// The colours of the glass from top to bottom: light falls on the upper edge and a little of the accent collects below.
+    pub fn sheen(&self) -> Vec<(f32, Color)> {
+        let ((top, low), l) = (self.tint, self.lit);
+        if l == 0.0 {
+            return vec![(0.0, top), (1.0, low)];
+        }
+        let light = if self.dark { 0.10 } else { 0.30 };
+        let bright = top.mix(Color::WHITE.alpha(top.a), light * l);
+        let warm = low.mix(self.accent.alpha(low.a), if self.dark { 0.09 } else { 0.05 } * l);
+        vec![(0.0, bright), (0.42, top), (0.70, low), (1.0, warm)]
+    }
+    /// The edge from the upper left to the lower right: a bright glint, then the accent.
+    pub fn edge(&self) -> Vec<(f32, Color)> {
+        let (r, l) = (self.rim, self.lit);
+        if l == 0.0 {
+            return vec![(0.0, r), (1.0, r.alpha(r.a * 0.3))];
+        }
+        let glint = r.alpha((r.a + 0.44 * l).min(1.0));
+        vec![(0.0, glint), (0.30, r.alpha((r.a + 0.16 * l).min(1.0))), (0.62, r.mix(self.accent.alpha(0.20 + 0.40 * l), l)), (1.0, r.mix(self.accent.alpha(0.30 + 0.60 * l), l))]
+    }
     pub fn new(dark: bool, accent: Color, strength: f32) -> Self {
         let (h, _, _) = accent.hsl();
         let strength = strength.clamp(0.3, 0.95);
@@ -169,6 +195,7 @@ impl Palette {
                 tint: (base.alpha(strength), deep.alpha((strength + 0.08).min(0.97))),
                 solid: Color::from_hsl(h, 0.10, 0.09),
                 rim: Color::WHITE.alpha(0.16),
+                lit: 0.0,
                 good: rgb(0x4ade80),
                 warn: rgb(0xfbbf24),
                 bad: rgb(0xf87171),
@@ -197,6 +224,7 @@ impl Palette {
                 tint: (base.alpha(strength), base.mix(Color::from_hsl(h, 0.35, 0.9), 0.6).alpha((strength + 0.06).min(0.97))),
                 solid: Color::from_hsl(h, 0.16, 0.95),
                 rim: Color::WHITE.alpha(0.7),
+                lit: 0.0,
                 good: rgb(0x16a34a),
                 warn: rgb(0xb45309),
                 bad: rgb(0xdc2626),
@@ -232,6 +260,28 @@ mod tests {
         assert!(!(20.0..=330.0).contains(&h), "{h}");
         assert_eq!(accent(&img(0x404040, 100)), None);
         assert_eq!(accent(&[]), None);
+    }
+    #[test]
+    fn light_stays_within_its_bounds() {
+        let p = Palette::new(true, rgb(0x2ee6d6), 0.5);
+        assert_eq!(p.sheen(), [(0.0, p.tint.0), (1.0, p.tint.1)], "nothing changes without it");
+        for (dark, lit) in [(true, 0.5), (true, 7.0), (false, 1.0), (true, f32::NAN)] {
+            let p = Palette::new(dark, rgb(0x2ee6d6), 0.5).lit(lit);
+            assert!((0.0..=1.0).contains(&p.lit));
+            for (at, c) in p.sheen().into_iter().chain(p.edge()) {
+                assert!((0.0..=1.0).contains(&at) && [c.r, c.g, c.b, c.a].iter().all(|v| (0.0..=1.0).contains(v)), "{at} {c:?}");
+            }
+        }
+    }
+    #[test]
+    fn text_is_readable_on_lit_glass() {
+        for h in (0..360).step_by(15) {
+            let p = Palette::new(true, vivid(Color::from_hsl(h as f32, 0.9, 0.4)), 0.5).lit(1.0);
+            // Even over white, the brightest there can be behind it.
+            for (_, c) in p.sheen() {
+                assert!(p.text.contrast(Color::from_hsl(0.0, 0.0, 0.45).mix(c.alpha(1.0), c.a)) > 4.5, "hue {h}");
+            }
+        }
     }
     #[test]
     fn text_is_readable_on_every_accent() {
