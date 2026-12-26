@@ -211,7 +211,6 @@ pub struct App {
     failed: u32,
     room: Room,
     /// The windows have been listed before, so one that is not known is new.
-    listed: bool,
     pub tray_click: Option<(usize, Instant)>,
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
@@ -259,7 +258,9 @@ impl App {
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
-        st.folders = crate::install::folders();
+        if !run.trial {
+            crate::install::forget_folders();
+        }
         let to = Services {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
@@ -313,7 +314,6 @@ impl App {
             said: (String::new(), Instant::now()),
             failed: 0,
             room: Room::Fine,
-            listed: false,
             tray_click: None,
             starting: vec![],
             switch_all: vec![],
@@ -948,6 +948,7 @@ impl App {
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
             Msg::Windows(wins::Change::Foreground) => self.tray_foreground(false),
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
+            Msg::Windows(wins::Change::Folder(h)) => self.catch_folder(h),
             Msg::Windows(wins::Change::Taskbar) => {
                 if !self.run.trial {
                     taskbar::cover();
@@ -988,7 +989,11 @@ impl App {
                 st.icons.borrow_mut().insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
                 self.dirty |= topic::ICONS;
             }
-            Msg::Apps(v) => {
+            Msg::Apps(mut v) => {
+                // One Task Manager in the lists is enough.
+                if st.cfg.general.tasks_app {
+                    v.retain(|a| sheen_core::tasks::stand_in(&a.id, false, true).is_none() && sheen_core::tasks::stand_in(&a.target, false, true).is_none());
+                }
                 if st.apps == v {
                     return;
                 }
@@ -1005,6 +1010,10 @@ impl App {
                 self.windows();
                 self.refresh_search();
                 self.dirty |= topic::APPS | topic::SEARCH;
+            }
+            Msg::TasksEverywhere(on) => {
+                st.tasks_everywhere = on;
+                self.dirty |= topic::VIEW;
             }
             Msg::AppsChanged => {
                 self.apps_changed(1200);
@@ -1347,32 +1356,27 @@ impl App {
         }
     }
 
-    /// Folders open in Files as long as this runs.
+    /// Folders open in Files as long as this runs, if that is wanted.
     pub fn take_folders(&mut self) {
-        let g = &self.st.cfg.general;
-        if !self.run.trial && g.folders != crate::install::folders() {
-            if let Err(e) = crate::install::set_folders(g.folders) {
-                eprintln!("folders: {e}");
-            }
-        }
-        self.st.folders = crate::install::folders();
+        wins::CATCH.store(self.st.cfg.general.folders && !self.run.trial, Relaxed);
     }
     /// A program had Explorer show a folder, without asking what folders open in. Show it in Files instead.
     fn catch_folder(&mut self, h: isize) {
         util::thread("folder", move || {
             use sheen_platform::foldered;
             static LAST: std::sync::Mutex<Option<(foldered::Shown, Instant)>> = std::sync::Mutex::new(None);
-            let Some(s) = foldered::shown(h) else { return };
-            let Ok(mut last) = LAST.lock() else { return };
-            // The same again at once: somebody wants to see it in Explorer.
-            if last.as_ref().is_some_and(|(l, t)| *l == s && t.elapsed() < Duration::from_secs(4)) {
+            // Not a folder (the settings of a printer, a phone): Explorer shows that itself.
+            let Some(s) = foldered::shown(h) else { return foldered::give_back(h) };
+            foldered::close(h);
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            // A second click because the first one took a moment.
+            if last.as_ref().is_some_and(|(l, t)| *l == s && t.elapsed() < Duration::from_secs(3)) && crate::apps::bring_files() {
                 return;
             }
             match &s.selected {
                 Some(p) => crate::apps::show_in_files(p),
                 None => crate::apps::open_files(&s.folder),
             }
-            foldered::close(h);
             *last = Some((s, Instant::now()));
         });
     }
@@ -1407,6 +1411,8 @@ impl App {
         let st = &mut self.st;
         let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
         let mend = |v: &[String]| sheen_core::tasks::mend(v, &st.shortcuts, &apps);
+        let (files, manager) = (st.cfg.general.files_app && st.cfg.general.folders, st.cfg.general.tasks_app);
+        let mend = |v: &[String]| sheen_core::tasks::with_ours(&mend(v), files, manager);
         let (bar, start) = (st.cfg.bar.pins.as_deref().map(mend), st.cfg.bar.start_pins.as_deref().map(mend));
         st.taskbar_pins = mend(&st.taskbar_pins);
         self.set(|c| (c.bar.pins, c.bar.start_pins) = (bar, start));
@@ -1450,13 +1456,7 @@ impl App {
             self.dirty |= topic::APPS;
         }
         st.attention.retain(|h| owner.contains_key(h));
-        let caught: Vec<isize> =
-            if self.listed && !self.run.trial && st.folders { list.iter().map(|w| w.hwnd).filter(|h| !st.wins.iter().any(|w| w.hwnd == *h) && wins::folder_window(*h)).collect() } else { vec![] };
-        self.listed = true;
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
-        for h in caught {
-            self.catch_folder(h);
-        }
         self.activated();
         // The last window of the app that is being looked at is gone, so there is nothing to look at.
         if matches!(self.panel(), Some(What::Windows(id)) if !self.st.owner.values().any(|o| o == id)) {
@@ -1744,7 +1744,7 @@ impl App {
                 for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                     self.st.drafts.insert(f, TextBox::new(t));
                 }
-                self.st.folders = crate::install::folders();
+                self.st.tasks_everywhere = crate::install::tasks_everywhere();
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
             }
@@ -2236,9 +2236,7 @@ impl App {
         self.screens.clear();
         if !self.run.trial {
             taskbar::give_back(Duration::from_secs(2));
-            if self.st.folders {
-                let _ = crate::install::set_folders(false);
-            }
+            wins::CATCH.store(false, Relaxed);
         }
     }
 

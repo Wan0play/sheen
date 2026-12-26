@@ -2,6 +2,33 @@
 
 /// The app that is also the desktop.
 pub const EXPLORER: &str = "Microsoft.Windows.Explorer";
+/// The two of this program that do what two of Windows did.
+pub const FILES: &str = "Sheen.Files";
+pub const MANAGER: &str = "Sheen.Tasks";
+
+/// Which of ours opens in place of this app of Windows, if any. `files` and `manager`: whether they may.
+pub fn stand_in(id: &str, files: bool, manager: bool) -> Option<&'static str> {
+    let last = id.rsplit(['\\', '/']).next().unwrap_or(id);
+    if files && id.eq_ignore_ascii_case(EXPLORER) {
+        Some(FILES)
+    } else if manager && (last.eq_ignore_ascii_case("taskmgr.exe") || id.eq_ignore_ascii_case("taskmgr")) {
+        // Windows names it by its path, or by the number of the folder it is in.
+        Some(MANAGER)
+    } else {
+        None
+    }
+}
+/// Pins with ours in place of those of Windows, each once.
+pub fn with_ours(pins: &[String], files: bool, manager: bool) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for p in pins {
+        let id = stand_in(p, files, manager).map_or_else(|| p.clone(), str::to_string);
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Task {
@@ -258,5 +285,17 @@ mod tests {
         assert_eq!(match_app("", r"C:\L\Discord\app-1.0\Tool.exe", &apps), None);
         assert_eq!(match_app("Unknown", r"C:\L\tool.exe", &apps), None);
         assert_eq!(match_app("", "", &[("a", "")]), None);
+    }
+    #[test]
+    fn ours_open_in_place_of_those_of_windows() {
+        for id in [r"C:\Windows\System32\Taskmgr.exe", r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\Taskmgr.exe", "taskmgr.exe", "taskmgr"] {
+            assert_eq!(stand_in(id, true, true), Some(MANAGER), "{id}");
+            assert_eq!(stand_in(id, true, false), None);
+        }
+        assert_eq!((stand_in(EXPLORER, true, true), stand_in(EXPLORER, false, true)), (Some(FILES), None));
+        assert_eq!((stand_in("Chrome", true, true), stand_in(MANAGER, true, true)), (None, None));
+        let pins = ["Chrome", EXPLORER, r"C:\Windows\System32\Taskmgr.exe", MANAGER].map(String::from);
+        assert_eq!(with_ours(&pins, true, true), ["Chrome", FILES, MANAGER]);
+        assert_eq!(with_ours(&pins, false, false), pins);
     }
 }

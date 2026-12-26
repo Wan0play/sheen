@@ -215,7 +215,7 @@ pub enum Act {
     Set(Change),
     Autostart(bool),
     /// Whether folders open in Files wherever they are opened from.
-    Folders(bool),
+    TasksEverywhere(bool),
     ClaudeSetup,
     /// Ask for a new version now.
     LookForUpdate,
@@ -427,7 +427,8 @@ pub struct State {
     pub main: isize,
     pub claude_ready: bool,
     pub autostart: bool,
-    pub folders: bool,
+    /// Our Task Manager opens wherever that of Windows would.
+    pub tasks_everywhere: bool,
 }
 
 impl State {
@@ -509,7 +510,7 @@ impl State {
             main: 0,
             claude_ready: false,
             autostart: false,
-            folders: false,
+            tasks_everywhere: false,
         }
     }
     pub fn today(&self) -> Date {

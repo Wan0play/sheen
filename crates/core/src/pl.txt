@@ -525,3 +525,5 @@ Also from other programs, as long as this runs = Także z innych programów, dop
 Windows keeps space for its taskbar = Windows trzyma miejsce na swój pasek zadań
 Set the taskbar position to Bottom to get it back = Ustaw położenie paska zadań na dół, aby je odzyskać
 Something went wrong = Coś poszło nie tak
+Our Task Manager everywhere = Nasz Menedżer zadań wszędzie
+From Ctrl+Alt+Del and other programs too; needs an administrator = Także z Ctrl+Alt+Del i innych programów; wymaga administratora

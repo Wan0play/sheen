@@ -182,10 +182,6 @@ pub fn pid(h: HWND) -> u32 {
     unsafe { GetWindowThreadProcessId(h, Some(&mut p)) };
     p
 }
-/// A window of Explorer with a folder in it, and not a part of the desktop.
-pub fn folder_window(h: isize) -> bool {
-    class(hwnd(h)) == "CabinetWClass"
-}
 pub fn exists(h: isize) -> bool {
     unsafe { IsWindow(Some(hwnd(h))).as_bool() }
 }
@@ -461,10 +457,14 @@ pub enum Change {
     Moved,
     /// A taskbar window of Explorer was shown.
     Taskbar,
+    /// Explorer shows a window with a folder, which nobody can see yet; only with `CATCH`.
+    Folder(isize),
 }
 
 /// Report `Change::Moved` as well.
 pub static FOLLOW: AtomicBool = AtomicBool::new(false);
+/// Keep new windows of Explorer out of sight and report `Change::Folder`.
+pub static CATCH: AtomicBool = AtomicBool::new(false);
 /// While a window is dragged it moves with every step of the mouse; this often is enough.
 const MOVES: Duration = Duration::from_millis(50);
 
@@ -497,7 +497,12 @@ pub fn watch(post: Post<Change>) {
                 Change::Moved
             }
             EVENT_OBJECT_SHOW => {
-                if !matches!(class(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+                let name = class(h);
+                if name == "CabinetWClass" && CATCH.load(Relaxed) && crate::foldered::hold(id(h)) {
+                    POST.with_borrow(|p| p.as_ref().inspect(|p| p(Change::Folder(id(h)))).is_some());
+                    return;
+                }
+                if !matches!(name.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
                     return;
                 }
                 // Explorer may show it as often as we hide it. Whoever hears of it looks again a little later.

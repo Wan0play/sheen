@@ -2,7 +2,7 @@
 
 Sheen is a new front end for Windows 11. It replaces the taskbar, Start, Alt+Tab, quick settings, File Explorer and Task Manager, and draws all of them on the same dark smoked glass.
 
-It is one native program written in Rust, about 5 MB, with no browser engine inside and no account.
+It is one native program written in Rust, about 6 MB, with no browser engine inside and no account.
 
 ![Files, with a folder as a list and as pictures](docs/images/files.jpg)
 
@@ -30,7 +30,7 @@ While Sheen runs, folders opened from other programs go to Files as well, includ
 
 ## Task Manager
 
-<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd> opens it. There are four pages:
+<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd> opens it. To have it open from <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Del</kbd> and other programs as well, switch on *Settings → Shortcuts → Our Task Manager everywhere*. That needs an administrator once. Switch it off again before you delete Sheen, because Windows would keep looking for it. There are four pages:
 
 - Processes, grouped by app, with processor, memory, disk and graphics use. You can end a task or its whole tree, change its priority, or put it in efficiency mode.
 - Performance, with a minute of history for the processor (whole or per core), memory, graphics card, disks and network.

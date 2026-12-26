@@ -85,6 +85,7 @@ fn main() {
         }
         "--install" => end(install::install()),
         "--uninstall" => end(install::uninstall()),
+        install::EVERYWHERE => end(install::set_tasks_everywhere(arg(1) == "on")),
         "--claude-statusline" => install::claude_line(),
         "--version" => println!("{} {}", sheen_core::APP, env!("CARGO_PKG_VERSION")),
         "--help" | "-h" | "/?" => println!("{HELP}"),

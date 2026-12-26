@@ -367,13 +367,21 @@ impl App {
                 self.set(|c| c.weather.town = Some(t));
             }
             Act::Set(f) => self.set(|c| f(c)),
-            Act::Folders(on) => {
-                self.set(|c| c.general.folders = on);
-                if let Err(e) = crate::install::set_folders(on) {
-                    self.say(tr("Something went wrong"), &e.message());
-                }
-                self.st.folders = crate::install::folders();
-                self.dirty |= topic::VIEW;
+            Act::TasksEverywhere(on) => {
+                // Windows asks whether this may be changed, so it takes as long as the person does.
+                let link = self.link.clone();
+                util::thread("task manager", move || {
+                    let exe = std::env::current_exe().unwrap_or_default();
+                    if util::run(&exe.to_string_lossy(), &format!("{} {}", crate::install::EVERYWHERE, if on { "on" } else { "off" }), true) {
+                        for _ in 0..20 {
+                            std::thread::sleep(Duration::from_millis(150));
+                            if crate::install::tasks_everywhere() == on {
+                                break;
+                            }
+                        }
+                    }
+                    link.send(crate::jobs::Msg::TasksEverywhere(crate::install::tasks_everywhere()));
+                });
             }
             Act::Autostart(on) => {
                 if let Err(e) = crate::install::set_autostart(on) {
@@ -460,13 +468,15 @@ impl App {
         wins::activate(w);
     }
     fn launch(&mut self, id: String, admin: bool) {
-        // The icon of Explorer on the bar stands for folders, and those open in Files.
-        let id = if id == sheen_core::tasks::EXPLORER && self.st.folders && !admin { crate::apps::files::ID.to_string() } else { id };
+        // Explorer stands for folders, and those open in Files. The same goes for the Task Manager of Windows.
+        let g = &self.st.cfg.general;
+        let ours = sheen_core::tasks::stand_in(&id, g.files_app && g.folders && !admin, g.tasks_app);
+        let id = ours.map_or(id, str::to_string);
         self.expect();
         self.close(false);
         self.starts(&id);
         util::thread("launch", move || {
-            if !crate::apps::launch(&id) {
+            if !crate::apps::launch(&id, admin) {
                 apps::launch(&id, admin);
             }
         });

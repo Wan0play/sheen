@@ -56,6 +56,18 @@ pub fn show_in_files(path: &str) {
 pub fn open_tasks() {
     start(&["--tasks"]);
 }
+/// The newest window of Files comes to the front. `false` if there is none.
+pub fn bring_files() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+    match unsafe { FindWindowW(windows::core::w!("SheenFiles"), None) } {
+        Ok(h) if !h.is_invalid() => {
+            util::earn_foreground();
+            sheen_platform::wins::activate(h.0 as isize);
+            true
+        }
+        _ => false,
+    }
+}
 
 /// The number of its icon in this program, if it is one of the two.
 pub fn icon(id: &str) -> Option<u16> {
@@ -66,8 +78,12 @@ pub fn icon(id: &str) -> Option<u16> {
     }
 }
 /// Start one of the two by its id. `false` if it is some other app.
-pub fn launch(id: &str) -> bool {
+pub fn launch(id: &str, admin: bool) -> bool {
     match id {
+        tasks::ID if admin => {
+            let exe = std::env::current_exe().unwrap_or_default();
+            util::run(&exe.to_string_lossy(), "--tasks", true);
+        }
         files::ID => open_files("home"),
         tasks::ID => open_tasks(),
         _ => return false,
@@ -76,7 +92,7 @@ pub fn launch(id: &str) -> bool {
 }
 /// Something is to be opened that one of the two can show, and may: `own` says which are switched on.
 pub fn takes(what: &str, own: (bool, bool)) -> bool {
-    if what == "taskmgr.exe" && own.1 {
+    if sheen_core::tasks::stand_in(what, false, own.1).is_some() {
         open_tasks();
     } else if own.0 && what == "shell:RecycleBinFolder" {
         open_files("bin");

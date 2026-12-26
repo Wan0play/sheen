@@ -22,6 +22,57 @@ fn main() {
                 }
                 println!("local-utc {} idle {} name set: {}", util::local_now() - util::now(), util::idle_seconds(), !util::user_name().is_empty());
             }
+            // What a browser does for "Show in folder", and how long it takes until we know the folder.
+            "folder" => {
+                use windows::Win32::UI::Shell::*;
+                let dir = std::env::temp_dir().join("sheen probe");
+                let _ = std::fs::create_dir_all(&dir);
+                let file = dir.join("a download.txt");
+                let _ = std::fs::write(&file, "x");
+                let began = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
+                wins::CATCH.store(true, std::sync::atomic::Ordering::Relaxed);
+                let since = began.clone();
+                wins::watch(std::sync::Arc::new(move |c| {
+                    if let wins::Change::Folder(h) = c {
+                        let at = since.lock().unwrap().elapsed();
+                        let since = since.clone();
+                        util::thread("folder", move || {
+                            let s = foldered::shown(h);
+                            println!("window {h:x} after {at:?}, known after {:?}: {s:?}", since.lock().unwrap().elapsed());
+                            match s {
+                                Some(_) => foldered::close(h),
+                                None => foldered::give_back(h),
+                            }
+                        });
+                    }
+                }));
+                wait(500);
+                for n in 0..3 {
+                    *began.lock().unwrap() = Instant::now();
+                    unsafe {
+                        let f = ILCreateFromPathW(&windows::core::HSTRING::from(file.as_os_str()));
+                        println!("asked, round {n}: {:?} in {:?}", SHOpenFolderAndSelectItems(f, None, 0), began.lock().unwrap().elapsed());
+                        ILFree(Some(f));
+                    }
+                    wait(4000);
+                }
+                *began.lock().unwrap() = Instant::now();
+                println!("this pc: {}", util::run("explorer.exe", "shell:MyComputerFolder", false));
+                wait(5000);
+                println!("still open: {:?}", wins::Lister::default().list().iter().map(|w| w.title.clone()).collect::<Vec<_>>());
+            }
+            // Only the question, for a copy of the program that runs.
+            "reveal" => unsafe {
+                use windows::Win32::UI::Shell::*;
+                let file = std::env::var("PROBE_FILE").unwrap_or_default();
+                let f = ILCreateFromPathW(&windows::core::HSTRING::from(file));
+                println!("{:?} in {:?}", SHOpenFolderAndSelectItems(f, None, 0), t.elapsed());
+                ILFree(Some(f));
+                for _ in 0..12 {
+                    wait(250);
+                    println!("{:?}: {:?}", t.elapsed(), wins::Lister::default().list().iter().map(|w| format!("{} [{}] {}", w.title, w.aumid, util::file_stem(&w.exe))).collect::<Vec<_>>());
+                }
+            },
             "wins" => {
                 let l = wins::Lister::default();
                 for w in l.list() {

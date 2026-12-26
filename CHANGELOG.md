@@ -3,6 +3,20 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 1.0.2
+
+### Fixed
+
+- "Show in folder" in a browser no longer makes the browser wait. Windows held it up for 20 seconds because it was looking for a window
+  of Explorer that never came. Files now opens at once, with the file selected.
+- Task Manager opens ours from the pins on the bar, from Start and from search. A pin of the one from Windows turns into ours.
+- Files no longer draws every picture in a folder again when one file there changes, which made it slow during downloads.
+
+### New
+
+- "Our Task Manager everywhere" under Settings → Shortcuts. With it on, Ctrl+Alt+Del and other programs open ours too. Windows asks for an
+  administrator once. Turn it off again before you delete Sheen.
+
 ## 1.0.1
 
 The first public version. It starts from Smooth 0.5.0 by fursonek.

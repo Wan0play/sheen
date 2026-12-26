@@ -13,7 +13,7 @@ use std::time::Duration;
 use windows::core::{w, Error, HSTRING};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -45,39 +45,40 @@ pub fn set_autostart(on: bool) -> Done {
     }
 }
 
-/// The commands for folders and disks, by the user. What stood there before is written down next to ours.
-const OPENERS: [&str; 2] = [r"Software\Classes\Directory\shell", r"Software\Classes\Drive\shell"];
-const VERB: &str = "sheenfiles";
-const BEFORE: &str = "Before";
-
-pub fn folders() -> bool {
-    OPENERS.iter().all(|k| {
-        util::reg_text(HKEY_CURRENT_USER, k, "").is_some_and(|v| v == VERB)
-            && util::reg_text(HKEY_CURRENT_USER, &format!("{k}\\{VERB}\\command"), "").is_some_and(|c| c.contains(&*exe().to_string_lossy()))
-    })
-}
-/// Open folders in Files wherever they are opened from, or as it was before.
-pub fn set_folders(on: bool) -> Done {
-    for k in OPENERS {
+/// Up to version 1.0.1 Files was the program for folders in the registry. Windows then waits up to 20 seconds for a window
+/// of Explorer whenever a program shows a file in its folder, and that program waits along. So the entries go again, and
+/// what stood there before comes back; new windows of Explorer are caught instead (`foldered` in the platform crate).
+pub fn forget_folders() {
+    const VERB: &str = "sheenfiles";
+    for k in [r"Software\Classes\Directory\shell", r"Software\Classes\Drive\shell"] {
         let own = format!("{k}\\{VERB}");
-        let now = util::reg_text(HKEY_CURRENT_USER, k, "").unwrap_or_default();
-        if on {
-            if now != VERB {
-                util::reg_set_text(HKEY_CURRENT_USER, &own, BEFORE, &now)?;
+        if util::reg_text(HKEY_CURRENT_USER, k, "").is_some_and(|v| v == VERB) {
+            match util::reg_text(HKEY_CURRENT_USER, &own, "Before").filter(|b| !b.is_empty() && b != VERB) {
+                Some(b) => drop(util::reg_set_text(HKEY_CURRENT_USER, k, "", &b)),
+                None => util::reg_delete(HKEY_CURRENT_USER, k, ""),
             }
-            util::reg_set_text(HKEY_CURRENT_USER, &own, "", tr("Open in Files"))?;
-            util::reg_set_text(HKEY_CURRENT_USER, &own, "Icon", &format!("{},1", exe().display()))?;
-            util::reg_set_text(HKEY_CURRENT_USER, &format!("{own}\\command"), "", &format!("\"{}\" --files \"%1\"", exe().display()))?;
-            util::reg_set_text(HKEY_CURRENT_USER, k, "", VERB)?;
-        } else {
-            if now == VERB {
-                match util::reg_text(HKEY_CURRENT_USER, &own, BEFORE).filter(|b| !b.is_empty() && b != VERB) {
-                    Some(b) => util::reg_set_text(HKEY_CURRENT_USER, k, "", &b)?,
-                    None => util::reg_delete(HKEY_CURRENT_USER, k, ""),
-                }
-            }
-            util::reg_delete_tree(HKEY_CURRENT_USER, &own);
         }
+        util::reg_delete_tree(HKEY_CURRENT_USER, &own);
+    }
+}
+
+/// The place where Windows looks up what to start instead of a program. Process Explorer uses the same one for its
+/// "Replace Task Manager". It belongs to the whole computer, so only an administrator can write there.
+const INSTEAD: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
+pub const EVERYWHERE: &str = "--tasks-everywhere";
+
+/// Our Task Manager opens wherever that of Windows would: from Ctrl+Alt+Del, other programs, the Run box.
+pub fn tasks_everywhere() -> bool {
+    util::reg_text(HKEY_LOCAL_MACHINE, INSTEAD, "Debugger").is_some_and(|c| c.contains(&*exe().to_string_lossy()))
+}
+/// Runs in a copy of the program that was started as administrator.
+pub fn set_tasks_everywhere(on: bool) -> Done {
+    if on {
+        return util::reg_set_text(HKEY_LOCAL_MACHINE, INSTEAD, "Debugger", &format!("\"{}\" --tasks", exe().display()));
+    }
+    // Somebody else's entry stays.
+    if util::reg_text(HKEY_LOCAL_MACHINE, INSTEAD, "Debugger").is_some_and(|c| c.to_lowercase().contains("sheen.exe")) {
+        util::reg_delete(HKEY_LOCAL_MACHINE, INSTEAD, "Debugger");
     }
     Ok(())
 }
@@ -163,7 +164,12 @@ pub fn uninstall() -> Done {
     taskbar::restore();
     let _ = claude_undo();
     set_autostart(false)?;
-    set_folders(false)?;
+    forget_folders();
+    if tasks_everywhere() {
+        // Without this, Windows would look for a Task Manager that is gone.
+        util::run(&exe().to_string_lossy(), &format!("{EVERYWHERE} off"), true);
+        std::thread::sleep(Duration::from_secs(1));
+    }
     let _ = std::fs::remove_file(shortcut());
     if exe() == to {
         crate::update::clean();

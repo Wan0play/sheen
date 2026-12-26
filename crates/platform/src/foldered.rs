@@ -1,10 +1,12 @@
 //! Which folder a window of Explorer shows. Some programs have Explorer show a folder without asking which program is to
 //! open folders ("Show in folder" in browsers), and this is how such a window is recognised.
 use crate::util::hwnd;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Ole::READYSTATE_COMPLETE;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -16,9 +18,44 @@ pub struct Shown {
     pub selected: Option<String>,
 }
 
-fn find(h: isize) -> Result<Option<Shown>> {
+/// Windows of Explorer that were looked at once. They are left alone from then on, however often they are shown again.
+static MET: Mutex<Vec<isize>> = Mutex::new(vec![]);
+
+/// Make a new window of Explorer invisible until it is known what it shows. `false` if it is not a new one.
+pub fn hold(h: isize) -> bool {
+    let mut met = MET.lock().unwrap_or_else(|e| e.into_inner());
+    if met.contains(&h) {
+        return false;
+    }
+    // Windows uses the numbers of closed windows again.
+    met.retain(|h| unsafe { IsWindow(Some(hwnd(*h))).as_bool() });
+    met.push(h);
+    see_through(h, true)
+}
+/// It stays where it is and does all its work, it only cannot be seen. Explorer remembers where its windows were and
+/// how big, so moving or hiding one would show the next time.
+fn see_through(h: isize, on: bool) -> bool {
     unsafe {
-        let list: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)?;
+        let w = hwnd(h);
+        let ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+        let layer = WS_EX_LAYERED.0 as isize;
+        if on {
+            SetWindowLongPtrW(w, GWL_EXSTYLE, ex | layer);
+            SetLayeredWindowAttributes(w, COLORREF(0), 0, LWA_ALPHA).is_ok()
+        } else {
+            let _ = SetLayeredWindowAttributes(w, COLORREF(0), 255, LWA_ALPHA);
+            SetWindowLongPtrW(w, GWL_EXSTYLE, ex & !layer);
+            true
+        }
+    }
+}
+/// It is for Explorer after all.
+pub fn give_back(h: isize) {
+    see_through(h, false);
+}
+
+fn find(list: &IShellWindows, h: isize) -> Result<Option<Shown>> {
+    unsafe {
         for i in 0..list.Count()? {
             // The list has gaps where a window has just gone.
             let Ok(browser) = list.Item(&VARIANT::from(i)).and_then(|d| d.cast::<IWebBrowser2>()) else { continue };
@@ -27,7 +64,9 @@ fn find(h: isize) -> Result<Option<Shown>> {
             }
             let url = browser.LocationURL()?;
             if !url.to_string().to_lowercase().starts_with("file:") {
-                return Ok(None);
+                // No address yet, or something that is not a folder on a disk and never gets one.
+                let done = !browser.Busy()?.as_bool() && browser.ReadyState()? == READYSTATE_COMPLETE;
+                return if done { Ok(Some(Shown::default())) } else { Ok(None) };
             }
             let mut b = [0u16; 2084];
             let mut n = b.len() as u32;
@@ -46,16 +85,29 @@ fn find(h: isize) -> Result<Option<Shown>> {
 /// What this window shows. A new window needs a moment until that is known, so this waits: not for the interface.
 pub fn shown(h: isize) -> Option<Shown> {
     let since = Instant::now();
-    let mut found = None;
-    while since.elapsed() < Duration::from_millis(1500) && unsafe { IsWindow(Some(hwnd(h))).as_bool() } {
-        if let Ok(Some(s)) = find(h) {
+    let (mut found, mut empty) = (None, 0);
+    let list: IShellWindows = unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()? };
+    while since.elapsed() < Duration::from_secs(6) && unsafe { IsWindow(Some(hwnd(h))).as_bool() } {
+        let now = find(&list, h);
+        if let Ok(Some(s)) = &now {
+            if s.folder.is_empty() {
+                // It is asked a few more times, for a window can be done with nothing before it starts with something.
+                empty += 1;
+                if empty > 12 {
+                    return None;
+                }
+            } else {
+                empty = 0;
+            }
+        }
+        if let Ok(Some(s)) = now.map(|s| s.filter(|s| !s.folder.is_empty())) {
             // What is to be selected comes a little after the folder.
-            let late = found.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(350);
+            let late = found.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(250);
             if s.selected.is_some() || late {
                 return Some(s);
             }
         }
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(15));
     }
     None
 }

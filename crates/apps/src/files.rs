@@ -735,6 +735,13 @@ impl Files {
                         if t.all.is_empty() {
                             t.came = now;
                         }
+                        // Only what is different now needs another picture. A folder with a download in it changes all
+                        // the time, and drawing everything there again each time is what makes a computer slow.
+                        let same: HashMap<&str, (i64, u64)> = v.iter().map(|e| (e.path.as_str(), (e.modified, e.size))).collect();
+                        let other: HashSet<String> = t.all.iter().filter(|e| same.get(e.path.as_str()).is_some_and(|x| *x != (e.modified, e.size))).map(|e| e.path.clone()).collect();
+                        if !other.is_empty() {
+                            self.pics.retain(|k, _| !other.contains(&k.of));
+                        }
                         (t.all, t.error) = (v, None);
                     }
                     Err(e) => {
@@ -762,7 +769,6 @@ impl Files {
             }
             Msg::Changed(p) => {
                 self.texts.clear();
-                self.pics.retain(|k, _| parent_of(&k.of).is_none_or(|d| !d.eq_ignore_ascii_case(&p)));
                 if self.t().place.path().is_some_and(|x| x.eq_ignore_ascii_case(&p)) && self.t().query.is_empty() {
                     self.refresh();
                 }

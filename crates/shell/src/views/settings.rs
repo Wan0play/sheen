@@ -199,7 +199,7 @@ fn rows(l: &mut List, p: Page) {
             l.section("Windows");
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
-            l.switch(tr("Open all folders in Files"), tr("Also from other programs, as long as this runs"), st.folders, Act::Folders(!st.folders));
+            l.toggle(tr("Open all folders in Files"), tr("Also from other programs, as long as this runs"), cfg.general.folders, |c| c.general.folders ^= true);
             l.toggle(tr("Step aside for games"), tr("Hides everything and lets go of the keyboard while a game is full screen"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
         }
         Page::Look => {
@@ -339,6 +339,9 @@ fn rows(l: &mut List, p: Page) {
             );
             l.toggle("Win+E", tr("Opens Files, and so do folders and “Show in folder” here"), cfg.general.files_app, |c| c.general.files_app ^= true);
             l.toggle("Ctrl+Shift+Esc", tr("Opens our Task Manager instead of the one of Windows"), cfg.general.tasks_app, |c| c.general.tasks_app ^= true);
+            if cfg.general.tasks_app || st.tasks_everywhere {
+                l.switch(tr("Our Task Manager everywhere"), tr("From Ctrl+Alt+Del and other programs too; needs an administrator"), st.tasks_everywhere, Act::TasksEverywhere(!st.tasks_everywhere));
+            }
             l.section(tr("All shortcuts"));
             for (k, t) in [
                 ("Win", tr("Start and search")),
