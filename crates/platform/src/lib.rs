@@ -7,7 +7,7 @@ pub mod apps;
 pub mod audio;
 pub mod clipboard;
 pub mod files;
-mod gpu;
+pub mod gpu;
 pub mod image;
 pub mod keys;
 pub mod media;

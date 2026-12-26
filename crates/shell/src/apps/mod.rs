@@ -1,0 +1,117 @@
+//! Files and Task Manager: windows of their own, each in a process of its own, so that neither can take the bar down and
+//! the bar can be started again without closing them.
+#[cfg(feature = "check")]
+pub mod check;
+mod disk;
+pub mod files;
+mod hand;
+mod ink;
+mod ops;
+mod procs;
+pub mod tasks;
+mod window;
+
+use smooth_platform::util;
+use std::process::Command;
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+/// How a worker reports to a window.
+pub struct Link<M> {
+    tx: Sender<M>,
+    pub win: isize,
+}
+impl<M> Clone for Link<M> {
+    fn clone(&self) -> Self {
+        Link { tx: self.tx.clone(), win: self.win }
+    }
+}
+impl<M> Link<M> {
+    fn new(win: isize) -> (Self, Receiver<M>) {
+        let (tx, rx) = channel();
+        (Link { tx, win }, rx)
+    }
+    pub fn send(&self, m: M) {
+        if self.tx.send(m).is_ok() {
+            window::wake(self.win);
+        }
+    }
+}
+
+fn start(args: &[&str]) {
+    if let Ok(exe) = std::env::current_exe() {
+        // The new window may come to the front. Keys that the hook kept to itself do not count as input for us.
+        util::earn_foreground();
+        smooth_platform::wins::let_forward();
+        let _ = Command::new(exe).args(args).spawn();
+    }
+}
+/// A window with a folder, or with `home`, `pc` or `bin`.
+pub fn open_files(what: &str) {
+    start(&["--files", what]);
+}
+/// The folder something is in, with that selected.
+pub fn show_in_files(path: &str) {
+    start(&["--files", "--select", path]);
+}
+pub fn open_tasks() {
+    start(&["--tasks"]);
+}
+
+/// The number of its icon in this program, if it is one of the two.
+pub fn icon(id: &str) -> Option<u16> {
+    match id {
+        files::ID => Some(2),
+        tasks::ID => Some(3),
+        _ => None,
+    }
+}
+/// Start one of the two by its id. `false` if it is some other app.
+pub fn launch(id: &str) -> bool {
+    match id {
+        files::ID => open_files("home"),
+        tasks::ID => open_tasks(),
+        _ => return false,
+    }
+    true
+}
+/// Something is to be opened that one of the two can show, and may: `own` says which are switched on.
+pub fn takes(what: &str, own: (bool, bool)) -> bool {
+    if what == "taskmgr.exe" && own.1 {
+        open_tasks();
+    } else if own.0 && what == "shell:RecycleBinFolder" {
+        open_files("bin");
+    } else if own.0 && std::path::Path::new(what).is_absolute() && std::path::Path::new(what).is_dir() {
+        open_files(what);
+    } else {
+        return false;
+    }
+    true
+}
+
+/// Run as one of the two, if that is what the program was started for.
+pub fn main(args: &[String]) -> Option<windows::core::Result<()>> {
+    let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
+    let _ = std::fs::create_dir_all(util::data_dir());
+    match arg(0) {
+        "--files" => {
+            let (what, choose) = if arg(1) == "--select" { (smooth_apps::text::parent_of(arg(2)).unwrap_or_default(), Some(arg(2).to_string())) } else { (arg(1).to_string(), None) };
+            Some(ready(|| files::run(&what, choose)))
+        }
+        "--tasks" => Some(ready(tasks::run)),
+        _ => None,
+    }
+}
+/// The thread needs a dispatcher queue for the compositor and OLE for dragging.
+fn ready(f: impl FnOnce() -> windows::core::Result<()>) -> windows::core::Result<()> {
+    use windows::Win32::System::Ole::*;
+    use windows::Win32::System::WinRT::*;
+    unsafe {
+        OleInitialize(None)?;
+        let _queue = CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?;
+        let r = f();
+        // Whatever still runs, runs for a window that is gone, except for files that are being copied: those threads
+        // are counted.
+        ops::finish();
+        r
+    }
+}

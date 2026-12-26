@@ -11,11 +11,16 @@ license.workspace = true
 name = "smooth"
 path = "src/main.rs"
 
+[features]
+# A separate program that tries the parts of Files and Task Manager that need Windows.
+check = []
+
 [dependencies]
 smooth-core.workspace = true
 smooth-motion.workspace = true
 smooth-compose.workspace = true
 smooth-platform.workspace = true
+smooth-apps.workspace = true
 serde_json.workspace = true
 windows.workspace = true
 windows-core.workspace = true

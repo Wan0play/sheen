@@ -246,6 +246,7 @@ impl App {
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
+        st.folders = crate::install::folders();
         let to = Services {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
@@ -1274,7 +1275,9 @@ impl App {
         // The list of Windows does the job when ours has nothing to show.
         let clips = g.clips_key && self.st.cfg.feeds.clipboard;
         keys::CLIPS.store(on && clips, Relaxed);
-        if on && !self.game && (g.win_key || g.alt_tab || g.media_keys || clips) {
+        keys::FILES.store(on && g.files_app, Relaxed);
+        keys::TASKS.store(on && g.tasks_app, Relaxed);
+        if on && !self.game && (g.win_key || g.alt_tab || g.media_keys || clips || g.files_app || g.tasks_app) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -1663,6 +1666,7 @@ impl App {
                 for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                     self.st.drafts.insert(f, TextBox::new(t));
                 }
+                self.st.folders = crate::install::folders();
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
             }

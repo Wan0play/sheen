@@ -214,6 +214,8 @@ pub enum Act {
     Town(Town),
     Set(Change),
     Autostart(bool),
+    /// Whether folders open in Files wherever they are opened from.
+    Folders(bool),
     ClaudeSetup,
     /// Ask for a new version now.
     LookForUpdate,
@@ -423,6 +425,7 @@ pub struct State {
     pub main: isize,
     pub claude_ready: bool,
     pub autostart: bool,
+    pub folders: bool,
 }
 
 impl State {
@@ -504,6 +507,7 @@ impl State {
             main: 0,
             claude_ready: false,
             autostart: false,
+            folders: false,
         }
     }
     pub fn today(&self) -> Date {

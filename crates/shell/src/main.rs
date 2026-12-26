@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod acts;
 mod app;
+mod apps;
 mod clips;
 mod drop;
 mod guard;
@@ -30,6 +31,9 @@ use windows::Win32::UI::HiDpi::*;
 const HELP: &str = "smooth [option]
   (nothing)     start, or open the settings of the running copy
   --try         start beside the Windows taskbar: nothing is hidden, no keys are taken
+  --files [folder | --select file]
+                open the file manager
+  --tasks       open the task manager
   --quit        end the running copy
   --restore     bring the Windows taskbar back
   --install     copy to your programs, with a shortcut
@@ -55,8 +59,13 @@ fn main() {
     };
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     smooth_core::i18n::set_polish(util::system_look().polish);
+    #[cfg(feature = "check")]
+    if first.is_empty() {
+        return apps::check::run();
+    }
     match first {
         "" | "--try" => run(first == "--try"),
+        "--files" | "--tasks" => end(apps::main(&args).unwrap_or(Ok(()))),
         "--render" => {
             if let Err(e) = render::run(&args[1..]) {
                 eprintln!("{e}");

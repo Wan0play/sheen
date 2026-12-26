@@ -96,6 +96,8 @@ pub enum Ask {
     List { tab: u64, gen: u64, place: Place },
     Search { tab: u64, gen: u64, root: String, query: String },
     Picture(Pic),
+    /// Pictures that were asked for and are not there yet are no longer wanted.
+    Forget,
     /// Places, drives, recent files.
     Sides,
     Watch(Option<String>),
@@ -118,6 +120,8 @@ pub enum Ask {
     Glance(String),
     Save(String),
 }
+/// The first part of a file, if it is text.
+pub type Glance = Option<String>;
 #[derive(Clone, Debug)]
 pub enum Msg {
     Listed { tab: u64, gen: u64, result: Result<Vec<Entry>, String> },
@@ -127,8 +131,7 @@ pub enum Msg {
     /// Something in a folder is different.
     Changed(String),
     Done { made: Vec<String>, undo: Option<Op>, error: Option<String> },
-    /// The first part of a text file.
-    Glance(String, Option<String>),
+    Glance(String, Glance),
     /// What the clipboard holds: whether files, and which of them were cut.
     Clip { files: bool, cut: Vec<String> },
 }
@@ -430,6 +433,8 @@ impl Files {
         t.query.clear();
         let (tab, gen, place) = (t.id, t.gen, t.place.clone());
         self.mem.boxes.insert(id(SEARCH), TextBox::default());
+        self.pics.retain(|_, p| p.1);
+        self.asks.push(Ask::Forget);
         self.asks.push(Ask::Watch(place.path().map(str::to_string)));
         match place {
             Place::Home | Place::Pc => {

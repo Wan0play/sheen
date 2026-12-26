@@ -45,6 +45,40 @@ pub fn set_autostart(on: bool) -> Done {
     }
 }
 
+/// The commands for folders and disks, by the user. What stood there before is written down next to ours.
+const OPENERS: [&str; 2] = [r"Software\Classes\Directory\shell", r"Software\Classes\Drive\shell"];
+const VERB: &str = "smoothfiles";
+const BEFORE: &str = "Before";
+
+pub fn folders() -> bool {
+    OPENERS.iter().all(|k| util::reg_text(HKEY_CURRENT_USER, k, "").is_some_and(|v| v == VERB) && util::reg_text(HKEY_CURRENT_USER, &format!("{k}\\{VERB}\\command"), "").is_some_and(|c| c.contains(&*exe().to_string_lossy())))
+}
+/// Open folders in Files wherever they are opened from, or as it was before.
+pub fn set_folders(on: bool) -> Done {
+    for k in OPENERS {
+        let own = format!("{k}\\{VERB}");
+        let now = util::reg_text(HKEY_CURRENT_USER, k, "").unwrap_or_default();
+        if on {
+            if now != VERB {
+                util::reg_set_text(HKEY_CURRENT_USER, &own, BEFORE, &now)?;
+            }
+            util::reg_set_text(HKEY_CURRENT_USER, &own, "", tr("Open in Files"))?;
+            util::reg_set_text(HKEY_CURRENT_USER, &own, "Icon", &format!("{},1", exe().display()))?;
+            util::reg_set_text(HKEY_CURRENT_USER, &format!("{own}\\command"), "", &format!("\"{}\" --files \"%1\"", exe().display()))?;
+            util::reg_set_text(HKEY_CURRENT_USER, k, "", VERB)?;
+        } else {
+            if now == VERB {
+                match util::reg_text(HKEY_CURRENT_USER, &own, BEFORE).filter(|b| !b.is_empty() && b != VERB) {
+                    Some(b) => util::reg_set_text(HKEY_CURRENT_USER, k, "", &b)?,
+                    None => util::reg_delete(HKEY_CURRENT_USER, k, ""),
+                }
+            }
+            util::reg_delete_tree(HKEY_CURRENT_USER, &own);
+        }
+    }
+    Ok(())
+}
+
 fn folder(var: &str, rest: &str) -> PathBuf {
     PathBuf::from(std::env::var_os(var).unwrap_or_default()).join(rest)
 }
@@ -126,6 +160,7 @@ pub fn uninstall() -> Done {
     taskbar::restore();
     let _ = claude_undo();
     set_autostart(false)?;
+    set_folders(false)?;
     let _ = std::fs::remove_file(shortcut());
     if exe() == to {
         crate::update::clean();

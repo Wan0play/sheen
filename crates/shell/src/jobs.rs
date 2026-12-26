@@ -241,6 +241,11 @@ pub fn apps(link: &Link) {
                 v.push(g);
             }
         }
+        // Two of the program's own, which Windows does not know about.
+        for (id, name) in [(crate::apps::files::ID, tr("Files")), (crate::apps::tasks::ID, tr("Task Manager"))] {
+            v.retain(|a| a.id != id);
+            v.push(os::apps::App { id: id.into(), name: name.into(), ..Default::default() });
+        }
         v.sort_by_key(|a| a.name.chars().flat_map(|c| smooth_core::search::fold(c).to_lowercase()).collect::<String>());
         // A newer scan has started in the meantime.
         if APPS.load(SeqCst) == turn {

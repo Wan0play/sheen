@@ -195,6 +195,16 @@ pub fn from_hicon(icon: HICON) -> Option<Pixels> {
         Some(p)
     }
 }
+/// One of the icons in this program itself, by its number.
+pub fn resource(n: u16, px: i32) -> Option<Pixels> {
+    unsafe {
+        let me = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?;
+        let i = HICON(LoadImageW(Some(me.into()), PCWSTR(n as usize as *const u16), IMAGE_ICON, px, px, LR_DEFAULTCOLOR).ok()?.0);
+        let p = from_hicon(i);
+        let _ = DestroyIcon(i);
+        p
+    }
+}
 /// Trim transparent margins, so icons from different sources end up the same size.
 pub fn trim(p: Pixels) -> Pixels {
     let (w, h) = (p.w as usize, p.h as usize);

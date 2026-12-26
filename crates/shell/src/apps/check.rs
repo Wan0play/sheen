@@ -1,0 +1,315 @@
+//! Not part of the program: a separate build (`--features check`) that tries the parts that need Windows, in a folder of
+//! its own next to the program, and writes down what it found.
+use super::ink::Ink;
+use super::{disk, files, hand, ops, procs, tasks};
+use smooth_apps::files::{Msg, Op, Pic, Place};
+use smooth_apps::tasks as t;
+use smooth_apps::ui::{Input, Key};
+use smooth_apps::{Canvas, Color, Palette, Picture};
+use smooth_compose::gfx::Gfx;
+use smooth_platform::image::Pixels;
+use smooth_platform::util;
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+struct Report(String, PathBuf);
+impl Report {
+    fn say(&mut self, what: &str, ok: bool, more: impl std::fmt::Display) {
+        let _ = writeln!(self.0, "{} {what}: {more}", if ok { "ok  " } else { "FAIL" });
+        // After each line, so that a crash leaves all that came before it.
+        let _ = std::fs::write(self.1.join("report.txt"), &self.0);
+    }
+}
+fn done(m: Msg) -> (Vec<String>, Option<Op>, Option<String>) {
+    match m {
+        Msg::Done { made, undo, error } => (made, undo, error),
+        _ => (vec![], None, Some("no answer".into())),
+    }
+}
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+pub fn run() {
+    let root = util::data_dir().join("check");
+    let _ = std::fs::create_dir_all(&root);
+    let mut r = Report(String::new(), root.clone());
+    std::panic::set_hook(Box::new({
+        let root = root.clone();
+        move |p| {
+            let _ = std::fs::write(root.join("panic.txt"), format!("{p}\n{}", std::backtrace::Backtrace::force_capture()));
+        }
+    }));
+    let _ = super::ready(|| {
+        engine(&mut r, &root);
+        looking(&mut r, &root);
+        measuring(&mut r);
+        drawing(&mut r, &root)?;
+        windows_too(&mut r, &root);
+        Ok(())
+    });
+    r.say("the end was reached", true, "");
+}
+
+/// Copying, moving, naming, throwing away and taking it all back.
+fn engine(r: &mut Report, root: &Path) {
+    let dir = root.join("files");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(dir.join("a"));
+    let _ = std::fs::create_dir_all(dir.join("b"));
+    let _ = std::fs::write(dir.join("a").join("one ż.txt"), "first");
+    let _ = std::fs::write(dir.join("a").join("two.txt"), "second");
+    let s = |p: PathBuf| p.to_string_lossy().into_owned();
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    let one = s(a.join("one ż.txt"));
+    let mut step = |what: &str, op: Op, want: &dyn Fn(&[String]) -> bool| {
+        let (made, undo, error) = done(ops::run(0, op));
+        let ok = error.is_none() && want(&made);
+        r.say(what, ok, format!("made {made:?}, error {error:?}, a {:?}, b {:?}", names(&a), names(&b)));
+        undo
+    };
+    let u = step("copy", Op::Copy { from: vec![one.clone()], into: s(b.clone()) }, &|m| m.len() == 1 && b.join("one ż.txt").exists() && a.join("one ż.txt").exists());
+    if let Some(u) = u {
+        step("undo copy", u, &|_| !b.join("one ż.txt").exists());
+    }
+    step("copy next to itself", Op::Copy { from: vec![one.clone()], into: s(a.clone()) }, &|m| m.len() == 1 && names(&a).len() == 3);
+    let u = step("move", Op::Move { from: vec![one.clone()], into: s(b.clone()) }, &|m| m.len() == 1 && b.join("one ż.txt").exists() && !a.join("one ż.txt").exists());
+    if let Some(u) = u {
+        step("undo move", u, &|_| a.join("one ż.txt").exists() && !b.join("one ż.txt").exists());
+    }
+    let u = step("rename", Op::Rename { path: s(a.join("two.txt")), name: "three.txt".into() }, &|m| m.len() == 1 && a.join("three.txt").exists());
+    if let Some(u) = u {
+        step("undo rename", u, &|_| a.join("two.txt").exists() && !a.join("three.txt").exists());
+    }
+    step("new folder", Op::NewFolder { into: s(b.clone()) }, &|m| m.len() == 1 && b.join("New folder").is_dir());
+    step("another new folder", Op::NewFolder { into: s(b.clone()) }, &|_| b.join("New folder (2)").is_dir());
+    step("new file", Op::NewFile { into: s(b.clone()), name: "note.txt".into() }, &|_| b.join("note.txt").is_file());
+    let u = step("delete to the bin", Op::Delete { paths: vec![one.clone()], forever: false }, &|_| !Path::new(&one).exists());
+    match u {
+        Some(u) => {
+            step("undo delete", u, &|_| std::fs::read_to_string(&one).is_ok_and(|t| t == "first"));
+        }
+        None => r.say("undo delete", false, "nothing to undo with"),
+    }
+    let mut step = |what: &str, op: Op, want: &dyn Fn(&[String]) -> bool| {
+        let (made, _, error) = done(ops::run(0, op));
+        r.say(what, error.is_none() && want(&made), format!("made {made:?}, error {error:?}, b {:?}", names(&b)));
+        made
+    };
+    let made = step("zip", Op::Zip { paths: vec![one.clone(), s(a.join("two.txt"))], into: s(a.clone()) }, &|m| m.len() == 1 && Path::new(&m[0]).metadata().is_ok_and(|m| m.len() > 60));
+    if let Some(z) = made.first() {
+        step("unzip", Op::Unzip { path: z.clone(), into: s(b.clone()) }, &|m| m.len() == 1 && names(Path::new(&m[0])) == ["one ż.txt", "two.txt"]);
+    }
+    // The clipboard of the user is left alone: only making the object and reading it back is tried.
+    let ok = hand::round_trip(&[one.clone()]);
+    r.say("files as an object for other programs", ok == [one], format!("{ok:?}"));
+}
+
+fn looking(r: &mut Report, root: &Path) {
+    let at = Instant::now();
+    let sys = disk::list(&Place::Folder("C:\\Windows\\System32".into())).unwrap_or_default();
+    r.say("a large folder", sys.len() > 500, format!("{} things in {} ms", sys.len(), at.elapsed().as_millis()));
+    let v = disk::list(&Place::Folder(root.join("files").join("a").to_string_lossy().into_owned())).unwrap_or_default();
+    r.say("a small folder", v.len() >= 2 && v.iter().all(|e| !e.kind.is_empty() && e.modified > 1_700_000_000), format!("{:?}", v.iter().map(|e| (&e.name, &e.kind, e.size, e.modified)).collect::<Vec<_>>()));
+    r.say("a folder that is not there", disk::list(&Place::Folder("C:\\no such folder".into())).is_err(), "");
+    let (s, d) = (disk::spots(), disk::drives());
+    r.say("places", s.len() >= 5, s.len());
+    r.say("drives", !d.is_empty(), format!("{:?}", d.iter().map(|d| (d.path.chars().take(3).collect::<String>(), d.total >> 30, d.foreign)).collect::<Vec<_>>()));
+    let at = Instant::now();
+    r.say("the bin", true, format!("{} things in {} ms", disk::bin().len(), at.elapsed().as_millis()));
+    r.say("recent files", true, disk::recent().len());
+    let mut found = vec![];
+    disk::search(&root.to_string_lossy(), "two txt", || true, |v| found.extend(v));
+    r.say("search", found.iter().any(|e| e.name == "two.txt"), found.len());
+    for (of, px) in [("*.txt", 32), ("*.mp4", 256), ("C:\\Windows\\explorer.exe", 64), ("C:\\Windows\\Web\\Wallpaper\\Windows\\img0.jpg", 256)] {
+        let at = Instant::now();
+        let p = disk::picture(of, px);
+        let solid = p.as_ref().map_or(0, |p| p.bgra.as_chunks::<4>().0.iter().filter(|c| c[3] > 200).count());
+        r.say("picture", solid > 40, format!("{of} {:?}, {solid} solid, {} ms", p.map(|p| (p.w, p.h)), at.elapsed().as_millis()));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir = root.join("files").join("b");
+    let w = disk::Watch::new(&dir.to_string_lossy(), move || {
+        let _ = tx.send(());
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = std::fs::write(dir.join("new.txt"), "x");
+    r.say("a change is noticed", rx.recv_timeout(Duration::from_secs(2)).is_ok(), "");
+    drop(w);
+    r.say("a look at a text", disk::glance(&dir.join("new.txt").to_string_lossy()).is_some_and(|t| t == "x"), "");
+}
+
+fn measuring(r: &mut Report) {
+    let mut s = procs::Sampler::default();
+    let at = Instant::now();
+    s.read();
+    let first = at.elapsed();
+    std::thread::sleep(Duration::from_millis(1000));
+    let at = Instant::now();
+    let n = s.read();
+    let me = n.procs.iter().find(|p| p.pid == std::process::id());
+    r.say("processes", n.procs.len() > 40 && me.is_some_and(|p| p.memory > 1 << 20 && p.exe.to_lowercase().ends_with(".exe")), format!("{} of them, {} with a file, {} with windows; first {} ms, then {} ms", n.procs.len(), n.procs.iter().filter(|p| !p.exe.is_empty()).count(), n.procs.iter().filter(|p| !p.windows.is_empty()).count(), first.as_millis(), at.elapsed().as_millis()));
+    let sum: f32 = n.procs.iter().map(|p| p.cpu).sum();
+    r.say("processor", !n.cores.is_empty() && (sum - n.cpu).abs() < 0.25, format!("{} at {:.2} GHz, {} cores, {:.0}% in all, {:.0}% as the sum of processes", n.cpu_name, n.clock, n.cores.len(), n.cpu * 100.0, sum * 100.0));
+    r.say("memory", n.memory > 1 << 30 && n.memory < n.memory_total && n.committed <= n.commit_limit, format!("{} of {} MB, {} cached", n.memory >> 20, n.memory_total >> 20, n.cached >> 20));
+    r.say("disks", !n.disks.is_empty(), format!("{:?}", n.disks.iter().map(|d| (d.name.chars().take(2).collect::<String>(), d.busy, d.read as u64, d.write as u64)).collect::<Vec<_>>()));
+    r.say("networks", !n.nets.is_empty(), format!("{:?}", n.nets.iter().map(|d| (&d.name, d.down as u64, d.up as u64, d.speed)).collect::<Vec<_>>()));
+    r.say("graphics", !n.gpu_name.is_empty(), format!("{} {:?} {} of {} MB, {:?} °C", n.gpu_name, n.gpu, n.gpu_memory >> 20, n.gpu_total >> 20, n.gpu_heat));
+    let st = procs::starts();
+    r.say("what starts with Windows", true, format!("{} things, {} on, {} from the store", st.len(), st.iter().filter(|s| s.on).count(), st.iter().filter(|s| s.key.starts_with("app|")).count()));
+    let sv = procs::services();
+    r.say("services", sv.len() > 50 && sv.iter().filter(|s| s.running).count() > 20 && sv.iter().any(|s| s.mode == "Automatic"), format!("{} of them, {} running", sv.len(), sv.iter().filter(|s| s.running).count()));
+}
+
+/// Both windows, drawn by Direct2D into pictures.
+fn drawing(r: &mut Report, root: &Path) -> windows::core::Result<()> {
+    let gfx = Gfx::fast()?;
+    let mut ink = Ink::new(&gfx)?;
+    let accent = std::fs::read_to_string(crate::app::file("accent.txt")).ok().and_then(|s| Color::parse(&s)).unwrap_or(smooth_core::color::rgb(0x7aa2f7));
+    let pal = Palette::new(true, accent, 0.2).lit(1.0);
+    let size = (1180.0, 760.0);
+    let mut i = Input { now: 1.0, dt: 0.016, inside: true, focused: true, mouse: (600.0, 300.0), ..Default::default() };
+    let mut shoot = |r: &mut Report, name: &str, f: &mut dyn FnMut(&mut dyn Canvas)| {
+        let at = Instant::now();
+        let n = 40;
+        let mut last = Ok(Pixels { w: 0, h: 0, bgra: vec![] });
+        for k in 0..n {
+            last = ink.shoot(1180, 760, 1.0, k == n - 1, |c| f(c));
+        }
+        let ms = at.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        match last {
+            Ok(mut p) => {
+                // On the grey the glass has over a dark wallpaper.
+                for c in p.bgra.as_chunks_mut::<4>().0 {
+                    let a = 255 - c[3] as u32;
+                    for (v, under) in c[..3].iter_mut().zip([30u32, 26, 25]) {
+                        *v = (*v as u32 + under * a / 255).min(255) as u8;
+                    }
+                    c[3] = 255;
+                }
+                let saved = smooth_platform::image::save_png(&root.join(name), &p).is_ok();
+                r.say("drawing", saved, format!("{name}, {ms:.1} ms a frame"));
+            }
+            Err(e) => r.say("drawing", false, format!("{name}: {e}")),
+        }
+    };
+    let mut f = smooth_apps::files::Files::new("", Place::Folder("C:\\Windows".into()), None);
+    f.hear(Msg::Sides { spots: disk::spots(), drives: disk::drives().into_iter().filter(|d| !d.foreign).collect(), recent: vec![], user: String::new() }, 1.0);
+    let now = util::local_now();
+    let answer = |f: &mut smooth_apps::files::Files| {
+        for a in f.asks() {
+            match a {
+                smooth_apps::files::Ask::List { tab, gen, place } => f.hear(Msg::Listed { tab, gen, result: disk::list(&place) }, 1.0),
+                smooth_apps::files::Ask::Picture(Pic { of, px }) => {
+                    let p = disk::picture(&of, px).map(|p| Picture::new(p.w, p.h, p.bgra));
+                    f.hear(Msg::Picture(Pic { of, px }, p), 1.0);
+                }
+                _ => {}
+            }
+        }
+    };
+    let both = |f: &mut smooth_apps::files::Files, i: &mut Input, c: &mut dyn Canvas| {
+        answer(f);
+        f.frame(c, i, &pal, size, 1.0, now);
+        i.settle();
+        i.now += 0.016;
+    };
+    shoot(r, "files.png", &mut |c| both(&mut f, &mut i, c));
+    (i.ctrl, i.wheel) = (true, 1.0);
+    shoot(r, "tiles.png", &mut |c| both(&mut f, &mut i, c));
+    (i.ctrl, i.wheel) = (false, 0.0);
+    i.keys.push(Key::Menu);
+    shoot(r, "menu.png", &mut |c| both(&mut f, &mut i, c));
+    let mut s = procs::Sampler::default();
+    let mut w = t::Tasks::default();
+    s.read();
+    for k in 0..8 {
+        std::thread::sleep(Duration::from_millis(250));
+        let mut n = s.read();
+        // What the user has open is nobody's business here.
+        n.procs.iter_mut().flat_map(|p| p.windows.iter_mut()).for_each(|t| *t = "a window".into());
+        w.hear(t::Msg::Now(Box::new(n)), 1.0 + k as f64);
+    }
+    let mut i = Input { now: 9.0, dt: 0.016, inside: true, focused: true, mouse: (500.0, 260.0), ..Default::default() };
+    for (page, name) in [(t::Page::Procs, "processes.png"), (t::Page::Speed, "performance.png")] {
+        w.page = page;
+        shoot(r, name, &mut |c| {
+            for a in w.asks() {
+                if let t::Ask::Picture(p) = a {
+                    let icon = smooth_platform::apps::icon(&p, 48).map(|p| Picture::new(p.w, p.h, p.bgra));
+                    w.hear(t::Msg::Picture(p, icon), i.now);
+                }
+            }
+            w.frame(c, &i, &pal, size);
+            i.settle();
+            i.now += 0.005;
+        });
+    }
+    Ok(())
+}
+
+/// The real windows, for a few seconds each. Only their own part of the screen is looked at, and only while they are in
+/// front.
+fn windows_too(r: &mut Report, root: &Path) {
+    use std::sync::{Arc, Mutex};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    type Open = fn() -> windows::core::Result<()>;
+    let list: [(&str, windows::core::PCWSTR, Open); 2] = [("window-files.png", windows::core::w!("SmoothFiles"), || files::run("C:\\Windows", None)), ("window-tasks.png", windows::core::w!("SmoothTasks"), tasks::run)];
+    for (name, class, open) in list {
+        let seen: Arc<Mutex<String>> = Arc::default();
+        let (told, at) = (seen.clone(), root.join(name));
+        let class = class.0 as usize;
+        super::window::FRAMES.lock().unwrap().clear();
+        std::thread::spawn(move || {
+            let find = || unsafe { FindWindowW(windows::core::PCWSTR(class as *const u16), None) }.ok();
+            let began = Instant::now();
+            while find().is_none() && began.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let Some(h) = find() else { return };
+            let there = began.elapsed();
+            std::thread::sleep(Duration::from_millis(2600));
+            let front = unsafe { GetForegroundWindow() } == h;
+            let p = front.then(|| shot(util::id(h))).flatten();
+            let size = p.as_ref().map(|p| (p.w, p.h));
+            let saved = p.is_some_and(|p| smooth_platform::image::save_png(&at, &p).is_ok());
+            *told.lock().unwrap() = format!("there after {} ms, in front {front}, {size:?}, saved {saved}", there.as_millis());
+            unsafe {
+                let _ = PostMessageW(Some(h), WM_CLOSE, Default::default(), Default::default());
+            }
+        });
+        let done = open();
+        std::thread::sleep(Duration::from_millis(200));
+        let f = super::window::FRAMES.lock().unwrap().clone();
+        let avg = f.iter().sum::<f32>() / f.len().max(1) as f32;
+        let most = f.iter().skip(3).fold(0.0f32, |a, b| a.max(*b));
+        r.say(name, done.is_ok() && !f.is_empty(), format!("{}; {} frames, {avg:.2} ms each to draw, at most {most:.1}; {:?}", seen.lock().unwrap(), f.len(), done.err()));
+    }
+}
+fn shot(h: isize) -> Option<Pixels> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Dwm::*;
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        let mut q = RECT::default();
+        DwmGetWindowAttribute(util::hwnd(h), DWMWA_EXTENDED_FRAME_BOUNDS, &mut q as *mut _ as _, size_of::<RECT>() as u32).ok()?;
+        let (w, hh) = (q.right - q.left, q.bottom - q.top);
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let b = CreateCompatibleBitmap(screen, w, hh);
+        let was = SelectObject(dc, b.into());
+        let ok = BitBlt(dc, 0, 0, w, hh, Some(screen), q.left, q.top, SRCCOPY).is_ok();
+        SelectObject(dc, was);
+        let mut p = smooth_platform::image::from_hbitmap(b).filter(|_| ok);
+        let _ = DeleteObject(b.into());
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        if let Some(p) = &mut p {
+            p.bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|c| c[3] = 255);
+        }
+        p
+    }
+}

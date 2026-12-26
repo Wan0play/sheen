@@ -171,6 +171,7 @@ name = "smooth-shell"
 version = "0.5.0"
 dependencies = [
  "serde_json",
+ "smooth-apps",
  "smooth-compose",
  "smooth-core",
  "smooth-motion",

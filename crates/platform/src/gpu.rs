@@ -9,6 +9,8 @@ pub struct Gpu {
     memory: PDH_HCOUNTER,
     adapter: Option<Adapter>,
     misses: u8,
+    /// The busiest engine of each process, 0–1.
+    pub by_process: HashMap<u32, f32>,
 }
 
 impl Drop for Gpu {
@@ -38,6 +40,7 @@ impl Gpu {
             return Default::default();
         }
         self.misses = 0;
+        self.by_process = by_process(&samples);
         let info = if details { details_for(&samples, self.memory, adapter) } else { Details::default() };
         (engines(samples.into_iter()), info)
     }
@@ -90,6 +93,23 @@ fn values(counter: PDH_HCOUNTER) -> Option<Vec<(String, f64)>> {
                 .collect(),
         )
     }
+}
+
+fn by_process(samples: &[(String, f64)]) -> HashMap<u32, f32> {
+    let mut out: HashMap<u32, f32> = HashMap::new();
+    for (name, value) in samples {
+        let Some(pid) = name.strip_prefix("pid_").and_then(|r| r.split('_').next()?.parse().ok()) else { continue };
+        let v = (*value as f32 / 100.0).clamp(0.0, 1.0);
+        let e = out.entry(pid).or_default();
+        *e = e.max(v);
+    }
+    out
+}
+#[test]
+fn a_process_is_as_busy_as_its_busiest_engine() {
+    let data = [("pid_7_luid_a_phys_0_eng_0_engtype_3D".to_string(), 30.0), ("pid_7_luid_a_phys_0_eng_1_engtype_Copy".into(), 50.0), ("pid_9_luid_a".into(), 5.0), ("odd".into(), 99.0)];
+    let m = by_process(&data);
+    assert_eq!((m[&7], m[&9], m.len()), (0.5, 0.05, 2));
 }
 
 // Sum processes on the same hardware engine, then take the busiest engine per type.

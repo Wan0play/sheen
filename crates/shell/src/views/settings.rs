@@ -199,6 +199,7 @@ fn rows(l: &mut List, p: Page) {
             l.section("Windows");
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
+            l.switch(tr("Open all folders in Files"), tr("Also from other programs; switch it off to have Explorer back"), st.folders, Act::Folders(!st.folders));
             l.toggle(tr("Step aside for games"), tr("Hides everything and lets go of the keyboard while a game is full screen"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
         }
         Page::Look => {
@@ -336,6 +337,8 @@ fn rows(l: &mut List, p: Page) {
                 cfg.general.clips_key,
                 |c| c.general.clips_key ^= true,
             );
+            l.toggle("Win+E", tr("Opens Files, and so do folders and “Show in folder” here"), cfg.general.files_app, |c| c.general.files_app ^= true);
+            l.toggle("Ctrl+Shift+Esc", tr("Opens our Task Manager instead of the one of Windows"), cfg.general.tasks_app, |c| c.general.tasks_app ^= true);
             l.section(tr("All shortcuts"));
             for (k, t) in [
                 ("Win", tr("Start and search")),
@@ -344,6 +347,8 @@ fn rows(l: &mut List, p: Page) {
                 ("Win + A", tr("Quick settings")),
                 ("Win + B", tr("Apps in the background")),
                 ("Win + V", tr("What you copied")),
+                ("Win + E", tr("Files")),
+                ("Ctrl + Shift + Esc", tr("Task Manager")),
                 ("Alt + Tab", tr("Switch windows")),
                 ("Ctrl + ↵", tr("Open a result as administrator")),
                 ("Esc", tr("Close")),

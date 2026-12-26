@@ -20,6 +20,10 @@ pub enum Key {
     Search,
     /// Win+V: what was copied.
     Clips,
+    /// Win+E.
+    Files,
+    /// Ctrl+Shift+Esc.
+    Tasks,
     /// Alt+Tab pressed; true goes backwards.
     Switch(bool),
     /// Alt released: go to the chosen window.
@@ -35,6 +39,8 @@ pub static WIN: AtomicBool = AtomicBool::new(false);
 pub static ALT_TAB: AtomicBool = AtomicBool::new(false);
 pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
+pub static FILES: AtomicBool = AtomicBool::new(false);
+pub static TASKS: AtomicBool = AtomicBool::new(false);
 /// Set by the shell while the window switcher is open.
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
@@ -79,6 +85,8 @@ struct On {
     alt_tab: bool,
     volume: bool,
     clips: bool,
+    files: bool,
+    tasks: bool,
     switching: bool,
 }
 
@@ -188,10 +196,15 @@ impl Machine {
             self.alt_kept = true;
             return Verdict { swallow: true, mask: false, key: down.then_some(Key::SwitchKey(vk)) };
         }
+        let ctrl = self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize];
+        if v == VK_ESCAPE && on.tasks && ctrl && self.shift && !self.alt && !self.win {
+            return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::Tasks) };
+        }
         if self.win {
-            if !self.alt && !self.down[VK_LCONTROL.0 as usize] && !self.down[VK_RCONTROL.0 as usize] {
+            if !self.alt && !ctrl {
                 let k = match vk {
                     0x56 if on.clips && !self.shift => Some(Key::Clips),
+                    0x45 if on.files && !self.shift => Some(Key::Files),
                     _ if !on.win => None,
                     0x31..=0x39 => Some(Key::App(vk as usize - 0x31, self.shift)),
                     0x41 if !self.shift => Some(Key::Quick),
@@ -246,7 +259,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
             if k.dwExtraInfo != OURS {
                 let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-                let on = On { win: WIN.load(Relaxed), alt_tab: ALT_TAB.load(Relaxed), volume: VOLUME.load(Relaxed), clips: CLIPS.load(Relaxed), switching: SWITCHING.load(Relaxed) };
+                let on = On { win: WIN.load(Relaxed), alt_tab: ALT_TAB.load(Relaxed), volume: VOLUME.load(Relaxed), clips: CLIPS.load(Relaxed), files: FILES.load(Relaxed), tasks: TASKS.load(Relaxed), switching: SWITCHING.load(Relaxed) };
                 let v = STATE.with_borrow_mut(|(m, post)| {
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
                     let v = VIRTUAL_KEY(k.vkCode as u16);
@@ -324,7 +337,7 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On = On { win: true, alt_tab: true, volume: true, clips: true, switching: false };
+    const ALL: On = On { win: true, alt_tab: true, volume: true, clips: true, files: false, tasks: false, switching: false };
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
         keys.iter().map(|k| m.step(k.0, k.1, on)).collect()
     }
@@ -344,6 +357,22 @@ mod tests {
         for keys in [&[(LWIN, true), (0x45, true), (0x45, false), (LWIN, false)][..], &[(LWIN, true), (VK_LSHIFT.0, true), (0x53, true), (0x53, false), (VK_LSHIFT.0, false), (LWIN, false)]] {
             assert!(run(&mut Machine::default(), &ALL, keys).iter().all(|v| *v == Verdict::default()));
         }
+    }
+    #[test]
+    fn files_and_tasks() {
+        const E: u16 = 0x45;
+        const ESC: u16 = VK_ESCAPE.0;
+        let on = On { win: false, files: true, tasks: true, ..ALL };
+        let v = run(&mut Machine::default(), &on, &[(LWIN, true), (E, true), (E, true), (E, false), (LWIN, false)]);
+        assert_eq!((v[1].key, v[2].key, v[1].swallow && v[2].swallow && v[3].swallow), (Some(Key::Files), None, true));
+        assert_eq!(v[4], Verdict { swallow: false, mask: true, key: None }, "and Start stays closed");
+        let v = run(&mut Machine::default(), &on, &[(VK_LCONTROL.0, true), (VK_LSHIFT.0, true), (ESC, true), (ESC, false), (VK_LSHIFT.0, false), (VK_LCONTROL.0, false)]);
+        assert_eq!((v[2].key, v[2].swallow, v[3].swallow), (Some(Key::Tasks), true, true));
+        // Ctrl+Esc is Start, Shift+Esc belongs to browsers.
+        for m in [VK_LCONTROL.0, VK_LSHIFT.0] {
+            assert!(run(&mut Machine::default(), &on, &[(m, true), (ESC, true), (ESC, false)]).iter().all(|v| *v == Verdict::default()));
+        }
+        assert!(run(&mut Machine::default(), &ALL, &[(LWIN, true), (E, true)]).iter().all(|v| *v == Verdict::default()));
     }
     #[test]
     fn numbered_apps() {
@@ -408,7 +437,7 @@ mod tests {
     }
     #[test]
     fn everything_off_changes_nothing() {
-        let off = On { win: false, alt_tab: false, volume: false, clips: false, switching: false };
+        let off = On { win: false, alt_tab: false, volume: false, clips: false, files: false, tasks: false, switching: false };
         let v = run(&mut Machine::default(), &off, &[(LWIN, true), (0x31, true), (0x56, true), (LWIN, false), (ALT, true), (TAB, true), (ALT, false), (VK_VOLUME_UP.0, true)]);
         assert!(v.iter().all(|v| *v == Verdict::default()));
     }

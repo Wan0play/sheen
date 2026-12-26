@@ -292,10 +292,14 @@ impl<'a> Ui<'a> {
         if mine && !self.i.down[0] {
             self.m.active = None;
         }
-        if over {
+        self.solid(r, over);
+        Hit { over, held: mine && over && self.i.down[0], click, right: over && self.i.release[1], middle: over && self.i.release[2], double: over && self.i.double }
+    }
+    /// The window cannot be dragged by this. What lies in the title bar says so before the pointer is there.
+    fn solid(&mut self, r: Rect, over: bool) {
+        if over || self.clips.is_empty() && self.out.caption.iter().any(|c| r.y < c.bottom()) {
             self.out.solid.push(r);
         }
-        Hit { over, held: mine && over && self.i.down[0], click, right: over && self.i.release[1], middle: over && self.i.release[2], double: over && self.i.double }
     }
     /// Words for a thing the pointer rests on.
     pub fn tip(&mut self, id: u64, r: Rect, over: bool, s: &str) {
@@ -430,9 +434,9 @@ impl<'a> Ui<'a> {
         let mut out = Typed::default();
         let mut b = self.m.boxes.remove(&i).unwrap_or_default();
         let over = self.over(r);
+        self.solid(r, over);
         if over {
             self.out.cursor = Cursor::Text;
-            self.out.solid.push(r);
         }
         if self.live && self.i.press[0] {
             if over {

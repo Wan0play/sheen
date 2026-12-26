@@ -23,6 +23,8 @@ pub struct Gfx {
     d3d: RefCell<ID3D11Device>,
     surfaces: CompositionGraphicsDevice,
     pub shared: Rc<Shared>,
+    /// On the graphics card instead of the processor.
+    fast: bool,
     /// Bumped when the graphics device is replaced; every surface must be painted again.
     generation: Cell<u64>,
 }
@@ -30,11 +32,15 @@ pub struct Gfx {
 /// Painting happens on the processor: a page is a few milliseconds of work, once, and every
 /// movement after that belongs to the system compositor. A device on the graphics card paints no
 /// faster and costs some 80 MB of driver memory, a dozen threads, and on laptops an awake card.
-fn d3d_device() -> Result<ID3D11Device> {
+fn d3d_device(fast: bool) -> Result<ID3D11Device> {
     unsafe {
         let mut dev = None;
         let mut last = Error::empty();
-        for kind in [D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE] {
+        let mut kinds = [D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE];
+        if fast {
+            kinds.reverse();
+        }
+        for kind in kinds {
             match D3D11CreateDevice(None, kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, None) {
                 Ok(()) => break,
                 Err(e) => last = e,
@@ -47,13 +53,24 @@ fn d3d_device() -> Result<ID3D11Device> {
 impl Gfx {
     /// The calling thread needs a dispatcher queue.
     pub fn new() -> Result<Rc<Gfx>> {
+        Self::on(false)
+    }
+    /// For whole windows, which are painted again with every frame while something moves in them.
+    pub fn fast() -> Result<Rc<Gfx>> {
+        Self::on(true)
+    }
+    /// What it draws with.
+    pub fn devices(&self) -> (ID3D11Device, ID2D1Device) {
+        (self.d3d.borrow().clone(), self.device.borrow().clone())
+    }
+    fn on(fast: bool) -> Result<Rc<Gfx>> {
         unsafe {
             let compositor = Compositor::new()?;
             let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let d3d = d3d_device()?;
+            let d3d = d3d_device(fast)?;
             let device = factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
             let surfaces = compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&device)?;
-            Ok(Rc::new(Gfx { compositor, shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), surfaces, generation: Cell::new(1) }))
+            Ok(Rc::new(Gfx { compositor, shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), surfaces, fast, generation: Cell::new(1) }))
         }
     }
     /// Only what is needed to measure text.
@@ -70,7 +87,7 @@ impl Gfx {
                 return false;
             }
             let made = (|| -> Result<()> {
-                let d3d = d3d_device()?;
+                let d3d = d3d_device(self.fast)?;
                 let device = self.factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
                 self.surfaces.cast::<ICompositionGraphicsDeviceInterop>()?.SetRenderingDevice(&device)?;
                 *self.d3d.borrow_mut() = d3d;

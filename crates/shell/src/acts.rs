@@ -335,18 +335,25 @@ impl App {
                 self.expect();
                 self.close(false);
                 let shot = u.starts_with("ms-screenclip:");
+                let own = (self.st.cfg.general.files_app, self.st.cfg.general.tasks_app);
                 util::thread("open", move || {
                     if shot {
                         // Our own panel should not be in the picture.
                         std::thread::sleep(Duration::from_millis(350));
                     }
-                    util::open(&u);
+                    if !crate::apps::takes(&u, own) {
+                        util::open(&u);
+                    }
                 });
             }
             Act::Reveal(p) => {
                 self.expect();
                 self.close(false);
-                util::thread("open", move || util::reveal(&p));
+                if self.st.cfg.general.files_app {
+                    crate::apps::show_in_files(&p);
+                } else {
+                    util::thread("open", move || util::reveal(&p));
+                }
             }
             Act::Copy(t) => {
                 if self.copy(&t) {
@@ -360,6 +367,13 @@ impl App {
                 self.set(|c| c.weather.town = Some(t));
             }
             Act::Set(f) => self.set(|c| f(c)),
+            Act::Folders(on) => {
+                if let Err(e) = crate::install::set_folders(on) {
+                    self.say(tr("Something went wrong"), &e.message());
+                }
+                self.st.folders = crate::install::folders();
+                self.dirty |= topic::VIEW;
+            }
             Act::Autostart(on) => {
                 if let Err(e) = crate::install::set_autostart(on) {
                     self.say(tr("That did not work"), &e.message());
@@ -449,7 +463,9 @@ impl App {
         self.close(false);
         self.starts(&id);
         util::thread("launch", move || {
-            apps::launch(&id, admin);
+            if !crate::apps::launch(&id) {
+                apps::launch(&id, admin);
+            }
         });
     }
     fn timer(&mut self, secs: i64, focus: bool) {

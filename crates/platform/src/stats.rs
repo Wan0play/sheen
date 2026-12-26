@@ -213,11 +213,15 @@ fn ask<T: Default>(path: &str, code: u32) -> Option<T> {
     }
 }
 /// The number of the drive a letter is on. A volume over several drives has none.
-fn drive(letter: char) -> Option<u32> {
+pub fn drive(letter: char) -> Option<u32> {
     ask::<STORAGE_DEVICE_NUMBER>(&format!(r"\\.\{letter}:"), IOCTL_STORAGE_GET_DEVICE_NUMBER).map(|d| d.DeviceNumber)
 }
 fn drive_times(n: u32) -> Option<(i64, i64)> {
-    ask::<DISK_PERFORMANCE>(&format!(r"\\.\PhysicalDrive{n}"), IOCTL_DISK_PERFORMANCE).map(|p| (p.IdleTime, p.QueryTime))
+    drive_work(n).map(|p| (p.IdleTime, p.QueryTime))
+}
+/// All a drive has done since Windows started.
+pub fn drive_work(n: u32) -> Option<DISK_PERFORMANCE> {
+    ask(&format!(r"\\.\PhysicalDrive{n}"), IOCTL_DISK_PERFORMANCE)
 }
 
 /// The letters of the disks that are built in, or behave like it.

@@ -26,6 +26,9 @@ pub fn load(key: &str) -> Option<Pixels> {
     if let Some(p) = key.strip_prefix(FACE) {
         return image::load(p, 128).ok();
     }
+    if let Some(n) = crate::apps::icon(key) {
+        return smooth_platform::image::resource(n, SIZE.load(Relaxed));
+    }
     if key.starts_with("tray:") || key.is_empty() {
         return None;
     }

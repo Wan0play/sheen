@@ -651,14 +651,21 @@ pub static TAMED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new
 /// Let what is dark behind the glass through as it is, hold back what is bright, so that there is no need for much tint to read
 /// what is on it. Raw blur also washes colours out; put some life back. The answer says whether the curve worked.
 fn lively(c: &Compositor, blurred: &CompositionBrush, p: &Palette) -> Result<(CompositionBrush, bool)> {
+    toned(c, blurred, p, if p.dark { (2.0, 1.55) } else { (1.45, 1.35) })
+}
+/// The glass of a whole window: the same tone, with only a breath of the colours behind it.
+pub fn quiet(c: &Compositor, blurred: &CompositionBrush, p: &Palette) -> Result<(CompositionBrush, bool)> {
+    toned(c, blurred, p, (0.50, 0.45))
+}
+/// `strong`: how much colour with the tone curve, and without it.
+fn toned(c: &Compositor, blurred: &CompositionBrush, p: &Palette, strong: (f32, f32)) -> Result<(CompositionBrush, bool)> {
     let make = |tame: bool| -> Result<CompositionBrush> {
         let mut src: IGraphicsEffectSource = CompositionEffectSourceParameter::Create(h!("blurred"))?.cast()?;
         if tame {
             let (most, bend, least) = p.curve();
             src = Effect::curve(src, most, bend, least).cast()?;
         }
-        let strong = if tame { (2.0, 1.45) } else { (1.55, 1.35) };
-        let factory = c.CreateEffectFactory(&Effect::saturation(src, if p.dark { strong.0 } else { strong.1 }))?;
+        let factory = c.CreateEffectFactory(&Effect::saturation(src, if tame { strong.0 } else { strong.1 }))?;
         if matches!(factory.LoadStatus()?, CompositionEffectFactoryLoadStatus::EffectTooComplex | CompositionEffectFactoryLoadStatus::Other) {
             return Err(factory.ExtendedError().map(Error::from).unwrap_or_else(|_| Error::empty()));
         }
