@@ -59,6 +59,8 @@ pub enum Tick {
     Reveal,
     /// Is the window on the pointer still wanted there?
     Haul,
+    /// The Start menu of Windows has opened where ours should have.
+    Instead,
     /// Icons of what is being started hop again.
     Hop,
     Switcher,
@@ -605,6 +607,7 @@ impl App {
                 }
             }
             Tick::Haul => self.haul(),
+            Tick::Instead => self.instead_of_start(),
             Tick::Look => {
                 self.look_around();
                 self.look_for_room();
@@ -949,7 +952,10 @@ impl App {
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
             Msg::Windows(wins::Change::Foreground) => {
                 self.tray_foreground(false);
-                self.instead_of_start();
+                // It changes hands twice while it opens, and what comes in between would be closed by that.
+                if self.st.cfg.general.win_key && !self.run.trial && wins::is_start(wins::foreground()) {
+                    self.after(Tick::Instead, 150);
+                }
             }
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
             Msg::Windows(wins::Change::Folder(h)) => self.catch_folder(h),
@@ -1558,10 +1564,10 @@ impl App {
     /// Keys never reach us from a program that runs as administrator, and some games do. Windows then opens its own Start
     /// menu, so ours takes its place.
     fn instead_of_start(&mut self) {
-        let front = wins::foreground();
-        if self.run.trial || self.run.hands_off || !self.st.cfg.general.win_key || !wins::is_start(front) {
+        if self.run.hands_off || !wins::is_start(wins::foreground()) {
             return;
         }
+        eprintln!("instead: {:?}", self.st.wins.iter().map(|w| (&w.title, w.minimized, wins::fullscreen(w.hwnd), wins::elevated(w.pid))).collect::<Vec<_>>());
         let Some((under, pid)) = self.st.wins.iter().find(|w| !w.minimized).map(|w| (w.hwnd, w.pid)) else { return };
         if wins::fullscreen(under).is_none() && !wins::elevated(pid) {
             return;

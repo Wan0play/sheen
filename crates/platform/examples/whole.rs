@@ -101,6 +101,7 @@ fn asked() -> Option<HWND> {
 
 fn main() {
     unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let args: Vec<String> = std::env::args().collect();
@@ -191,6 +192,15 @@ fn browsers(pics: &str, home: &std::path::Path) {
                     press(&[VK_RETURN]);
                 }
                 "cancel" => press(&[VK_ESCAPE]),
+                "windows" => {
+                    let mut c = RECT::default();
+                    unsafe { GetWindowRect(a, &mut c).unwrap() };
+                    click(c.right - 249 - 8, c.bottom - 29 - 8);
+                    wait(1500);
+                    println!("    the button for the dialog of Windows: in front {}, alpha {:?}, ours there {}", front(), d.and_then(alpha), find(w!("SheenAsk")).is_some());
+                    shot(pics, &format!("{name}-{how}-back.png"));
+                    press(&[VK_ESCAPE]);
+                }
                 _ => {
                     let _ = wins::end(wins::pid(a));
                     let seen = until(3000, || d.filter(|d| alpha(*d).is_none_or(|a| a == 255)));
@@ -248,7 +258,10 @@ fn game(pics: &str) {
     }
     // Not ours to see, like the Windows key in a program that runs as administrator.
     press(&[VK_CONTROL, VK_ESCAPE]);
-    wait(2000);
+    for _ in 0..5 {
+        wait(400);
+        println!("    {}", front());
+    }
     println!("  Start of Windows was opened: {}", front());
     shot(pics, "game-4-instead.png");
     press(&[VK_ESCAPE]);
