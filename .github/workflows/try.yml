@@ -1,0 +1,25 @@
+name: try
+on:
+  push:
+    branches: [claude/uploads-and-games]
+permissions:
+  contents: read
+jobs:
+  try:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: try-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test -p sheen-platform --locked
+      - run: cargo run -p sheen-platform --example asking --locked
+        timeout-minutes: 12
+        env:
+          PYTHONUTF8: 1
