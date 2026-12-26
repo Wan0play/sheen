@@ -199,6 +199,8 @@ pub struct App {
     said: (String, Instant),
     /// How many times in a row the screens could not be set up.
     failed: u32,
+    /// How often the room of the hidden taskbar had to be asked for, when last, and what was found.
+    room: (u32, Instant, String),
     pub tray_click: Option<(usize, Instant)>,
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
@@ -299,6 +301,7 @@ impl App {
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
             failed: 0,
+            room: (0, Instant::now(), String::new()),
             tray_click: None,
             starting: vec![],
             switch_all: vec![],
@@ -591,6 +594,7 @@ impl App {
             Tick::Haul => self.haul(),
             Tick::Look => {
                 self.look_around();
+                self.make_room();
                 self.after(Tick::Look, 2000);
             }
             Tick::Cover => taskbar::cover(),
@@ -731,7 +735,10 @@ impl App {
                 }
                 self.after(Tick::Display, 400);
             }
-            Ev::Display => self.after(Tick::Display, 400),
+            Ev::Display => {
+                self.room.0 = 0;
+                self.after(Tick::Display, 400);
+            }
             Ev::Resumed => {
                 self.after(Tick::Display, 800);
                 self.after(Tick::Minute, 0);
@@ -748,6 +755,7 @@ impl App {
             Ev::Power => self.power(),
             Ev::Explorer => {
                 // A new taskbar knows nothing about the old one, nor about our strips.
+                self.room.0 = 0;
                 if !self.run.trial {
                     taskbar::cover_again();
                 }
@@ -1184,11 +1192,12 @@ impl App {
         let curve = ["not used", "works", "not supported"][smooth_compose::glass::TAMED.load(std::sync::atomic::Ordering::Relaxed).min(2) as usize];
         let screens: Vec<String> = self.screens.iter().map(|s| format!("{}x{} at {:.2}, wallpaper {}", s.m.w, s.m.h, s.m.scale, if self.walls.contains_key(&s.m.id) { "read" } else { "not read" })).collect();
         let text = format!(
-            "Windows transparency effects: {}\nWindows animation effects: {}\nglass: {glass}\ntone curve: {curve}\ntrial: {}\nscreens: {}\n",
+            "Windows transparency effects: {}\nWindows animation effects: {}\nglass: {glass}\ntone curve: {curve}\ntrial: {}\nscreens: {}\n{}\n",
             l.transparency,
             l.animations,
             self.run.trial,
-            screens.join("; ")
+            screens.join("; "),
+            self.room.2
         );
         let _ = std::fs::write(file("about.txt"), text);
     }
@@ -1303,6 +1312,28 @@ impl App {
         for s in &mut self.screens {
             s.reserve(&self.st, on);
         }
+    }
+
+    /// Windows can go on keeping the place of its taskbar free although nobody sees it. Explorer is asked first, then
+    /// Windows itself, and not for ever: something else may want that room.
+    fn make_room(&mut self) {
+        let (tries, last, _) = &self.room;
+        if self.run.trial || !self.st.cfg.general.replace_taskbar || self.game || *tries >= 12 || last.elapsed() < Duration::from_millis(1500) {
+            return;
+        }
+        let kept = taskbar::kept_free(|m| self.screens.iter().find(|s| s.m.id == m).and_then(|s| s.reserves(&self.st)));
+        if kept.is_empty() {
+            return;
+        }
+        let harder = *tries < 2;
+        let found: Vec<String> = kept.iter().map(|k| format!("{:?} with a taskbar at {:?}, better {:?}", k.now, k.bar, k.better)).collect();
+        self.room = (tries + 1, Instant::now(), format!("room {}: {} ({})", tries + 1, found.join("; "), if harder { "asked Explorer" } else { "told Windows" }));
+        if harder {
+            taskbar::hide_harder();
+        } else {
+            taskbar::give_room(kept.into_iter().map(|k| k.better).collect());
+        }
+        self.write_about();
     }
 
     pub fn refresh_apps(&mut self) {
