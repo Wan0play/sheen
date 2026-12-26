@@ -201,6 +201,8 @@ pub fn id(name: &str) -> u64 {
 pub fn nth(id: u64, n: usize) -> u64 {
     (id ^ (n as u64 + 1)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17)
 }
+/// How round the corners of a window are. Windows itself rounds them like this.
+pub const WINDOW: f32 = 8.0;
 pub fn ease(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
@@ -331,12 +333,28 @@ impl<'a> Ui<'a> {
     pub fn width(&self, s: &str, size: f32, weight: u16) -> f32 {
         self.c.measure(s, size, weight)
     }
-    /// A pane let into the glass. Its edge catches the light at the pointer.
+    /// The window itself, made like the glass of the bar: light in the upper and lower border, light at the pointer,
+    /// and the cut edge around it.
+    pub fn glass(&mut self) {
+        let r = rect(0.0, 0.0, self.size.0, self.size.1);
+        let q = if self.i.maximized { 0.0 } else { WINDOW };
+        let white = |a: f32| Color::WHITE.alpha(a);
+        let (up, low) = if self.p.dark { (0.105, 0.040) } else { (0.42, 0.16) };
+        self.c.gradient(rect(0.0, 0.0, r.w, 20.0), q, &[(0.0, white(up)), (0.35, white(up * 0.38)), (1.0, white(0.0))], false);
+        self.c.gradient(rect(0.0, r.h - 12.0, r.w, 12.0), q, &[(0.0, white(0.0)), (0.6, white(low * 0.35)), (1.0, white(low))], false);
+        if self.i.inside {
+            let c = self.p.spark().alpha(if self.p.dark { 0.085 } else { 0.30 } * self.p.lit);
+            self.c.light(r, q, self.i.mouse, 300.0, c, 0.0);
+        }
+        if !self.i.maximized {
+            self.c.rim(r, q, 1.0, &self.p.edge());
+            self.lit(r, q, 0.9);
+        }
+    }
+    /// The same plate that everything in the panels of the bar lies on.
     pub fn card(&mut self, r: Rect, radius: f32) {
-        let dark = self.p.dark;
-        self.c.fill(r, radius, if dark { Color::BLACK.alpha(0.20) } else { Color::WHITE.alpha(0.46) });
-        self.c.stroke(r, radius, 1.0, Color::WHITE.alpha(if dark { 0.055 } else { 0.5 }));
-        self.lit(r, radius, 0.5);
+        self.c.fill(r, radius, self.p.card);
+        self.lit(r, radius, 0.4);
     }
     pub fn lit(&mut self, r: Rect, radius: f32, strength: f32) {
         if self.i.inside && self.p.lit > 0.0 {

@@ -389,6 +389,7 @@ impl Tasks {
             self.keys(&mut ui);
         }
         let mut a = rect(10.0, 0.0, size.0 - 20.0, size.1 - 10.0);
+        ui.glass();
         let top = a.cut_top(56.0);
         let side = a.cut_left(188.0);
         a.cut_left(10.0);
@@ -872,9 +873,9 @@ impl Tasks {
                 ui.lit(b, 13.0, 0.6);
                 let g = rect(b.x + 10.0, b.y + 10.0, 58.0, b.h - 20.0);
                 ui.c.fill(g, 8.0, ui.p.well);
-                self.graph(ui, g, key, self.most(key), tone(ui.p, key), 1.4);
+                self.graph(ui, g, key, self.most(key), ui.p.accent, 1.4);
                 let mut q = rect(g.right() + 11.0, b.y + 10.0, b.w - 86.0, 20.0);
-                ui.c.icon(*gl, q.cut_left(15.0), 13.0, tone(ui.p, key));
+                ui.c.icon(*gl, q.cut_left(15.0), 13.0, ui.p.accent);
                 q.cut_left(7.0);
                 ui.say(name, q, 13.0, 600, ui.p.text);
                 ui.say(sub, rect(g.right() + 11.0, b.y + 31.0, b.w - 84.0, 18.0), 11.5, 400, ui.p.dim);
@@ -889,7 +890,7 @@ impl Tasks {
             ui.unclip();
         }
         let key = if list.iter().any(|l| l.0 == self.what) { self.what.clone() } else { "cpu".into() };
-        let c = tone(ui.p, &key);
+        let c = ui.p.accent;
         let head = a.cut_top(40.0);
         let foot = a.cut_bottom(118.0);
         a.cut_top(8.0);
@@ -957,7 +958,7 @@ impl Tasks {
             }
             let most = self.most(&key);
             if let Some(name) = key.strip_prefix("net ") {
-                self.graph(ui, a, &format!("up {name}"), most, ui.p.warn, 1.8);
+                self.graph(ui, a, &format!("up {name}"), most, ui.p.text.alpha(0.45), 1.8);
             }
             self.graph(ui, a, &key, most, c, 2.4);
             ui.c.stroke(a, 14.0, 1.0, Color::WHITE.alpha(0.06));
@@ -1138,18 +1139,6 @@ fn load(p: &Palette, v: f32) -> Color {
     } else {
         p.accent
     }
-}
-/// Each thing keeps its colour, taken from the accent by turning it.
-fn tone(p: &Palette, key: &str) -> Color {
-    let (h, s, l) = p.accent.hsl();
-    let by = match key.split(' ').next().unwrap_or("") {
-        "cpu" => 0.0,
-        "memory" => 52.0,
-        "gpu" => 104.0,
-        "disk" => -58.0,
-        _ => 180.0,
-    };
-    Color::from_hsl(h + by, s.max(0.5), l.clamp(0.55, 0.72))
 }
 fn engine(s: &str) -> &'static str {
     match s.replace(' ', "").as_str() {

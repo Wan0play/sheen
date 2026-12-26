@@ -1010,6 +1010,7 @@ impl Files {
             self.keys(&mut ui);
         }
         let l = self.layout(size);
+        ui.glass();
         self.draw_tabs(&mut ui, l.tabs);
         self.draw_bar(&mut ui, l.bar);
         self.draw_side(&mut ui, l.side);

@@ -43,6 +43,8 @@ pub trait Canvas {
     /// From top to bottom, or from left to right.
     fn gradient(&mut self, r: Rect, radius: f32, stops: &[(f32, Color)], sideways: bool);
     fn stroke(&mut self, r: Rect, radius: f32, width: f32, c: Color);
+    /// A line around a box that changes its colour from top to bottom.
+    fn rim(&mut self, r: Rect, radius: f32, width: f32, stops: &[(f32, Color)]);
     /// Round light around a point, seen through a rounded box: its edge if `line` is not 0, else the inside.
     fn light(&mut self, r: Rect, radius: f32, at: (f32, f32), reach: f32, c: Color, line: f32);
     fn circle(&mut self, x: f32, y: f32, radius: f32, c: Color);
@@ -77,6 +79,7 @@ impl Canvas for Nothing {
     }
     fn gradient(&mut self, _: Rect, _: f32, _: &[(f32, Color)], _: bool) {}
     fn stroke(&mut self, _: Rect, _: f32, _: f32, _: Color) {}
+    fn rim(&mut self, _: Rect, _: f32, _: f32, _: &[(f32, Color)]) {}
     fn light(&mut self, _: Rect, _: f32, _: (f32, f32), _: f32, _: Color, _: f32) {}
     fn circle(&mut self, _: f32, _: f32, _: f32, _: Color) {}
     fn arc(&mut self, _: f32, _: f32, _: f32, _: f32, _: (f32, f32), _: Color) {}
