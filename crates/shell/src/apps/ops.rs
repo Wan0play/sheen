@@ -2,8 +2,8 @@
 //! progress window, its questions and its shield are the ones everybody knows.
 use super::disk;
 use smooth_apps::files::{Msg, Op};
-use smooth_apps::raw;
-use smooth_apps::text::{join, name_of, parent_of};
+use smooth_apps::{pack, raw};
+use smooth_apps::text::{ext_of, join, name_of, parent_of};
 use smooth_platform::util::{hwnd, take};
 use std::cell::RefCell;
 use std::os::windows::process::CommandExt;
@@ -142,9 +142,12 @@ fn back(from: &str, to: &str) -> Result<()> {
     changed(to);
     Ok(())
 }
-fn tar(dir: &str, args: &[&str]) -> std::result::Result<(), String> {
+/// Everything that is packed but no ZIP file: 7z, rar, tar and its relatives. Windows brings a tool that reads them. It
+/// gets the open file and works where it belongs, so no name goes through its command line.
+fn untar(from: &str, into: &str) -> std::result::Result<(), String> {
     let exe = Path::new(&std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32\\tar.exe");
-    let out = std::process::Command::new(exe).current_dir(dir).args(args).creation_flags(CREATE_NO_WINDOW.0).output().map_err(|e| e.to_string())?;
+    let file = std::fs::File::open(from).map_err(|e| e.to_string())?;
+    let out = std::process::Command::new(exe).current_dir(into).args(["-x", "-f", "-"]).stdin(file).creation_flags(CREATE_NO_WINDOW.0).output().map_err(|e| e.to_string())?;
     if out.status.success() {
         return Ok(());
     }
@@ -236,16 +239,10 @@ pub fn run(owner: isize, op: Op) -> Msg {
             let base = if paths.len() == 1 { name_of(first) } else { name_of(&into) }.trim_end_matches([':', '\\']);
             let stem = if paths.len() == 1 && !Path::new(first).is_dir() { base.rfind('.').filter(|i| *i > 0).map_or(base, |i| &base[..i]) } else { base };
             let name = raw::free_name(&format!("{}.zip", if stem.is_empty() { "Files" } else { stem }), false, there(&into));
-            // A name that begins with a dash would be taken for an option.
-            let names: Vec<String> = paths.iter().map(|p| format!(".\\{}", name_of(p))).collect();
-            let args: Vec<&str> = ["-a", "-c", "-f", &name].into_iter().chain(names.iter().map(|n| n.as_str())).collect();
             let made = join(&into, &name);
-            match tar(&into, &args) {
+            match pack::pack(&paths.iter().map(Into::into).collect::<Vec<_>>(), Path::new(&made)) {
                 Ok(()) => fine(vec![made.clone()], Some(Op::Delete { paths: vec![made], forever: false })),
-                Err(e) => {
-                    let _ = std::fs::remove_file(&made);
-                    bad(e)
-                }
+                Err(e) => bad(e),
             }
         }
         Op::Unzip { path, into } => {
@@ -255,7 +252,8 @@ pub fn run(owner: isize, op: Op) -> Msg {
             if let Err(e) = std::fs::create_dir(&dir) {
                 return bad(e.to_string());
             }
-            match tar(&dir, &["-x", "-f", &path]) {
+            let done = if ext_of(&path) == "zip" { pack::unpack(Path::new(&path), Path::new(&dir)) } else { untar(&path, &dir) };
+            match done {
                 Ok(()) => fine(vec![dir.clone()], Some(Op::Delete { paths: vec![dir], forever: false })),
                 Err(e) => {
                     // Only if nothing came out of it.

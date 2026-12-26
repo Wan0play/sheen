@@ -293,6 +293,8 @@ pub struct Files {
     texts: HashMap<String, Option<String>>,
     undo: Vec<Op>,
     say: Option<(String, f64, bool)>,
+    /// What takes a while and is not done yet.
+    work: Option<(&'static str, f64)>,
     typed: (String, f64),
     can_paste: bool,
     cut: HashSet<String>,
@@ -343,6 +345,7 @@ impl Files {
             texts: HashMap::new(),
             undo: vec![],
             say: None,
+            work: None,
             typed: (String::new(), 0.0),
             can_paste: false,
             cut: HashSet::new(),
@@ -633,6 +636,7 @@ impl Files {
                 }
             }
             Msg::Done { made, undo, error } => {
+                self.work = None;
                 if let Some(u) = undo {
                     self.undo.push(u);
                 }
@@ -742,13 +746,13 @@ impl Files {
             }
             Do::Zip => {
                 if let (Some(into), false) = (dir, paths.is_empty()) {
-                    self.say = Some(("Compressing…".into(), now, false));
+                    self.work = Some(("Compressing…", now));
                     self.asks.push(Ask::Op(Op::Zip { paths, into }));
                 }
             }
             Do::Unzip => {
                 for path in paths {
-                    self.say = Some(("Extracting…".into(), now, false));
+                    self.work = Some(("Extracting…", now));
                     if let Some(into) = parent_of(&path) {
                         self.asks.push(Ask::Op(Op::Unzip { path, into }));
                     }
@@ -2335,6 +2339,21 @@ impl Files {
         ui.say(&s, a, 12.0, 400, ui.p.dim);
         if let Some(d) = t.place.path().and_then(|p| self.drives.iter().filter(|d| d.total > 0).find(|d| p.to_lowercase().starts_with(&d.path.to_lowercase()))) {
             ui.say_right(&format!("{} free", bytes(d.free)), a, 12.0, 400, ui.p.faint);
+        }
+        if let Some((s, at)) = self.work {
+            let k = ui.since(at, 0.2);
+            let w = ui.width(s, 13.0, 500) + 74.0;
+            let b = rect((ui.size.0 - w) / 2.0, r.y - 46.0 + (1.0 - k) * 10.0, w, 38.0);
+            ui.c.layer(k);
+            ui.float(b, 19.0);
+            let t = ((ui.i.now - at) * 0.9).fract() as f32;
+            ui.c.arc(b.x + 22.0, b.cy(), 7.0, 2.2, (0.0, 1.0), ui.p.track);
+            for (a, z) in [(t, (t + 0.3).min(1.0)), (0.0, (t - 0.7).max(0.0))] {
+                ui.c.arc(b.x + 22.0, b.cy(), 7.0, 2.2, (a, z), ui.p.accent);
+            }
+            ui.say(s, rect(b.x + 40.0, b.y, b.w - 50.0, b.h), 13.0, 500, ui.p.text);
+            ui.c.unlayer();
+            ui.again(ui.i.now + 0.016);
         }
         if let Some((s, at, bad)) = self.say.clone() {
             let age = ui.i.now - at;

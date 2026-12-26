@@ -12,3 +12,4 @@ smooth-shapes.workspace = true
 smooth-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }

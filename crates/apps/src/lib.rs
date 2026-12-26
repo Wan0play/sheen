@@ -2,6 +2,7 @@
 //! provides a canvas and answers its questions, so everything here can run, and be looked at, without Windows.
 pub mod canvas;
 pub mod files;
+pub mod pack;
 pub mod raw;
 pub mod tasks;
 pub mod text;

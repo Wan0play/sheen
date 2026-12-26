@@ -829,16 +829,21 @@ impl Tasks {
     /// The last minute of something. It flows: between two numbers the line keeps moving.
     fn graph(&self, ui: &mut Ui, r: Rect, key: &str, most: f32, c: Color, width: f32) {
         let Some(h) = self.history.get(key) else { return };
-        let mut v: Vec<f32> = std::iter::repeat_n(0.0, KEEP - h.len()).chain(h.iter().map(|x| (x / most).clamp(0.0, 1.0))).collect();
+        let mut v: Vec<f32> = h.iter().map(|x| (x / most).clamp(0.0, 1.0)).collect();
         let step = r.w / (KEEP - 2) as f32;
         let t = ((ui.i.now - self.at) as f32).clamp(0.0, 1.0);
         // One number too many on the right, which slides in.
-        let last = v[KEEP - 1];
+        let Some(last) = v.last().copied() else { return };
         v.push(last);
+        // What has not been measured yet is left empty.
+        let w = step * (v.len() - 1) as f32;
         ui.clip(r);
-        ui.c.chart(rect(r.x - t * step, r.y + 2.0, step * (v.len() - 1) as f32, r.h - 2.0), &v, width, c, true);
+        ui.c.chart(rect(r.right() + (1.0 - t) * step - w, r.y + 2.0, w, r.h - 2.0), &v, width, c, true);
         ui.unclip();
-        ui.out.moving = true;
+        // It creeps, so this is often enough, and the task manager itself stays at the bottom of its own list.
+        if t < 1.0 {
+            ui.again(ui.i.now + if ui.i.focused { 1.0 / 30.0 } else { 0.1 });
+        }
     }
     fn draw_speed(&mut self, ui: &mut Ui, r: Rect) {
         let n = self.now.clone();
@@ -848,7 +853,7 @@ impl Tasks {
         if !n.gpu_name.is_empty() {
             list.push(("gpu".into(), "GPU".into(), format!("{}{}", pct(n.gpu.first().map_or(0.0, |g| g.1)), n.gpu_heat.map_or(String::new(), |t| format!(", {t} °C"))), g::DESKTOP));
         }
-        list.extend(n.disks.iter().map(|d| (format!("disk {}", d.name), format!("Disk {}", d.name), format!("{} busy", pct(d.busy)), g::DRIVE)));
+        list.extend(n.disks.iter().map(|d| (format!("disk {}", d.name), d.name.clone(), format!("{} busy", pct(d.busy)), g::DRIVE)));
         list.extend(n.nets.iter().map(|w| (format!("net {}", w.name), w.name.clone(), format!("↓ {}  ↑ {}", rate(w.down), rate(w.up)), g::NETWORK)));
         let mut a = r.inset(14.0, 14.0);
         let mut left = a.cut_left(if r.w > 700.0 { 214.0 } else { 0.0 });
@@ -920,7 +925,7 @@ impl Tasks {
             k if k.starts_with("disk ") => {
                 let d = n.disks.iter().find(|d| k == format!("disk {}", d.name)).cloned().unwrap_or_default();
                 facts.extend([("Active time", pct(d.busy)), ("Read", rate(d.read)), ("Write", rate(d.write)), ("Free", format!("{} of {}", bytes(d.free), bytes(d.total)))]);
-                (format!("Disk {}", d.name), String::new(), d.busy)
+                (d.name.clone(), String::new(), d.busy)
             }
             k => {
                 let w = n.nets.iter().find(|w| k == format!("net {}", w.name)).cloned().unwrap_or_default();

@@ -223,7 +223,7 @@ impl Sampler {
         let out = stats::disks()
             .into_iter()
             .map(|d| {
-                let mut now = DiskNow { name: if d.label.is_empty() { format!("{}:", d.letter) } else { format!("{}: {}", d.letter, d.label) }, free: d.free, total: d.total, ..Default::default() };
+                let mut now = DiskNow { name: format!("{} ({}:)", if d.label.is_empty() { "Local Disk" } else { &d.label }, d.letter), free: d.free, total: d.total, ..Default::default() };
                 let Some(n) = stats::drive(d.letter) else { return now };
                 let Some(w) = seen.get(&n).copied().or_else(|| stats::drive_work(n).map(|p| stats_at::Work { idle: p.IdleTime, time: p.QueryTime, read: p.BytesRead, written: p.BytesWritten })) else { return now };
                 seen.insert(n, w);

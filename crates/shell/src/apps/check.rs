@@ -276,7 +276,8 @@ fn windows_too(r: &mut Report, root: &Path) {
             let p = front.then(|| shot(util::id(h))).flatten();
             let size = p.as_ref().map(|p| (p.w, p.h));
             let saved = p.is_some_and(|p| smooth_platform::image::save_png(&at, &p).is_ok());
-            *told.lock().unwrap() = format!("there after {} ms, in front {front}, {size:?}, saved {saved}", there.as_millis());
+            let hand = if name.contains("files") { handle(h, &at) } else { String::new() };
+            *told.lock().unwrap() = format!("{hand}there after {} ms, in front {front}, {size:?}, saved {saved}", there.as_millis());
             unsafe {
                 let _ = PostMessageW(Some(h), WM_CLOSE, Default::default(), Default::default());
             }
@@ -288,6 +289,98 @@ fn windows_too(r: &mut Report, root: &Path) {
         let most = f.iter().skip(3).fold(0.0f32, |a, b| a.max(*b));
         r.say(name, done.is_ok() && !f.is_empty(), format!("{}; {} frames, {avg:.2} ms each to draw, at most {most:.1}; {:?}", seen.lock().unwrap(), f.len(), done.err()));
     }
+}
+/// Do to the window what a hand would, by sending it what Windows would send. The real pointer stays where it is.
+fn handle(h: windows::Win32::Foundation::HWND, at: &Path) -> String {
+    use windows::Win32::Foundation::*;
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let wait = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+    let frames = || super::window::FRAMES.lock().unwrap().len();
+    let mut out = String::new();
+    unsafe {
+        let k = GetDpiForWindow(h).max(96) as f32 / 96.0;
+        let post = |m: u32, w: usize, x: f32, y: f32| {
+            let _ = PostMessageW(Some(h), m, WPARAM(w), LPARAM(((y * k) as i32 as isize) << 16 | (x * k) as i32 as isize));
+        };
+        let client = || {
+            let mut r = RECT::default();
+            let _ = GetClientRect(h, &mut r);
+            (r.right as f32 / k, r.bottom as f32 / k)
+        };
+        let hit = |x: f32, y: f32| {
+            let mut p = POINT { x: (x * k) as i32, y: (y * k) as i32 };
+            let _ = ClientToScreen(h, &mut p);
+            SendMessageW(h, WM_NCHITTEST, None, Some(LPARAM((p.y as isize) << 16 | (p.x & 0xffff) as isize))).0
+        };
+        let (w, hh) = client();
+        let found = [hit(w * 0.6, 20.0), hit(w - 66.0, 24.0), hit(60.0, 24.0), hit(w * 0.6, 300.0), hit(w * 0.6, 2.0), hit(3.0, 2.0)];
+        let want = [HTCAPTION, HTMAXBUTTON, HTCLIENT, HTCLIENT, HTTOP, HTTOPLEFT].map(|v| v as isize);
+        let _ = write!(out, "taken hold of {} {found:?}; ", if found == want { "rightly" } else { "WRONGLY" });
+        let title = || util::text(&{
+            let mut b = [0u16; 200];
+            GetWindowTextW(h, &mut b);
+            b
+        });
+        let before = title();
+        for v in [0x28usize, 0x28, 0x28, 0x0D] {
+            let _ = PostMessageW(Some(h), WM_KEYDOWN, WPARAM(v), LPARAM(0));
+            wait(60);
+        }
+        wait(300);
+        let inside = title();
+        let _ = PostMessageW(Some(h), WM_KEYDOWN, WPARAM(0x08), LPARAM(0));
+        wait(300);
+        let _ = write!(out, "keys: {before} > {inside} > {}; ", title());
+        // Twice on the second row, then back with the button on the side of the mouse.
+        for m in [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP] {
+            post(m, if m == WM_LBUTTONUP { 0 } else { 1 }, 420.0, 233.0);
+            wait(40);
+        }
+        wait(300);
+        let inside = title();
+        post(WM_XBUTTONUP, 1 << 16, 420.0, 233.0);
+        wait(300);
+        let _ = write!(out, "mouse: > {inside} > {}; ", title());
+        let was = frames();
+        wait(1000);
+        let _ = write!(out, "{} frames in a second of rest; ", frames() - was);
+        let mut r = RECT::default();
+        let _ = GetWindowRect(h, &mut r);
+        let at0 = Instant::now();
+        for n in 0..40 {
+            let _ = SetWindowPos(h, None, 0, 0, r.right - r.left - n * 9, r.bottom - r.top - n * 5, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        let _ = SetWindowPos(h, None, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = write!(out, "a step of resizing takes {:.1} ms, back at {:?} of {:?}; ", at0.elapsed().as_secs_f32() * 1000.0 / 41.0, client(), (w, hh));
+        let _ = ShowWindow(h, SW_MAXIMIZE);
+        wait(500);
+        let (mut a, mut b) = (POINT::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
+        let _ = ClientToScreen(h, &mut a);
+        let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut b);
+        let _ = write!(out, "maximised at {:?} {:?}, the screen has room at {:?}; ", (a.x, a.y), client(), (b.rcWork.left, b.rcWork.top, b.rcWork.right - b.rcWork.left, b.rcWork.bottom - b.rcWork.top));
+        let _ = ShowWindow(h, SW_RESTORE);
+        wait(400);
+        let _ = ShowWindow(h, SW_MINIMIZE);
+        wait(300);
+        let was = frames();
+        wait(500);
+        let _ = write!(out, "{} frames while minimised; ", frames() - was);
+        let _ = ShowWindow(h, SW_RESTORE);
+        let _ = SetForegroundWindow(h);
+        wait(500);
+        post(WM_RBUTTONDOWN, 2, 420.0, 233.0);
+        wait(40);
+        post(WM_RBUTTONUP, 0, 420.0, 233.0);
+        wait(500);
+        let front = GetForegroundWindow() == h;
+        let saved = front.then(|| shot(util::id(h))).flatten().is_some_and(|p| smooth_platform::image::save_png(&at.with_file_name("window-menu.png"), &p).is_ok());
+        let _ = write!(out, "menu seen {saved}; ");
+        let _ = PostMessageW(Some(h), WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
+        wait(200);
+    }
+    out
 }
 fn shot(h: isize) -> Option<Pixels> {
     use windows::Win32::Foundation::RECT;
