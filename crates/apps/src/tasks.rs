@@ -5,6 +5,7 @@ use crate::ui::{g, id, nth, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Sc
 use crate::{rect, Canvas, Color, Palette, Rect};
 use sheen_core::edit::TextBox;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -185,11 +186,11 @@ const RUN: &str = "run";
 
 pub struct Tasks {
     pub page: Page,
-    now: Now,
+    now: Rc<Now>,
     /// When the last numbers came.
     at: f64,
     came: f64,
-    groups: Vec<Group>,
+    groups: Vec<Rc<Group>>,
     open: HashSet<String>,
     chosen: Option<(String, u32)>,
     by: By,
@@ -215,7 +216,7 @@ impl Default for Tasks {
     fn default() -> Self {
         Tasks {
             page: Page::Procs,
-            now: Now::default(),
+            now: Rc::default(),
             at: 0.0,
             came: 0.0,
             groups: vec![],
@@ -251,7 +252,7 @@ impl Tasks {
     pub fn hear(&mut self, m: Msg, t: f64) {
         match m {
             Msg::Now(n) => {
-                self.now = *n;
+                self.now = Rc::new(*n);
                 self.at = t;
                 self.remember();
                 self.group();
@@ -324,7 +325,7 @@ impl Tasks {
             g.procs.sort_by(|a, b| order((&a.name, a.cpu, a.memory, a.disk, a.gpu), (&b.name, b.cpu, b.memory, b.disk, b.gpu)));
         }
         v.sort_by(|a, b| b.app.cmp(&a.app).then_with(|| order((&a.name, a.cpu, a.memory, a.disk, a.gpu), (&b.name, b.cpu, b.memory, b.disk, b.gpu))));
-        self.groups = v;
+        self.groups = v.into_iter().map(Rc::new).collect();
     }
     fn rows(&self) -> Vec<Row> {
         let apps = self.groups.iter().filter(|g| g.app).count();
@@ -462,10 +463,11 @@ impl Tasks {
         if i.mouse != self.pointer || i.wheel != 0.0 || !i.keys.is_empty() || i.down[0] || i.now - self.came < 0.4 {
             (self.pointer, self.lively) = (i.mouse, i.now + 0.6);
         }
-        // While nobody touches it only numbers and lines creep along, and thirty pictures a second are plenty for that.
+        // While nobody touches it only numbers and lines creep along, and thirty pictures a second are plenty for that. Half
+        // of that when the user works in another window.
         if out.moving && i.now > self.lively && self.menu.is_none() && self.running.is_none() {
             out.moving = false;
-            out.at = Some(out.at.unwrap_or(f64::MAX).min(i.now + 1.0 / 30.0));
+            out.at = Some(out.at.unwrap_or(f64::MAX).min(i.now + if i.focused { 1.0 / 30.0 } else { 1.0 / 15.0 }));
         }
         let started = std::mem::take(&mut self.mem);
         mem.boxes.extend(started.boxes);
@@ -878,9 +880,11 @@ impl Tasks {
         ui.clip(r);
         ui.c.chart(rect(r.right() + (1.0 - t) * step - w, r.y + 2.0, w, r.h - 2.0), &v, width, c, true);
         ui.unclip();
-        // It creeps, so this is often enough, and the task manager itself stays at the bottom of its own list.
+        // It creeps, and a small one crosses only a few pixels in a second: a step of a fifth of a pixel cannot be told from
+        // flowing. So the task manager itself stays at the bottom of its own list.
         if t < 1.0 {
-            ui.again(ui.i.now + if ui.i.focused { 1.0 / 30.0 } else { 0.1 });
+            let least = if ui.i.focused { 1.0 / 30.0 } else { 0.1 };
+            ui.again(ui.i.now + (0.2 / step.max(0.1) as f64).clamp(least, 0.2));
         }
     }
     fn draw_speed(&mut self, ui: &mut Ui, r: Rect) {

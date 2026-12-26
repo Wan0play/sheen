@@ -3,6 +3,14 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 1.0.4
+
+### Faster
+
+- Task Manager needs about a quarter less of the processor while it is open. It draws a graph again only when the line has moved far
+  enough to be seen, and works at half the pace while you use another window.
+- Start opens with less work the first time. Icons that arrive one after another are now painted together, and only where they are shown.
+
 ## 1.0.3
 
 ### Fixed

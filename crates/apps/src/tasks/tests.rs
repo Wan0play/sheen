@@ -69,7 +69,7 @@ fn the_filter_looks_at_names_numbers_and_titles() {
     frame(&mut t, &mut i);
     assert_eq!(t.groups.len(), 1);
     // It stays when new numbers come.
-    let n = t.now.clone();
+    let n = Now::clone(&t.now);
     t.hear(Msg::Now(Box::new(n)), 2.0);
     assert_eq!(t.groups.len(), 1);
     i.keys = vec![Key::Escape];
@@ -95,7 +95,7 @@ fn something_new_is_run() {
 fn history_ends_and_every_page_can_be_drawn() {
     let (mut t, mut i) = (some(), input());
     for n in 0..200 {
-        let mut x = t.now.clone();
+        let mut x = Now::clone(&t.now);
         (x.cpu, x.cores) = (n as f32 / 200.0, vec![0.1; 16]);
         x.nets = vec![NetNow { name: "a".into(), down: 1e9, up: f64::from(n), speed: 0 }];
         t.hear(Msg::Now(Box::new(x)), n as f64);
@@ -122,7 +122,7 @@ fn it_rests_while_nobody_touches_it() {
     i.now = 5.0;
     i.mouse = (300.0, 300.0);
     t.frame(&mut Nothing, &i, &p, SIZE);
-    let mut n = t.now.clone();
+    let mut n = Now::clone(&t.now);
     n.cpu = 0.9;
     i.now = 6.0;
     t.hear(Msg::Now(Box::new(n)), i.now);
@@ -132,4 +132,27 @@ fn it_rests_while_nobody_touches_it() {
     assert!(!o.moving && !o2.moving && o2.at.is_some_and(|a| a > i.now + 0.02), "{:?}", o2.at);
     i.mouse.0 += 5.0;
     assert!(t.frame(&mut Nothing, &i, &p, SIZE).moving, "but it follows the hand at once");
+}
+#[test]
+fn a_graph_moves_no_oftener_than_can_be_seen() {
+    let (mut t, mut i) = (some(), input());
+    let p = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let mut wait = |page| {
+        t.turn(page, 1.0);
+        for n in 0..90 {
+            i.now += 1.0 / 30.0;
+            if n % 30 == 0 {
+                let same = Now::clone(&t.now);
+                t.hear(Msg::Now(Box::new(same)), i.now);
+            }
+            t.frame(&mut Nothing, &i, &p, SIZE);
+        }
+        i.now += 0.01;
+        t.hear(Msg::Now(Box::new(Now::clone(&t.now))), i.now);
+        let o = t.frame(&mut Nothing, &i, &p, SIZE);
+        o.at.map_or(0.0, |a| a - i.now)
+    };
+    let (small, large) = (wait(Page::Procs), wait(Page::Speed));
+    assert!((0.05..=0.2).contains(&small), "{small}");
+    assert!((0.033..0.05).contains(&large), "{large}");
 }

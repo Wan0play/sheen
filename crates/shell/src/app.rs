@@ -42,6 +42,8 @@ pub enum Tick {
     /// Something the pill shows has run out.
     Pill,
     Windows,
+    /// Paint the pictures that have come.
+    Icons,
     /// Is anything covering a screen?
     Look,
     Cover,
@@ -447,6 +449,9 @@ impl App {
         for s in &mut self.screens {
             failed |= s.refresh(&self.st, self.motion, &self.shown, dirty).is_err();
         }
+        if dirty & topic::ARRIVED != 0 {
+            self.st.arrived.clear();
+        }
         // The graphics device can be taken away at any time: a driver update, a crash, sleep.
         if failed && self.gfx.recover() {
             self.restyle();
@@ -611,6 +616,7 @@ impl App {
             }
             Tick::Haul => self.haul(),
             Tick::Instead => self.instead_of_start(),
+            Tick::Icons => self.dirty |= topic::ARRIVED,
             Tick::Look => {
                 self.look_around();
                 self.look_for_room();
@@ -999,9 +1005,16 @@ impl App {
                 // Whatever is still in use will be asked for again.
                 if st.icons.borrow().len() > 500 {
                     st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
+                    self.dirty |= topic::ICONS;
                 }
-                st.icons.borrow_mut().insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
-                self.dirty |= topic::ICONS;
+                let was = st.icons.borrow_mut().insert(k.clone(), p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
+                if was.flatten().is_some() {
+                    self.dirty |= topic::ICONS;
+                }
+                // A list that opens asks for dozens, and they come one by one: whoever waits for them is painted once for
+                // all that come within a moment.
+                st.arrived.insert(k);
+                self.after(Tick::Icons, 30);
             }
             Msg::Apps(mut v) => {
                 // One Task Manager in the lists is enough.
