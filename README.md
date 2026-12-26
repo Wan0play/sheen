@@ -4,9 +4,9 @@ Sheen is a new front end for Windows 11. It replaces the taskbar, Start, Alt+Tab
 
 It is one native program written in Rust, about 6 MB, with no browser engine inside and no account.
 
-[![The opening title of the launch film, with the bar underneath](docs/images/film.jpg)](https://cdn.jsdelivr.net/gh/Wan0play/sheen@main/docs/film/sheen.mp4)
+[![The opening title of the launch film, with the bar underneath](docs/images/film.jpg)](https://www.youtube.com/watch?v=EflXzayzy1U)
 
-[Watch the launch film](https://cdn.jsdelivr.net/gh/Wan0play/sheen@main/docs/film/sheen.mp4) (one minute, with sound).
+[Watch the launch film on YouTube](https://www.youtube.com/watch?v=EflXzayzy1U) (one minute, with sound).
 
 ![Files, with a folder as a list and as pictures](docs/images/files.jpg)
 
