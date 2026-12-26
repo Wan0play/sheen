@@ -173,6 +173,14 @@ impl Lister {
 pub fn foreground() -> isize {
     unsafe { id(GetForegroundWindow()) }
 }
+/// The Start menu of Windows, or the search it turns into.
+pub fn is_start(h: isize) -> bool {
+    let w = hwnd(h);
+    class(w) == "Windows.UI.Core.CoreWindow" && crate::util::process_path(pid(w)).is_some_and(|p| start_menu(&p))
+}
+fn start_menu(exe: &str) -> bool {
+    matches!(file_stem(exe).to_lowercase().as_str(), "startmenuexperiencehost" | "searchhost" | "searchapp")
+}
 /// The window itself, or the main one if it is a dialog of it.
 pub fn root_owner(h: isize) -> isize {
     unsafe { id(GetAncestor(hwnd(h), GA_ROOTOWNER)) }
@@ -459,12 +467,16 @@ pub enum Change {
     Taskbar,
     /// Explorer shows a window with a folder, which nobody can see yet; only with `CATCH`.
     Folder(isize),
+    /// A program asks for a file, and nobody can see the dialog yet; only with `ASKED`.
+    Asked(isize),
 }
 
 /// Report `Change::Moved` as well.
 pub static FOLLOW: AtomicBool = AtomicBool::new(false);
 /// Keep new windows of Explorer out of sight and report `Change::Folder`.
 pub static CATCH: AtomicBool = AtomicBool::new(false);
+/// Keep dialogs that ask for files out of sight and report `Change::Asked`.
+pub static ASKED: AtomicBool = AtomicBool::new(false);
 /// While a window is dragged it moves with every step of the mouse; this often is enough.
 const MOVES: Duration = Duration::from_millis(50);
 
@@ -500,6 +512,10 @@ pub fn watch(post: Post<Change>) {
                 let name = class(h);
                 if name == "CabinetWClass" && CATCH.load(Relaxed) && crate::foldered::hold(id(h)) {
                     POST.with_borrow(|p| p.as_ref().inspect(|p| p(Change::Folder(id(h)))).is_some());
+                    return;
+                }
+                if name == "#32770" && ASKED.load(Relaxed) && crate::asking::is_one(id(h)) && crate::asking::hold(id(h)) {
+                    POST.with_borrow(|p| p.as_ref().inspect(|p| p(Change::Asked(id(h)))).is_some());
                     return;
                 }
                 if !matches!(name.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
@@ -599,6 +615,11 @@ mod tests {
         for p in all {
             assert!(listed_game(&p.to_lowercase()), "{p}");
         }
+    }
+    #[test]
+    fn the_start_menu_of_windows() {
+        assert!(start_menu(r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe"));
+        assert!(!start_menu(r"C:\Windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe"), "that is the calendar and more");
     }
     #[test]
     fn borderless_maximised_windows_are_not_full_screen() {

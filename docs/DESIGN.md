@@ -225,6 +225,21 @@ is shown instead.
 The same text can say where a click leads. An address that anybody can open is opened; what only the sender understands is not guessed at, and the app
 comes forward instead. A message never puts a window away, as a click on the icon does.
 
+During a game the hook stays, but only for the keys with the Windows key. A program that runs as administrator keeps its keys to itself, so
+there Windows opens its own Start menu. Sheen sees that menu come to the front, closes it and opens its own (`App::instead_of_start`).
+
+## Files for other programs
+
+When a program asks for a file, Windows opens a dialog inside that program. Rule 5 forbids changing it there, so it stays, and a hand types
+into it (`platform/asking.rs`):
+
+1. The dialog is made invisible as soon as it is shown, and `sheen --files --ask <window>` opens over the program.
+2. What is chosen is written into the line for the name, and the dialog is told that *Open* was pressed. So the program gets its files from
+   Windows as always, and Windows checks them.
+3. If our window ends in any other way, the bar makes the dialog visible again. If the bar has ended too, its next start does it.
+
+A dialog with switches or lists of the program's own is left alone, because those would be lost.
+
 ## Uninstalling
 
 Windows has a list of apps and a list of uninstallers, and nothing that ties one to the other. `core/removal.rs` does, by the name without its

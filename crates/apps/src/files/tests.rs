@@ -330,3 +330,72 @@ fn what_is_kept_comes_back() {
     assert_eq!(f.t().view.look, Look::Icons, "whatever the case of the letters");
     assert_eq!(Files::new("rubbish", Place::Home, None).kept, Kept::default());
 }
+
+// Choosing files for another program.
+
+fn asked(many: bool, kinds: &[&str]) -> Rig {
+    let mut r = Rig::new();
+    r.f.hear(Msg::Wish(Wish { many, kinds: kinds.iter().map(|k| k.to_string()).collect(), kind: 0 }), 1.0);
+    r.frame();
+    r
+}
+fn answer(r: &mut Rig) -> Option<Answer> {
+    r.f.asks().into_iter().find_map(|a| if let Ask::Answer(a) = a { Some(a) } else { None })
+}
+#[test]
+fn a_program_gets_the_file_it_asked_for() {
+    let mut r = asked(false, &[]);
+    let (x, y) = r.row(1);
+    r.i.double = true;
+    r.click(x, y);
+    assert_eq!(answer(&mut r), Some(Answer::Files(vec!["E:\\a\\a.png".into()])));
+    assert_eq!(r.f.kept.asked, "E:\\a", "and next time it begins there");
+}
+#[test]
+fn a_folder_is_opened_and_not_handed_over() {
+    let mut r = asked(true, &[]);
+    let (x, y) = r.row(0);
+    r.click(x, y);
+    r.key(Key::Enter);
+    assert_eq!((answer(&mut r), r.f.t().place.clone()), (None, Place::Folder("E:\\a\\sub".into())));
+}
+#[test]
+fn one_file_or_several() {
+    for (many, want) in [(false, 1), (true, 3)] {
+        let mut r = asked(many, &[]);
+        let (x, y) = r.row(1);
+        r.click(x, y);
+        r.i.shift = true;
+        let (x, y) = r.row(3);
+        r.click(x, y);
+        r.i.shift = false;
+        r.key(Key::Enter);
+        let Some(Answer::Files(v)) = answer(&mut r) else { panic!() };
+        assert_eq!(v.len(), want);
+    }
+    let mut r = asked(false, &[]);
+    r.ctrl(Key::Char('A'));
+    assert!(r.chosen().is_empty());
+}
+#[test]
+fn only_the_kinds_that_were_asked_for() {
+    let mut r = asked(true, &["Pictures (*.PNG;*.jpg)", "Everything (*.*)"]);
+    assert_eq!(r.names(), ["sub", "a.png"]);
+    r.f.wish.as_mut().unwrap().kind = 1;
+    r.f.arrange();
+    assert_eq!(r.names().len(), 4);
+    let w = |k: &str| Wish { kinds: vec![k.into()], ..Default::default() }.ends();
+    assert_eq!(w("Custom Files"), None, "Windows leaves the endings out if it hides those of files");
+    assert_eq!(w("Backup (old) (*.tar.gz)"), Some(vec![".tar.gz".into()]));
+    assert_eq!(w("Odd (*.p?g)"), None);
+}
+#[test]
+fn escape_closes_only_a_window_that_was_asked() {
+    let mut r = asked(false, &[]);
+    r.key(Key::Escape);
+    assert!(r.out.cmds.contains(&Cmd::Close));
+    assert_eq!(answer(&mut r), None);
+    let mut r = Rig::new();
+    r.key(Key::Escape);
+    assert!(r.out.cmds.is_empty());
+}

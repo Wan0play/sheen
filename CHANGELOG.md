@@ -3,6 +3,19 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 1.0.3
+
+### Fixed
+
+- The Windows key works in full-screen games. It opened the old Start menu of Windows, with no way to the bar. Now it brings Sheen's Start
+  and the bar, and the same key or Esc takes you back to the game.
+
+### New
+
+- When a browser or another program asks for a file, for example for an upload, you choose it in Files. It begins in the folder you used the
+  last time. The button beside Cancel opens the window of Windows instead, and the switch for all of it is "Choose files in Files" under
+  Settings → General. Saving a file and choosing a whole folder still use the windows of Windows, and so do programs that add options of their own.
+
 ## 1.0.2
 
 ### Fixed

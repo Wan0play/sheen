@@ -34,7 +34,7 @@ pub fn hold(h: isize) -> bool {
 }
 /// It stays where it is and does all its work, it only cannot be seen. Explorer remembers where its windows were and
 /// how big, so moving or hiding one would show the next time.
-fn see_through(h: isize, on: bool) -> bool {
+pub(crate) fn see_through(h: isize, on: bool) -> bool {
     unsafe {
         let w = hwnd(h);
         let ex = GetWindowLongPtrW(w, GWL_EXSTYLE);

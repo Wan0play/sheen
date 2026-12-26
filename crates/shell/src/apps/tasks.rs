@@ -149,7 +149,7 @@ pub fn run() -> windows::core::Result<()> {
             return Ok(());
         }
     }
-    let kind = Kind { class: CLASS, app_id: ID, icon: 3, name: "Task Manager", size: (1120.0, 740.0), least: (560.0, 380.0) };
+    let kind = Kind { class: CLASS, app_id: ID, icon: 3, name: "Task Manager", size: (1120.0, 740.0), least: (560.0, 380.0), over: None };
     window::run(kind, |win| {
         let (link, news) = Link::new(win);
         let (now, bell) = channel();

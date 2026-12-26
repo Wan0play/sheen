@@ -200,7 +200,8 @@ fn rows(l: &mut List, p: Page) {
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
             l.toggle(tr("Open all folders in Files"), tr("Also from other programs, as long as this runs"), cfg.general.folders, |c| c.general.folders ^= true);
-            l.toggle(tr("Step aside for games"), tr("Hides everything and lets go of the keyboard while a game is full screen"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
+            l.toggle(tr("Choose files in Files"), tr("When a browser or another program asks for a file"), cfg.general.uploads, |c| c.general.uploads ^= true);
+            l.toggle(tr("Step aside for games"), tr("Hides everything while a game is full screen; the Windows key brings it back"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
         }
         Page::Look => {
             l.section(tr("Glass"));

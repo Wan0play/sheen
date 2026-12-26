@@ -164,6 +164,8 @@ pub struct General {
     pub files_app: bool,
     /// While this runs, every program that opens a folder gets Files.
     pub folders: bool,
+    /// Files is where files are chosen for other programs.
+    pub uploads: bool,
     /// Ctrl+Shift+Esc opens our Task Manager.
     pub tasks_app: bool,
     pub clock: Clock,
@@ -328,6 +330,7 @@ impl Default for General {
             clips_key: true,
             files_app: true,
             folders: true,
+            uploads: true,
             tasks_app: true,
             clock: Clock::Auto,
             week_starts_monday: true,

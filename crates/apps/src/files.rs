@@ -165,6 +165,43 @@ pub enum Ask {
     EmptyBin,
     Glance(String),
     Save(String),
+    /// For the program that asked for files. The window closes then.
+    Answer(Answer),
+}
+/// What another program wants when it asks for files.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wish {
+    /// More than one will do.
+    pub many: bool,
+    /// The kinds it offers, such as `Pictures (*.png;*.jpg)`, and the one that is on.
+    pub kinds: Vec<String>,
+    pub kind: usize,
+}
+impl Wish {
+    /// How the names of the kind that is on may end. `None` if anything goes, or if Windows does not tell.
+    fn ends(&self) -> Option<Vec<String>> {
+        let k = self.kinds.get(self.kind)?;
+        let list = &k[k.rfind('(')? + 1..k.rfind(')')?];
+        let v: Vec<&str> = list.split([';', ',']).map(str::trim).filter(|p| !p.is_empty()).collect();
+        // Anything but a plain ending is more than we understand.
+        (!v.is_empty() && v.iter().all(|p| p.starts_with("*.") && p.len() > 2 && !p[1..].contains(['*', '?']))).then(|| v.iter().map(|p| p[1..].to_lowercase()).collect())
+    }
+    /// What a kind is called, without the endings.
+    fn label(k: &str) -> &str {
+        let s = k.find("(*").map_or(k, |i| k[..i].trim());
+        if s.is_empty() {
+            k
+        } else {
+            s
+        }
+    }
+}
+/// What came of it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    Files(Vec<String>),
+    /// The dialog of Windows, after all.
+    Windows,
 }
 /// The first part of a file, if it is text.
 pub type Glance = Option<String>;
@@ -201,6 +238,8 @@ pub enum Msg {
         files: bool,
         cut: Vec<String>,
     },
+    /// Now it is known what the program wants.
+    Wish(Wish),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,10 +284,12 @@ pub struct Kept {
     /// Widths of the columns after the name.
     pub columns: [f32; 3],
     pub side: f32,
+    /// Where files for another program were found last.
+    pub asked: String,
 }
 impl Default for Kept {
     fn default() -> Self {
-        Kept { view: View::default(), views: BTreeMap::new(), pins: vec![], hidden: false, pane: false, columns: [150.0, 150.0, 92.0], side: 212.0 }
+        Kept { view: View::default(), views: BTreeMap::new(), pins: vec![], hidden: false, pane: false, columns: [150.0, 150.0, 92.0], side: 212.0, asked: String::new() }
     }
 }
 
@@ -283,6 +324,8 @@ enum Do {
     All,
     Refresh,
     Show,
+    /// Show another of the kinds a program offers.
+    Of(usize),
     Go(Place),
     TabOf(Place),
     CloseTab(usize),
@@ -394,6 +437,8 @@ pub struct Files {
     now: i64,
     scale: f32,
     asks: Vec<Ask>,
+    /// This window chooses files for another program.
+    wish: Option<Wish>,
 }
 
 const ROW: f32 = 34.0;
@@ -491,12 +536,39 @@ impl Files {
             now: 0,
             scale: 1.0,
             asks: vec![Ask::Sides],
+            wish: None,
         };
         f.add_tab(place, 0.0);
         f.tabs[0].want.extend(choose);
         f
     }
+    /// A window that chooses files for another program.
+    pub fn asking(keep: &str, place: Place) -> Files {
+        Files { wish: Some(Wish::default()), ..Files::new(keep, place, None) }
+    }
+    fn one(&self) -> bool {
+        self.wish.as_ref().is_some_and(|w| !w.many)
+    }
+    /// The files that would be handed over now.
+    fn answer(&self) -> Vec<String> {
+        if self.t().place == Place::Bin {
+            return vec![];
+        }
+        let v = self.t().chosen().into_iter().filter(|e| !e.dir).map(|e| e.path.clone());
+        v.take(if self.one() { 1 } else { usize::MAX }).collect()
+    }
+    fn hand_over(&mut self, files: Vec<String>, cmds: &mut Vec<Cmd>) {
+        if let Some(up) = files.first().and_then(|f| parent_of(f)) {
+            self.kept.asked = up;
+            self.save();
+        }
+        self.asks.push(Ask::Answer(Answer::Files(files)));
+        cmds.push(Cmd::Close);
+    }
     pub fn title(&self) -> String {
+        if let Some(w) = &self.wish {
+            return if w.many { "Choose files" } else { "Choose a file" }.into();
+        }
         self.tabs.get(self.on).map_or("Files".into(), |t| t.place.name())
     }
     pub fn asks(&mut self) -> Vec<Ask> {
@@ -681,10 +753,12 @@ impl Files {
     fn arrange(&mut self) {
         let hidden = self.kept.hidden;
         let bin = self.t().place == Place::Bin;
+        let ends = self.wish.as_ref().and_then(Wish::ends);
+        let fits = |e: &Entry| e.dir || ends.as_ref().is_none_or(|v| v.iter().any(|x| e.name.to_lowercase().ends_with(x)));
         let t = &mut self.tabs[self.on];
         let at = t.at.and_then(|n| t.entry(n)).map(|e| e.path.clone());
         let q = if bin { t.query.to_lowercase() } else { String::new() };
-        let mut v: Vec<usize> = (0..t.all.len()).filter(|i| (hidden || !t.all[*i].hidden) && (q.is_empty() || t.all[*i].name.to_lowercase().contains(&q))).collect();
+        let mut v: Vec<usize> = (0..t.all.len()).filter(|i| (hidden || !t.all[*i].hidden) && fits(&t.all[*i]) && (q.is_empty() || t.all[*i].name.to_lowercase().contains(&q))).collect();
         let (all, view) = (&t.all, t.view);
         v.sort_by(|a, b| {
             let (a, b) = (&all[*a], &all[*b]);
@@ -790,6 +864,10 @@ impl Files {
             Msg::Glance(p, t) => {
                 self.texts.insert(p, t);
             }
+            Msg::Wish(w) => {
+                self.wish = Some(w);
+                self.arrange();
+            }
             Msg::Clip { files, cut } => (self.can_paste, self.cut) = (files, cut.into_iter().collect()),
         }
     }
@@ -844,8 +922,14 @@ impl Files {
         let dir = self.t().place.path().map(str::to_string);
         let place = self.t().place.clone();
         match d {
-            Do::Open => self.open(false, now),
-            Do::OpenTab => self.open(true, now),
+            Do::Open => self.open(false, now, &mut ui.out.cmds),
+            Do::OpenTab => self.open(true, now, &mut ui.out.cmds),
+            Do::Of(n) => {
+                if let Some(w) = &mut self.wish {
+                    w.kind = n;
+                }
+                self.arrange();
+            }
             Do::OpenWindow => {
                 for e in self.t().chosen().into_iter().filter(|e| e.dir).map(|e| e.path.clone()).collect::<Vec<_>>() {
                     self.asks.push(Ask::Window(Place::Folder(e)));
@@ -934,6 +1018,7 @@ impl Files {
                     self.asks.push(Ask::Op(op));
                 }
             }
+            Do::All if self.one() => {}
             Do::All => {
                 let t = self.tab();
                 t.chosen = t.shown.iter().map(|i| t.all[*i].path.clone()).collect();
@@ -962,7 +1047,7 @@ impl Files {
             _ => {}
         }
     }
-    fn open(&mut self, tab: bool, now: f64) {
+    fn open(&mut self, tab: bool, now: f64, cmds: &mut Vec<Cmd>) {
         let v: Vec<Entry> = self.t().chosen().into_iter().cloned().collect();
         let bin = self.t().place == Place::Bin;
         let dirs: Vec<_> = v.iter().filter(|e| e.dir).map(|e| e.path.clone()).collect();
@@ -971,6 +1056,13 @@ impl Files {
         }
         if v.len() == 1 && dirs.len() == 1 && !tab {
             return self.go(Place::Folder(dirs[0].clone()), now);
+        }
+        if self.wish.is_some() && !tab {
+            let files = self.answer();
+            if !files.is_empty() {
+                self.hand_over(files, cmds);
+            }
+            return;
         }
         for d in dirs {
             self.add_tab(Place::Folder(d), now);
@@ -1020,7 +1112,7 @@ impl Files {
                 m.push(Item::new(g::REFRESH, "Refresh", Do::Refresh).keys("F5"));
             }
         } else if let Some(e) = one {
-            m.push(Item::new(if e.dir { g::FOLDER } else { g::WINDOW }, "Open", Do::Open).keys("Enter"));
+            m.push(Item::new(if e.dir { g::FOLDER } else { g::WINDOW }, if self.wish.is_some() && !e.dir { "Choose" } else { "Open" }, Do::Open).keys("Enter"));
             if e.dir {
                 m.push(Item::new(g::ADD, "Open in a new tab", Do::OpenTab));
                 m.push(Item::new(g::WINDOW, "Open in a new window", Do::OpenWindow));
@@ -1073,7 +1165,7 @@ impl Files {
         let tabs = a.cut_top(48.0);
         let bar = a.cut_top(44.0);
         a.cut_top(8.0);
-        let status = a.cut_bottom(32.0);
+        let status = a.cut_bottom(if self.wish.is_some() { 58.0 } else { 32.0 });
         let narrow = size.0 < 640.0;
         let side = a.cut_left(if narrow { 0.0 } else { self.kept.side });
         a.cut_left(if narrow { 0.0 } else { 8.0 });
@@ -1247,7 +1339,7 @@ impl Files {
                     self.close_tab(self.on, &mut ui.out.cmds);
                     continue;
                 }
-                Key::Char('N') if ctrl && !shift => {
+                Key::Char('N') if ctrl && !shift && self.wish.is_none() => {
                     self.asks.push(Ask::Window(self.t().place.clone()));
                     continue;
                 }
@@ -1327,6 +1419,8 @@ impl Files {
                 Key::Escape => {
                     if !self.t().query.is_empty() {
                         self.clear_search(ui);
+                    } else if self.wish.is_some() {
+                        ui.out.cmds.push(Cmd::Close);
                     }
                     self.tab().chosen.clear();
                 }
@@ -1391,6 +1485,7 @@ impl Files {
     }
     /// Choose a thing: alone, in addition, or everything from the last one to it.
     fn pick(&mut self, n: usize, add: bool, range: bool) {
+        let (add, range) = if self.one() { (false, false) } else { (add, range) };
         let t = self.tab();
         let Some(path) = t.entry(n).map(|e| e.path.clone()) else { return };
         if range {
@@ -2255,6 +2350,7 @@ impl Files {
             (_, true, true, _) => return,
             (_, true, false, _) => (g::SEARCH, "Searching…".into(), String::new()),
             (_, _, false, _) => (g::SEARCH, format!("Nothing is called “{}”", tab.query), "Only names are searched".into()),
+            _ if self.wish.is_some() && !tab.all.is_empty() => (g::FILE, "Nothing here is of the kind that was asked for".into(), "The list below shows other kinds".into()),
             (_, _, _, Place::Bin) => (g::DELETE, "The Recycle Bin is empty".into(), String::new()),
             _ => (g::FOLDER, "This folder is empty".into(), "Drop files here, or press Ctrl+Shift+N for a folder".into()),
         };
@@ -2287,10 +2383,11 @@ impl Files {
                     if ui.i.double && !naming && !ui.i.ctrl {
                         self.held = Held::No;
                         self.pick(n, false, false);
-                        self.open(false, ui.i.now);
+                        self.open(false, ui.i.now, &mut ui.out.cmds);
                         return;
                     }
                 }
+                None if self.one() => self.tab().chosen.clear(),
                 None => {
                     self.base = if ui.i.ctrl { self.t().chosen.clone() } else { HashSet::new() };
                     self.tab().chosen = self.base.clone();
@@ -2312,7 +2409,7 @@ impl Files {
                         let alone = self.t().chosen.len() == 1;
                         self.pick(n, false, false);
                         // The name of the one thing that is chosen, clicked again.
-                        if alone && self.t().view.look == Look::Details && x < self.columns(self.cell(l.list, n))[0].right() && x > l.list.x + 50.0 {
+                        if alone && self.wish.is_none() && self.t().view.look == Look::Details && x < self.columns(self.cell(l.list, n))[0].right() && x > l.list.x + 50.0 {
                             self.slow = self.t().entry(n).map(|e| (e.path.clone(), ui.i.now + 0.6));
                         }
                     }
@@ -2429,7 +2526,7 @@ impl Files {
             ui.say(&e.name, rect(q.x, q.y + 4.0, q.w, 20.0), 13.0, 500, ui.p.text);
             ui.say(&parent_of(&e.path).unwrap_or_default(), rect(q.x, q.y + 22.0, q.w, 17.0), 11.5, 400, ui.p.faint);
             if h.click {
-                open = Some(Ask::Open(vec![e.path.clone()]));
+                open = Some(e.path.clone());
             }
             if h.right {
                 if let Some(up) = parent_of(&e.path) {
@@ -2437,7 +2534,11 @@ impl Files {
                 }
             }
         }
-        self.asks.extend(open);
+        match open {
+            Some(p) if self.wish.is_some() => self.hand_over(vec![p], &mut ui.out.cmds),
+            Some(p) => self.asks.push(Ask::Open(vec![p])),
+            None => {}
+        }
         ui.c.unlayer();
         let total = a.y - top + 40.0;
         let mut s = self.t().scroll;
@@ -2568,7 +2669,54 @@ impl Files {
             }
         }
     }
+    /// What a program asked for, and the answer.
+    fn draw_answer(&mut self, ui: &mut Ui, r: Rect, w: &Wish) {
+        let files = self.answer();
+        let mut a = rect(r.x + 6.0, r.y + 12.0, r.w - 12.0, 34.0);
+        let one_dir = files.is_empty() && self.t().chosen().iter().any(|e| e.dir);
+        if ui.button("answer", a.cut_right(112.0), if one_dir { "Open folder" } else { "Choose" }, true, !files.is_empty() || one_dir) {
+            self.act(Do::Open, ui);
+        }
+        a.cut_right(8.0);
+        if ui.button("never mind", a.cut_right(88.0), "Cancel", false, true) {
+            ui.out.cmds.push(Cmd::Close);
+        }
+        a.cut_right(8.0);
+        let b = a.cut_right(34.0);
+        if ui.icon_button("windows", b, g::WINDOW, "Use the window of Windows instead", true) {
+            self.asks.push(Ask::Answer(Answer::Windows));
+            ui.out.cmds.push(Cmd::Close);
+        }
+        a.cut_right(8.0);
+        if !w.kinds.is_empty() && a.w > 330.0 {
+            let on = w.kinds.get(w.kind).map_or("All files", |k| Wish::label(k));
+            let wide = 37.0 + ui.width(on, 12.5, 500);
+            let c = a.cut_right(wide.min(220.0));
+            if ui.chip("kinds", c.x, c.y + 1.0, None, on, true, false).1 {
+                let mut m: Vec<Item<Do>> = w.kinds.iter().enumerate().map(|(n, k)| Item::new(if n == w.kind { g::CHECK } else { ' ' }, Wish::label(k), Do::Of(n))).collect();
+                if w.ends().is_some() && !w.kinds.iter().any(|k| k.contains("*.*")) {
+                    m.push(Item::new(' ', "All files", Do::Of(w.kinds.len())));
+                }
+                self.menu = Some((Menu::new((c.x, c.y - 10.0 - 34.0 * m.len() as f32), m, ui.i.now), "kinds".into()));
+            }
+            a.cut_right(10.0);
+        }
+        let (s, col) = match files.as_slice() {
+            [] if w.many => ("Choose one or more files".to_string(), ui.p.dim),
+            [] => ("Choose a file".to_string(), ui.p.dim),
+            [one] => (name_of(one).to_string(), ui.p.text),
+            v => (format!("{} files, {}", v.len(), bytes(self.t().chosen().iter().filter(|e| !e.dir).map(|e| e.size).sum())), ui.p.text),
+        };
+        ui.say(&s, a, 13.0, 500, col);
+    }
     fn draw_status(&mut self, ui: &mut Ui, r: Rect) {
+        match self.wish.clone() {
+            Some(w) => self.draw_answer(ui, r, &w),
+            None => self.draw_count(ui, r),
+        }
+        self.draw_news(ui, r);
+    }
+    fn draw_count(&mut self, ui: &mut Ui, r: Rect) {
         let a = r.inset(6.0, 0.0);
         let t = self.t();
         let mut s = match (&t.place, t.query.is_empty()) {
@@ -2588,6 +2736,9 @@ impl Files {
         if let Some(d) = t.place.path().and_then(|p| self.drives.iter().filter(|d| d.total > 0).find(|d| p.to_lowercase().starts_with(&d.path.to_lowercase()))) {
             ui.say_right(&format!("{} free", bytes(d.free)), a, 12.0, 400, ui.p.faint);
         }
+    }
+    /// What is being done, and what came of it.
+    fn draw_news(&mut self, ui: &mut Ui, r: Rect) {
         if let Some((s, at)) = self.work {
             let k = ui.since(at, 0.2);
             let w = ui.width(s, 13.0, 500) + 74.0;
@@ -2637,7 +2788,7 @@ impl Files {
                 }
                 Key::Enter => {
                     self.glance = None;
-                    return self.open(false, ui.i.now);
+                    return self.open(false, ui.i.now, &mut ui.out.cmds);
                 }
                 Key::Left | Key::Up => -1,
                 Key::Right | Key::Down => 1,

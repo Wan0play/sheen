@@ -407,6 +407,24 @@ impl<'a> Ui<'a> {
         self.tip(i, r, h.over, tip);
         h.click
     }
+    /// A button with a word. The strong one is what Enter does.
+    pub fn button(&mut self, name: &str, r: Rect, label: &str, strong: bool, on: bool) -> bool {
+        let i = id(name);
+        let h = if on { self.hit(i, r) } else { Hit::default() };
+        let o = self.go(nth(i, 1), h.over as u8 as f32, 20.0);
+        let k = self.go(nth(i, 2), if h.held { 0.96 } else { 1.0 }, 30.0);
+        let b = r.center(r.w * k, r.h * k);
+        let (fill, text) = match (strong, on) {
+            (true, true) => (self.p.accent.mix(Color::WHITE, 0.12 * o), self.p.on_accent),
+            (_, true) => (self.p.raised.alpha(self.p.raised.a * (0.8 + 0.4 * o)), self.p.text),
+            _ => (self.p.raised.alpha(self.p.raised.a * 0.5), self.p.faint),
+        };
+        self.c.fill(b, 11.0, fill);
+        self.c.stroke(b, 11.0, 1.0, Color::WHITE.alpha(0.07));
+        self.lit(b, 11.0, 0.6);
+        self.say_mid(label, b, 13.0, 600, text);
+        h.click
+    }
     /// A button with a sign and a word. Returns how wide it is.
     #[allow(clippy::too_many_arguments)]
     pub fn chip(&mut self, name: &str, x: f32, y: f32, glyph: Option<char>, label: &str, more: bool, on: bool) -> (f32, bool) {

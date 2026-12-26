@@ -1,10 +1,10 @@
 //! The file manager as a window: it passes the questions of `sheen_apps::files` on to whoever can answer them.
 use super::window::{self, App, Errand, Kind};
 use super::{disk, hand, ops, Link};
-use sheen_apps::files::{Ask, Files, Msg, Op, Pic, Place};
+use sheen_apps::files::{Answer, Ask, Files, Kept, Msg, Op, Pic, Place, Wish};
 use sheen_apps::ui::{Input, Out};
 use sheen_apps::{Canvas, Palette, Picture};
-use sheen_platform::util;
+use sheen_platform::{asking, util};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
@@ -30,6 +30,8 @@ struct FilesApp {
     search: Arc<AtomicU64>,
     wanted: Arc<Wanted>,
 }
+/// What was chosen for another program. It gets it once the window is closed.
+static ANSWER: Mutex<Option<Answer>> = Mutex::new(None);
 
 /// On a thread for things that show windows of their own.
 fn apart(name: &str, f: impl FnOnce() + Send + 'static) {
@@ -157,6 +159,7 @@ impl FilesApp {
                 let t = disk::glance(&p);
                 link.send(Msg::Glance(p, t));
             }),
+            Ask::Answer(a) => *ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(a),
             Ask::Save(s) => {
                 let _ = std::fs::write(crate::app::file(KEPT), s);
             }
@@ -223,14 +226,57 @@ pub fn run(what: &str, choose: Option<String>) -> windows::core::Result<()> {
             Place::Folder(if p.len() > 3 { p.trim_end_matches('\\').into() } else { p })
         }
     };
-    let kind = Kind { class: w!("SheenFiles"), app_id: ID, icon: 2, name: "Files", size: (1180.0, 760.0), least: (460.0, 320.0) };
-    window::run(kind, move |win| {
-        let (link, news) = Link::new(win);
-        let wanted = Arc::<Wanted>::default();
-        painters(&wanted, &link);
-        let kept = std::fs::read_to_string(crate::app::file(KEPT)).unwrap_or_default();
-        let post = link.clone();
-        hand::accept(win, Box::new(move |op| FilesApp::op(&post, op)));
-        Box::new(FilesApp { f: Files::new(&kept, place, choose), link, news, watch: None, watched: None, search: Default::default(), wanted })
-    })
+    let kind = Kind { class: w!("SheenFiles"), app_id: ID, icon: 2, name: "Files", size: (1180.0, 760.0), least: (460.0, 320.0), over: None };
+    window::run(kind, move |win| app(win, |kept| Files::new(kept, place, choose), |_| {}))
+}
+/// `ready` hears of the link once there is one.
+fn app(win: isize, make: impl FnOnce(&str) -> Files, ready: impl FnOnce(&Link<Msg>)) -> Box<dyn App> {
+    let (link, news) = Link::new(win);
+    let wanted = Arc::<Wanted>::default();
+    painters(&wanted, &link);
+    let kept = std::fs::read_to_string(crate::app::file(KEPT)).unwrap_or_default();
+    let post = link.clone();
+    hand::accept(win, Box::new(move |op| FilesApp::op(&post, op)));
+    ready(&link);
+    Box::new(FilesApp { f: make(&kept), link, news, watch: None, watched: None, search: Default::default(), wanted })
+}
+
+/// Choose files for the program that opened this dialog of Windows. The dialog is there all the time, but cannot be seen.
+pub fn ask(dialog: isize) -> windows::core::Result<()> {
+    if !asking::there(dialog) {
+        return Ok(());
+    }
+    let owner = asking::owner(dialog);
+    let kind = Kind { class: w!("SheenAsk"), app_id: ID, icon: 2, name: "Choose a file", size: (1040.0, 680.0), least: (560.0, 380.0), over: Some(owner.unwrap_or(dialog)) };
+    let done = window::run(kind, move |win| {
+        let make = |kept: &str| {
+            let last = serde_json::from_str::<Kept>(kept).unwrap_or_default().asked;
+            Files::asking(kept, if std::path::Path::new(&last).is_dir() { Place::Folder(last) } else { Place::Home })
+        };
+        app(win, make, |link| {
+            let link = link.clone();
+            util::thread("wish", move || {
+                let a = asking::read(dialog);
+                link.send(Msg::Wish(Wish { many: a.many, kinds: a.kinds, kind: a.kind }));
+            });
+            // A click on the program that waits brings its dialog forward, and nobody can see that one.
+            util::thread("dialog", move || asking::follow(dialog, move || sheen_platform::wins::activate(win), move || window::shut(win)));
+        })
+    });
+    if !asking::there(dialog) {
+        return done;
+    }
+    let took = match ANSWER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        _ if done.is_err() => false,
+        Some(Answer::Files(v)) => asking::answer(dialog, &v),
+        Some(Answer::Windows) => false,
+        None => asking::cancel(dialog),
+    };
+    match owner {
+        // The dialog says itself what it does not like.
+        _ if !took => asking::give_back(dialog),
+        Some(o) => sheen_platform::wins::front(o),
+        None => {}
+    }
+    done
 }
