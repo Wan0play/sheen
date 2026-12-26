@@ -264,8 +264,8 @@ mod tests {
     #[test]
     fn searching_names() {
         let w = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
-        assert!(matches("Ananta Final v2.mp4", &w("final ana")));
-        assert!(!matches("Ananta.mp4", &w("final")));
+        assert!(matches("Holiday Final v2.mp4", &w("final hol")));
+        assert!(!matches("Holiday.mp4", &w("final")));
         assert!(matches("shot_01.png", &w("*.png")) && matches("shot_01.png", &w("shot_??.p*")));
         assert!(!matches("shot_01.jpg", &w("*.png")));
     }
