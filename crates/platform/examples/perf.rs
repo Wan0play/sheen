@@ -1,5 +1,5 @@
 //! `perf <sheen.exe>`: processor time of the running program in a few situations.
-#![allow(clippy::zombie_processes)]
+#![allow(clippy::zombie_processes, dead_code)]
 use std::process::Command;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -7,6 +7,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+windows::core::link!("kernel32.dll" "system" fn QueryThreadCycleTime(h: HANDLE, c: *mut u64) -> BOOL);
 fn wait(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
@@ -41,61 +42,46 @@ fn sweep(secs: u64, y: i32, w: i32) {
     }
     println!("    {n} moves");
 }
+fn threads(pid: u32) -> std::collections::BTreeMap<String, f64> {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    let mut out = std::collections::BTreeMap::new();
+    unsafe {
+        let s = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap();
+        let mut e = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let mut more = Thread32First(s, &mut e).is_ok();
+        while more {
+            if e.th32OwnerProcessID == pid {
+                if let Ok(h) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, e.th32ThreadID) {
+                    let name = GetThreadDescription(h).ok().map_or(String::new(), |n| n.to_string().unwrap_or_default());
+                    let mut c = 0u64;
+                    let _ = QueryThreadCycleTime(h, &mut c);
+                    *out.entry(if name.is_empty() { "other".into() } else { name }).or_default() += c as f64 / 1e6;
+                    let _ = CloseHandle(h);
+                }
+            }
+            more = Thread32Next(s, &mut e).is_ok();
+        }
+        let _ = CloseHandle(s);
+    }
+    out
+}
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let exe = &args[1];
     let home = std::env::temp_dir().join(format!("sheen perf {}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("config.toml"), "[general]\nwelcomed = true\nupdates = false\n[bar]\norder = [\"disk\", \"memory\", \"cpu\", \"gpu\", \"status\", \"pill\", \"ai\", \"apps\"]\n").unwrap();
-    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let mut p = Command::new(exe).env("SHEEN_HOME", &home).spawn().unwrap();
-    wait(12000);
-    let me = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p.id()).unwrap() };
-    let mut was = used(me);
-    let mut say = |what: &str| {
-        let now = used(me);
-        println!("RESULT {what}: {:.0} ms", now - was);
-        was = now;
-    };
-    say("start");
-    unsafe { SetCursorPos(w / 2, h / 3).unwrap() };
-    wait(1500);
-    say("(skip)");
-    wait(15000);
-    say("rest 15 s");
-    for n in 0..3 {
-        press(VK_LWIN);
-        wait(4000);
-        say(&format!("Start open 4 s, round {n}"));
-        press(VK_LWIN);
-        wait(1500);
-        say("Start closing");
-    }
-    sweep(8, (h - 26) * 65535 / h, w);
-    say("pointer over the bar 8 s");
+    wait(10000);
+    let was = threads(p.id());
     press(VK_LWIN);
-    wait(2500);
-    say("(skip)");
-    sweep(8, (h / 2) * 65535 / h, w);
-    say("pointer over Start 8 s");
+    wait(5000);
+    let now = threads(p.id());
+    let mut v: Vec<_> = now.iter().map(|(k, v)| (k, v - was.get(k).unwrap_or(&0.0))).filter(|x| x.1 > 5.0).collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    println!("RESULT first Start, millions of cycles: {}", v.iter().map(|(k, v)| format!("{k} {v:.0}")).collect::<Vec<_>>().join(", "));
     press(VK_LWIN);
     wait(1000);
-    let mut t = Command::new(exe).arg("--tasks").env("SHEEN_HOME", &home).spawn().unwrap();
-    wait(6000);
-    let th = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, t.id()).unwrap() };
-    unsafe { SetCursorPos(w / 2, 5).unwrap() };
-    wait(1500);
-    let a = used(th);
-    wait(15000);
-    println!("RESULT Task Manager 15 s: {:.0} ms", used(th) - a);
-    println!("crash: {:?}", std::fs::read_to_string(home.join("crash.txt")).ok());
-    unsafe {
-        if let Ok(x) = FindWindowW(w!("SheenTasks"), None) {
-            let _ = PostMessageW(Some(x), WM_CLOSE, Default::default(), Default::default());
-        }
-    }
-    wait(1000);
-    let _ = t.kill();
     let _ = Command::new(exe).arg("--quit").env("SHEEN_HOME", &home).status();
     let _ = p.wait();
 }
