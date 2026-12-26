@@ -1,10 +1,10 @@
 //! Changing files. Copying, moving, deleting and renaming is done by the engine Windows itself uses for them, so its
 //! progress window, its questions and its shield are the ones everybody knows.
 use super::disk;
-use smooth_apps::files::{Msg, Op};
-use smooth_apps::text::{ext_of, join, name_of, parent_of};
-use smooth_apps::{pack, raw};
-use smooth_platform::util::{hwnd, take};
+use sheen_apps::files::{Msg, Op};
+use sheen_apps::text::{ext_of, join, name_of, parent_of};
+use sheen_apps::{pack, raw};
+use sheen_platform::util::{hwnd, take};
 use std::cell::RefCell;
 use std::os::windows::process::CommandExt;
 use std::path::Path;

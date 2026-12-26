@@ -3,7 +3,7 @@ use crate::canvas::Picture;
 use crate::text::{bytes, count, natural, rate, span};
 use crate::ui::{g, id, nth, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
 use crate::{rect, Canvas, Color, Palette, Rect};
-use smooth_core::edit::TextBox;
+use sheen_core::edit::TextBox;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -746,10 +746,8 @@ impl Tasks {
                         ui.c.icon(if t > 0.5 { crate::ui::g::DOWN } else { crate::ui::g::RIGHT }, fold, 9.0, ui.p.dim);
                     }
                     if h.click || h.double {
-                        if many && (h.double || fold.contains(ui.i.mouse.0, ui.i.mouse.1)) {
-                            if !self.open.remove(&g.key) {
-                                self.open.insert(g.key.clone());
-                            }
+                        if many && (h.double || fold.contains(ui.i.mouse.0, ui.i.mouse.1)) && !self.open.remove(&g.key) {
+                            self.open.insert(g.key.clone());
                         }
                         self.chosen = Some((g.key.clone(), 0));
                     }

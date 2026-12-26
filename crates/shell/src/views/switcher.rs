@@ -1,8 +1,8 @@
 //! Alt+Tab: live pictures of every window, numbered, filtered by typing.
 use crate::state::*;
 use crate::ui::*;
-use smooth_core::i18n::tr;
-use smooth_core::rect;
+use sheen_core::i18n::tr;
+use sheen_core::rect;
 
 const PAD: f32 = 16.0;
 const HEAD: f32 = 32.0;

@@ -1,9 +1,9 @@
 //! Measuring: processes, processor, memory, disks, network, graphics; what starts with Windows; services.
-use smooth_apps::raw::{self, Raw};
-use smooth_apps::tasks::{DiskNow, NetNow, Now, Priority, Proc, Service, Start};
-use smooth_platform::stats;
-use smooth_platform::util::{self, reg_bytes, reg_keys, reg_text, reg_u32};
-use smooth_platform::wins;
+use sheen_apps::raw::{self, Raw};
+use sheen_apps::tasks::{DiskNow, NetNow, Now, Priority, Proc, Service, Start};
+use sheen_platform::stats;
+use sheen_platform::util::{self, reg_bytes, reg_keys, reg_text, reg_u32};
+use sheen_platform::wins;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
@@ -39,7 +39,7 @@ pub struct Sampler {
     cores: Vec<(u64, u64)>,
     drives: HashMap<u32, stats_at::Work>,
     nets: HashMap<u64, (u64, u64)>,
-    gpu: smooth_platform::gpu::Gpu,
+    gpu: sheen_platform::gpu::Gpu,
     windows: wins::Lister,
     clock: Clock,
     cpu_name: Option<String>,

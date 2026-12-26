@@ -1,204 +1,125 @@
-<p align="center"><img src="docs/images/banner.webp" width="100%" alt="The bar over three wallpapers: its glass takes their colours while the pill shows music, a message and the volume"></p>
-<h1 align="center">Smooth</h1>
-<p align="center">A shell for Windows 11: a floating bar of glass islands, and one pill that grows into whatever you need.</p>
+# Sheen
 
-![Dark theme: quick settings, home panel and Start above the bar](docs/images/dark.jpg)
+Sheen is a new front end for Windows 11. It replaces the taskbar, Start, Alt+Tab, quick settings, File Explorer and Task Manager, and draws all of them on the same dark smoked glass.
 
-Smooth takes the place of the taskbar, the Start menu, Alt+Tab and the quick settings. It is one native program
-written in Rust, drawn by the compositor that Windows itself uses. No browser engine, no background service, no account.
+It is one native program written in Rust, about 5 MB, with no browser engine inside and no account.
 
-> **State: 0.5, early.** It runs, and it is careful with your taskbar, but it is young, so expect
-> rough edges. `smooth --try` starts it next to the normal taskbar and changes nothing.
+![Files, with a folder as a list and as pictures](docs/images/files.jpg)
 
-## What it does
+![Task Manager, with the list of processes and the processor graph](docs/images/tasks.jpg)
 
-**The bar** has one island per thing: apps, date and weather, memory, processor, disks, network, AI plan limits, GitHub
-activity, screen time, wallpaper. Drag islands and apps to reorder them. Icons grow under the pointer, windows show live
-previews that can be dragged to where the window should go, a program that wants you turns amber. It appears on every
-screen, at the bottom or at the top, and always in the middle, whatever is on it. It can hide by itself, always or only
-while a window reaches it: touch the edge of the screen and it comes out from under the pointer, spreading to both
-sides.
+The pictures are drawn by the program's own code over a made-up desktop, with made-up files and numbers.
 
-Hover over a player on the bar to play, pause or skip tracks from its window preview. Smooth shows the controls the
-player offers to Windows when it can match the app to a single media session. Turn off *Settings → Home panel → Music*
-to hide these controls.
+## The bar
 
-Enable **Graphics processor** under Settings → Bar for a GPU graph. Click it to see engine loads, dedicated video memory, temperature when available and top apps on the selected hardware adapter. Smooth prefers the GPU with the most dedicated memory and ignores software renderers. The island uses Windows GPU performance counters and shows a dash if no reading is available.
+The bar floats at the bottom or top of every screen and is made of separate islands: your apps, date and weather, memory, processor, graphics card, disks, network. Drag them into the order you want, or switch off the ones you don't need. Hovering over an app shows its windows live.
 
-**It answers to the touch.** Icons give way when pressed and hop when they open something, until its window is there. Buttons
-light up from the point of the click, islands rise to meet the pointer. There is a calm style without the bounces, and
-three speeds.
+One island, the pill, shows whatever matters at the moment: music, a running timer, a notification, the volume. Click it for the player, a to-do list, your calendar and the things you copied last.
 
-**The pill** in the middle shows what matters now: the music with a live sound wave, a running timer, the next event, a
-notification, a volume change, a microphone or camera in use, a login code to copy. Click it and it becomes the home panel:
+The Windows key opens Start and search, which finds apps, Steam games, settings and files, and does sums. <kbd>Alt</kbd>+<kbd>Tab</kbd> shows live windows that you can filter by typing. <kbd>Win</kbd>+<kbd>V</kbd> lists what you copied, pictures included, and <kbd>Win</kbd>+<kbd>A</kbd> opens quick settings. Any of these keys can be given back to Windows in the settings.
 
-- player with seeking, timer and focus mode;
-- stash: the last things you copied, and files you dropped on the pill, ready to be dragged out again into any program;
-- to-do list, notifications, calendar. “Dentist at 3 pm tomorrow” is enough to add an event.
+If you use AI tools with a plan limit, the bar can show how much is left for Claude Code, Antigravity, Gemini, T3 Code or Codex.
 
-**What you copied** opens with <kbd>Win</kbd>+<kbd>V</kbd>: texts, links, colours, files, and pictures you can actually see.
-Type to search, arrows to choose, and <kbd>Enter</kbd> puts it right where you were typing. What you use often can be kept for good.
+## Files
 
-**A screenshot** flies into the pill and waits there for a few seconds. Drag it straight into a chat or a folder, or point at it for a
-closer look and draw on it. If you do nothing, it goes away by itself, and is in the list if you need it later.
+Files opens with <kbd>Win</kbd>+<kbd>E</kbd>. It has tabs, a path bar you can type into, pinned folders, and drives with their free space. A folder can be shown as details, tiles or icons in four sizes, and <kbd>Alt</kbd>+<kbd>P</kbd> opens a pane with a preview of the selected file.
 
-![The clipboard list and a screenshot in the pill](docs/images/clipboard.jpg)
+Copying, moving, renaming and deleting can all be undone with <kbd>Ctrl</kbd>+<kbd>Z</kbd>. Permanent deletion is the exception, and it asks first. ZIP files can be made and unpacked from the right-click menu. *Show more options* opens the menu Windows would have shown, so the entries of 7-Zip, Git and the like are still there. Most of the shortcuts from File Explorer work the same way here.
 
-**Start and search** open with the Windows key: apps, Steam games, settings, files, sums, a few words with a meaning
-of their own (`timer 10`, `yt lo-fi`, `gh rust`), and the web. A right click on an app pins it, runs it as administrator, shows where
-its file is, or uninstalls it.
+While Sheen runs, folders opened from other programs go to Files as well, including "Show in folder" in a browser. Quit it and File Explorer takes over again. The switch for this is *Settings → General → Open all folders in Files*.
 
-**Alt+Tab** shows live windows. Type to filter, press a number to jump, Delete to close.
+## Task Manager
 
-**AI plan limits** of all your accounts are one small mark on the bar, a ring for each that empties as the plan is used,
-quiet until little is left. A click shows how much of every limit is left, when it starts over, and whether it will last at
-this pace. The numbers come from what other programs keep on your computer: [T3 Code](https://github.com/pingdotgg/t3code)
-(every account you use in it), Claude Code, Codex, or [any file or address of your own](#limits-from-anywhere).
+<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd> opens it. There are four pages:
 
-**Agents.** If you let several of them work in T3 Code, the pill can tell you when one is done, has a question or needs your
-permission, and a click opens that thread. Off until you switch it on under *Notifications*.
+- Processes, grouped by app, with processor, memory, disk and graphics use. You can end a task or its whole tree, change its priority, or put it in efficiency mode.
+- Performance, with a minute of history for the processor (whole or per core), memory, graphics card, disks and network.
+- Startup apps, which you can switch on and off.
+- Services, which you can start and stop.
 
-**Quick settings** hold Wi-Fi, Bluetooth, sound output, a volume for every app, brightness (external monitors too), power
-mode, colour picker, night light, and the icons other programs keep in the notification area.
+Some of this needs administrator rights, and there is a button for that in the corner.
 
-![Light theme: weather, home panel and Start](docs/images/light.jpg)
+## The look
 
-Colours follow the wallpaper. There is a dark and a light theme, English and Polish, keyboard control everywhere, names
-and values for screen readers, and no movement when Windows is told to show no animations.
+The glass is neutral and dark. Light follows the pointer along its edges, and every graph uses one accent colour, which you can choose or take from Windows. It stays see-through when transparency is switched off in Windows. There is a light theme too, and a calmer style without the bouncing.
 
-| Keys | |
-|---|---|
-| <kbd>Win</kbd> | Start and search |
-| <kbd>Win</kbd>+<kbd>1</kbd>…<kbd>9</kbd> | that app on the bar; with <kbd>Shift</kbd> a new window |
-| <kbd>Win</kbd>+<kbd>A</kbd> | quick settings |
-| <kbd>Win</kbd>+<kbd>B</kbd> | focus the first notification-area icon in quick settings. Use the arrows to choose one and <kbd>Shift</kbd>+<kbd>F10</kbd> or the Menu key to open its menu |
-| <kbd>Win</kbd>+<kbd>V</kbd> | what you copied; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> copies it without pasting, <kbd>Ctrl</kbd>+<kbd>P</kbd> keeps it, <kbd>Ctrl</kbd>+<kbd>Tab</kbd> shows only pictures, texts or files |
-| <kbd>Alt</kbd>+<kbd>Tab</kbd> | windows |
-| middle click on an app | new window by default. Turn on *Settings → Bar → Apps → Middle-click to close an app* to close all its windows instead |
-| drag a window's preview | move the window there, also to another screen; <kbd>Esc</kbd> puts it back |
-| right click | menu; <kbd>Shift</kbd>+right click on a notification-area icon to pin it, unpin it or end its program |
+## Installing
 
-Each of these can be handed back to Windows in the settings.
+You need Windows 11 on x64.
 
-Turn on *Settings → Bar → Floating panels* to open Start, search, quick settings and other panels above the bar without moving its icons.
-If the bar is at the top, panels open below it. Turn the switch off to let the islands expand again.
+1. Download `sheen.exe` from [Releases](https://github.com/Wan0play/sheen/releases) and put it in a folder of its own.
+2. Run `sheen.exe --try`. It appears next to your normal taskbar and takes none of your keys.
+3. If you like it, close it from its settings and run `sheen.exe` without `--try`.
 
-To show the bar on the main monitor alone, turn off *Settings → Bar → On every screen*. With a bar on every screen, *Open apps* below it chooses
-whether each shows all open apps or only those with a window on that screen.
+The file is not signed, so Windows may warn you the first time.
 
-To keep a notification-area icon on the bar, open quick settings and choose *Pin icons* beside *In the background*.
-You can also use *Settings → Bar → Tray icons*. Pinned icons appear together while their apps are running.
-Drag the group to move it. When space runs out, select the count to see the rest in quick settings.
+## Updates
 
-## Your taskbar always comes back
+Sheen looks for a new version every two hours and installs it by itself, once you have been away from the PC for a minute and nothing runs full screen. It takes a few seconds, and if the new version doesn't start, the old one comes back. To decide yourself, turn off *Install them by itself* under *Settings → About*. The notes for each version are in the [changelog](CHANGELOG.md).
 
-Replacing a part of the system is only acceptable if it can never leave you without one.
+`sheen.exe --quit` ends it and brings the taskbar back. If something ever leaves you without one, run `sheen.exe --restore`. If you also have no desktop, press Ctrl+Alt+Del, open Task Manager, choose *Run new task* and type `explorer.exe`.
 
-- What the taskbar was like is written down **before** it is hidden.
-- A second, tiny process waits for the first. When Smooth quits, crashes or is killed, even together with its process tree, that one
-  puts the taskbar back. After a crash it also starts Smooth again, unless it had been running for less than a minute.
-- No system file is touched, nothing is injected into other programs, no administrator rights are needed.
-- If all else fails: `smooth --restore`.
+`sheen.exe --files` and `sheen.exe --tasks` open the two new windows on their own.
 
-## Getting it
+## Coming from WinRust
 
-Download `smooth.exe` from the [latest release](https://github.com/fursonek/smooth/releases/latest). It is one file:
+Both programs replace the same parts of Windows, so remove WinRust first. Its own uninstaller is the right way: *Settings → Apps → Installed apps → WinRust*.
 
-```
-smooth.exe --try        beside the Windows taskbar, no keys taken
-smooth.exe              the real thing
-smooth.exe --install    copies it to your programs, with a shortcut
-```
+That uninstaller can go missing. On the PC this was made for, `WinRust.exe` had disappeared, and the entry in Installed apps depends on that file. [`tools/remove-winrust`](tools/remove-winrust) is for that case. It makes a backup, puts back the values WinRust saved, brings Explorer back as the shell and removes the programs. It has been run on one PC so far, where every step succeeded.
 
-The file is not signed, so Windows may warn about it the first time. To build it yourself, get [Rust](https://rustup.rs) and the
-Visual Studio C++ build tools, and run `cargo build --release`; the program is then in `target\release`.
+## How well it is tested
 
-`--quit` ends it, and `--uninstall` (or *Installed apps* in Windows) removes it. Settings, to-dos and the rest live in
-`%LOCALAPPDATA%\Smooth`; `config.toml` can be edited by hand.
+It runs on one computer: Windows 11, a Radeon RX 9060 XT, and two screens at 3440×1440 and 1920×1080. There, a self-check of Files and Task Manager passed 45 of 45 tests. They cover copying, undo, ZIP files, the Recycle Bin, processes, graphs and window handling.
 
-Needs Windows 11 on x64. So far it has run on one build of Windows, 26300.
+If your Windows taskbar is at the top or a side of the screen, set its position to Bottom first (*Settings → Personalization → Taskbar → Taskbar behaviors*). Windows 11 can't hide it in the other positions, so it would keep an empty strip there.
 
-**Updates** come from inside. When there is a new version, the pill says so; a click shows what is new, and *Update now* brings
-it. Smooth is back within a second or two, with a running timer still running. If the new version does not start, the old one takes its place
-again. Nothing is installed without that click, and *Settings → About* has a switch to stop looking.
+These parts are written but have had little or no testing on a real desktop:
 
-## What it costs
+- drag and drop between Files and other programs
+- pasting files that were copied in another program
+- the *Show more options* menu
+- touch screens, laptop batteries and brightness, joining a Wi-Fi network, ARM64
 
-Release build, Ryzen 7 9800X3D, Radeon RX 7900 XTX, Windows 11 build 26300, December 2026:
-
-| | |
-|---|---|
-| Program file | 3.6 MB, nothing beside it |
-| From starting it to seeing the bar | 120–150 ms |
-| Private memory, one 1080p screen | 25 MB; 36 MB after Start has shown its apps |
-| Private memory, three screens | 37 MB |
-| Processor while nothing is touched | 0.4–0.9 % of one core (of sixteen), with the memory, processor and disk islands on |
-| The guard process | under 1 MB |
-
-The interface sleeps between events, and the compositor moves things at the refresh rate of each screen without it. Processor
-time at rest comes from reading the load for the islands every two seconds, and from the sound wave while music plays.
+Keep a backup of files you care about, as you would with any young file manager.
 
 ## Privacy
 
-There is no telemetry and no account. One thing is on from the start, and can be switched off under *Settings → About*: a few times a
-day Smooth asks GitHub whether there is a new version. GitHub sees what it sees of every visitor, an address and the name of the program. Everything
-else talks to the network only once you switch it on:
+There is no telemetry and no account. These parts use the network:
 
-| | |
-|---|---|
-| New versions | nothing about you or your computer, to [GitHub](https://github.com/fursonek/smooth/releases) |
-| Weather | what you type to find your town, then its coordinates, to [Open-Meteo](https://open-meteo.com) |
-| GitHub activity | your public contributions page, once you enter a user name |
-| Calendars | the `.ics` addresses you add |
-| AI plan limits | the `https://` addresses you add, if any |
+- The check for new versions asks this repository on GitHub, and downloads the new one from there. You can switch it off under *Settings → About*.
+- Weather, GitHub activity, calendars and AI limits from a web address only connect once you set them up.
+- *Search online* in Task Manager opens your browser with the name of the process.
 
-Login codes are found by looking at notifications on your computer, and stay there. The clipboard list, pictures included, is
-a folder on your computer and nothing else. It can be switched off, and leaves out what password managers mark as private. AI plan limits come from files T3 Code and Codex keep on your computer and from the
-status line of Claude Code, which you can connect in the settings; Smooth never signs in anywhere for them. The pictures of
-people in notifications come from the list of notifications Windows keeps.
+What you copy, your settings and your to-dos stay in a folder on your computer. To keep that folder beside the program, put an empty folder named `data` next to `sheen.exe`.
 
-## Limits from anywhere
+## Building it
 
-*Settings → AI limits → Something else* takes the path of a JSON file or an `https://` address. Whatever can write this
-can put a limit on the bar:
+Install [Rust](https://rustup.rs) and the Visual Studio C++ build tools, then:
 
-```json
-{
-  "name": "Budget",
-  "windows": [{ "label": "Tokens", "used": 40, "of": 200, "resets_at": "2027-02-01", "minutes": 43200 }]
-}
+```
+cargo build --release -p sheen-shell
 ```
 
-`used` is a percentage unless there is an `of`. `resets_at` is a date or Unix seconds, `minutes` is how long the limit runs; both
-may be left out. For several accounts, give a list of these, or `{"accounts": [...]}`. The file is read again every few minutes.
-
-## Known limits
-
-- Virtual desktops and Win+Tab stay with Windows.
-- Night light and casting have no public interface, so those tiles open the page Windows has for them.
-- While a program that runs as administrator is in front, Windows keeps its keys from normal programs, so the Windows key and
-  Alt+Tab behave as usual there.
-- Some parts have only been tested with made-up data, because the computer they were written on does not have the hardware:
-  battery, laptop brightness, joining a Wi-Fi network.
-- Not tried at all: touch screens, input method editors, games in exclusive full screen, ARM64.
-
-## The code
+The program is `target\release\sheen.exe`. On Linux, `--target x86_64-pc-windows-gnu` works with MinGW installed.
 
 | | |
 |---|---|
-| [`crates/motion`](crates/motion) | springs that can be interrupted at any moment |
-| [`crates/shapes`](crates/shapes) | colours, palettes from a wallpaper, rectangles |
-| [`crates/compose`](crates/compose) | glass, shadows, text and springs on the Windows compositor |
-| [`crates/core`](crates/core) | everything decided without asking Windows; fully unit-tested |
-| [`crates/platform`](crates/platform) | windows, sound, media, notifications, network, taskbar |
-| [`crates/shell`](crates/shell) | the program |
+| `crates/apps` | what Files and Task Manager are and how they look, without any Windows in it, with tests |
+| `crates/shell/src/apps` | the same two on Windows: file operations, measuring, windows |
+| `crates/core/src/room.rs` | the space of the hidden taskbar |
 
-[docs/DESIGN.md](docs/DESIGN.md) explains how it works and why. [CONTRIBUTING.md](CONTRIBUTING.md) says how to change it.
-The film and the banner above are code too: see [`film`](film).
+The other crates are described in [docs/DESIGN.md](docs/DESIGN.md).
+
+## Credits
+
+Sheen grew out of [Smooth](https://github.com/fursonek/smooth) 0.5.0 by [fursonek](https://github.com/fursonek), and about 70% of the code is still from there: the bar, the pill, Start, search and the settings. Files, Task Manager, the glass and the changes around them were added in December 2026.
+
+These people wrote changes for Smooth that are included here: BlackSoul1337, Swetank Pritam, x1ndi, Bilal Tahir, Gleb, uqruu8, David Dimitriev, DanielXPJ, VitorAf0nso and LucasDECEBAL.
+
+The additions were written with Claude.
 
 ## Licence
 
-The program is free software under the [GNU GPL, version 3](LICENSE). `motion`, `shapes` and `compose` can be used in anything, under
-MIT or Apache 2.0. Weather data by [Open-Meteo](https://open-meteo.com), CC BY 4.0.
+GNU GPL version 3: see [LICENSE](LICENSE). The crates `motion`, `shapes` and `compose` are under MIT or Apache 2.0.
 
-Smooth is an independent project, not affiliated with or endorsed by Microsoft. Windows is a trademark of Microsoft.
+Sheen is an independent project. It is not affiliated with Microsoft or with the author of Smooth.

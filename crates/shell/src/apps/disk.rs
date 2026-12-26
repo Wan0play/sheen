@@ -1,9 +1,9 @@
 //! Looking at folders, drives and the bin. Everything here may take its time and runs on threads of its own.
-use smooth_apps::files::{Drive, Entry, Glance, Place, Spot};
-use smooth_apps::raw::{self, Binned};
-use smooth_apps::text::{ext_of, join, name_of};
-use smooth_apps::ui::g;
-use smooth_platform::util::{self, take};
+use sheen_apps::files::{Drive, Entry, Glance, Place, Spot};
+use sheen_apps::raw::{self, Binned};
+use sheen_apps::text::{ext_of, join, name_of};
+use sheen_apps::ui::g;
+use sheen_platform::util::{self, take};
 use std::collections::HashMap;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
@@ -128,7 +128,7 @@ impl Thrown {
         let name = name_of(&self.is.was).to_string();
         let m = std::fs::metadata(&self.path).ok();
         let dir = m.as_ref().is_some_and(|m| m.is_dir());
-        let from = smooth_apps::text::parent_of(&self.is.was).unwrap_or_default();
+        let from = sheen_apps::text::parent_of(&self.is.was).unwrap_or_default();
         Entry {
             kind: kind(&if dir { String::new() } else { ext_of(&name) }, dir),
             created: m.as_ref().map_or(0, |m| when(m.created())),
@@ -245,7 +245,7 @@ pub fn drives() -> Vec<Drive> {
     out
 }
 pub fn recent() -> Vec<Entry> {
-    smooth_platform::apps::recent(14).into_iter().filter_map(|(_, p)| one(&p)).collect()
+    sheen_platform::apps::recent(14).into_iter().filter_map(|(_, p)| one(&p)).collect()
 }
 
 /// Everything below a folder that has these words in its name. `go` says whether anybody still wants to know.
@@ -255,7 +255,7 @@ pub fn search(root: &str, query: &str, go: impl Fn() -> bool, mut found: impl Fn
     let mut roots = vec![root.to_string()];
     if root.is_empty() {
         // Everywhere: first what Windows has an index of, then the user's own folder.
-        let v: Vec<Entry> = smooth_platform::files::search(query, 200).unwrap_or_default().into_iter().chain(smooth_platform::files::elsewhere(query, 200)).filter_map(|h| one(&h.path)).collect();
+        let v: Vec<Entry> = sheen_platform::files::search(query, 200).unwrap_or_default().into_iter().chain(sheen_platform::files::elsewhere(query, 200)).filter_map(|h| one(&h.path)).collect();
         seen.extend(v.iter().map(|e| e.path.to_lowercase()));
         found(v);
         roots = std::env::var("USERPROFILE").into_iter().collect();
@@ -353,8 +353,8 @@ impl Drop for Watch {
 }
 
 /// A picture of a file, or the sign of all files of a kind.
-pub fn picture(of: &str, px: u32) -> Option<smooth_platform::image::Pixels> {
-    use smooth_platform::image;
+pub fn picture(of: &str, px: u32) -> Option<sheen_platform::image::Pixels> {
+    use sheen_platform::image;
     match of.strip_prefix("*.") {
         Some(ext) => unsafe {
             let mut i = SHFILEINFOW::default();
@@ -375,6 +375,6 @@ pub fn picture(of: &str, px: u32) -> Option<smooth_platform::image::Pixels> {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(icon);
             p.map(image::trim)
         },
-        None => smooth_platform::apps::preview(of, px as i32),
+        None => sheen_platform::apps::preview(of, px as i32),
     }
 }

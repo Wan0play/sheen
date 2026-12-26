@@ -171,6 +171,8 @@ pub struct General {
     pub welcomed: bool,
     /// Ask GitHub for new versions.
     pub updates: bool,
+    /// Put them in place without asking, while nobody uses the computer.
+    pub install_updates: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -331,6 +333,7 @@ impl Default for General {
             week_starts_monday: true,
             welcomed: false,
             updates: true,
+            install_updates: true,
         }
     }
 }
@@ -542,7 +545,7 @@ mod tests {
     }
     #[test]
     fn a_broken_file_is_kept() {
-        let p = std::env::temp_dir().join(format!("smooth-{}.toml", std::process::id()));
+        let p = std::env::temp_dir().join(format!("sheen-{}.toml", std::process::id()));
         std::fs::write(&p, "[look\ntint = 0.5").unwrap();
         assert_eq!(Config::load(&p), Config::default());
         let copy = p.with_extension("broken.toml");

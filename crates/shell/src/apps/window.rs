@@ -1,14 +1,14 @@
 //! An ordinary window of Windows, made of the same glass as the bar: it can be moved, snapped, maximised and closed like
 //! any other. Only its frame is ours.
 use super::ink::Ink;
-use smooth_apps::ui::{Cmd, Cursor, Input, Key, Out};
-use smooth_apps::{Canvas, Color, Palette, Rect};
-use smooth_compose::gfx::{Gfx, Layer};
-use smooth_compose::glass::{fade, quiet, ui_color};
-use smooth_compose::painter::Bitmap;
-use smooth_core::config::{Config, Glass, Theme};
-use smooth_platform::image::Pixels;
-use smooth_platform::util::{self, hwnd, id};
+use sheen_apps::ui::{Cmd, Cursor, Input, Key, Out};
+use sheen_apps::{Canvas, Color, Palette, Rect};
+use sheen_compose::gfx::{Gfx, Layer};
+use sheen_compose::glass::{fade, quiet, ui_color};
+use sheen_compose::painter::Bitmap;
+use sheen_core::config::{Config, Glass, Theme};
+use sheen_platform::image::Pixels;
+use sheen_platform::util::{self, hwnd, id};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -159,7 +159,7 @@ fn read_look(cfg: &Config, accent: Color) -> Palette {
         Theme::Auto => sys.dark,
     };
     let own = match cfg.look.accent.as_str() {
-        "windows" => sys.accent.map(|c| smooth_core::color::readable(smooth_core::color::rgb(c))),
+        "windows" => sys.accent.map(|c| sheen_core::color::readable(sheen_core::color::rgb(c))),
         c => Color::parse(c),
     };
     Palette::new(dark, own.unwrap_or(accent), cfg.look.tint).lit(cfg.look.light)
@@ -186,7 +186,7 @@ impl Host {
         if !cfg.look.font.is_empty() {
             gfx.shared.set_family(&cfg.look.font);
         }
-        let accent = std::fs::read_to_string(crate::app::file(ACCENT)).ok().and_then(|s| Color::parse(&s)).unwrap_or(smooth_core::color::rgb(0x7aa2f7));
+        let accent = std::fs::read_to_string(crate::app::file(ACCENT)).ok().and_then(|s| Color::parse(&s)).unwrap_or(sheen_core::color::rgb(0x7aa2f7));
         let (tell, news) = channel();
         let scale = unsafe { GetDpiForWindow(hwnd(win)) } as f32 / 96.0;
         let mut h = Host {
@@ -265,10 +265,10 @@ impl Host {
         let pictures = !self.live() && self.cfg.look.glass != Glass::Solid;
         let (tell, win) = (self.tell.clone(), self.win);
         util::thread("wallpaper", move || {
-            use smooth_platform::wallpaper::{current, pixels};
+            use sheen_platform::wallpaper::{current, pixels};
             let all = util::monitors();
             let main = all.first().map_or((0, 0), |m| (m.x + m.w / 2, m.y + m.h / 2));
-            let accent = smooth_core::color::accent(&pixels(&current(main.0, main.1), 320, 180).rgba());
+            let accent = sheen_core::color::accent(&pixels(&current(main.0, main.1), 320, 180).rgba());
             let mut v = vec![];
             if pictures {
                 for m in all {
@@ -413,10 +413,10 @@ impl Host {
                     let _ = PostMessageW(Some(hwnd(h)), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }),
                 Cmd::Copy(s) => Box::new(move |h| {
-                    smooth_platform::clipboard::write(h, &smooth_platform::clipboard::Clip::Text(s));
+                    sheen_platform::clipboard::write(h, &sheen_platform::clipboard::Clip::Text(s));
                 }),
                 Cmd::Paste => Box::new(|h| {
-                    if let Some(smooth_platform::clipboard::Clip::Text(s)) = smooth_platform::clipboard::read(h) {
+                    if let Some(sheen_platform::clipboard::Clip::Text(s)) = sheen_platform::clipboard::read(h) {
                         // A field has one line.
                         input(|i| i.pasted = Some(s.lines().next().unwrap_or("").to_string()));
                     }
@@ -766,11 +766,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 return default();
             }
             WM_CLOSE => {
-                with(|x| remember(x));
+                with(remember);
                 let _ = DestroyWindow(h);
             }
             WM_ENDSESSION if w.0 != 0 => {
-                with(|x| remember(x));
+                with(remember);
             }
             WM_DESTROY => PostQuitMessage(0),
             _ => return default(),
@@ -890,7 +890,7 @@ pub fn run(kind: Kind, app: impl FnOnce(isize) -> Box<dyn App>) -> Result<()> {
         let _ = DwmSetWindowAttribute(win, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as _, 4);
         let none = COLORREF(DWMWA_COLOR_NONE);
         let _ = DwmSetWindowAttribute(win, DWMWA_BORDER_COLOR, &none as *const _ as _, 4);
-        smooth_platform::clipboard::watch(id(win));
+        sheen_platform::clipboard::watch(id(win));
         // Now our own idea of the frame counts.
         let _ = SetWindowPos(win, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         let made = app(id(win));

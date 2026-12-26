@@ -4,9 +4,9 @@ use serde_json::Value;
 use std::fmt;
 
 /// Where releases come from.
-pub const REPO: &str = "fursonek/smooth";
+pub const REPO: &str = "Wan0play/sheen";
 /// The file of a release that is the program.
-const FILE: &str = "smooth.exe";
+const FILE: &str = "sheen.exe";
 /// Nothing this program has a reason to be bigger than.
 pub const LARGEST: u64 = 64 << 20;
 
@@ -124,6 +124,8 @@ pub struct Memory {
     pub told: String,
     /// One that did not start and was taken back.
     pub failed: String,
+    /// The same, for longer: it is not installed by itself again.
+    pub skip: String,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum News {
@@ -135,9 +137,16 @@ impl Memory {
     pub fn begin(&mut self, own: Version) -> Option<News> {
         let was = Version::parse(&std::mem::replace(&mut self.ran, own.to_string()));
         match std::mem::take(&mut self.failed) {
-            f if !f.is_empty() => Some(News::Failed(f)),
+            f if !f.is_empty() => {
+                self.skip.clone_from(&f);
+                Some(News::Failed(f))
+            }
             _ => was.filter(|w| *w < own).map(|_| News::Updated),
         }
+    }
+    /// Whether this version may be put in place without asking. Not if it has been tried and did not start.
+    pub fn may_install(&self, v: Version) -> bool {
+        Version::parse(&self.skip) != Some(v)
     }
     /// Whether this version is still news. It is only once.
     pub fn tell(&mut self, v: Version) -> bool {
@@ -155,12 +164,12 @@ mod tests {
 
     fn answer(change: impl Fn(&mut Value)) -> Option<Release> {
         let mut v = serde_json::json!({
-            "tag_name": "v0.3.0", "draft": false, "prerelease": false, "html_url": "https://github.com/fursonek/smooth/releases/tag/v0.3.0",
+            "tag_name": "v0.3.0", "draft": false, "prerelease": false, "html_url": "https://github.com/Wan0play/sheen/releases/tag/v0.3.0",
             "body": "## New\r\n\r\n- **Updates** from the [program](https://x.y/z) itself,\r\n  with `notes`\r\n* Second\r\n\r\nThanks!\r\n",
             "assets": [{
-                "name": "smooth.exe", "size": 3000000, "digest": "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
-                "url": "https://api.github.com/repos/fursonek/smooth/releases/assets/1",
-                "browser_download_url": "https://github.com/fursonek/smooth/releases/download/v0.3.0/smooth.exe",
+                "name": "sheen.exe", "size": 3000000, "digest": "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+                "url": "https://api.github.com/repos/Wan0play/sheen/releases/assets/1",
+                "browser_download_url": "https://github.com/Wan0play/sheen/releases/download/v0.3.0/sheen.exe",
             }],
         });
         change(&mut v);
@@ -188,12 +197,12 @@ mod tests {
     #[test]
     fn not_a_release() {
         assert_eq!(answer(|v| v["prerelease"] = true.into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["name"] = "smooth-arm64.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["name"] = "sheen-arm64.exe".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["digest"] = Value::Null), None);
         assert_eq!(answer(|v| v["assets"][0]["digest"] = "sha256:12".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["size"] = (1u64 << 40).into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/fursonek/smooth-shell/releases/download/v0.3.0/smooth.exe".into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "http://github.com/fursonek/smooth/releases/download/v0.3.0/smooth.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/Wan0play/sheen-shell/releases/download/v0.3.0/sheen.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "http://github.com/Wan0play/sheen/releases/download/v0.3.0/sheen.exe".into()), None);
         assert_eq!(read(r#"{"message": "Not Found"}"#), None);
     }
     #[test]
@@ -213,5 +222,15 @@ mod tests {
         m.failed = "0.3.1".into();
         assert_eq!(m.begin(Version(0, 2, 0)), Some(News::Failed("0.3.1".into())));
         assert_eq!(m.begin(Version(0, 2, 0)), None);
+    }
+
+    #[test]
+    fn a_version_that_did_not_start_is_not_installed_again() {
+        let mut m = Memory { ran: "1.0.0".into(), failed: "1.1.0".into(), ..Default::default() };
+        assert_eq!(m.begin(Version(1, 0, 0)), Some(News::Failed("1.1.0".into())));
+        assert_eq!(m.begin(Version(1, 0, 0)), None);
+        assert!(!m.may_install(Version(1, 1, 0)));
+        assert!(m.may_install(Version(1, 1, 1)));
+        assert!(Memory::default().may_install(Version(1, 0, 1)));
     }
 }

@@ -73,7 +73,7 @@ mod tests {
     use std::fs;
     #[test]
     fn there_and_back() {
-        let d = std::env::temp_dir().join(format!("smooth-pack-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("sheen-pack-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(d.join("in/sub ż/empty")).unwrap();
         fs::write(d.join("in/one 日本.txt"), "first ".repeat(5000)).unwrap();
@@ -103,7 +103,7 @@ mod tests {
     }
     #[test]
     fn names_that_lead_out_are_refused() {
-        let d = std::env::temp_dir().join(format!("smooth-slip-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("sheen-slip-{}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         let mut z = ZipWriter::new(File::create(d.join("bad.zip")).unwrap());
         z.start_file("../../evil.txt", SimpleFileOptions::default().compression_method(CompressionMethod::Stored)).unwrap();

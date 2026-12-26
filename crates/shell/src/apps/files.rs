@@ -1,17 +1,17 @@
-//! The file manager as a window: it passes the questions of `smooth_apps::files` on to whoever can answer them.
+//! The file manager as a window: it passes the questions of `sheen_apps::files` on to whoever can answer them.
 use super::window::{self, App, Errand, Kind};
 use super::{disk, hand, ops, Link};
-use smooth_apps::files::{Ask, Files, Msg, Op, Pic, Place};
-use smooth_apps::ui::{Input, Out};
-use smooth_apps::{Canvas, Palette, Picture};
-use smooth_platform::util;
+use sheen_apps::files::{Ask, Files, Msg, Op, Pic, Place};
+use sheen_apps::ui::{Input, Out};
+use sheen_apps::{Canvas, Palette, Picture};
+use sheen_platform::util;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
 use windows::core::w;
 use windows::Win32::System::Com::*;
 
-pub const ID: &str = "Smooth.Files";
+pub const ID: &str = "Sheen.Files";
 const KEPT: &str = "files.json";
 
 /// Pictures that are wanted. The last one asked for is the first to be made: it is what is looked at now.
@@ -129,7 +129,7 @@ impl FilesApp {
             }
             Ask::Say(s) => {
                 return Some(Box::new(move |h| {
-                    smooth_platform::clipboard::write(h, &smooth_platform::clipboard::Clip::Text(s));
+                    sheen_platform::clipboard::write(h, &sheen_platform::clipboard::Clip::Text(s));
                 }))
             }
             Ask::Properties(v) => return Some(Box::new(move |h| hand::properties(h, &v))),
@@ -223,7 +223,7 @@ pub fn run(what: &str, choose: Option<String>) -> windows::core::Result<()> {
             Place::Folder(if p.len() > 3 { p.trim_end_matches('\\').into() } else { p })
         }
     };
-    let kind = Kind { class: w!("SmoothFiles"), app_id: ID, icon: 2, name: "Files", size: (1180.0, 760.0), least: (460.0, 320.0) };
+    let kind = Kind { class: w!("SheenFiles"), app_id: ID, icon: 2, name: "Files", size: (1180.0, 760.0), least: (460.0, 320.0) };
     window::run(kind, move |win| {
         let (link, news) = Link::new(win);
         let wanted = Arc::<Wanted>::default();

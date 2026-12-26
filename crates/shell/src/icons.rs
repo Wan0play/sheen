@@ -1,6 +1,6 @@
 //! Where pictures come from. A key is an app id, a path, or one of these prefixes.
-use smooth_platform::image::Pixels;
-use smooth_platform::{apps, image};
+use sheen_platform::image::Pixels;
+use sheen_platform::{apps, image};
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 
 /// Pixels of an app icon; depends on how fine the screens are.
@@ -27,7 +27,7 @@ pub fn load(key: &str) -> Option<Pixels> {
         return image::load(p, 128).ok();
     }
     if let Some(n) = crate::apps::icon(key) {
-        return smooth_platform::image::resource(n, SIZE.load(Relaxed));
+        return sheen_platform::image::resource(n, SIZE.load(Relaxed));
     }
     if key.starts_with("tray:") || key.is_empty() {
         return None;

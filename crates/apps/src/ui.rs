@@ -1,8 +1,8 @@
 //! A small immediate interface: whatever is drawn also says what happens to it. Only what moves is remembered.
 use crate::canvas::{Align, Canvas, Text};
-use smooth_core::edit::{Move, TextBox};
-use smooth_shapes::color::{Color, Palette};
-use smooth_shapes::{rect, Rect};
+use sheen_core::edit::{Move, TextBox};
+use sheen_shapes::color::{Color, Palette};
+use sheen_shapes::{rect, Rect};
 use std::collections::HashMap;
 
 pub mod g {
@@ -408,6 +408,7 @@ impl<'a> Ui<'a> {
         h.click
     }
     /// A button with a sign and a word. Returns how wide it is.
+    #[allow(clippy::too_many_arguments)]
     pub fn chip(&mut self, name: &str, x: f32, y: f32, glyph: Option<char>, label: &str, more: bool, on: bool) -> (f32, bool) {
         let w = 20.0 + glyph.map_or(0.0, |_| 23.0) + self.width(label, 12.5, 500) + if more { 17.0 } else { 0.0 };
         let r = rect(x, y, w, 32.0);

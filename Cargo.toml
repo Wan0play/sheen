@@ -3,19 +3,19 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.5.0"
+version = "1.0.1"
 edition = "2021"
 rust-version = "1.90"
 license = "GPL-3.0-only"
-authors = ["Smooth contributors"]
+authors = ["Smooth contributors", "Wan0play"]
 
 [workspace.dependencies]
-smooth-shapes = { path = "crates/shapes" }
-smooth-core = { path = "crates/core" }
-smooth-motion = { path = "crates/motion" }
-smooth-compose = { path = "crates/compose" }
-smooth-platform = { path = "crates/platform" }
-smooth-apps = { path = "crates/apps" }
+sheen-shapes = { path = "crates/shapes" }
+sheen-core = { path = "crates/core" }
+sheen-motion = { path = "crates/motion" }
+sheen-compose = { path = "crates/compose" }
+sheen-platform = { path = "crates/platform" }
+sheen-apps = { path = "crates/apps" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 toml = "0.9"

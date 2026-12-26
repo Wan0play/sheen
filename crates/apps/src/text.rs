@@ -26,7 +26,7 @@ pub fn count(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push('\u{2009}');
         }
         out.push(c);
@@ -197,7 +197,7 @@ mod tests {
         assert_eq!(parent_of(r"\\nas\films"), None);
         assert_eq!(join(r"C:\", "a"), r"C:\a");
         assert_eq!(join(r"E:\x", "a"), r"E:\x\a");
-        assert_eq!(crumbs(r"E:\apps\Smooth").iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["E:", "apps", "Smooth"]);
+        assert_eq!(crumbs(r"E:\apps\Sheen").iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["E:", "apps", "Sheen"]);
         assert_eq!((ext_of("a.TAR.gz"), ext_of(".gitignore"), ext_of("x")), ("gz".into(), String::new(), String::new()));
     }
     #[test]

@@ -11,7 +11,7 @@ mod procs;
 pub mod tasks;
 mod window;
 
-use smooth_platform::util;
+use sheen_platform::util;
 use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
@@ -41,7 +41,7 @@ fn start(args: &[&str]) {
     if let Ok(exe) = std::env::current_exe() {
         // The new window may come to the front. Keys that the hook kept to itself do not count as input for us.
         util::earn_foreground();
-        smooth_platform::wins::let_forward();
+        sheen_platform::wins::let_forward();
         let _ = Command::new(exe).args(args).spawn();
     }
 }
@@ -94,7 +94,7 @@ pub fn main(args: &[String]) -> Option<windows::core::Result<()>> {
     let _ = std::fs::create_dir_all(util::data_dir());
     match arg(0) {
         "--files" => {
-            let (what, choose) = if arg(1) == "--select" { (smooth_apps::text::parent_of(arg(2)).unwrap_or_default(), Some(arg(2).to_string())) } else { (arg(1).to_string(), None) };
+            let (what, choose) = if arg(1) == "--select" { (sheen_apps::text::parent_of(arg(2)).unwrap_or_default(), Some(arg(2).to_string())) } else { (arg(1).to_string(), None) };
             Some(ready(|| files::run(&what, choose)))
         }
         "--tasks" => Some(ready(tasks::run)),

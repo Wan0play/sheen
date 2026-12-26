@@ -91,7 +91,7 @@ pub fn hidden() -> bool {
 pub fn hide() {
     ask(|| {
         let state = (!hidden()).then(|| unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) } as u32);
-        if state.is_some_and(|s| smooth_core::store::write_atomic(&note(), s.to_string().as_bytes()).is_err()) {
+        if state.is_some_and(|s| sheen_core::store::write_atomic(&note(), s.to_string().as_bytes()).is_err()) {
             return;
         }
         RETURNED.store(false, SeqCst);
@@ -185,7 +185,7 @@ pub fn settle() {
 /// place of its taskbar. That is so when the taskbar lies along another edge than the lower one. Windows cannot hide it
 /// there by itself (2026), so it always keeps the room, and takes it back at once from whoever changes that.
 /// `ours` tells what this bar keeps free on a monitor itself.
-pub fn kept_free(ours: impl Fn(isize) -> Option<(bool, i32)>) -> Option<(smooth_core::room::Sides, smooth_core::room::Sides)> {
+pub fn kept_free(ours: impl Fn(isize) -> Option<(bool, i32)>) -> Option<(sheen_core::room::Sides, sheen_core::room::Sides)> {
     if RETURNED.load(SeqCst) || !hidden() {
         return None;
     }
@@ -197,7 +197,7 @@ pub fn kept_free(ours: impl Fn(isize) -> Option<(bool, i32)>) -> Option<(smooth_
         GetWindowRect(h, &mut r).ok()?;
         GetMonitorInfoW(on, &mut m).as_bool().then_some(())?;
         let (room, bar) = (sides(m.rcWork), sides(r));
-        smooth_core::room::keeps(sides(m.rcMonitor), room, bar, ours(on.0 as isize)).then_some((room, bar))
+        sheen_core::room::keeps(sides(m.rcMonitor), room, bar, ours(on.0 as isize)).then_some((room, bar))
     })
 }
 

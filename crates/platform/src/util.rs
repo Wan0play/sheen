@@ -35,9 +35,9 @@ pub fn take(p: PWSTR) -> String {
     }
 }
 
-/// `%LOCALAPPDATA%\Smooth`, a folder `data` next to the program if there is one, or `SMOOTH_HOME` for tests.
+/// `%LOCALAPPDATA%\Sheen`, a folder `data` next to the program if there is one, or `SHEEN_HOME` for tests.
 pub fn data_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("SMOOTH_HOME") {
+    if let Some(p) = std::env::var_os("SHEEN_HOME") {
         return p.into();
     }
     // A folder `data` next to the program keeps everything together, on whatever drive that is.
@@ -46,7 +46,7 @@ pub fn data_dir() -> PathBuf {
         return p.clone();
     }
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join(smooth_core::APP)
+    base.join(sheen_core::APP)
 }
 
 pub fn now() -> i64 {

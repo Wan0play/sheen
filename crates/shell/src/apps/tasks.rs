@@ -1,11 +1,11 @@
 //! The task manager as a window.
 use super::window::{self, App, Errand, Kind};
 use super::{hand, procs, Link};
-use smooth_apps::raw;
-use smooth_apps::tasks::{Ask, Msg, Tasks};
-use smooth_apps::ui::{Input, Out};
-use smooth_apps::{Canvas, Palette, Picture};
-use smooth_platform::{util, wins};
+use sheen_apps::raw;
+use sheen_apps::tasks::{Ask, Msg, Tasks};
+use sheen_apps::ui::{Input, Out};
+use sheen_apps::{Canvas, Palette, Picture};
+use sheen_platform::{util, wins};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use std::time::Duration;
 use windows::core::{w, HSTRING};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const ID: &str = "Smooth.Tasks";
+pub const ID: &str = "Sheen.Tasks";
 
 struct TasksApp {
     t: Tasks,
@@ -65,16 +65,16 @@ impl TasksApp {
             Ask::Reveal(p) => super::show_in_files(&p),
             Ask::Properties(p) => return Some(Box::new(move |h| hand::properties(h, &[p]))),
             Ask::Web(q) => {
-                let e = smooth_core::config::Config::load(&crate::app::file("config.toml")).search.engine;
+                let e = sheen_core::config::Config::load(&crate::app::file("config.toml")).search.engine;
                 util::open(&e.url(&q));
             }
             Ask::Say(s) => {
                 return Some(Box::new(move |h| {
-                    smooth_platform::clipboard::write(h, &smooth_platform::clipboard::Clip::Text(s));
+                    sheen_platform::clipboard::write(h, &sheen_platform::clipboard::Clip::Text(s));
                 }))
             }
             Ask::Picture(exe) => util::thread("icon", move || {
-                let p = smooth_platform::apps::icon(&exe, 48).map(|p| Picture::new(p.w, p.h, p.bgra));
+                let p = sheen_platform::apps::icon(&exe, 48).map(|p| Picture::new(p.w, p.h, p.bgra));
                 link.send(Msg::Picture(exe, p));
             }),
             Ask::Starts => util::thread("starts", move || link.send(Msg::Starts(procs::starts()))),
@@ -141,7 +141,7 @@ impl App for TasksApp {
 }
 
 pub fn run() -> windows::core::Result<()> {
-    const CLASS: windows::core::PCWSTR = w!("SmoothTasks");
+    const CLASS: windows::core::PCWSTR = w!("SheenTasks");
     // One is enough. The one that was just started as administrator takes the place of the other.
     if !std::env::args().any(|a| a == "--again") {
         if let Ok(h) = unsafe { FindWindowW(CLASS, &HSTRING::from("Task Manager")) } {

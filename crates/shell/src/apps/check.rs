@@ -2,13 +2,13 @@
 //! its own next to the program, and writes down what it found.
 use super::ink::Ink;
 use super::{disk, files, hand, ops, procs, tasks};
-use smooth_apps::files::{Msg, Op, Pic, Place};
-use smooth_apps::tasks as t;
-use smooth_apps::ui::{Input, Key};
-use smooth_apps::{Canvas, Color, Palette, Picture};
-use smooth_compose::gfx::Gfx;
-use smooth_platform::image::Pixels;
-use smooth_platform::util;
+use sheen_apps::files::{Msg, Op, Pic, Place};
+use sheen_apps::tasks as t;
+use sheen_apps::ui::{Input, Key};
+use sheen_apps::{Canvas, Color, Palette, Picture};
+use sheen_compose::gfx::Gfx;
+use sheen_platform::image::Pixels;
+use sheen_platform::util;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -191,7 +191,7 @@ fn measuring(r: &mut Report) {
 fn drawing(r: &mut Report, root: &Path) -> windows::core::Result<()> {
     let gfx = Gfx::fast()?;
     let mut ink = Ink::new(&gfx)?;
-    let accent = std::fs::read_to_string(crate::app::file("accent.txt")).ok().and_then(|s| Color::parse(&s)).unwrap_or(smooth_core::color::rgb(0x7aa2f7));
+    let accent = std::fs::read_to_string(crate::app::file("accent.txt")).ok().and_then(|s| Color::parse(&s)).unwrap_or(sheen_core::color::rgb(0x7aa2f7));
     let pal = Palette::new(true, accent, 0.2).lit(1.0);
     let size = (1180.0, 760.0);
     let mut i = Input { now: 1.0, dt: 0.016, inside: true, focused: true, mouse: (600.0, 300.0), ..Default::default() };
@@ -213,20 +213,20 @@ fn drawing(r: &mut Report, root: &Path) -> windows::core::Result<()> {
                     }
                     c[3] = 255;
                 }
-                let saved = smooth_platform::image::save_png(&root.join(name), &p).is_ok();
+                let saved = sheen_platform::image::save_png(&root.join(name), &p).is_ok();
                 r.say("drawing", saved, format!("{name}, {ms:.1} ms a frame"));
             }
             Err(e) => r.say("drawing", false, format!("{name}: {e}")),
         }
     };
-    let mut f = smooth_apps::files::Files::new("", Place::Folder("C:\\Windows".into()), None);
+    let mut f = sheen_apps::files::Files::new("", Place::Folder("C:\\Windows".into()), None);
     f.hear(Msg::Sides { spots: disk::spots(), drives: disk::drives().into_iter().filter(|d| !d.foreign).collect(), recent: vec![], user: String::new() }, 1.0);
     let now = util::local_now();
-    let answer = |f: &mut smooth_apps::files::Files| {
+    let answer = |f: &mut sheen_apps::files::Files| {
         for a in f.asks() {
             match a {
-                smooth_apps::files::Ask::List { tab, gen, place } => f.hear(Msg::Listed { tab, gen, result: disk::list(&place) }, 1.0),
-                smooth_apps::files::Ask::Picture(Pic { of, px }) => {
+                sheen_apps::files::Ask::List { tab, gen, place } => f.hear(Msg::Listed { tab, gen, result: disk::list(&place) }, 1.0),
+                sheen_apps::files::Ask::Picture(Pic { of, px }) => {
                     let p = disk::picture(&of, px).map(|p| Picture::new(p.w, p.h, p.bgra));
                     f.hear(Msg::Picture(Pic { of, px }, p), 1.0);
                 }
@@ -234,7 +234,7 @@ fn drawing(r: &mut Report, root: &Path) -> windows::core::Result<()> {
             }
         }
     };
-    let both = |f: &mut smooth_apps::files::Files, i: &mut Input, c: &mut dyn Canvas| {
+    let both = |f: &mut sheen_apps::files::Files, i: &mut Input, c: &mut dyn Canvas| {
         answer(f);
         f.frame(c, i, &pal, size, 1.0, now);
         i.settle();
@@ -262,7 +262,7 @@ fn drawing(r: &mut Report, root: &Path) -> windows::core::Result<()> {
         shoot(r, name, &mut |c| {
             for a in w.asks() {
                 if let t::Ask::Picture(p) = a {
-                    let icon = smooth_platform::apps::icon(&p, 48).map(|p| Picture::new(p.w, p.h, p.bgra));
+                    let icon = sheen_platform::apps::icon(&p, 48).map(|p| Picture::new(p.w, p.h, p.bgra));
                     w.hear(t::Msg::Picture(p, icon), i.now);
                 }
             }
@@ -281,7 +281,7 @@ fn windows_too(r: &mut Report, root: &Path) {
     use windows::Win32::UI::WindowsAndMessaging::*;
     type Open = fn() -> windows::core::Result<()>;
     let list: [(&str, windows::core::PCWSTR, Open); 2] =
-        [("window-files.png", windows::core::w!("SmoothFiles"), || files::run("C:\\Windows", None)), ("window-tasks.png", windows::core::w!("SmoothTasks"), tasks::run)];
+        [("window-files.png", windows::core::w!("SheenFiles"), || files::run("C:\\Windows", None)), ("window-tasks.png", windows::core::w!("SheenTasks"), tasks::run)];
     for (name, class, open) in list {
         let seen: Arc<Mutex<String>> = Arc::default();
         let (told, at) = (seen.clone(), root.join(name));
@@ -299,7 +299,7 @@ fn windows_too(r: &mut Report, root: &Path) {
             let front = unsafe { GetForegroundWindow() } == h;
             let p = front.then(|| shot(util::id(h))).flatten();
             let size = p.as_ref().map(|p| (p.w, p.h));
-            let saved = p.is_some_and(|p| smooth_platform::image::save_png(&at, &p).is_ok());
+            let saved = p.is_some_and(|p| sheen_platform::image::save_png(&at, &p).is_ok());
             let hand = if name.contains("files") { handle(h, &at) } else { String::new() };
             *told.lock().unwrap() = format!("{hand}there after {} ms, in front {front}, {size:?}, saved {saved}", there.as_millis());
             unsafe {
@@ -402,7 +402,7 @@ fn handle(h: windows::Win32::Foundation::HWND, at: &Path) -> String {
         post(WM_RBUTTONUP, 0, 420.0, 233.0);
         wait(500);
         let front = GetForegroundWindow() == h;
-        let saved = front.then(|| shot(util::id(h))).flatten().is_some_and(|p| smooth_platform::image::save_png(&at.with_file_name("window-menu.png"), &p).is_ok());
+        let saved = front.then(|| shot(util::id(h))).flatten().is_some_and(|p| sheen_platform::image::save_png(&at.with_file_name("window-menu.png"), &p).is_ok());
         let _ = write!(out, "menu seen {saved}; ");
         let _ = PostMessageW(Some(h), WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
         wait(200);
@@ -423,7 +423,7 @@ fn shot(h: isize) -> Option<Pixels> {
         let was = SelectObject(dc, b.into());
         let ok = BitBlt(dc, 0, 0, w, hh, Some(screen), q.left, q.top, SRCCOPY).is_ok();
         SelectObject(dc, was);
-        let mut p = smooth_platform::image::from_hbitmap(b).filter(|_| ok);
+        let mut p = sheen_platform::image::from_hbitmap(b).filter(|_| ok);
         let _ = DeleteObject(b.into());
         let _ = DeleteDC(dc);
         ReleaseDC(None, screen);

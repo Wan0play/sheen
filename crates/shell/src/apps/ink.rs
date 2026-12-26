@@ -1,8 +1,8 @@
 //! The canvas of a whole window: Direct2D on the graphics card into a swap chain that the compositor lays over the glass.
 //! Whatever takes time to make (laid out text, brushes, uploaded pictures) is kept for as long as it is used.
-use smooth_apps::{rect, Align, Canvas, Color, Picture, Rect, Text};
-use smooth_compose::gfx::Gfx;
-use smooth_compose::painter;
+use sheen_apps::{rect, Align, Canvas, Color, Picture, Rect, Text};
+use sheen_compose::gfx::Gfx;
+use sheen_compose::painter;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -176,7 +176,7 @@ impl Ink {
     }
     /// Draw into a picture instead; `read` whether it is wanted back.
     #[cfg(feature = "check")]
-    pub fn shoot(&mut self, w: u32, h: u32, scale: f32, read: bool, f: impl FnOnce(&mut Ink)) -> Result<smooth_platform::image::Pixels> {
+    pub fn shoot(&mut self, w: u32, h: u32, scale: f32, read: bool, f: impl FnOnce(&mut Ink)) -> Result<sheen_platform::image::Pixels> {
         self.scale = scale;
         self.frame += 1;
         self.seen = vec![rect(0.0, 0.0, w as f32 / scale, h as f32 / scale)];
@@ -190,7 +190,7 @@ impl Ink {
             self.dc.Clear(None);
             f(self);
             self.dc.EndDraw(None, None)?;
-            let mut out = smooth_platform::image::Pixels { w, h, bgra: vec![] };
+            let mut out = sheen_platform::image::Pixels { w, h, bgra: vec![] };
             if read {
                 props.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
                 let copy = self.dc.CreateBitmap(size, None, 0, &props)?;

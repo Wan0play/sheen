@@ -1,6 +1,6 @@
 //! What a window is drawn on. Units are device-independent pixels.
-use smooth_shapes::color::Color;
-use smooth_shapes::Rect;
+use sheen_shapes::color::Color;
+use sheen_shapes::Rect;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 

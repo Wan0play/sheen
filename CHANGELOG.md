@@ -1,7 +1,29 @@
 # Changes
 
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
-those who use Smooth: what they will notice, in plain words.
+those who use Sheen: what they will notice, in plain words.
+
+## 1.0.1
+
+The first public version. It starts from Smooth 0.5.0 by fursonek.
+
+### New
+
+- Files, a file explorer with tabs, tiles, previews, undo and ZIP files. It opens with Win+E, and folders opened from other programs go
+  there too.
+- Task Manager, with processes, performance graphs, startup apps and services. It opens with Ctrl+Shift+Esc.
+- One look for everything: neutral smoked glass, light that follows the pointer along the edges, and one accent colour.
+- Sheen updates itself. It looks for a new version every two hours and installs it when you have been away for a minute and nothing is
+  playing full screen. The switch is under Settings → About.
+- Limits of Antigravity and Gemini on the bar, beside those of Claude Code, and only for the tools you use.
+- A tool that removes WinRust when its own uninstaller is missing.
+
+### Better
+
+- Changes that other people had written for Smooth are included. Their names are in the README.
+- When the Windows taskbar is at the top or a side, Sheen tells you once how to move it to the bottom, where Windows can hide it.
+
+# Changes in Smooth, before Sheen
 
 ## 0.5.0
 

@@ -1,5 +1,5 @@
 [package]
-name = "smooth-apps"
+name = "sheen-apps"
 description = "The windows that belong to the shell: files and tasks. No Windows in here, so all of it can be tested anywhere"
 version.workspace = true
 edition.workspace = true
@@ -8,8 +8,8 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-smooth-shapes.workspace = true
-smooth-core.workspace = true
+sheen-shapes.workspace = true
+sheen-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zip = { version = "2", default-features = false, features = ["deflate"] }

@@ -1,11 +1,11 @@
 //! What the hand does with files: the clipboard, dragging, the menu of Windows, its dialogs. All of it on the thread of
 //! the window, and never while the window draws.
 use super::window::{self, MENU};
-use smooth_apps::files::Op;
-use smooth_apps::raw::{same_disk, within};
-use smooth_apps::text::parent_of;
-use smooth_platform::clipboard;
-use smooth_platform::util::{self, hwnd};
+use sheen_apps::files::Op;
+use sheen_apps::raw::{same_disk, within};
+use sheen_apps::text::parent_of;
+use sheen_platform::clipboard;
+use sheen_platform::util::{self, hwnd};
 use std::cell::{Cell, RefCell};
 use windows::core::*;
 use windows::Win32::Foundation::*;

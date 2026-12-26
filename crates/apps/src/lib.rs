@@ -9,5 +9,5 @@ pub mod text;
 pub mod ui;
 
 pub use canvas::{Align, Canvas, Picture, Text};
-pub use smooth_shapes::color::{Color, Palette};
-pub use smooth_shapes::{rect, Rect};
+pub use sheen_shapes::color::{Color, Palette};
+pub use sheen_shapes::{rect, Rect};

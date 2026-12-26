@@ -4,7 +4,7 @@ use crate::text::{self as words, bytes, ext_of, items, join, name_of, natural, p
 use crate::ui::{ease, g, id, nth, Cmd, Cursor, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
 use crate::{rect, Canvas, Color, Palette, Rect};
 use serde::{Deserialize, Serialize};
-use smooth_core::edit::TextBox;
+use sheen_core::edit::TextBox;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 

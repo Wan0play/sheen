@@ -194,79 +194,79 @@ dependencies = [
 ]
 
 [[package]]
-name = "simd-adler32"
-version = "0.3.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
-
-[[package]]
-name = "smooth-apps"
-version = "0.5.0"
+name = "sheen-apps"
+version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
- "smooth-core",
- "smooth-shapes",
+ "sheen-core",
+ "sheen-shapes",
  "zip",
 ]
 
 [[package]]
-name = "smooth-compose"
-version = "0.5.0"
+name = "sheen-compose"
+version = "1.0.1"
 dependencies = [
- "smooth-motion",
- "smooth-shapes",
+ "sheen-motion",
+ "sheen-shapes",
  "windows",
  "windows-core",
  "windows-numerics",
 ]
 
 [[package]]
-name = "smooth-core"
-version = "0.5.0"
+name = "sheen-core"
+version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
- "smooth-shapes",
+ "sheen-shapes",
  "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]
-name = "smooth-motion"
-version = "0.5.0"
+name = "sheen-motion"
+version = "1.0.1"
 
 [[package]]
-name = "smooth-platform"
-version = "0.5.0"
+name = "sheen-platform"
+version = "1.0.1"
 dependencies = [
- "smooth-core",
+ "sheen-core",
  "windows",
  "windows-collections",
  "windows-core",
 ]
 
 [[package]]
-name = "smooth-shapes"
-version = "0.5.0"
+name = "sheen-shapes"
+version = "1.0.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
-name = "smooth-shell"
-version = "0.5.0"
+name = "sheen-shell"
+version = "1.0.1"
 dependencies = [
  "serde_json",
- "smooth-apps",
- "smooth-compose",
- "smooth-core",
- "smooth-motion",
- "smooth-platform",
+ "sheen-apps",
+ "sheen-compose",
+ "sheen-core",
+ "sheen-motion",
+ "sheen-platform",
  "windows",
  "windows-core",
  "windows-numerics",
  "winresource",
 ]
+
+[[package]]
+name = "simd-adler32"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "syn"
