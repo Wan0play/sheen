@@ -201,6 +201,9 @@ pub struct Tasks {
     pics: HashMap<String, Option<Arc<Picture>>>,
     starts: Option<Vec<Start>>,
     services: Option<Vec<Service>>,
+    /// Where the pointer was, and until when everything is drawn as often as the screen can show it.
+    pointer: (f32, f32),
+    lively: f64,
     mem: Memory,
     menu: Option<Menu<Do>>,
     running: Option<(f64, bool)>,
@@ -227,6 +230,8 @@ impl Default for Tasks {
             pics: HashMap::new(),
             starts: None,
             services: None,
+            pointer: (0.0, 0.0),
+            lively: 0.0,
             mem: Memory::default(),
             menu: None,
             running: None,
@@ -441,7 +446,15 @@ impl Tasks {
                 ui.again(at + 4.51);
             }
         }
-        let out = ui.finish();
+        let mut out = ui.finish();
+        if i.mouse != self.pointer || i.wheel != 0.0 || !i.keys.is_empty() || i.down[0] || i.now - self.came < 0.4 {
+            (self.pointer, self.lively) = (i.mouse, i.now + 0.6);
+        }
+        // While nobody touches it only numbers and lines creep along, and thirty pictures a second are plenty for that.
+        if out.moving && i.now > self.lively && self.menu.is_none() && self.running.is_none() {
+            out.moving = false;
+            out.at = Some(out.at.unwrap_or(f64::MAX).min(i.now + 1.0 / 30.0));
+        }
         let started = std::mem::take(&mut self.mem);
         mem.boxes.extend(started.boxes);
         mem.focus = started.focus.or(mem.focus);

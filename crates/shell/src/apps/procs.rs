@@ -208,6 +208,15 @@ impl Sampler {
         let name = if exe.is_empty() {
             match r.name.strip_suffix(".exe") {
                 Some("svchost") => "Service Host".into(),
+                Some("dwm") => "Desktop Window Manager".into(),
+                Some("csrss") => "Client Server Runtime Process".into(),
+                Some("winlogon") => "Windows Logon".into(),
+                Some("lsass") => "Local Security Authority Process".into(),
+                Some("services") => "Services and Controller app".into(),
+                Some("smss") => "Windows Session Manager".into(),
+                Some("wininit") => "Windows Start-Up Application".into(),
+                Some("fontdrvhost") => "Usermode Font Driver Host".into(),
+                Some("MsMpEng") => "Antimalware Service Executable".into(),
                 Some(n) => n.to_string(),
                 None => r.name.clone(),
             }

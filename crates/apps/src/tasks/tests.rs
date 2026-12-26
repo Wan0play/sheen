@@ -115,3 +115,21 @@ fn history_ends_and_every_page_can_be_drawn() {
     }
     i.now += 1.0;
 }
+#[test]
+fn it_rests_while_nobody_touches_it() {
+    let (mut t, mut i) = (some(), input());
+    let p = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    i.now = 5.0;
+    i.mouse = (300.0, 300.0);
+    t.frame(&mut Nothing, &i, &p, SIZE);
+    let mut n = t.now.clone();
+    n.cpu = 0.9;
+    i.now = 6.0;
+    t.hear(Msg::Now(Box::new(n)), i.now);
+    let o = t.frame(&mut Nothing, &i, &p, SIZE);
+    i.now += 0.01;
+    let o2 = t.frame(&mut Nothing, &i, &p, SIZE);
+    assert!(!o.moving && !o2.moving && o2.at.is_some_and(|a| a > i.now + 0.02), "{:?}", o2.at);
+    i.mouse.0 += 5.0;
+    assert!(t.frame(&mut Nothing, &i, &p, SIZE).moving, "but it follows the hand at once");
+}
