@@ -32,10 +32,10 @@ jobs:
         run: |
           gh release download v1.0.2 -p sheen.exe -D before
           target\debug\examples\whole.exe before\sheen.exe pics-before game
-      - uses: actions/upload-artifact@v4
+      - name: pictures
         if: always()
-        with:
-          name: pics
-          path: |
-            pics
-            pics-before
+        run: |
+          foreach ($n in "0-start","chrome-one","chrome-several-chosen","chrome-windows-back","game-1","game-2-start-0","game-3-closed-0","game-4-instead") {
+            magick "pics\$n.png" -quality 78 "$n.jpg"
+            "PIC $n " + [Convert]::ToBase64String([IO.File]::ReadAllBytes("$pwd\$n.jpg"))
+          }

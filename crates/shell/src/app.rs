@@ -204,6 +204,8 @@ pub struct App {
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
     pub game: bool,
+    /// The window that was in front when the Start menu of Windows opened. Ours is about to.
+    instead: Option<isize>,
     visible: bool,
     listening: bool,
     used: (String, i64),
@@ -311,6 +313,7 @@ impl App {
             reached: vec![],
             revealed: None,
             game: false,
+            instead: None,
             visible: true,
             listening: false,
             used: (String::new(), util::now()),
@@ -1564,18 +1567,23 @@ impl App {
     /// Keys never reach us from a program that runs as administrator, and some games do. Windows then opens its own Start
     /// menu, so ours takes its place.
     fn instead_of_start(&mut self) {
+        if let Some(under) = self.instead.take() {
+            self.step_in();
+            self.open(What::Start, None, None);
+            // The keyboard goes back to the game afterwards.
+            self.before = under;
+            return;
+        }
         if self.run.hands_off || !wins::is_start(wins::foreground()) {
             return;
         }
-        eprintln!("instead: {:?}", self.st.wins.iter().map(|w| (&w.title, w.minimized, wins::fullscreen(w.hwnd), wins::elevated(w.pid))).collect::<Vec<_>>());
         let Some((under, pid)) = self.st.wins.iter().find(|w| !w.minimized).map(|w| (w.hwnd, w.pid)) else { return };
-        if wins::fullscreen(under).is_none() && !wins::elevated(pid) {
-            return;
+        if wins::fullscreen(under).is_some() || wins::elevated(pid) {
+            // It keeps the keyboard for itself as long as it is open.
+            keys::escape();
+            self.instead = Some(under);
+            self.after(Tick::Instead, 120);
         }
-        self.step_in();
-        self.open(What::Start, None, None);
-        // And the keyboard goes back to the game, not to the menu.
-        self.before = under;
     }
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
