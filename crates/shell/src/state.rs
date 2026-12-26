@@ -361,6 +361,10 @@ pub struct State {
     pub shortcuts: Vec<sheen_core::tasks::Shortcut>,
     pub icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
     pub wanted: RefCell<HashSet<String>>,
+    /// Pictures that were not there when something was painted with them. Whoever paints takes them out.
+    pub missing: RefCell<HashSet<String>>,
+    /// Pictures that have come since.
+    pub arrived: HashSet<String>,
 
     pub track: Option<os::media::Track>,
     pub players: Vec<os::media::Player>,
@@ -455,6 +459,8 @@ impl State {
             shortcuts: vec![],
             icons: Default::default(),
             wanted: Default::default(),
+            missing: Default::default(),
+            arrived: Default::default(),
             track: None,
             players: vec![],
             cover: None,
@@ -539,13 +545,15 @@ impl State {
     /// The picture for an app or file, or nothing yet; a missing one is asked for.
     pub fn icon(&self, key: &str) -> Option<Rc<Bitmap>> {
         let icons = self.icons.borrow();
-        match icons.get(key) {
-            Some(i) => i.clone(),
-            None => {
-                self.wanted.borrow_mut().insert(key.to_string());
-                None
-            }
+        let there = icons.get(key);
+        if there.is_none() {
+            self.wanted.borrow_mut().insert(key.to_string());
         }
+        let there = there.cloned().flatten();
+        if there.is_none() {
+            self.missing.borrow_mut().insert(key.to_string());
+        }
+        there
     }
     /// The app behind a notification. Some programs send theirs under a name of their own.
     pub fn sender(&self, n: &os::notify::Note) -> String {

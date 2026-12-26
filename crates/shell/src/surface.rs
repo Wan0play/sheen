@@ -11,7 +11,7 @@ use sheen_core::color::Color;
 use sheen_core::config::Edge;
 use sheen_core::{rect, Rect};
 use sheen_motion::{Motion, Spring};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -68,6 +68,8 @@ struct Body {
     area: Rect,
     total: f32,
     scroll: f32,
+    /// The pictures it still waits for.
+    missing: HashSet<String>,
     out: Out,
 }
 
@@ -89,7 +91,7 @@ impl Body {
         thumb.SetOpacity(0.0)?;
         clip.Children()?.InsertAtTop(&thumb)?;
         host.Children()?.InsertAtTop(&clip)?;
-        Ok(Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, area, total, scroll: 0.0, out: Out::default() })
+        Ok(Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, area, total, scroll: 0.0, missing: HashSet::new(), out: Out::default() })
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
@@ -105,6 +107,10 @@ impl Body {
             }
             keep
         });
+        cx.st.missing.borrow_mut().clear();
+        if again {
+            self.missing.clear();
+        }
         for i in from..=to {
             if self.strips.contains_key(&i) && !again {
                 continue;
@@ -132,6 +138,7 @@ impl Body {
                 kids.InsertAtBottom(&l.visual)?;
             }
         }
+        self.missing.extend(cx.st.missing.borrow_mut().drain());
         match self.out.ring {
             Some((r, q)) => {
                 if self.ring.is_none() {
@@ -255,6 +262,8 @@ pub struct Page {
     turned: bool,
     /// Follows the pointer, so it is not told where to be.
     pub held: Option<String>,
+    /// The pictures it still waits for.
+    missing: HashSet<String>,
     pub out: Out,
 }
 
@@ -282,6 +291,7 @@ impl Page {
             gone: vec![],
             turned: false,
             held: None,
+            missing: HashSet::new(),
             out: Out::default(),
         })
     }
@@ -317,6 +327,7 @@ impl Page {
             }
         }
         let mut out = Out::default();
+        cx.st.missing.borrow_mut().clear();
         self.chrome.paint(at.w, at.h, k, |p| {
             let mut ui = Ui::new(p, cx.st, cx.ctx);
             views::draw(&mut ui, w);
@@ -325,6 +336,7 @@ impl Page {
         self.out = out;
         self.parts(cx, glass)?;
         self.sprites(cx)?;
+        self.missing = cx.st.missing.take();
         match self.out.body {
             Some((area, total)) => {
                 if swap || self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
@@ -622,6 +634,11 @@ impl Page {
             let _ = w.2.set(v, time);
         }
     }
+    /// Whether one of the pictures that have come was missing here.
+    fn waited(&self, st: &State) -> bool {
+        let mut all = self.missing.iter().chain(self.body.iter().flat_map(|b| &b.missing));
+        all.any(|k| st.arrived.contains(k))
+    }
     pub fn has_wave(&self) -> bool {
         self.wave.is_some()
     }
@@ -857,7 +874,7 @@ impl Surface {
             let was = std::mem::replace(&mut self.page, next);
             was.leave(out)?;
             self.old.push((was, Instant::now() + out));
-        } else if sized || other || dirty & views::topics(what) != 0 {
+        } else if sized || other || dirty & views::topics(what) != 0 || dirty & views::topic::ARRIVED != 0 && self.page.waited(cx.st) {
             self.page.paint(cx, &self.glass, what, r, false)?;
         }
         // A panel that grows out of the bar, not one that changes a little.

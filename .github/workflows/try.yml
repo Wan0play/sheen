@@ -1,0 +1,26 @@
+name: try
+on:
+  push:
+    branches: [claude/lighter]
+permissions:
+  contents: read
+jobs:
+  try:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo test --workspace --locked
+      - run: cargo build --release -p sheen-shell --locked
+      - run: cargo build -p sheen-platform --example perf --locked
+      - run: gh release download v1.0.3 -p sheen.exe -D before
+      - name: compare
+        timeout-minutes: 12
+        run: |
+          foreach ($n in 1,2) {
+            "== before $n"; target\debug\examples\perf.exe before\sheen.exe
+            "== after $n"; target\debug\examples\perf.exe target\release\sheen.exe
+          }

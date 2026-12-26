@@ -42,6 +42,8 @@ pub mod topic {
     pub const VIEW: u32 = 1 << 22;
     pub const UPDATE: u32 = 1 << 23;
     pub const PLAYERS: u32 = 1 << 24;
+    /// Pictures that somebody waits for. No view names it: a page is painted again when one of them was missing on it.
+    pub const ARRIVED: u32 = 1 << 25;
     pub const ALL: u32 = u32::MAX;
 }
 
