@@ -1,4 +1,5 @@
 //! `perf <sheen.exe>`: processor time of the running program in a few situations.
+#![allow(clippy::zombie_processes)]
 use std::process::Command;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -27,7 +28,12 @@ fn sweep(secs: u64, y: i32, w: i32) {
     while t.elapsed() < Duration::from_secs(secs) {
         n += 1;
         let x = w / 4 + (n % w).abs() / 2;
-        unsafe { SendInput(&[INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: x * 65535 / w, dy: y, dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, ..Default::default() } } }], size_of::<INPUT>() as i32) };
+        unsafe {
+            SendInput(
+                &[INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: x * 65535 / w, dy: y, dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, ..Default::default() } } }],
+                size_of::<INPUT>() as i32,
+            )
+        };
         let s = Instant::now();
         while s.elapsed() < Duration::from_micros(1000) {
             std::hint::spin_loop();

@@ -104,8 +104,6 @@ const GIVE_BACK: u32 = 3;
 const CODE: Duration = Duration::from_secs(45);
 /// How often to look for a new version, in milliseconds.
 const LOOK: u64 = 2 * 3_600_000;
-/// The pointer is followed this often, a little faster than a screen with 200 pictures a second.
-const POINTING: Duration = Duration::from_micros(4500);
 
 /// What must be written to disk.
 #[derive(Default)]
@@ -173,8 +171,6 @@ pub struct App {
     pub dirty: u32,
     timers: Vec<(Tick, Instant)>,
     pub unsaved: Unsaved,
-    /// When the pointer was followed last.
-    pointed: Instant,
     lister: wins::Lister,
     walls: HashMap<isize, Rc<Bitmap>>,
     /// How full each limit was at the last look: account, limit, length.
@@ -297,7 +293,6 @@ impl App {
             dirty: topic::ALL,
             timers: vec![],
             unsaved: Unsaved::default(),
-            pointed: Instant::now(),
             lister: wins::Lister::default(),
             walls: HashMap::new(),
             used_up: HashMap::new(),
@@ -406,12 +401,6 @@ impl App {
                     // Without this the key that wakes us up types nothing.
                     let _ = TranslateMessage(&m);
                     DispatchMessageW(&m);
-                }
-                // A mouse may report a thousand times a second. More often than any screen shows it is for nothing, so what
-                // comes within that time is taken together.
-                if win::pointing() {
-                    std::thread::sleep(POINTING.saturating_sub(self.pointed.elapsed()));
-                    self.pointed = Instant::now();
                 }
                 while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                     if m.message == WM_QUIT {

@@ -463,10 +463,11 @@ impl Tasks {
         if i.mouse != self.pointer || i.wheel != 0.0 || !i.keys.is_empty() || i.down[0] || i.now - self.came < 0.4 {
             (self.pointer, self.lively) = (i.mouse, i.now + 0.6);
         }
-        // While nobody touches it only numbers and lines creep along, and thirty pictures a second are plenty for that.
+        // While nobody touches it only numbers and lines creep along, and thirty pictures a second are plenty for that. Half
+        // of that when the user works in another window.
         if out.moving && i.now > self.lively && self.menu.is_none() && self.running.is_none() {
             out.moving = false;
-            out.at = Some(out.at.unwrap_or(f64::MAX).min(i.now + 1.0 / 30.0));
+            out.at = Some(out.at.unwrap_or(f64::MAX).min(i.now + if i.focused { 1.0 / 30.0 } else { 1.0 / 15.0 }));
         }
         let started = std::mem::take(&mut self.mem);
         mem.boxes.extend(started.boxes);

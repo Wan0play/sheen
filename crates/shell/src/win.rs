@@ -137,10 +137,6 @@ pub fn push(e: Ev) {
         }
     }
 }
-/// Whether the last thing that happened is that the pointer moved.
-pub fn pointing() -> bool {
-    QUEUE.with_borrow(|q| matches!(q.back(), Some(Ev::Move(..))))
-}
 pub fn next() -> Option<Ev> {
     let e = QUEUE.with_borrow_mut(|q| q.pop_front());
     if e.is_none() {
