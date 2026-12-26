@@ -55,6 +55,14 @@ pub struct Kind {
     pub name: &'static str,
     pub size: (f32, f32),
     pub least: (f32, f32),
+    /// The window it belongs to: it opens over the middle of that.
+    pub over: Option<isize>,
+}
+impl Kind {
+    /// What its place is remembered as.
+    fn place(&self) -> String {
+        format!("{}{}", self.app_id, if self.over.is_some() { ".Ask" } else { "" })
+    }
 }
 
 /// How long each frame took to draw, in milliseconds, without the wait for the screen.
@@ -140,6 +148,12 @@ pub fn clipboard_changed() -> bool {
 pub fn wake(h: isize) {
     unsafe {
         let _ = PostMessageW(Some(hwnd(h)), WAKE, WPARAM(0), LPARAM(0));
+    }
+}
+/// Close a window of ours from any thread.
+pub fn shut(h: isize) {
+    unsafe {
+        let _ = PostMessageW(Some(hwnd(h)), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
 }
 fn input(f: impl FnOnce(&mut Input)) {
@@ -791,20 +805,28 @@ fn remember(h: &mut Host) {
         let r = p.rcNormalPosition;
         let max = p.showCmd == SW_SHOWMAXIMIZED.0 as u32 || p.flags.contains(WPF_RESTORETOMAXIMIZED);
         let mut all = places();
-        all.insert(h.kind.app_id.into(), serde_json::json!([r.left, r.top, r.right, r.bottom, max]));
+        all.insert(h.kind.place(), serde_json::json!([r.left, r.top, r.right, r.bottom, max]));
         let _ = std::fs::write(crate::app::file("windows.json"), serde_json::Value::Object(all).to_string());
     }
 }
 /// Left, top, width, height, and whether it filled the screen.
 fn place_for(k: &Kind) -> (i32, i32, i32, i32, bool) {
-    let was = places().get(k.app_id).and_then(|v| {
+    let was = places().get(&k.place()).and_then(|v| {
         let v = v.as_array()?;
         let n = |i: usize| v.get(i)?.as_i64().map(|n| n as i32);
         Some((n(0)?, n(1)?, n(2)? - n(0)?, n(3)? - n(1)?, v.get(4)?.as_bool()?))
     });
     let all = util::monitors();
-    let (cx, cy) = util::cursor();
+    let mut at = RECT::default();
+    let over = k.over.filter(|o| unsafe { !IsIconic(hwnd(*o)).as_bool() && GetWindowRect(hwnd(*o), &mut at).is_ok() });
+    let (cx, cy) = if over.is_some() { ((at.left + at.right) / 2, (at.top + at.bottom) / 2) } else { util::cursor() };
     let near = |x: i32, y: i32| all.iter().find(|m| x >= m.x && x < m.x + m.w && y >= m.y && y < m.y + m.h);
+    if let (Some(_), Some(m)) = (k.over, near(cx, cy).or(all.first())) {
+        // As large as it was the last time, in the middle of what it belongs to, and on the screen.
+        let (w, h) = was.map_or(((k.size.0 * m.scale) as i32, (k.size.1 * m.scale) as i32), |p| (p.2, p.3));
+        let (w, h) = (w.min(m.w * 9 / 10), h.min(m.h * 8 / 10));
+        return ((cx - w / 2).clamp(m.x, m.x + m.w - w), (cy - h / 2).clamp(m.y, m.y + m.h * 9 / 10 - h), w, h, false);
+    }
     if let Some((mut x, mut y, w, h, max)) = was {
         // Only if its title bar can still be reached.
         if w > 100 && h > 100 && near(x + w / 2, y + 20).is_some() {

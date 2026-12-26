@@ -260,6 +260,7 @@ impl App {
         st.autostart = crate::install::autostart();
         if !run.trial {
             crate::install::forget_folders();
+            sheen_platform::asking::rescue();
         }
         let to = Services {
             audio: audio::start(link.post(Msg::Sound)),
@@ -946,9 +947,13 @@ impl App {
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
-            Msg::Windows(wins::Change::Foreground) => self.tray_foreground(false),
+            Msg::Windows(wins::Change::Foreground) => {
+                self.tray_foreground(false);
+                self.instead_of_start();
+            }
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
             Msg::Windows(wins::Change::Folder(h)) => self.catch_folder(h),
+            Msg::Windows(wins::Change::Asked(h)) => self.choose_files(h),
             Msg::Windows(wins::Change::Taskbar) => {
                 if !self.run.trial {
                     taskbar::cover();
@@ -1294,21 +1299,9 @@ impl App {
 
     /// Hide the taskbar, take the keys: whatever the settings say.
     pub fn take_over(&mut self) {
+        self.take_keys();
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
-        keys::WIN.store(on && g.win_key, Relaxed);
-        keys::ALT_TAB.store(on && g.alt_tab, Relaxed);
-        keys::VOLUME.store(on && g.media_keys, Relaxed);
-        // The list of Windows does the job when ours has nothing to show.
-        let clips = g.clips_key && self.st.cfg.feeds.clipboard;
-        keys::CLIPS.store(on && clips, Relaxed);
-        keys::FILES.store(on && g.files_app, Relaxed);
-        keys::TASKS.store(on && g.tasks_app, Relaxed);
-        if on && !self.game && (g.win_key || g.alt_tab || g.media_keys || clips || g.files_app || g.tasks_app) {
-            keys::start(self.link.post(Msg::Key));
-        } else {
-            keys::stop();
-        }
         if on && g.replace_taskbar {
             taskbar::hide();
             self.after(Tick::Cover, 500);
@@ -1322,6 +1315,26 @@ impl App {
         }
         self.reserve();
         self.take_folders();
+    }
+    /// The keys that are ours. During a game those are only the ones with the Windows key: without them it would open the
+    /// Start menu of Windows, and there would be no way to the bar.
+    fn take_keys(&mut self) {
+        let g = &self.st.cfg.general;
+        let on = !self.run.trial;
+        let calm = on && !self.game;
+        keys::WIN.store(on && g.win_key, Relaxed);
+        keys::ALT_TAB.store(calm && g.alt_tab, Relaxed);
+        keys::VOLUME.store(calm && g.media_keys, Relaxed);
+        // The list of Windows does the job when ours has nothing to show.
+        let clips = g.clips_key && self.st.cfg.feeds.clipboard;
+        keys::CLIPS.store(on && clips, Relaxed);
+        keys::FILES.store(on && g.files_app, Relaxed);
+        keys::TASKS.store(on && g.tasks_app, Relaxed);
+        if on && g.win_key || calm && (g.alt_tab || g.media_keys || clips || g.files_app || g.tasks_app) {
+            keys::start(self.link.post(Msg::Key));
+        } else {
+            keys::stop();
+        }
     }
     /// Keep maximised windows off the bar, or keep an eye on whether they reach it.
     fn reserve(&mut self) {
@@ -1359,6 +1372,16 @@ impl App {
     /// Folders open in Files as long as this runs, if that is wanted.
     pub fn take_folders(&mut self) {
         wins::CATCH.store(self.st.cfg.general.folders && !self.run.trial, Relaxed);
+        wins::ASKED.store(self.st.cfg.general.uploads && !self.run.trial, Relaxed);
+    }
+    /// A program asks for a file. Files asks instead, and if anything goes wrong with that, the dialog is there again.
+    fn choose_files(&mut self, h: isize) {
+        util::thread("asked", move || {
+            crate::apps::ask_files(h);
+            if sheen_platform::asking::there(h) {
+                sheen_platform::asking::give_back(h);
+            }
+        });
     }
     /// A program had Explorer show a folder, without asking what folders open in. Show it in Files instead.
     fn catch_folder(&mut self, h: isize) {
@@ -1489,7 +1512,9 @@ impl App {
         for s in &mut self.screens {
             s.calm(mixed && !wins::behind(s.m.id, s.area(&self.st)), self.motion);
         }
-        let game = self.st.cfg.games.step_aside && !covered.is_empty() && {
+        // Whoever called the bar into a game has it until it is closed again.
+        let called = !self.soft && self.panel().is_some_and(|w| !matches!(w, What::Welcome(_))) || self.shown.menu.is_some();
+        let game = self.st.cfg.games.step_aside && !covered.is_empty() && !called && {
             let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
             let known = exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
             wins::fullscreen(front).is_some() && known || wins::game_running()
@@ -1498,7 +1523,7 @@ impl App {
             self.game = game;
             if game {
                 self.close(false);
-                keys::stop();
+                self.take_keys();
             } else {
                 self.take_over();
             }
@@ -1519,6 +1544,32 @@ impl App {
         }
         self.covered = covered;
         self.aside();
+    }
+    /// The Windows key was pressed in a game: be there again, before anything opens.
+    pub fn step_in(&mut self) {
+        if std::mem::take(&mut self.game) {
+            self.take_over();
+            for s in &self.screens {
+                s.vanish(false);
+            }
+            self.dirty |= topic::CLOCK;
+        }
+    }
+    /// Keys never reach us from a program that runs as administrator, and some games do. Windows then opens its own Start
+    /// menu, so ours takes its place.
+    fn instead_of_start(&mut self) {
+        let front = wins::foreground();
+        if self.run.trial || self.run.hands_off || !self.st.cfg.general.win_key || !wins::is_start(front) {
+            return;
+        }
+        let Some((under, pid)) = self.st.wins.iter().find(|w| !w.minimized).map(|w| (w.hwnd, w.pid)) else { return };
+        if wins::fullscreen(under).is_none() && !wins::elevated(pid) {
+            return;
+        }
+        self.step_in();
+        self.open(What::Start, None, None);
+        // And the keyboard goes back to the game, not to the menu.
+        self.before = under;
     }
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {

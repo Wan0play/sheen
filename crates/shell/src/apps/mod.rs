@@ -53,6 +53,14 @@ pub fn open_files(what: &str) {
 pub fn show_in_files(path: &str) {
     start(&["--files", "--select", path]);
 }
+/// Choose files for another program, which asks with this dialog of Windows. Comes back when that is over.
+pub fn ask_files(dialog: isize) {
+    if let Ok(exe) = std::env::current_exe() {
+        util::earn_foreground();
+        sheen_platform::wins::let_forward();
+        let _ = Command::new(exe).args(["--files", "--ask", &dialog.to_string()]).status();
+    }
+}
 pub fn open_tasks() {
     start(&["--tasks"]);
 }
@@ -109,6 +117,7 @@ pub fn main(args: &[String]) -> Option<windows::core::Result<()>> {
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let _ = std::fs::create_dir_all(util::data_dir());
     match arg(0) {
+        "--files" if arg(1) == "--ask" => Some(ready(|| files::ask(arg(2).parse().unwrap_or(0)))),
         "--files" => {
             let (what, choose) = if arg(1) == "--select" { (sheen_apps::text::parent_of(arg(2)).unwrap_or_default(), Some(arg(2).to_string())) } else { (arg(1).to_string(), None) };
             Some(ready(|| files::run(&what, choose)))

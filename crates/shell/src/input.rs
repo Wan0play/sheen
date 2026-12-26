@@ -975,6 +975,7 @@ impl App {
                 a.open(w, Some(a.here()), None)
             }
         };
+        self.step_in();
         match k {
             Key::Win => {
                 if self.shown.panel.is_some() && !self.soft && self.panel() != Some(&What::Start) {

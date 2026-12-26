@@ -74,8 +74,35 @@ unsafe extern "system" fn hook(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, chil
         }
     }
 }
+/// Something that fills the screen like a game, or a window to belong to.
+fn own_window(full: bool) {
+    unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(h, m, w, l) }
+    }
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let c = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            lpszClassName: w!("FakeGame"),
+            hbrBackground: windows::Win32::Graphics::Gdi::GetSysColorBrush(windows::Win32::Graphics::Gdi::COLOR_HOTLIGHT),
+            ..Default::default()
+        };
+        RegisterClassW(&c);
+        let (cx, cy) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        let h = CreateWindowExW(Default::default(), w!("FakeGame"), w!("Fake game"), if full { WS_POPUP } else { WS_OVERLAPPEDWINDOW } | WS_VISIBLE, 0, 0, cx, cy, None, None, None, None).unwrap();
+        util::earn_foreground();
+        let _ = SetForegroundWindow(h);
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            DispatchMessageW(&m);
+        }
+    }
+}
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|k| k == "window") {
+        return own_window(args.get(2).is_some_and(|k| k == "full"));
+    }
     if let Some(k) = args.get(1) {
         println!("{:?}", ask(k));
         return;

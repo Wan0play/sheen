@@ -7,7 +7,9 @@ permissions:
 jobs:
   try:
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
       - run: rustup update stable --no-self-update && rustup default stable
@@ -17,9 +19,23 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: try-${{ hashFiles('Cargo.lock') }}
-      - run: cargo test -p sheen-platform --locked
-      - run: cargo run -p sheen-platform --example asking --locked
-        timeout-minutes: 12
-        env:
-          PYTHONUTF8: 1
+          key: try2-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --workspace --locked
+      - run: cargo build -p sheen-shell -p sheen-platform --examples --bins --locked
+      - name: this version
+        if: always()
+        timeout-minutes: 10
+        run: target\debug\examples\whole.exe target\debug\sheen.exe pics
+      - name: the version before, for comparison
+        if: always()
+        timeout-minutes: 5
+        run: |
+          gh release download v1.0.2 -p sheen.exe -D before
+          target\debug\examples\whole.exe before\sheen.exe pics-before game
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pics
+          path: |
+            pics
+            pics-before

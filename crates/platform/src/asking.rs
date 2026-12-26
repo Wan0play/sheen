@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const NAME: i32 = 0x47C;
 const KINDS: i32 = 0x470;
 
-/// A choice in the list of kinds: what it is called, and what the names have to look like. No patterns means anything.
+/// What a dialog asks for: the choices in its list of kinds, which one is on, and whether several files will do.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Asked {
     pub kinds: Vec<String>,
@@ -37,10 +37,87 @@ fn class(h: HWND) -> String {
     String::from_utf16_lossy(&b[..n.max(0) as usize])
 }
 
-/// Is this a dialog that opens files?
+/// Is this a dialog that opens files, and nothing more? Some programs add switches and lists of their own to it. Those would
+/// be lost, so such a dialog stays as it is.
 pub fn is_one(h: isize) -> bool {
     let w = hwnd(h);
-    class(w) == "#32770" && child(w, NAME).is_some_and(|c| class(c) == "ComboBoxEx32") && child(w, IDOK.0).is_some()
+    class(w) == "#32770" && child(w, NAME).is_some_and(|c| class(c) == "ComboBoxEx32") && child(w, IDOK.0).is_some() && !has_more(w)
+}
+fn has_more(h: HWND) -> bool {
+    unsafe extern "system" fn each(h: HWND, found: LPARAM) -> BOOL {
+        // What newer programs add sits in the first, what older ones add in the second.
+        let more = matches!(class(h).as_str(), "FloatNotifySink" | "#32770");
+        if more {
+            unsafe { *(found.0 as *mut bool) = true };
+        }
+        (!more).into()
+    }
+    let mut found = false;
+    unsafe {
+        let _ = EnumChildWindows(Some(h), Some(each), LPARAM(&mut found as *mut bool as isize));
+    }
+    found
+}
+/// The window the dialog belongs to.
+pub fn owner(h: isize) -> Option<isize> {
+    unsafe { GetWindow(hwnd(h), GW_OWNER).ok().filter(|o| !o.is_invalid()).map(id) }
+}
+/// Dialogs that nobody can see because we ended before they were answered.
+pub fn rescue() {
+    unsafe extern "system" fn each(h: HWND, _: LPARAM) -> BOOL {
+        let mut alpha = 255u8;
+        unsafe {
+            if class(h) == "#32770" && GetLayeredWindowAttributes(h, None, Some(&mut alpha), None).is_ok() && alpha == 0 && is_one(id(h)) {
+                see_through(id(h), false);
+            }
+        }
+        true.into()
+    }
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(0));
+    }
+}
+
+/// Call `front` whenever the dialog gets the keyboard, and `gone` when it is closed by somebody else.
+pub fn follow(h: isize, front: impl Fn() + 'static, gone: impl Fn() + 'static) {
+    type Calls = (isize, Box<dyn Fn()>, Box<dyn Fn()>);
+    thread_local!(static CALLS: std::cell::RefCell<Option<Calls>> = const { std::cell::RefCell::new(None) });
+    unsafe extern "system" fn hook(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
+        if obj != OBJID_WINDOW.0 || child != 0 {
+            return;
+        }
+        CALLS.with_borrow(|c| {
+            if let Some((w, front, gone)) = c.as_ref().filter(|c| c.0 == id(h)) {
+                match ev {
+                    EVENT_SYSTEM_FOREGROUND => front(),
+                    _ if !there(*w) => gone(),
+                    _ => {}
+                }
+            }
+        });
+    }
+    unsafe {
+        CALLS.set(Some((h, Box::new(front), Box::new(gone))));
+        let mut p = 0;
+        let t = GetWindowThreadProcessId(hwnd(h), Some(&mut p));
+        for (a, b) in [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY), (EVENT_OBJECT_HIDE, EVENT_OBJECT_HIDE)] {
+            SetWinEventHook(a, b, None, Some(hook), p, t, WINEVENT_OUTOFCONTEXT);
+        }
+        // It may have happened before anybody listened.
+        CALLS.with_borrow(|c| {
+            if let Some((w, front, gone)) = c {
+                if !there(*w) {
+                    gone();
+                } else if GetForegroundWindow() == hwnd(*w) {
+                    front();
+                }
+            }
+        });
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            DispatchMessageW(&m);
+        }
+    }
 }
 /// Nobody sees it from here on. `false` where Windows does not let us, because the program is an administrator's.
 pub fn hold(h: isize) -> bool {
