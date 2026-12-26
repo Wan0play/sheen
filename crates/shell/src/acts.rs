@@ -368,6 +368,7 @@ impl App {
             }
             Act::Set(f) => self.set(|c| f(c)),
             Act::Folders(on) => {
+                self.set(|c| c.general.folders = on);
                 if let Err(e) = crate::install::set_folders(on) {
                     self.say(tr("Something went wrong"), &e.message());
                 }
@@ -459,6 +460,8 @@ impl App {
         wins::activate(w);
     }
     fn launch(&mut self, id: String, admin: bool) {
+        // The icon of Explorer on the bar stands for folders, and those open in Files.
+        let id = if id == smooth_core::tasks::EXPLORER && self.st.folders && !admin { crate::apps::files::ID.to_string() } else { id };
         self.expect();
         self.close(false);
         self.starts(&id);

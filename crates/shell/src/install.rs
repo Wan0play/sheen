@@ -51,7 +51,10 @@ const VERB: &str = "smoothfiles";
 const BEFORE: &str = "Before";
 
 pub fn folders() -> bool {
-    OPENERS.iter().all(|k| util::reg_text(HKEY_CURRENT_USER, k, "").is_some_and(|v| v == VERB) && util::reg_text(HKEY_CURRENT_USER, &format!("{k}\\{VERB}\\command"), "").is_some_and(|c| c.contains(&*exe().to_string_lossy())))
+    OPENERS.iter().all(|k| {
+        util::reg_text(HKEY_CURRENT_USER, k, "").is_some_and(|v| v == VERB)
+            && util::reg_text(HKEY_CURRENT_USER, &format!("{k}\\{VERB}\\command"), "").is_some_and(|c| c.contains(&*exe().to_string_lossy()))
+    })
 }
 /// Open folders in Files wherever they are opened from, or as it was before.
 pub fn set_folders(on: bool) -> Done {

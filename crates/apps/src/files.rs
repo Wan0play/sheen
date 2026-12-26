@@ -80,21 +80,55 @@ pub struct Pic {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
-    Copy { from: Vec<String>, into: String },
-    Move { from: Vec<String>, into: String },
-    Rename { path: String, name: String },
-    Delete { paths: Vec<String>, forever: bool },
-    NewFolder { into: String },
-    NewFile { into: String, name: String },
-    Zip { paths: Vec<String>, into: String },
-    Unzip { path: String, into: String },
+    Copy {
+        from: Vec<String>,
+        into: String,
+    },
+    Move {
+        from: Vec<String>,
+        into: String,
+    },
+    Rename {
+        path: String,
+        name: String,
+    },
+    Delete {
+        paths: Vec<String>,
+        forever: bool,
+    },
+    NewFolder {
+        into: String,
+    },
+    NewFile {
+        into: String,
+        name: String,
+    },
+    Zip {
+        paths: Vec<String>,
+        into: String,
+    },
+    Unzip {
+        path: String,
+        into: String,
+    },
     /// Each thing to a place and a name of its own: undoing, and coming back from the bin.
-    Back { pairs: Vec<(String, String)> },
+    Back {
+        pairs: Vec<(String, String)>,
+    },
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
-    List { tab: u64, gen: u64, place: Place },
-    Search { tab: u64, gen: u64, root: String, query: String },
+    List {
+        tab: u64,
+        gen: u64,
+        place: Place,
+    },
+    Search {
+        tab: u64,
+        gen: u64,
+        root: String,
+        query: String,
+    },
     Picture(Pic),
     /// Pictures that were asked for and are not there yet are no longer wanted.
     Forget,
@@ -104,17 +138,29 @@ pub enum Ask {
     Op(Op),
     Open(Vec<String>),
     /// Copy or cut files to the clipboard, paste them from there.
-    Clip { paths: Vec<String>, cut: bool },
-    Paste { into: String },
+    Clip {
+        paths: Vec<String>,
+        cut: bool,
+    },
+    Paste {
+        into: String,
+    },
     Say(String),
     Properties(Vec<String>),
-    Terminal { dir: String, admin: bool },
+    Terminal {
+        dir: String,
+        admin: bool,
+    },
     /// Another window like this one.
     Window(Place),
     /// Something this window cannot show.
     Foreign(String),
     /// The menu of Windows, with everything other programs added.
-    More { paths: Vec<String>, dir: String, at: (f32, f32) },
+    More {
+        paths: Vec<String>,
+        dir: String,
+        at: (f32, f32),
+    },
     Drag(Vec<String>),
     EmptyBin,
     Glance(String),
@@ -124,16 +170,37 @@ pub enum Ask {
 pub type Glance = Option<String>;
 #[derive(Clone, Debug)]
 pub enum Msg {
-    Listed { tab: u64, gen: u64, result: Result<Vec<Entry>, String> },
-    Found { tab: u64, gen: u64, found: Vec<Entry>, done: bool },
+    Listed {
+        tab: u64,
+        gen: u64,
+        result: Result<Vec<Entry>, String>,
+    },
+    Found {
+        tab: u64,
+        gen: u64,
+        found: Vec<Entry>,
+        done: bool,
+    },
     Picture(Pic, Option<Arc<Picture>>),
-    Sides { spots: Vec<Spot>, drives: Vec<Drive>, recent: Vec<Entry>, user: String },
+    Sides {
+        spots: Vec<Spot>,
+        drives: Vec<Drive>,
+        recent: Vec<Entry>,
+        user: String,
+    },
     /// Something in a folder is different.
     Changed(String),
-    Done { made: Vec<String>, undo: Option<Op>, error: Option<String> },
+    Done {
+        made: Vec<String>,
+        undo: Option<Op>,
+        error: Option<String>,
+    },
     Glance(String, Glance),
     /// What the clipboard holds: whether files, and which of them were cut.
-    Clip { files: bool, cut: Vec<String> },
+    Clip {
+        files: bool,
+        cut: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,12 +331,29 @@ impl Tab {
 enum Held {
     No,
     /// On a thing that was chosen or not before; it may become a drag.
-    Thing { n: usize, from: (f32, f32), was: bool },
+    Thing {
+        n: usize,
+        from: (f32, f32),
+        was: bool,
+    },
     /// Around things, from a place in the list.
-    Around { x: f32, y: f32 },
-    Column { n: usize, from: f32, was: f32 },
-    Side { from: f32, was: f32 },
-    Tab { n: usize, from: f32 },
+    Around {
+        x: f32,
+        y: f32,
+    },
+    Column {
+        n: usize,
+        from: f32,
+        was: f32,
+    },
+    Side {
+        from: f32,
+        was: f32,
+    },
+    Tab {
+        n: usize,
+        from: f32,
+    },
 }
 
 pub struct Files {
@@ -317,9 +401,57 @@ const SEARCH: &str = "search";
 const PATH: &str = "path";
 const NAME: &str = "rename";
 /// Files whose picture says more than the icon of their kind.
-const SEEN: &[&str] = &["png", "jpg", "jpeg", "jfif", "gif", "bmp", "webp", "avif", "heic", "heif", "tif", "tiff", "ico", "svg", "psd", "raw", "arw", "cr2", "cr3", "nef", "dng", "mp4", "mov", "mkv", "avi", "webm", "wmv", "m4v", "mts", "mxf", "pdf", "exe", "lnk", "url", "msi", "scr", "blend", "docx", "pptx", "xlsx"];
-const PICTURES: &[&str] = &["png", "jpg", "jpeg", "jfif", "gif", "bmp", "webp", "avif", "heic", "heif", "tif", "tiff", "ico", "psd", "raw", "arw", "cr2", "cr3", "nef", "dng", "mp4", "mov", "mkv", "avi", "webm", "wmv", "m4v", "mts", "mxf", "pdf", "svg"];
-const TEXTS: &[&str] = &["txt", "md", "log", "ini", "cfg", "conf", "toml", "yaml", "yml", "json", "xml", "csv", "rs", "py", "js", "ts", "tsx", "jsx", "html", "css", "c", "h", "cpp", "hpp", "cs", "java", "go", "rb", "php", "sh", "bat", "cmd", "ps1", "srt", "vtt", "lua", "sql", "gitignore", "env", "usda", "cube"];
+const SEEN: &[&str] = &[
+    "png", "jpg", "jpeg", "jfif", "gif", "bmp", "webp", "avif", "heic", "heif", "tif", "tiff", "ico", "svg", "psd", "raw", "arw", "cr2", "cr3", "nef", "dng", "mp4", "mov", "mkv", "avi", "webm",
+    "wmv", "m4v", "mts", "mxf", "pdf", "exe", "lnk", "url", "msi", "scr", "blend", "docx", "pptx", "xlsx",
+];
+const PICTURES: &[&str] = &[
+    "png", "jpg", "jpeg", "jfif", "gif", "bmp", "webp", "avif", "heic", "heif", "tif", "tiff", "ico", "psd", "raw", "arw", "cr2", "cr3", "nef", "dng", "mp4", "mov", "mkv", "avi", "webm", "wmv",
+    "m4v", "mts", "mxf", "pdf", "svg",
+];
+const TEXTS: &[&str] = &[
+    "txt",
+    "md",
+    "log",
+    "ini",
+    "cfg",
+    "conf",
+    "toml",
+    "yaml",
+    "yml",
+    "json",
+    "xml",
+    "csv",
+    "rs",
+    "py",
+    "js",
+    "ts",
+    "tsx",
+    "jsx",
+    "html",
+    "css",
+    "c",
+    "h",
+    "cpp",
+    "hpp",
+    "cs",
+    "java",
+    "go",
+    "rb",
+    "php",
+    "sh",
+    "bat",
+    "cmd",
+    "ps1",
+    "srt",
+    "vtt",
+    "lua",
+    "sql",
+    "gitignore",
+    "env",
+    "usda",
+    "cube",
+];
 const PACKED: &[&str] = &["zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst"];
 
 impl Files {
@@ -901,7 +1033,11 @@ impl Files {
                 m.push(Item::new(g::ZIP, "Compress to a ZIP file", Do::Zip).apart());
             }
             if e.dir && n == 1 {
-                m.push(if self.kept.pins.iter().any(|p| p.eq_ignore_ascii_case(&e.path)) { Item::new(g::UNPIN, "Unpin from the sidebar", Do::Unpin(e.path.clone())) } else { Item::new(g::PIN, "Pin to the sidebar", Do::Pin(e.path.clone())) });
+                m.push(if self.kept.pins.iter().any(|p| p.eq_ignore_ascii_case(&e.path)) {
+                    Item::new(g::UNPIN, "Unpin from the sidebar", Do::Unpin(e.path.clone()))
+                } else {
+                    Item::new(g::PIN, "Pin to the sidebar", Do::Pin(e.path.clone()))
+                });
                 m.push(Item::new(g::TERMINAL, "Open in Terminal", Do::Terminal(false)));
             }
             m.push(Item::new(g::INFO, "Properties", Do::Properties).keys("Alt+Enter").apart());
@@ -1313,7 +1449,17 @@ impl Files {
             let shut = rect(t.right() - 30.0, t.cy() - 11.0, 22.0, 22.0);
             let sh = if w > 90.0 || on { ui.hit(nth(i, 1), shut) } else { Hit::default() };
             let h = if sh.over { Hit { over: true, ..Hit::default() } } else { ui.hit(i, t) };
-            let v = ui.go(nth(i, 2), if on { 1.0 } else if h.over { 0.45 } else { 0.0 }, 20.0);
+            let v = ui.go(
+                nth(i, 2),
+                if on {
+                    1.0
+                } else if h.over {
+                    0.45
+                } else {
+                    0.0
+                },
+                20.0,
+            );
             ui.c.fill(t, 12.0, ui.p.raised.alpha(ui.p.raised.a * 0.85 * v));
             if on {
                 ui.c.stroke(t, 12.0, 1.0, Color::WHITE.alpha(0.09));
@@ -1355,7 +1501,13 @@ impl Files {
         if let Held::Tab { n, from } = self.held {
             let d = ui.i.mouse.0 - from;
             // Half way over a neighbour it changes places with it.
-            let to = if d > w * 0.55 && n + 1 < self.tabs.len() { n + 1 } else if d < -w * 0.55 && n > 0 { n - 1 } else { n };
+            let to = if d > w * 0.55 && n + 1 < self.tabs.len() {
+                n + 1
+            } else if d < -w * 0.55 && n > 0 {
+                n - 1
+            } else {
+                n
+            };
             if to != n {
                 self.tabs.swap(n, to);
                 self.on = to;
@@ -1614,7 +1766,18 @@ impl Files {
                 }
                 SideRow::Drive(k) => {
                     let d = &self.drives[*k];
-                    ui.c.icon(if d.foreign { g::PHONE } else if d.removable { g::USB } else { g::DRIVE }, q.cut_left(17.0), 15.0, if on { ui.p.accent } else { ui.p.dim });
+                    ui.c.icon(
+                        if d.foreign {
+                            g::PHONE
+                        } else if d.removable {
+                            g::USB
+                        } else {
+                            g::DRIVE
+                        },
+                        q.cut_left(17.0),
+                        15.0,
+                        if on { ui.p.accent } else { ui.p.dim },
+                    );
                     q.cut_left(10.0);
                     if d.total > 0 {
                         let mut line = q.cut_bottom(14.0);
@@ -1719,11 +1882,29 @@ impl Files {
         if q.right() - 210.0 > x {
             let lw = 43.0 + ui.width("View", 12.5, 500) + 17.0;
             let at = q.right() - lw;
-            let (_, c) = ui.chip("view", at, y, Some(match v.look { Look::Details => g::LIST, _ => g::GRID }), "View", true, false);
+            let (_, c) = ui.chip(
+                "view",
+                at,
+                y,
+                Some(match v.look {
+                    Look::Details => g::LIST,
+                    _ => g::GRID,
+                }),
+                "View",
+                true,
+                false,
+            );
             if c {
                 let on = |l: Look, s: f32| v.look == l && (l != Look::Icons || v.icon == s);
                 let mut m = vec![];
-                for (gl, name, look, s, k) in [(g::GRID, "Extra large icons", Look::Icons, 224.0, "Ctrl+Shift+1"), (g::GRID, "Large icons", Look::Icons, 144.0, ""), (g::GRID, "Medium icons", Look::Icons, 96.0, ""), (g::GRID, "Small icons", Look::Icons, 56.0, ""), (g::LIST, "Tiles", Look::Tiles, 0.0, ""), (g::LIST, "Details", Look::Details, 0.0, "Ctrl+Shift+6")] {
+                for (gl, name, look, s, k) in [
+                    (g::GRID, "Extra large icons", Look::Icons, 224.0, "Ctrl+Shift+1"),
+                    (g::GRID, "Large icons", Look::Icons, 144.0, ""),
+                    (g::GRID, "Medium icons", Look::Icons, 96.0, ""),
+                    (g::GRID, "Small icons", Look::Icons, 56.0, ""),
+                    (g::LIST, "Tiles", Look::Tiles, 0.0, ""),
+                    (g::LIST, "Details", Look::Details, 0.0, "Ctrl+Shift+6"),
+                ] {
                     let _ = k;
                     m.push(Item::new(if on(look, s) { g::CHECK } else { gl }, name, Do::Look(look, s)));
                 }
@@ -1734,7 +1915,10 @@ impl Files {
             let at = at - sw - 2.0;
             let (_, c) = ui.chip("sort", at, y, Some(g::SORT), "Sort", true, false);
             if c {
-                let mut m: Vec<Item<Do>> = [("Name", By::Name), ("Date modified", By::Date), ("Type", By::Kind), ("Size", By::Size)].into_iter().map(|(n, b)| Item::new(if v.by == b { g::CHECK } else { ' ' }, n, Do::By(b))).collect();
+                let mut m: Vec<Item<Do>> = [("Name", By::Name), ("Date modified", By::Date), ("Type", By::Kind), ("Size", By::Size)]
+                    .into_iter()
+                    .map(|(n, b)| Item::new(if v.by == b { g::CHECK } else { ' ' }, n, Do::By(b)))
+                    .collect();
                 m.push(Item::new(if v.down { g::UPWARD } else { g::DOWN }, if v.down { "Ascending" } else { "Descending" }, Do::Turn).apart());
                 self.menu = Some((Menu::new((at, y + 36.0), m, ui.i.now), "sort".into()));
             }
@@ -1863,7 +2047,24 @@ impl Files {
         // As wide as the rows below.
         let c = self.columns(rect(r.x + 8.0, r.y, r.w - 22.0, r.h));
         let v = self.t().view;
-        for (n, (name, by)) in [("Name", By::Name), (if bin { "Date deleted" } else { "Date modified" }, By::Date), (if !self.t().query.is_empty() { "Folder" } else if bin { "Original folder" } else { "Type" }, By::Kind), ("Size", By::Size)].into_iter().enumerate() {
+        for (n, (name, by)) in [
+            ("Name", By::Name),
+            (if bin { "Date deleted" } else { "Date modified" }, By::Date),
+            (
+                if !self.t().query.is_empty() {
+                    "Folder"
+                } else if bin {
+                    "Original folder"
+                } else {
+                    "Type"
+                },
+                By::Kind,
+            ),
+            ("Size", By::Size),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let a = c[n];
             if a.w < 30.0 {
                 continue;
@@ -1950,7 +2151,13 @@ impl Files {
             ui.c.stroke(b, q, 1.5, ui.p.accent);
         }
         // What is hidden or was cut is only half there.
-        let k = if self.cut.contains(&e.path) { 0.42 } else if e.hidden { 0.55 } else { 1.0 };
+        let k = if self.cut.contains(&e.path) {
+            0.42
+        } else if e.hidden {
+            0.55
+        } else {
+            1.0
+        };
         let (text, dim) = (ui.p.text.alpha(ui.p.text.a * k), ui.p.dim.alpha(ui.p.dim.a * k));
         let naming = self.rename.as_ref().is_some_and(|x| x.0 == e.path);
         let found = !self.t().query.is_empty();
@@ -1967,7 +2174,13 @@ impl Files {
                     ui.say(&e.name, a, 13.0, 400, text);
                 }
                 ui.say(&when(e.modified, self.now), c[1], 12.5, 400, dim);
-                let third = if bin { e.from.clone() } else if found { parent_of(&e.path).unwrap_or_default() } else { e.kind.clone() };
+                let third = if bin {
+                    e.from.clone()
+                } else if found {
+                    parent_of(&e.path).unwrap_or_default()
+                } else {
+                    e.kind.clone()
+                };
                 ui.say(&third, c[2], 12.5, 400, dim);
                 if !e.dir || bin {
                     ui.say_right(&bytes(e.size), c[3], 12.5, 400, dim);
@@ -2114,7 +2327,13 @@ impl Files {
                     self.tab().chosen = self.base.iter().cloned().chain(new).collect();
                     self.around = Some(r);
                     // At the edge the list goes on.
-                    let push = if y < l.list.y + 20.0 { y - l.list.y - 20.0 } else if y > l.list.bottom() - 20.0 { y - l.list.bottom() + 20.0 } else { 0.0 };
+                    let push = if y < l.list.y + 20.0 {
+                        y - l.list.y - 20.0
+                    } else if y > l.list.bottom() - 20.0 {
+                        y - l.list.bottom() + 20.0
+                    } else {
+                        0.0
+                    };
                     if push != 0.0 {
                         self.tab().scroll.to += push * ui.i.dt * 14.0;
                         ui.out.moving = true;
@@ -2247,14 +2466,37 @@ impl Files {
             if d.total > 0 {
                 let used = 1.0 - d.free as f32 / d.total as f32;
                 let u = ui.go(nth(i, 1), used * t, 5.0);
-                let col = if used > 0.92 { ui.p.bad } else if used > 0.8 { ui.p.warn } else { ui.p.accent };
+                let col = if used > 0.92 {
+                    ui.p.bad
+                } else if used > 0.8 {
+                    ui.p.warn
+                } else {
+                    ui.p.accent
+                };
                 ui.c.arc(ring.cx(), ring.cy(), 25.0, 5.0, (0.0, 1.0), ui.p.track);
                 ui.c.arc(ring.cx(), ring.cy(), 25.0, 5.0, (0.0, u), col);
             }
-            ui.c.icon(if d.foreign { g::PHONE } else if d.removable { g::USB } else { g::DRIVE }, ring, 19.0, ui.p.text);
+            ui.c.icon(
+                if d.foreign {
+                    g::PHONE
+                } else if d.removable {
+                    g::USB
+                } else {
+                    g::DRIVE
+                },
+                ring,
+                19.0,
+                ui.p.text,
+            );
             q.cut_left(16.0);
             ui.say(&d.name, rect(q.x, c.y + 26.0, q.w, 22.0), 14.5, 600, ui.p.text);
-            let sub = if d.foreign { "Opens in Windows Explorer".to_string() } else if d.total > 0 { format!("{} free of {}", bytes(d.free), bytes(d.total)) } else { "Empty".into() };
+            let sub = if d.foreign {
+                "Opens in Windows Explorer".to_string()
+            } else if d.total > 0 {
+                format!("{} free of {}", bytes(d.free), bytes(d.total))
+            } else {
+                "Empty".into()
+            };
             ui.say(&sub, rect(q.x, c.y + 50.0, q.w, 20.0), 12.5, 400, ui.p.dim);
             if h.click {
                 if d.foreign {
@@ -2433,7 +2675,18 @@ impl Files {
             ui.c.fill(a, 12.0, ui.p.well);
             ui.c.paragraph(&s, a.inset(18.0, 14.0), Text { size: 13.0, weight: 400, color: ui.p.text.alpha(0.92), align: Align::Left });
         } else {
-            self.draw_sign(ui, &e, if e.dir { a.center(180.0, 180.0) } else if PICTURES.contains(&ext_of(&e.name).as_str()) { a } else { a.center(180.0, 180.0) }, 1.0);
+            self.draw_sign(
+                ui,
+                &e,
+                if e.dir {
+                    a.center(180.0, 180.0)
+                } else if PICTURES.contains(&ext_of(&e.name).as_str()) {
+                    a
+                } else {
+                    a.center(180.0, 180.0)
+                },
+                1.0,
+            );
         }
         ui.c.unlayer();
         if ui.i.press[0] && !r.contains(ui.i.mouse.0, ui.i.mouse.1) {

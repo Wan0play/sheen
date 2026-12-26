@@ -45,7 +45,17 @@ fn entry(name: String, path: String, m: &std::fs::Metadata) -> Entry {
     let a = m.file_attributes();
     let dir = a & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
     let kind = kind(&if dir { String::new() } else { ext_of(&name) }, dir);
-    Entry { name, path, dir, size: if dir { 0 } else { m.file_size() }, modified: when(m.modified()), created: when(m.created()), hidden: a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM).0 != 0, kind, from: String::new() }
+    Entry {
+        name,
+        path,
+        dir,
+        size: if dir { 0 } else { m.file_size() },
+        modified: when(m.modified()),
+        created: when(m.created()),
+        hidden: a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM).0 != 0,
+        kind,
+        from: String::new(),
+    }
 }
 pub fn one(path: &str) -> Option<Entry> {
     Some(entry(name_of(path).into(), path.into(), &std::fs::metadata(path).ok()?))
@@ -66,7 +76,9 @@ pub fn list(p: &Place) -> std::result::Result<Vec<Entry>, String> {
             // `\\computer` has no files of its own, only what it shares. The shell knows how to ask.
             let server = dir.strip_prefix("\\\\").is_some_and(|r| !r.trim_end_matches('\\').contains('\\'));
             if server {
-                return shell_list(dir).map(|v| v.into_iter().map(|(name, path, dir)| Entry { name, path, dir, kind: "Shared folder".into(), ..Default::default() }).collect()).map_err(|e| e.message());
+                return shell_list(dir)
+                    .map(|v| v.into_iter().map(|(name, path, dir)| Entry { name, path, dir, kind: "Shared folder".into(), ..Default::default() }).collect())
+                    .map_err(|e| e.message());
             }
             let read = std::fs::read_dir(dir).map_err(|e| why(&e))?;
             Ok(read
@@ -117,7 +129,17 @@ impl Thrown {
         let m = std::fs::metadata(&self.path).ok();
         let dir = m.as_ref().is_some_and(|m| m.is_dir());
         let from = smooth_apps::text::parent_of(&self.is.was).unwrap_or_default();
-        Entry { kind: kind(&if dir { String::new() } else { ext_of(&name) }, dir), created: m.as_ref().map_or(0, |m| when(m.created())), name, path: self.path, dir, size: self.is.size, modified: util::to_local(self.is.deleted), hidden: false, from }
+        Entry {
+            kind: kind(&if dir { String::new() } else { ext_of(&name) }, dir),
+            created: m.as_ref().map_or(0, |m| when(m.created())),
+            name,
+            path: self.path,
+            dir,
+            size: self.is.size,
+            modified: util::to_local(self.is.deleted),
+            hidden: false,
+            from,
+        }
     }
 }
 /// Who is signed in, the way the bins are named.
@@ -340,7 +362,13 @@ pub fn picture(of: &str, px: u32) -> Option<smooth_platform::image::Pixels> {
             if SHGetFileInfoW(&name, FILE_ATTRIBUTE_NORMAL, Some(&mut i), size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) == 0 {
                 return None;
             }
-            let size = if px <= 32 { SHIL_LARGE } else if px <= 48 { SHIL_EXTRALARGE } else { SHIL_JUMBO };
+            let size = if px <= 32 {
+                SHIL_LARGE
+            } else if px <= 48 {
+                SHIL_EXTRALARGE
+            } else {
+                SHIL_JUMBO
+            };
             let list: windows::Win32::UI::Controls::IImageList = SHGetImageList(size as i32).ok()?;
             let icon = list.GetIcon(i.iIcon, windows::Win32::UI::Controls::ILD_TRANSPARENT.0).ok()?;
             let p = image::from_hicon(icon);

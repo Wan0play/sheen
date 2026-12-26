@@ -182,6 +182,10 @@ pub fn pid(h: HWND) -> u32 {
     unsafe { GetWindowThreadProcessId(h, Some(&mut p)) };
     p
 }
+/// A window of Explorer with a folder in it, and not a part of the desktop.
+pub fn folder_window(h: isize) -> bool {
+    class(hwnd(h)) == "CabinetWClass"
+}
 pub fn exists(h: isize) -> bool {
     unsafe { IsWindow(Some(hwnd(h))).as_bool() }
 }

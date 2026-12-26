@@ -181,52 +181,24 @@ pub fn settle() {
     }
 }
 
-/// A screen that still keeps the place of its hidden taskbar free, and the room it should leave instead.
-pub struct Kept {
-    pub now: smooth_core::room::Sides,
-    pub bar: smooth_core::room::Sides,
-    pub better: smooth_core::room::Sides,
-}
-/// Where Windows goes on keeping room for a taskbar that nobody sees. Seen with a taskbar at the side of the screen when
-/// Explorer had only just started. `ours` tells what this bar keeps free on a monitor itself.
-pub fn kept_free(ours: impl Fn(isize) -> Option<(bool, i32)>) -> Vec<Kept> {
+/// Whether Windows goes on keeping room for its taskbar although nobody sees it, and where: the room of a screen and the
+/// place of its taskbar. That is so when the taskbar lies along another edge than the lower one. Windows cannot hide it
+/// there by itself (2026), so it always keeps the room, and takes it back at once from whoever changes that.
+/// `ours` tells what this bar keeps free on a monitor itself.
+pub fn kept_free(ours: impl Fn(isize) -> Option<(bool, i32)>) -> Option<(smooth_core::room::Sides, smooth_core::room::Sides)> {
     if RETURNED.load(SeqCst) || !hidden() {
-        return vec![];
+        return None;
     }
     let sides = |r: RECT| [r.left, r.top, r.right, r.bottom];
-    let look = |h: HWND| unsafe {
+    explorer_bars().into_iter().find_map(|h| unsafe {
         let mut r = RECT::default();
         let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let on = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
         GetWindowRect(h, &mut r).ok()?;
         GetMonitorInfoW(on, &mut m).as_bool().then_some(())?;
-        let (now, bar) = (sides(m.rcWork), sides(r));
-        let better = smooth_core::room::without_taskbar(sides(m.rcMonitor), now, bar, ours(on.0 as isize))?;
-        Some(Kept { now, bar, better })
-    };
-    explorer_bars().into_iter().filter_map(look).collect()
-}
-/// Tell Explorer once more that its taskbar hides itself. It works the room out anew when that changes.
-pub fn hide_harder() {
-    ask(|| {
-        if !RETURNED.load(SeqCst) && hidden() {
-            set_state(ABS_ALWAYSONTOP);
-            set_state(ABS_AUTOHIDE);
-            cover();
-        }
-    });
-}
-/// Explorer does not listen, so Windows is told directly. Maximised windows follow at once.
-pub fn give_room(to: Vec<smooth_core::room::Sides>) {
-    ask(move || {
-        if RETURNED.load(SeqCst) || !hidden() {
-            return;
-        }
-        for [left, top, right, bottom] in to {
-            let mut r = RECT { left, top, right, bottom };
-            let _ = unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut r as *mut _ as _), SPIF_SENDCHANGE) };
-        }
-    });
+        let (room, bar) = (sides(m.rcWork), sides(r));
+        smooth_core::room::keeps(sides(m.rcMonitor), room, bar, ours(on.0 as isize)).then_some((room, bar))
+    })
 }
 
 /// Reserves a strip along the screen edge, so maximised windows do not go under the bar.

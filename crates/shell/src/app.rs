@@ -143,6 +143,14 @@ pub struct Run {
     pub screens: u32,
 }
 
+/// Whether Windows keeps the place of its hidden taskbar free.
+#[derive(PartialEq)]
+enum Room {
+    Fine,
+    Kept,
+    Said,
+}
+
 pub struct App {
     pub gfx: Rc<Gfx>,
     pub st: State,
@@ -199,8 +207,9 @@ pub struct App {
     said: (String, Instant),
     /// How many times in a row the screens could not be set up.
     failed: u32,
-    /// How often the room of the hidden taskbar had to be asked for, when last, and what was found.
-    room: (u32, Instant, String),
+    room: Room,
+    /// The windows have been listed before, so one that is not known is new.
+    listed: bool,
     pub tray_click: Option<(usize, Instant)>,
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
@@ -301,7 +310,8 @@ impl App {
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
             failed: 0,
-            room: (0, Instant::now(), String::new()),
+            room: Room::Fine,
+            listed: false,
             tray_click: None,
             starting: vec![],
             switch_all: vec![],
@@ -594,7 +604,7 @@ impl App {
             Tick::Haul => self.haul(),
             Tick::Look => {
                 self.look_around();
-                self.make_room();
+                self.look_for_room();
                 self.after(Tick::Look, 2000);
             }
             Tick::Cover => taskbar::cover(),
@@ -735,10 +745,7 @@ impl App {
                 }
                 self.after(Tick::Display, 400);
             }
-            Ev::Display => {
-                self.room.0 = 0;
-                self.after(Tick::Display, 400);
-            }
+            Ev::Display => self.after(Tick::Display, 400),
             Ev::Resumed => {
                 self.after(Tick::Display, 800);
                 self.after(Tick::Minute, 0);
@@ -755,7 +762,6 @@ impl App {
             Ev::Power => self.power(),
             Ev::Explorer => {
                 // A new taskbar knows nothing about the old one, nor about our strips.
-                self.room.0 = 0;
                 if !self.run.trial {
                     taskbar::cover_again();
                 }
@@ -1190,14 +1196,14 @@ impl App {
             "live"
         };
         let curve = ["not used", "works", "not supported"][smooth_compose::glass::TAMED.load(std::sync::atomic::Ordering::Relaxed).min(2) as usize];
-        let screens: Vec<String> = self.screens.iter().map(|s| format!("{}x{} at {:.2}, wallpaper {}", s.m.w, s.m.h, s.m.scale, if self.walls.contains_key(&s.m.id) { "read" } else { "not read" })).collect();
+        let screens: Vec<String> =
+            self.screens.iter().map(|s| format!("{}x{} at {:.2}, wallpaper {}", s.m.w, s.m.h, s.m.scale, if self.walls.contains_key(&s.m.id) { "read" } else { "not read" })).collect();
         let text = format!(
-            "Windows transparency effects: {}\nWindows animation effects: {}\nglass: {glass}\ntone curve: {curve}\ntrial: {}\nscreens: {}\n{}\n",
+            "Windows transparency effects: {}\nWindows animation effects: {}\nglass: {glass}\ntone curve: {curve}\ntrial: {}\nscreens: {}\n",
             l.transparency,
             l.animations,
             self.run.trial,
-            screens.join("; "),
-            self.room.2
+            screens.join("; ")
         );
         let _ = std::fs::write(file("about.txt"), text);
     }
@@ -1303,6 +1309,7 @@ impl App {
             self.st.tray.clear();
         }
         self.reserve();
+        self.take_folders();
     }
     /// Keep maximised windows off the bar, or keep an eye on whether they reach it.
     fn reserve(&mut self) {
@@ -1314,26 +1321,57 @@ impl App {
         }
     }
 
-    /// Windows can go on keeping the place of its taskbar free although nobody sees it. Explorer is asked first, then
-    /// Windows itself, and not for ever: something else may want that room.
-    fn make_room(&mut self) {
-        let (tries, last, _) = &self.room;
-        if self.run.trial || !self.st.cfg.general.replace_taskbar || self.game || *tries >= 12 || last.elapsed() < Duration::from_millis(1500) {
+    /// Windows keeps the place of its taskbar free when that is not at the bottom, seen or not. Only its owner can
+    /// change that, so say so, once.
+    fn look_for_room(&mut self) {
+        if self.run.trial || self.room == Room::Said || !self.st.cfg.general.replace_taskbar || self.game {
             return;
         }
         let kept = taskbar::kept_free(|m| self.screens.iter().find(|s| s.m.id == m).and_then(|s| s.reserves(&self.st)));
-        if kept.is_empty() {
-            return;
+        match (kept, &self.room) {
+            // Twice in a row: while Explorer starts, this can be so for a moment.
+            (Some(_), Room::Fine) => self.room = Room::Kept,
+            (Some(_), _) if self.st.toast.is_none() => {
+                self.room = Room::Said;
+                self.say(tr("Windows keeps space for its taskbar"), tr("Set the taskbar position to Bottom to get it back"));
+                if let Some(t) = &mut self.st.toast {
+                    t.to = To::Address("ms-settings:taskbar");
+                    t.until += Duration::from_secs(12);
+                }
+            }
+            (None, _) => self.room = Room::Fine,
+            _ => {}
         }
-        let harder = *tries < 2;
-        let found: Vec<String> = kept.iter().map(|k| format!("{:?} with a taskbar at {:?}, better {:?}", k.now, k.bar, k.better)).collect();
-        self.room = (tries + 1, Instant::now(), format!("room {}: {} ({})", tries + 1, found.join("; "), if harder { "asked Explorer" } else { "told Windows" }));
-        if harder {
-            taskbar::hide_harder();
-        } else {
-            taskbar::give_room(kept.into_iter().map(|k| k.better).collect());
+    }
+
+    /// Folders open in Files as long as this runs.
+    pub fn take_folders(&mut self) {
+        let g = &self.st.cfg.general;
+        if !self.run.trial && g.folders != crate::install::folders() {
+            if let Err(e) = crate::install::set_folders(g.folders) {
+                eprintln!("folders: {e}");
+            }
         }
-        self.write_about();
+        self.st.folders = crate::install::folders();
+    }
+    /// A program had Explorer show a folder, without asking what folders open in. Show it in Files instead.
+    fn catch_folder(&mut self, h: isize) {
+        util::thread("folder", move || {
+            use smooth_platform::foldered;
+            static LAST: std::sync::Mutex<Option<(foldered::Shown, Instant)>> = std::sync::Mutex::new(None);
+            let Some(s) = foldered::shown(h) else { return };
+            let Ok(mut last) = LAST.lock() else { return };
+            // The same again at once: somebody wants to see it in Explorer.
+            if last.as_ref().is_some_and(|(l, t)| *l == s && t.elapsed() < Duration::from_secs(4)) {
+                return;
+            }
+            match &s.selected {
+                Some(p) => crate::apps::show_in_files(p),
+                None => crate::apps::open_files(&s.folder),
+            }
+            foldered::close(h);
+            *last = Some((s, Instant::now()));
+        });
     }
 
     pub fn refresh_apps(&mut self) {
@@ -1409,7 +1447,13 @@ impl App {
             self.dirty |= topic::APPS;
         }
         st.attention.retain(|h| owner.contains_key(h));
+        let caught: Vec<isize> =
+            if self.listed && !self.run.trial && st.folders { list.iter().map(|w| w.hwnd).filter(|h| !st.wins.iter().any(|w| w.hwnd == *h) && wins::folder_window(*h)).collect() } else { vec![] };
+        self.listed = true;
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
+        for h in caught {
+            self.catch_folder(h);
+        }
         self.activated();
         // The last window of the app that is being looked at is gone, so there is nothing to look at.
         if matches!(self.panel(), Some(What::Windows(id)) if !self.st.owner.values().any(|o| o == id)) {
@@ -2163,6 +2207,9 @@ impl App {
         self.screens.clear();
         if !self.run.trial {
             taskbar::give_back(Duration::from_secs(2));
+            if self.st.folders {
+                let _ = crate::install::set_folders(false);
+            }
         }
     }
 

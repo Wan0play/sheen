@@ -519,4 +519,6 @@ Open in Files = Otwórz w Plikach
 Opens Files, and so do folders and “Show in folder” here = Otwiera Pliki, tak jak foldery i „Pokaż w folderze” tutaj
 Opens our Task Manager instead of the one of Windows = Otwiera nasz Menedżer zadań zamiast tego z Windows
 Open all folders in Files = Otwieraj wszystkie foldery w Plikach
-Also from other programs; switch it off to have Explorer back = Także z innych programów; wyłącz, by wrócił Eksplorator
+Also from other programs, as long as this runs = Także z innych programów, dopóki ten działa
+Windows keeps space for its taskbar = Windows trzyma miejsce na swój pasek zadań
+Set the taskbar position to Bottom to get it back = Ustaw położenie paska zadań na dół, aby je odzyskać

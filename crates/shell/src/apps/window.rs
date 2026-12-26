@@ -3,8 +3,8 @@
 use super::ink::Ink;
 use smooth_apps::ui::{Cmd, Cursor, Input, Key, Out};
 use smooth_apps::{Canvas, Color, Palette, Rect};
-use smooth_compose::glass::{fade, quiet, ui_color};
 use smooth_compose::gfx::{Gfx, Layer};
+use smooth_compose::glass::{fade, quiet, ui_color};
 use smooth_compose::painter::Bitmap;
 use smooth_core::config::{Config, Glass, Theme};
 use smooth_platform::image::Pixels;
@@ -566,7 +566,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     let mut c = RECT::default();
                     let _ = GetClientRect(h, &mut c);
                     if p.y < edge * 3 / 4 {
-                        return LRESULT(if p.x < edge * 2 { HTTOPLEFT } else if p.x > c.right - edge * 2 { HTTOPRIGHT } else { HTTOP } as isize);
+                        return LRESULT(if p.x < edge * 2 {
+                            HTTOPLEFT
+                        } else if p.x > c.right - edge * 2 {
+                            HTTOPRIGHT
+                        } else {
+                            HTTOP
+                        } as isize);
                     }
                 }
                 let (x, y) = at(h, l, true);
@@ -862,7 +868,15 @@ use windows::Win32::UI::Shell::PropertiesSystem::SHGetPropertyStoreForWindow;
 pub fn run(kind: Kind, app: impl FnOnce(isize) -> Box<dyn App>) -> Result<()> {
     unsafe {
         let module = GetModuleHandleW(None)?;
-        let wc = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: module.into(), lpszClassName: kind.class, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() };
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(proc),
+            hInstance: module.into(),
+            lpszClassName: kind.class,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            ..Default::default()
+        };
         if RegisterClassExW(&wc) == 0 {
             return Err(Error::from_thread());
         }

@@ -335,7 +335,9 @@ impl Canvas for Ink {
         let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
         let key = [q(col.r), q(col.g), q(col.b)];
         if !self.lights.contains_key(&key) {
-            let made = self.stops(&[(0.0, col.alpha(1.0)), (0.45, col.alpha(0.35)), (1.0, col.alpha(0.0))]).and_then(|s| unsafe { self.dc.CreateRadialGradientBrush(&D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES::default(), None, &s) });
+            let made = self
+                .stops(&[(0.0, col.alpha(1.0)), (0.45, col.alpha(0.35)), (1.0, col.alpha(0.0))])
+                .and_then(|s| unsafe { self.dc.CreateRadialGradientBrush(&D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES::default(), None, &s) });
             let Ok(b) = made else { return };
             self.lights.insert(key, b);
         }
@@ -370,7 +372,13 @@ impl Canvas for Ink {
         };
         let g = self.path(|s| unsafe {
             s.BeginFigure(at(ends.0), D2D1_FIGURE_BEGIN_HOLLOW);
-            s.AddArc(&D2D1_ARC_SEGMENT { point: at(ends.0 + len), size: D2D_SIZE_F { width: radius, height: radius }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: if len > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL } });
+            s.AddArc(&D2D1_ARC_SEGMENT {
+                point: at(ends.0 + len),
+                size: D2D_SIZE_F { width: radius, height: radius },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: if len > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+            });
             s.EndFigure(D2D1_FIGURE_END_OPEN);
         });
         if let Some(g) = g {

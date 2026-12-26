@@ -6,7 +6,10 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
 /// Nothing to be gained from pressing these once more.
-const DENSE: &[&str] = &["zip", "7z", "rar", "gz", "xz", "zst", "jpg", "jpeg", "png", "webp", "heic", "avif", "gif", "mp4", "mov", "mkv", "webm", "avi", "m4v", "mxf", "mp3", "m4a", "aac", "ogg", "flac", "opus", "docx", "xlsx", "pptx"];
+const DENSE: &[&str] = &[
+    "zip", "7z", "rar", "gz", "xz", "zst", "jpg", "jpeg", "png", "webp", "heic", "avif", "gif", "mp4", "mov", "mkv", "webm", "avi", "m4v", "mxf", "mp3", "m4a", "aac", "ogg", "flac", "opus", "docx",
+    "xlsx", "pptx",
+];
 
 fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -80,7 +83,16 @@ mod tests {
         pack(&[d.join("in"), d.join("lone.txt")], &z).unwrap();
         assert!(fs::metadata(&z).unwrap().len() < 3000);
         assert!(pack(&[d.join("in")], &z).is_err(), "never over something that is there");
-        unpack(&fs::read(&z).map(|b| { fs::write(d.join("copy.zip"), b).unwrap(); d.join("copy.zip") }).unwrap(), &d.join("back")).unwrap();
+        unpack(
+            &fs::read(&z)
+                .map(|b| {
+                    fs::write(d.join("copy.zip"), b).unwrap();
+                    d.join("copy.zip")
+                })
+                .unwrap(),
+            &d.join("back"),
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(d.join("back/in/one 日本.txt")).unwrap(), "first ".repeat(5000));
         assert_eq!(fs::read(d.join("back/in/sub ż/p.jpg")).unwrap().len(), 900);
         assert!(d.join("back/in/sub ż/empty").is_dir() && d.join("back/lone.txt").is_file());

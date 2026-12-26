@@ -113,7 +113,11 @@ fn looking(r: &mut Report, root: &Path) {
     let sys = disk::list(&Place::Folder("C:\\Windows\\System32".into())).unwrap_or_default();
     r.say("a large folder", sys.len() > 500, format!("{} things in {} ms", sys.len(), at.elapsed().as_millis()));
     let v = disk::list(&Place::Folder(root.join("files").join("a").to_string_lossy().into_owned())).unwrap_or_default();
-    r.say("a small folder", v.len() >= 2 && v.iter().all(|e| !e.kind.is_empty() && e.modified > 1_700_000_000), format!("{:?}", v.iter().map(|e| (&e.name, &e.kind, e.size, e.modified)).collect::<Vec<_>>()));
+    r.say(
+        "a small folder",
+        v.len() >= 2 && v.iter().all(|e| !e.kind.is_empty() && e.modified > 1_700_000_000),
+        format!("{:?}", v.iter().map(|e| (&e.name, &e.kind, e.size, e.modified)).collect::<Vec<_>>()),
+    );
     r.say("a folder that is not there", disk::list(&Place::Folder("C:\\no such folder".into())).is_err(), "");
     let (s, d) = (disk::spots(), disk::drives());
     r.say("places", s.len() >= 5, s.len());
@@ -151,9 +155,24 @@ fn measuring(r: &mut Report) {
     let at = Instant::now();
     let n = s.read();
     let me = n.procs.iter().find(|p| p.pid == std::process::id());
-    r.say("processes", n.procs.len() > 40 && me.is_some_and(|p| p.memory > 1 << 20 && p.exe.to_lowercase().ends_with(".exe")), format!("{} of them, {} with a file, {} with windows; first {} ms, then {} ms", n.procs.len(), n.procs.iter().filter(|p| !p.exe.is_empty()).count(), n.procs.iter().filter(|p| !p.windows.is_empty()).count(), first.as_millis(), at.elapsed().as_millis()));
+    r.say(
+        "processes",
+        n.procs.len() > 40 && me.is_some_and(|p| p.memory > 1 << 20 && p.exe.to_lowercase().ends_with(".exe")),
+        format!(
+            "{} of them, {} with a file, {} with windows; first {} ms, then {} ms",
+            n.procs.len(),
+            n.procs.iter().filter(|p| !p.exe.is_empty()).count(),
+            n.procs.iter().filter(|p| !p.windows.is_empty()).count(),
+            first.as_millis(),
+            at.elapsed().as_millis()
+        ),
+    );
     let sum: f32 = n.procs.iter().map(|p| p.cpu).sum();
-    r.say("processor", !n.cores.is_empty() && (sum - n.cpu).abs() < 0.25, format!("{} at {:.2} GHz, {} cores, {:.0}% in all, {:.0}% as the sum of processes", n.cpu_name, n.clock, n.cores.len(), n.cpu * 100.0, sum * 100.0));
+    r.say(
+        "processor",
+        !n.cores.is_empty() && (sum - n.cpu).abs() < 0.25,
+        format!("{} at {:.2} GHz, {} cores, {:.0}% in all, {:.0}% as the sum of processes", n.cpu_name, n.clock, n.cores.len(), n.cpu * 100.0, sum * 100.0),
+    );
     r.say("memory", n.memory > 1 << 30 && n.memory < n.memory_total && n.committed <= n.commit_limit, format!("{} of {} MB, {} cached", n.memory >> 20, n.memory_total >> 20, n.cached >> 20));
     r.say("disks", !n.disks.is_empty(), format!("{:?}", n.disks.iter().map(|d| (d.name.chars().take(2).collect::<String>(), d.busy, d.read as u64, d.write as u64)).collect::<Vec<_>>()));
     r.say("networks", !n.nets.is_empty(), format!("{:?}", n.nets.iter().map(|d| (&d.name, d.down as u64, d.up as u64, d.speed)).collect::<Vec<_>>()));
@@ -161,7 +180,11 @@ fn measuring(r: &mut Report) {
     let st = procs::starts();
     r.say("what starts with Windows", true, format!("{} things, {} on, {} from the store", st.len(), st.iter().filter(|s| s.on).count(), st.iter().filter(|s| s.key.starts_with("app|")).count()));
     let sv = procs::services();
-    r.say("services", sv.len() > 50 && sv.iter().filter(|s| s.running).count() > 20 && sv.iter().any(|s| s.mode == "Automatic"), format!("{} of them, {} running", sv.len(), sv.iter().filter(|s| s.running).count()));
+    r.say(
+        "services",
+        sv.len() > 50 && sv.iter().filter(|s| s.running).count() > 20 && sv.iter().any(|s| s.mode == "Automatic"),
+        format!("{} of them, {} running", sv.len(), sv.iter().filter(|s| s.running).count()),
+    );
 }
 
 /// Both windows, drawn by Direct2D into pictures.
@@ -257,7 +280,8 @@ fn windows_too(r: &mut Report, root: &Path) {
     use std::sync::{Arc, Mutex};
     use windows::Win32::UI::WindowsAndMessaging::*;
     type Open = fn() -> windows::core::Result<()>;
-    let list: [(&str, windows::core::PCWSTR, Open); 2] = [("window-files.png", windows::core::w!("SmoothFiles"), || files::run("C:\\Windows", None)), ("window-tasks.png", windows::core::w!("SmoothTasks"), tasks::run)];
+    let list: [(&str, windows::core::PCWSTR, Open); 2] =
+        [("window-files.png", windows::core::w!("SmoothFiles"), || files::run("C:\\Windows", None)), ("window-tasks.png", windows::core::w!("SmoothTasks"), tasks::run)];
     for (name, class, open) in list {
         let seen: Arc<Mutex<String>> = Arc::default();
         let (told, at) = (seen.clone(), root.join(name));
@@ -318,11 +342,13 @@ fn handle(h: windows::Win32::Foundation::HWND, at: &Path) -> String {
         let found = [hit(w * 0.6, 20.0), hit(w - 66.0, 24.0), hit(60.0, 24.0), hit(w * 0.6, 300.0), hit(w * 0.6, 2.0), hit(3.0, 2.0)];
         let want = [HTCAPTION, HTMAXBUTTON, HTCLIENT, HTCLIENT, HTTOP, HTTOPLEFT].map(|v| v as isize);
         let _ = write!(out, "taken hold of {} {found:?}; ", if found == want { "rightly" } else { "WRONGLY" });
-        let title = || util::text(&{
-            let mut b = [0u16; 200];
-            GetWindowTextW(h, &mut b);
-            b
-        });
+        let title = || {
+            util::text(&{
+                let mut b = [0u16; 200];
+                GetWindowTextW(h, &mut b);
+                b
+            })
+        };
         let before = title();
         for v in [0x28usize, 0x28, 0x28, 0x0D] {
             let _ = PostMessageW(Some(h), WM_KEYDOWN, WPARAM(v), LPARAM(0));
@@ -359,7 +385,8 @@ fn handle(h: windows::Win32::Foundation::HWND, at: &Path) -> String {
         let (mut a, mut b) = (POINT::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
         let _ = ClientToScreen(h, &mut a);
         let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut b);
-        let _ = write!(out, "maximised at {:?} {:?}, the screen has room at {:?}; ", (a.x, a.y), client(), (b.rcWork.left, b.rcWork.top, b.rcWork.right - b.rcWork.left, b.rcWork.bottom - b.rcWork.top));
+        let _ =
+            write!(out, "maximised at {:?} {:?}, the screen has room at {:?}; ", (a.x, a.y), client(), (b.rcWork.left, b.rcWork.top, b.rcWork.right - b.rcWork.left, b.rcWork.bottom - b.rcWork.top));
         let _ = ShowWindow(h, SW_RESTORE);
         wait(400);
         let _ = ShowWindow(h, SW_MINIMIZE);

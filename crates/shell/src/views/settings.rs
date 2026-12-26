@@ -199,7 +199,7 @@ fn rows(l: &mut List, p: Page) {
             l.section("Windows");
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
-            l.switch(tr("Open all folders in Files"), tr("Also from other programs; switch it off to have Explorer back"), st.folders, Act::Folders(!st.folders));
+            l.switch(tr("Open all folders in Files"), tr("Also from other programs, as long as this runs"), st.folders, Act::Folders(!st.folders));
             l.toggle(tr("Step aside for games"), tr("Hides everything and lets go of the keyboard while a game is full screen"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
         }
         Page::Look => {

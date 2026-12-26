@@ -380,7 +380,14 @@ impl<'a> Ui<'a> {
     }
     /// The highlight under the pointer.
     pub fn glow(&mut self, id: u64, r: Rect, radius: f32, h: Hit, on: bool) {
-        let to = if on { 1.0 } else { 0.0 } + if h.held { 0.9 } else if h.over { 0.6 } else { 0.0 };
+        let to = if on { 1.0 } else { 0.0 }
+            + if h.held {
+                0.9
+            } else if h.over {
+                0.6
+            } else {
+                0.0
+            };
         let a = self.go(id, to, 22.0);
         if a > 0.004 {
             let c = self.p.glow;
@@ -555,7 +562,17 @@ impl<'a> Ui<'a> {
                 self.out.maximize = Some(r);
             }
             if n == "shut" {
-                let t = self.go(i, if h.held { 1.0 } else if h.over { 0.85 } else { 0.0 }, 22.0);
+                let t = self.go(
+                    i,
+                    if h.held {
+                        1.0
+                    } else if h.over {
+                        0.85
+                    } else {
+                        0.0
+                    },
+                    22.0,
+                );
                 self.c.fill(r, 9.0, Color { r: 0.90, g: 0.22, b: 0.25, a: t });
             } else {
                 self.glow(i, r, 9.0, h, false);
@@ -622,7 +639,17 @@ impl Scroll {
                 None => self.grip = None,
             }
             let wide = ui.go(nth(i, 1), if h.over || self.grip.is_some() { 6.0 } else { 3.0 }, 18.0);
-            let bright = ui.go(nth(i, 2), if h.over || self.grip.is_some() { 0.42 } else if ui.over(view) { 0.24 } else { 0.12 }, 12.0);
+            let bright = ui.go(
+                nth(i, 2),
+                if h.over || self.grip.is_some() {
+                    0.42
+                } else if ui.over(view) {
+                    0.24
+                } else {
+                    0.12
+                },
+                12.0,
+            );
             ui.c.fill(rect(track.right() - wide - 1.0, at(self.at), wide, len), wide / 2.0, ui.p.text.alpha(bright));
         }
         self.to = self.to.clamp(0.0, most);
@@ -728,7 +755,13 @@ impl<A: Clone> Menu<A> {
                 self.pick = None;
             }
             ui.glow(i, row, 10.0, hit, self.pick == Some(n));
-            let c = if !it.on { ui.p.faint.alpha(ui.p.faint.a * 0.6) } else if it.alarm { ui.p.bad } else { ui.p.text };
+            let c = if !it.on {
+                ui.p.faint.alpha(ui.p.faint.a * 0.6)
+            } else if it.alarm {
+                ui.p.bad
+            } else {
+                ui.p.text
+            };
             let mut q = row.inset(11.0, 0.0);
             ui.c.icon(it.glyph, q.cut_left(17.0), 14.5, c.alpha(c.a * 0.9));
             q.cut_left(12.0);

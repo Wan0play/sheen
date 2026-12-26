@@ -162,6 +162,8 @@ pub struct General {
     pub clips_key: bool,
     /// Win+E and folders open in Files.
     pub files_app: bool,
+    /// While this runs, every program that opens a folder gets Files.
+    pub folders: bool,
     /// Ctrl+Shift+Esc opens our Task Manager.
     pub tasks_app: bool,
     pub clock: Clock,
@@ -323,6 +325,7 @@ impl Default for General {
             media_keys: true,
             clips_key: true,
             files_app: true,
+            folders: true,
             tasks_app: true,
             clock: Clock::Auto,
             week_starts_monday: true,

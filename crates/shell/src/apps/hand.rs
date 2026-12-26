@@ -299,7 +299,15 @@ pub fn properties(h: isize, v: &[String]) {
             [] => {}
             [one] => {
                 let file = HSTRING::from(one);
-                let mut i = SHELLEXECUTEINFOW { cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI, hwnd: hwnd(h), lpVerb: w!("properties"), lpFile: PCWSTR(file.as_ptr()), nShow: SW_SHOWNORMAL.0, ..Default::default() };
+                let mut i = SHELLEXECUTEINFOW {
+                    cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+                    fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI,
+                    hwnd: hwnd(h),
+                    lpVerb: w!("properties"),
+                    lpFile: PCWSTR(file.as_ptr()),
+                    nShow: SW_SHOWNORMAL.0,
+                    ..Default::default()
+                };
                 let _ = ShellExecuteExW(&mut i);
             }
             v => {
@@ -322,7 +330,15 @@ pub fn open(h: isize, v: &[String]) -> Option<String> {
     for f in v {
         let file = HSTRING::from(f);
         let dir = HSTRING::from(parent_of(f).unwrap_or_default());
-        let mut i = SHELLEXECUTEINFOW { cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI, hwnd: hwnd(h), lpFile: PCWSTR(file.as_ptr()), lpDirectory: PCWSTR(dir.as_ptr()), nShow: SW_SHOWNORMAL.0, ..Default::default() };
+        let mut i = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            hwnd: hwnd(h),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpDirectory: PCWSTR(dir.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
         unsafe {
             if let Err(e) = ShellExecuteExW(&mut i) {
                 if e.code() == HRESULT::from_win32(ERROR_NO_ASSOCIATION.0) {
@@ -336,4 +352,3 @@ pub fn open(h: isize, v: &[String]) -> Option<String> {
     }
     None
 }
-

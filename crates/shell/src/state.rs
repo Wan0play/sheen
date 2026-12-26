@@ -272,6 +272,8 @@ pub enum To {
     /// A thread of T3 Code.
     Thread(String),
     Update,
+    /// Something Windows can open, a page of its settings for example.
+    Address(&'static str),
 }
 
 /// What is known about new versions.

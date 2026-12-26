@@ -287,7 +287,12 @@ impl Tasks {
         let mut at: HashMap<String, usize> = HashMap::new();
         let q = self.mem.boxes.get(&id(FIND)).map_or(String::new(), |b| b.text.trim().to_lowercase());
         for p in &self.now.procs {
-            if !q.is_empty() && !p.name.to_lowercase().contains(&q) && !p.exe.to_lowercase().contains(&q) && !p.pid.to_string().starts_with(&q) && !p.windows.iter().any(|w| w.to_lowercase().contains(&q)) {
+            if !q.is_empty()
+                && !p.name.to_lowercase().contains(&q)
+                && !p.exe.to_lowercase().contains(&q)
+                && !p.pid.to_string().starts_with(&q)
+                && !p.windows.iter().any(|w| w.to_lowercase().contains(&q))
+            {
                 continue;
             }
             // Those that hide their file stand alone, by name.
@@ -368,7 +373,14 @@ impl Tasks {
             Do::Copy(s) => self.asks.push(Ask::Say(s)),
             Do::Priorities => {
                 let at = self.menu.as_ref().map_or(ui.i.mouse, |m| m.at);
-                let m = [("Realtime", Priority::Realtime), ("High", Priority::High), ("Above normal", Priority::Above), ("Normal", Priority::Normal), ("Below normal", Priority::Below), ("Low", Priority::Low)];
+                let m = [
+                    ("Realtime", Priority::Realtime),
+                    ("High", Priority::High),
+                    ("Above normal", Priority::Above),
+                    ("Normal", Priority::Normal),
+                    ("Below normal", Priority::Below),
+                    ("Low", Priority::Low),
+                ];
                 self.menu = Some(Menu::new(at, m.into_iter().map(|(n, p)| Item::new(g::SPEED, n, Do::Set(p))).collect(), ui.i.now));
             }
             Do::Service(s, on) => self.asks.push(Ask::SetService(s, on)),
@@ -549,7 +561,9 @@ impl Tasks {
     }
     fn draw_side(&mut self, ui: &mut Ui, side: Rect) {
         let mut a = rect(side.x, side.y + 2.0, side.w, side.h);
-        for (n, (p, gl, name)) in [(Page::Procs, g::APPS, "Processes"), (Page::Speed, g::SPEED, "Performance"), (Page::Starts, g::POWER, "Startup apps"), (Page::Services, g::SERVICE, "Services")].into_iter().enumerate() {
+        for (n, (p, gl, name)) in
+            [(Page::Procs, g::APPS, "Processes"), (Page::Speed, g::SPEED, "Performance"), (Page::Starts, g::POWER, "Startup apps"), (Page::Services, g::SERVICE, "Services")].into_iter().enumerate()
+        {
             let r = a.cut_top(40.0).inset(1.0, 2.0);
             let i = nth(id("page"), n);
             let on = self.page == p;
@@ -719,7 +733,12 @@ impl Tasks {
                     let title = g.procs.iter().find_map(|p| p.windows.first().cloned());
                     let hung = g.procs.iter().any(|p| p.hung);
                     let eco = g.procs.iter().all(|p| p.eco);
-                    let h = self.draw_row(ui, r, (&g.key, 0), Line { name: &g.name, sub: title.as_deref(), exe: &g.exe, count: if many { g.procs.len() } else { 0 }, load: (g.cpu, g.memory, g.disk, g.gpu), hung, eco, deep: false });
+                    let h = self.draw_row(
+                        ui,
+                        r,
+                        (&g.key, 0),
+                        Line { name: &g.name, sub: title.as_deref(), exe: &g.exe, count: if many { g.procs.len() } else { 0 }, load: (g.cpu, g.memory, g.disk, g.gpu), hung, eco, deep: false },
+                    );
                     let fold = rect(r.x + 8.0, r.y, 24.0, r.h);
                     if many {
                         let open = self.open.contains(&g.key);
@@ -824,7 +843,15 @@ impl Tasks {
         let (cpu, mem, disk, gpu) = l.load;
         let total = self.now.memory_total.max(1);
         // The more it takes, the warmer its cell.
-        for (n, (v, s)) in [(cpu * 1.6, if cpu < 0.0005 { "0%".into() } else { format!("{:.1}%", cpu * 100.0) }), ((mem as f32 / total as f32) * 3.5, bytes(mem)), ((disk / 1.2e8) as f32, rate(disk)), (gpu * 1.3, if gpu < 0.0005 { "0%".into() } else { format!("{:.1}%", gpu * 100.0) })].into_iter().enumerate() {
+        for (n, (v, s)) in [
+            (cpu * 1.6, if cpu < 0.0005 { "0%".into() } else { format!("{:.1}%", cpu * 100.0) }),
+            ((mem as f32 / total as f32) * 3.5, bytes(mem)),
+            ((disk / 1.2e8) as f32, rate(disk)),
+            (gpu * 1.3, if gpu < 0.0005 { "0%".into() } else { format!("{:.1}%", gpu * 100.0) }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let q = c[n + 1];
             if q.w < 20.0 {
                 continue;
@@ -920,11 +947,22 @@ impl Tasks {
                 if n.clock > 0.0 {
                     facts.push(("Speed", format!("{:.2} GHz", n.clock)));
                 }
-                facts.extend([("Processes", count(n.procs.len() as u64)), ("Threads", count(n.threads as u64)), ("Handles", count(n.handles as u64)), ("Up time", span(n.uptime)), ("Logical processors", n.cores.len().to_string())]);
+                facts.extend([
+                    ("Processes", count(n.procs.len() as u64)),
+                    ("Threads", count(n.threads as u64)),
+                    ("Handles", count(n.handles as u64)),
+                    ("Up time", span(n.uptime)),
+                    ("Logical processors", n.cores.len().to_string()),
+                ]);
                 ("CPU".to_string(), n.cpu_name.clone(), n.cpu)
             }
             "memory" => {
-                facts.extend([("In use", bytes(n.memory)), ("Available", bytes(n.memory_total.saturating_sub(n.memory))), ("Cached", bytes(n.cached)), ("Committed", format!("{} of {}", bytes(n.committed), bytes(n.commit_limit)))]);
+                facts.extend([
+                    ("In use", bytes(n.memory)),
+                    ("Available", bytes(n.memory_total.saturating_sub(n.memory))),
+                    ("Cached", bytes(n.cached)),
+                    ("Committed", format!("{} of {}", bytes(n.committed), bytes(n.commit_limit))),
+                ]);
                 ("Memory".into(), bytes(n.memory_total), part(n.memory, n.memory_total))
             }
             "gpu" => {

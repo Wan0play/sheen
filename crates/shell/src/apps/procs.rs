@@ -92,7 +92,8 @@ impl Clock {
         unsafe {
             if self.query.0.is_null() {
                 self.base = reg_u32(HKEY_LOCAL_MACHINE, CPU, "~MHz").unwrap_or(0) as f32 / 1000.0;
-                if PdhOpenQueryW(PCWSTR::null(), 0, &mut self.query) != 0 || PdhAddEnglishCounterW(self.query, w!(r"\Processor Information(_Total)\% Processor Performance"), 0, &mut self.counter) != 0 {
+                if PdhOpenQueryW(PCWSTR::null(), 0, &mut self.query) != 0 || PdhAddEnglishCounterW(self.query, w!(r"\Processor Information(_Total)\% Processor Performance"), 0, &mut self.counter) != 0
+                {
                     self.dead = true;
                     return self.base;
                 }
@@ -102,7 +103,11 @@ impl Clock {
                 return self.base;
             }
             let k = v.Anonymous.doubleValue as f32 / 100.0;
-            if k.is_finite() && k > 0.05 && k < 4.0 { self.base * k } else { self.base }
+            if k.is_finite() && k > 0.05 && k < 4.0 {
+                self.base * k
+            } else {
+                self.base
+            }
         }
     }
 }
@@ -115,7 +120,11 @@ impl Sampler {
         let cores_now = raw::cores(bytes(&table(8, 48 * 256))).into_iter().take_while(|c| c.1 > 0).collect::<Vec<_>>();
         let load = |a: (u64, u64), b: (u64, u64)| {
             let (idle, all) = (b.0.saturating_sub(a.0) as f64, b.1.saturating_sub(a.1) as f64);
-            if all > 0.0 { (1.0 - idle / all).clamp(0.0, 1.0) as f32 } else { 0.0 }
+            if all > 0.0 {
+                (1.0 - idle / all).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            }
         };
         let cores: Vec<f32> = if self.cores.len() == cores_now.len() { self.cores.iter().zip(&cores_now).map(|(a, b)| load(*a, *b)).collect() } else { vec![0.0; cores_now.len()] };
         let whole: u64 = if self.cores.len() == cores_now.len() { self.cores.iter().zip(&cores_now).map(|(a, b)| b.1.saturating_sub(a.1)).sum() } else { 0 };
@@ -234,7 +243,9 @@ impl Sampler {
             .map(|d| {
                 let mut now = DiskNow { name: format!("{} ({}:)", if d.label.is_empty() { "Local Disk" } else { &d.label }, d.letter), free: d.free, total: d.total, ..Default::default() };
                 let Some(n) = stats::drive(d.letter) else { return now };
-                let Some(w) = seen.get(&n).copied().or_else(|| stats::drive_work(n).map(|p| stats_at::Work { idle: p.IdleTime, time: p.QueryTime, read: p.BytesRead, written: p.BytesWritten })) else { return now };
+                let Some(w) = seen.get(&n).copied().or_else(|| stats::drive_work(n).map(|p| stats_at::Work { idle: p.IdleTime, time: p.QueryTime, read: p.BytesRead, written: p.BytesWritten })) else {
+                    return now;
+                };
                 seen.insert(n, w);
                 if let Some(o) = self.drives.get(&n) {
                     let time = (w.time - o.time).max(1) as f64;
@@ -297,10 +308,15 @@ fn open<T>(pid: u32, rights: PROCESS_ACCESS_RIGHTS, f: impl FnOnce(HANDLE) -> Re
 }
 fn eco(pid: u32) -> bool {
     let mut s = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ..Default::default() };
-    open(pid, PROCESS_QUERY_LIMITED_INFORMATION, |p| unsafe { GetProcessInformation(p, ProcessPowerThrottling, &mut s as *mut _ as _, size_of_val(&s) as u32) }).is_ok() && s.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0
+    open(pid, PROCESS_QUERY_LIMITED_INFORMATION, |p| unsafe { GetProcessInformation(p, ProcessPowerThrottling, &mut s as *mut _ as _, size_of_val(&s) as u32) }).is_ok()
+        && s.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0
 }
 pub fn set_eco(pid: u32, on: bool) -> Result<()> {
-    let s = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED, StateMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 } };
+    let s = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+    };
     open(pid, PROCESS_SET_INFORMATION, |p| unsafe {
         SetPriorityClass(p, if on { IDLE_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS })?;
         SetProcessInformation(p, ProcessPowerThrottling, &s as *const _ as _, size_of_val(&s) as u32)
@@ -370,7 +386,11 @@ fn expand(s: &str) -> String {
         let s = HSTRING::from(s);
         let mut b = vec![0u16; 4096];
         let n = windows::Win32::System::Environment::ExpandEnvironmentStringsW(&s, Some(&mut b)) as usize;
-        if n == 0 || n > b.len() { s.to_string() } else { util::text(&b) }
+        if n == 0 || n > b.len() {
+            s.to_string()
+        } else {
+            util::text(&b)
+        }
     }
 }
 /// `key` says where it is switched: who it is for, the place of the switch, and its name there.

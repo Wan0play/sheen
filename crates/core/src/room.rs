@@ -1,4 +1,4 @@
-//! The room Windows leaves for windows. It should not keep any free for a taskbar that nobody sees.
+//! The room Windows leaves for windows, and whether it keeps some of it for a taskbar that nobody sees.
 
 /// Left, top, right, bottom.
 pub type Sides = [i32; 4];
@@ -13,19 +13,14 @@ fn lies(screen: Sides, bar: Sides) -> (usize, i32) {
     }
 }
 
-/// What the room of a screen should be when the place of its hidden taskbar is still kept free, or nothing when it is not.
+/// Whether a screen still keeps the place of its hidden taskbar free.
 /// `ours` is what this bar keeps free itself: along the top or the bottom, and how much.
-pub fn without_taskbar(screen: Sides, room: Sides, bar: Sides, ours: Option<(bool, i32)>) -> Option<Sides> {
+pub fn keeps(screen: Sides, room: Sides, bar: Sides, ours: Option<(bool, i32)>) -> bool {
     let (side, thick) = lies(screen, bar);
-    let keep = ours.filter(|(top, _)| side == if *top { 1 } else { 3 }).map_or(0, |o| o.1);
+    let own = ours.filter(|(top, _)| side == if *top { 1 } else { 3 }).map_or(0, |o| o.1);
     let gap = (screen[side] - room[side]).abs();
     // Thicker than the taskbar: another program keeps something free there too, and that is its business.
-    if thick <= 0 || gap <= keep + 1 || gap > thick.max(keep) + 1 {
-        return None;
-    }
-    let mut room = room;
-    room[side] = if side < 2 { screen[side] + keep } else { screen[side] - keep };
-    Some(room)
+    thick > 0 && gap > own + 1 && gap <= thick.max(own) + 1
 }
 
 #[cfg(test)]
@@ -35,30 +30,24 @@ mod tests {
     const OURS: Option<(bool, i32)> = Some((false, 58));
 
     #[test]
-    fn a_hidden_taskbar_at_the_side_keeps_no_room() {
+    fn a_taskbar_at_the_side_keeps_its_room() {
         let bar = [3392, 0, 3440, 1440];
-        assert_eq!(without_taskbar(WIDE, [0, 0, 3392, 1382], bar, OURS), Some([0, 0, 3440, 1382]));
-        assert_eq!(without_taskbar(WIDE, [0, 0, 3440, 1382], bar, OURS), None, "all is well");
-        assert_eq!(without_taskbar(WIDE, [48, 0, 3440, 1382], [0, 0, 48, 1440], OURS), Some([0, 0, 3440, 1382]));
-        // It has moved out of sight already, and its place is still kept.
-        assert_eq!(without_taskbar(WIDE, [0, 0, 3392, 1382], [3438, 0, 3486, 1440], OURS), Some([0, 0, 3440, 1382]));
+        assert!(keeps(WIDE, [0, 0, 3392, 1382], bar, OURS));
+        assert!(!keeps(WIDE, [0, 0, 3440, 1382], bar, OURS), "all is well");
+        assert!(keeps(WIDE, [48, 0, 3440, 1382], [0, 0, 48, 1440], OURS));
+        let second = [3440, 360, 5360, 1440];
+        assert!(keeps(second, [3440, 360, 5312, 1382], [5312, 360, 5360, 1440], OURS));
     }
     #[test]
-    fn our_own_strip_stays() {
+    fn below_our_own_strip_covers_it() {
         let bar = [0, 1392, 3440, 1440];
-        assert_eq!(without_taskbar(WIDE, [0, 0, 3440, 1382], bar, OURS), None);
-        assert_eq!(without_taskbar(WIDE, [0, 0, 3440, 1392], bar, None), Some(WIDE), "the bar hides itself, so nothing is kept");
-        assert_eq!(without_taskbar(WIDE, [0, 58, 3440, 1392], bar, Some((true, 58))), Some([0, 58, 3440, 1440]));
+        assert!(!keeps(WIDE, [0, 0, 3440, 1382], bar, OURS));
+        assert!(keeps(WIDE, [0, 58, 3440, 1392], bar, Some((true, 58))), "ours is at the top");
     }
     #[test]
     fn what_other_programs_keep_free_is_theirs() {
-        assert_eq!(without_taskbar(WIDE, [0, 0, 3292, 1382], [3392, 0, 3440, 1440], OURS), None);
-        assert_eq!(without_taskbar(WIDE, [100, 0, 3440, 1382], [3392, 0, 3440, 1440], OURS), None);
-    }
-    #[test]
-    fn a_screen_left_of_the_main_one() {
-        let screen = [-1920, 200, 0, 1280];
-        assert_eq!(without_taskbar(screen, [-1920, 200, -48, 1222], [-48, 200, 0, 1280], OURS), Some([-1920, 200, 0, 1222]));
-        assert_eq!(without_taskbar(screen, screen, [0, 0, 0, 0], OURS), None);
+        assert!(!keeps(WIDE, [0, 0, 3292, 1382], [3392, 0, 3440, 1440], OURS));
+        assert!(!keeps(WIDE, [100, 0, 3440, 1382], [3392, 0, 3440, 1440], OURS));
+        assert!(!keeps(WIDE, WIDE, [0, 0, 0, 0], OURS));
     }
 }

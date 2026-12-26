@@ -2,8 +2,8 @@
 //! progress window, its questions and its shield are the ones everybody knows.
 use super::disk;
 use smooth_apps::files::{Msg, Op};
-use smooth_apps::{pack, raw};
 use smooth_apps::text::{ext_of, join, name_of, parent_of};
+use smooth_apps::{pack, raw};
 use smooth_platform::util::{hwnd, take};
 use std::cell::RefCell;
 use std::os::windows::process::CommandExt;
@@ -267,7 +267,9 @@ pub fn run(owner: isize, op: Op) -> Msg {
             for (from, to) in pairs {
                 match back(&from, &to) {
                     Ok(()) => made.push(to),
-                    Err(e) if e.code() == HRESULT::from_win32(ERROR_ALREADY_EXISTS.0) || e.code() == HRESULT::from_win32(ERROR_FILE_EXISTS.0) => return bad(format!("There already is something called {}", name_of(&to))),
+                    Err(e) if e.code() == HRESULT::from_win32(ERROR_ALREADY_EXISTS.0) || e.code() == HRESULT::from_win32(ERROR_FILE_EXISTS.0) => {
+                        return bad(format!("There already is something called {}", name_of(&to)))
+                    }
                     Err(e) => return bad(e.message()),
                 }
             }
