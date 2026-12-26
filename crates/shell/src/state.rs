@@ -123,7 +123,7 @@ pub enum Slide {
     App(String),
     Seek,
     Tint,
-    Glow,
+    Light,
     IconSize,
 }
 
@@ -430,7 +430,7 @@ impl State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
         let now = os::util::local_now();
         State {
-            pal: Palette::new(true, accent, cfg.look.tint).lit(cfg.look.glow),
+            pal: Palette::new(true, accent, cfg.look.tint).lit(cfg.look.light),
             cfg,
             look,
             accent,

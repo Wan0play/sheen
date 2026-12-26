@@ -210,7 +210,7 @@ impl Overlay {
             bars,
             panels,
             touch,
-            style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st), &st.pal)?,
+            style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st))?,
             wall: None,
             calm: false,
             calm_at: None,
@@ -263,8 +263,8 @@ impl Overlay {
     }
 
     /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour. `mixed`: of the picture
-    /// only while nothing else is behind the islands.
-    pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>, mixed: bool) -> Result<()> {
+    /// only while nothing else is behind the islands. `clear`: Windows does not blur, so see through it.
+    pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>, mixed: bool, clear: bool) -> Result<()> {
         let backdrop = match wall {
             _ if solid => Backdrop::Solid,
             Some(b) => {
@@ -273,15 +273,18 @@ impl Overlay {
                 l.stretch()?;
                 let brush = l.brush().cast()?;
                 self.wall = Some(l);
-                if mixed {
+                if clear {
+                    Backdrop::Clear(Some(brush))
+                } else if mixed {
                     Backdrop::Mixed(brush)
                 } else {
                     Backdrop::Wallpaper(brush)
                 }
             }
+            None if clear => Backdrop::Clear(None),
             None => Backdrop::Live,
         };
-        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st), &st.pal)?;
+        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
             s.redo(&cx, &self.style)?;
@@ -457,6 +460,9 @@ impl Overlay {
                     };
                     let time = if p.what == What::Switcher { motion.popover().mul_f32(0.6) } else { motion.popover() };
                     s.glass.pop_in((at.0 * self.scale, at.1 * self.scale), time)?;
+                    if !matches!(p.what, What::Menu(_) | What::Tip(_) | What::Switcher) {
+                        s.glass.gleam(self.scale, motion.gleam(), time / 2)?;
+                    }
                     *slot = Some(s);
                 }
                 (Some(_), None) => {
@@ -680,6 +686,10 @@ impl Overlay {
         }
         .and_then(|_| self.lens.strength(x.is_some() as u8 as f32, motion.popover()));
     }
+    /// The light on the glass goes with the pointer. `at` in units of the interface.
+    pub fn shine(&self, at: Option<(f32, f32)>, motion: Motion) {
+        let _ = self.lens.shine(at.map(|(x, y)| (x * self.scale, y * self.scale)), motion.popover());
+    }
     pub fn lens_to(&self, x: f32) {
         let left = self.island(Island::Apps).map_or(0.0, |r| r.x);
         let _ = self.lens.follow((x - left) * self.scale);
@@ -688,6 +698,9 @@ impl Overlay {
     pub fn levels(&self, v: &[f32; 5], time: Duration) {
         for (_, s) in &self.bar {
             s.page.levels(v, time);
+            // The low notes carry it.
+            let loud = if s.page.has_wave() { v[0] * 0.55 + v[1] * 0.30 + v[2] * 0.15 } else { 0.0 };
+            let _ = s.glass.pulse(loud, time);
         }
     }
     pub fn has_wave(&self) -> bool {

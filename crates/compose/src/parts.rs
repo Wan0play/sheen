@@ -274,16 +274,20 @@ impl Caret {
     }
 }
 
-/// How far the pointer reaches: icons near it grow. One per bar.
+/// How far the pointer reaches: icons near it grow, and light falls on the glass around it. One per screen.
 pub struct Lens {
     pub props: CompositionPropertySet,
+    lit: Cell<bool>,
 }
 impl Lens {
     pub fn new(gfx: &Gfx) -> Result<Lens> {
         let props = gfx.compositor.CreatePropertySet()?;
         props.InsertScalar(h!("x"), 0.0)?;
         props.InsertScalar(h!("k"), 0.0)?;
-        Ok(Lens { props })
+        for n in [h!("lx"), h!("ly"), h!("lk")] {
+            props.InsertScalar(n, 0.0)?;
+        }
+        Ok(Lens { props, lit: Cell::new(false) })
     }
     /// Let a visual centred at `x` (in the lens' coordinates) grow up to `max` times.
     pub fn attach(&self, v: &Visual, reach: f32, max: f32) -> Result<()> {
@@ -297,6 +301,22 @@ impl Lens {
     }
     pub fn follow(&self, x: f32) -> Result<()> {
         self.props.InsertScalar(h!("x"), x)
+    }
+    /// The light is where the pointer is, in pixels of the overlay, and goes out without one.
+    pub fn shine(&self, at: Option<(f32, f32)>, time: Duration) -> Result<()> {
+        if let Some((x, y)) = at {
+            self.props.InsertScalar(h!("lx"), x)?;
+            self.props.InsertScalar(h!("ly"), y)?;
+        }
+        if self.lit.replace(at.is_some()) == at.is_some() {
+            return Ok(());
+        }
+        let c = self.props.Compositor()?;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrame(1.0, at.is_some() as u8 as f32)?;
+        // It comes quickly and lingers when it goes.
+        a.SetDuration(span((if at.is_some() { time } else { time * 4 }).max(Duration::from_millis(1))))?;
+        self.props.StartAnimation(h!("lk"), &a)
     }
     /// 1 while the pointer is over the bar, 0 otherwise.
     pub fn strength(&self, k: f32, time: Duration) -> Result<()> {

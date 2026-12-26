@@ -249,11 +249,56 @@ pub fn own(json: &str, from: &str, seen: i64) -> Vec<Plan> {
     list.iter().filter_map(plan).collect()
 }
 
+/// What the command line tool of Antigravity says (`agy usage --json`): what is left of the limits of each group of models.
+/// Gemini is a service of its own to those who use it; the other models there count as Antigravity.
+pub fn antigravity(json: &str, seen: i64) -> Vec<Plan> {
+    let Ok(v) = serde_json::from_str::<Value>(json) else { return vec![] };
+    let groups = v.pointer("/command/data/groups").or_else(|| v.get("groups")).and_then(Value::as_array);
+    let mut out: Vec<Plan> = vec![];
+    for g in groups.into_iter().flatten() {
+        let windows: Vec<Window> = g
+            .get("buckets")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|b| {
+                let left = num(b, &["remaining_fraction", "remainingFraction"])?;
+                let length = match b.get("window").and_then(Value::as_str)? {
+                    "5h" => 5 * 3600,
+                    "weekly" => 7 * DAY,
+                    _ => return None,
+                };
+                let resets_at = b.get("reset_time").or_else(|| b.get("resetTime")).and_then(moment).unwrap_or(0);
+                Some(Window { label: String::new(), used: ((1.0 - left) * 100.0).clamp(0.0, 100.0) as f32, resets_at, length })
+            })
+            .collect();
+        let gemini = g.get("name").and_then(Value::as_str).is_some_and(|n| n.to_lowercase().contains("gemini"));
+        let (id, name) = if gemini { ("gemini", "Gemini") } else { ("antigravity", "Antigravity") };
+        if windows.is_empty() || out.iter().any(|p| p.id == id) {
+            continue;
+        }
+        out.push(Plan { id: id.into(), name: name.into(), maker: name.into(), windows, seen, spare: 0 });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn win(used: f32, resets_at: i64, length: i64) -> Window {
         Window { label: String::new(), used, resets_at, length }
+    }
+    #[test]
+    fn antigravity_is_gemini_and_the_rest() {
+        let json = r#"{"command":{"data":{"groups":[
+            {"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.5,"reset_time":"1970-01-02T00:00:00Z"},{"window":"5h","remaining_fraction":1}]},
+            {"name":"Claude and GPT models","buckets":[{"window":"5h","remaining_fraction":0.25},{"window":"never"}]},
+            {"name":"Empty","buckets":[]}]}}}"#;
+        let p = antigravity(json, 3);
+        assert_eq!(p.iter().map(|p| (p.id.as_str(), p.name.as_str(), p.windows.len())).collect::<Vec<_>>(), [("gemini", "Gemini", 2), ("antigravity", "Antigravity", 1)]);
+        assert_eq!((p[0].windows[0].used, p[0].windows[0].resets_at, p[0].windows[0].length), (50.0, DAY, 7 * DAY));
+        assert_eq!((p[1].windows[0].used, p[1].windows[0].length, p[1].seen), (75.0, 5 * 3600, 3));
+        assert!(antigravity("nope", 0).is_empty() && antigravity(r#"{"command":{"data":{"groups":7}}}"#, 0).is_empty());
     }
     #[test]
     fn reads_claude() {

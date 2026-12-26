@@ -323,7 +323,7 @@ impl Page {
             out = ui.out;
         })?;
         self.out = out;
-        self.parts(cx)?;
+        self.parts(cx, glass)?;
         self.sprites(cx)?;
         match self.out.body {
             Some((area, total)) => {
@@ -368,7 +368,7 @@ impl Page {
         Ok(())
     }
 
-    fn parts(&mut self, cx: &Cx) -> Result<()> {
+    fn parts(&mut self, cx: &Cx, glass: &Glass) -> Result<()> {
         let (k, pal, kids) = (cx.scale, &cx.st.pal, self.root.Children()?);
         let area = (self.size.w, self.size.h);
         match self.out.ring {
@@ -389,6 +389,9 @@ impl Page {
         match self.out.wave {
             Some((r, c)) => {
                 let r = px(r, k);
+                if self.wave.as_ref().is_none_or(|w| w.1 != c) {
+                    glass.aura_color(c)?;
+                }
                 match &mut self.wave {
                     Some((at, col, w)) if *at == r => {
                         if *col != c {
@@ -797,7 +800,7 @@ pub struct Surface {
 impl Surface {
     /// `anchor`: the point that stays while the glass grows.
     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
-        let glass = Glass::new(cx.gfx, overlay)?;
+        let glass = Glass::new(cx.gfx, overlay, cx.lens, cx.scale.round().max(1.0))?;
         if matches!(what, What::Menu(_)) {
             glass.over()?;
         }
@@ -857,8 +860,14 @@ impl Surface {
         } else if sized || other || dirty & views::topics(what) != 0 {
             self.page.paint(cx, &self.glass, what, r, false)?;
         }
+        // A panel that grows out of the bar, not one that changes a little.
+        let opens = r.h > self.rect.h * 1.8 && r.h > 120.0;
         self.rect = r;
-        self.glass.move_to(self.shape(cx, r), spring)
+        self.glass.move_to(self.shape(cx, r), spring)?;
+        if opens && spring.is_some() {
+            self.glass.gleam(cx.scale, cx.motion.gleam(), cx.motion.content_out())?;
+        }
+        Ok(())
     }
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {

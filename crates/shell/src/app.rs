@@ -1138,31 +1138,62 @@ impl App {
             },
             reduced: !sys.animations,
         };
-        self.st.pal = Palette::new(dark, accent, cfg.look.tint).lit(cfg.look.glow);
+        self.st.pal = Palette::new(dark, accent, cfg.look.tint).lit(cfg.look.light);
     }
     /// Without transparency in Windows there is nothing to blur.
     fn solid(&self) -> bool {
-        !self.st.look.transparency || self.st.cfg.look.glass == Glass::Solid
+        self.st.cfg.look.glass == Glass::Solid || !self.st.look.transparency && !self.clear_glass()
+    }
+    /// With its transparency switched off, Windows gives us nothing blurred. Who asks for live glass here still gets glass.
+    fn clear_glass(&self) -> bool {
+        !self.st.look.transparency && matches!(self.st.cfg.look.glass, Glass::Live | Glass::Mixed) && util::win11()
     }
     fn wallpaper_glass(&self) -> bool {
         self.st.cfg.look.glass == Glass::Wallpaper || (matches!(self.st.cfg.look.glass, Glass::Live | Glass::Mixed) && !util::win11())
     }
     fn mixed_glass(&self) -> bool {
-        self.st.cfg.look.glass == Glass::Mixed && !self.wallpaper_glass() && !self.solid()
+        self.st.cfg.look.glass == Glass::Mixed && !self.wallpaper_glass() && !self.solid() && !self.clear_glass()
     }
     pub fn restyle(&mut self) {
         let solid = self.solid();
         let mixed = self.mixed_glass();
-        let use_wall = mixed || self.wallpaper_glass();
+        let clear = self.clear_glass();
+        let use_wall = mixed || clear || self.wallpaper_glass();
         for s in &mut self.screens {
             let wall = self.walls.get(&s.m.id).filter(|_| use_wall);
-            let _ = s.restyle(&self.st, self.motion, solid, wall, mixed);
+            let _ = s.restyle(&self.st, self.motion, solid, wall, mixed, clear);
         }
         self.dirty = topic::ALL;
+        self.write_about();
+    }
+    /// What this copy found, for whoever has to find out why it looks the way it does. It stays on this computer.
+    fn write_about(&self) {
+        let l = &self.st.look;
+        let glass = if self.solid() {
+            "solid"
+        } else if self.clear_glass() {
+            "clear"
+        } else if self.mixed_glass() {
+            "mixed"
+        } else if self.wallpaper_glass() {
+            "wallpaper"
+        } else {
+            "live"
+        };
+        let curve = ["not used", "works", "not supported"][smooth_compose::glass::TAMED.load(std::sync::atomic::Ordering::Relaxed).min(2) as usize];
+        let screens: Vec<String> = self.screens.iter().map(|s| format!("{}x{} at {:.2}, wallpaper {}", s.m.w, s.m.h, s.m.scale, if self.walls.contains_key(&s.m.id) { "read" } else { "not read" })).collect();
+        let text = format!(
+            "Windows transparency effects: {}\nWindows animation effects: {}\nglass: {glass}\ntone curve: {curve}\ntrial: {}\nscreens: {}\n",
+            l.transparency,
+            l.animations,
+            self.run.trial,
+            screens.join("; ")
+        );
+        let _ = std::fs::write(file("about.txt"), text);
     }
     pub fn wallpaper(&self) {
         let mixed = self.mixed_glass();
-        let v = if mixed || self.wallpaper_glass() { self.screens.iter().map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect() } else { vec![] };
+        let v = if mixed || self.clear_glass() || self.wallpaper_glass() { self.screens.iter().map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect() } else { vec![] };
         let main = self.screens.first().map_or((0, 0), |s| (s.m.x + s.m.w / 2, s.m.y + s.m.h / 2));
         jobs::wallpaper(&self.link, main, v, mixed);
     }

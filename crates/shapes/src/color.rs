@@ -140,7 +140,7 @@ pub struct Palette {
     /// The opaque fallback when Windows' transparency effects are off.
     pub solid: Color,
     pub rim: Color,
-    /// How strongly the accent lights the edges and the surroundings of the glass, 0–1.
+    /// How strongly the light at the pointer plays on the glass, 0–1.
     pub lit: f32,
     pub good: Color,
     pub warn: Color,
@@ -152,29 +152,34 @@ impl Palette {
         self.lit = if how.is_finite() { how.clamp(0.0, 1.0) } else { 0.0 };
         self
     }
-    /// The colours of the glass from top to bottom: light falls on the upper edge and a little of the accent collects below.
-    pub fn sheen(&self) -> Vec<(f32, Color)> {
-        let ((top, low), l) = (self.tint, self.lit);
-        if l == 0.0 {
-            return vec![(0.0, top), (1.0, low)];
+    /// The cut edge of the glass at rest, from top to bottom: the sky in the upper edge, the ground in the lower one.
+    pub fn edge(&self) -> [(f32, Color); 4] {
+        let w = Color::WHITE;
+        if self.dark {
+            [(0.0, w.alpha(0.44)), (0.30, w.alpha(0.15)), (0.72, w.alpha(0.07)), (1.0, w.alpha(0.22))]
+        } else {
+            [(0.0, w.alpha(0.95)), (0.30, w.alpha(0.70)), (0.72, w.alpha(0.45)), (1.0, w.alpha(0.75))]
         }
-        let light = if self.dark { 0.10 } else { 0.30 };
-        let bright = top.mix(Color::WHITE.alpha(top.a), light * l);
-        let warm = low.mix(self.accent.alpha(low.a), if self.dark { 0.09 } else { 0.05 } * l);
-        vec![(0.0, bright), (0.42, top), (0.70, low), (1.0, warm)]
     }
-    /// The edge from the upper left to the lower right: a bright glint, then the accent.
-    pub fn edge(&self) -> Vec<(f32, Color)> {
-        let (r, l) = (self.rim, self.lit);
-        if l == 0.0 {
-            return vec![(0.0, r), (1.0, r.alpha(r.a * 0.3))];
+    /// What the glass makes of the light behind it: `most`, `bend` and `least` of `most * x ^ bend + least`.
+    pub fn curve(&self) -> (f32, f32, f32) {
+        if self.dark {
+            (0.50, 0.66, 0.03)
+        } else {
+            (0.50, 1.0, 0.50)
         }
-        let glint = r.alpha((r.a + 0.44 * l).min(1.0));
-        vec![(0.0, glint), (0.30, r.alpha((r.a + 0.16 * l).min(1.0))), (0.62, r.mix(self.accent.alpha(0.20 + 0.40 * l), l)), (1.0, r.mix(self.accent.alpha(0.30 + 0.60 * l), l))]
+    }
+    pub fn through(&self, x: f32) -> f32 {
+        let (most, bend, least) = self.curve();
+        most * x.powf(bend) + least
+    }
+    /// The light at the pointer: white, with a breath of the accent.
+    pub fn spark(&self) -> Color {
+        Color::WHITE.mix(self.accent.alpha(1.0), 0.14)
     }
     pub fn new(dark: bool, accent: Color, strength: f32) -> Self {
         let (h, _, _) = accent.hsl();
-        let strength = strength.clamp(0.3, 0.95);
+        let strength = strength.clamp(0.05, 0.95);
         let on_accent = if accent.contrast(rgb(0x101014)) >= accent.contrast(Color::WHITE) { rgb(0x101014) } else { Color::WHITE };
         if dark {
             let base = Color::from_hsl(h, 0.16, 0.075);
@@ -263,23 +268,28 @@ mod tests {
     }
     #[test]
     fn light_stays_within_its_bounds() {
-        let p = Palette::new(true, rgb(0x2ee6d6), 0.5);
-        assert_eq!(p.sheen(), [(0.0, p.tint.0), (1.0, p.tint.1)], "nothing changes without it");
         for (dark, lit) in [(true, 0.5), (true, 7.0), (false, 1.0), (true, f32::NAN)] {
-            let p = Palette::new(dark, rgb(0x2ee6d6), 0.5).lit(lit);
+            let p = Palette::new(dark, rgb(0x2ee6d6), 0.2).lit(lit);
             assert!((0.0..=1.0).contains(&p.lit));
-            for (at, c) in p.sheen().into_iter().chain(p.edge()) {
+            for (at, c) in p.edge().into_iter().chain([(0.0, p.spark())]) {
                 assert!((0.0..=1.0).contains(&at) && [c.r, c.g, c.b, c.a].iter().all(|v| (0.0..=1.0).contains(v)), "{at} {c:?}");
             }
         }
     }
     #[test]
-    fn text_is_readable_on_lit_glass() {
+    fn text_is_readable_on_clear_glass() {
+        // Whatever is behind it, a white page included.
         for h in (0..360).step_by(15) {
-            let p = Palette::new(true, vivid(Color::from_hsl(h as f32, 0.9, 0.4)), 0.5).lit(1.0);
-            // Even over white, the brightest there can be behind it.
-            for (_, c) in p.sheen() {
-                assert!(p.text.contrast(Color::from_hsl(0.0, 0.0, 0.45).mix(c.alpha(1.0), c.a)) > 4.5, "hue {h}");
+            let accent = vivid(Color::from_hsl(h as f32, 0.9, 0.4));
+            for (dark, tint) in [(true, 0.2), (false, 0.5)] {
+                let p = Palette::new(dark, accent, tint);
+                for behind in [0.0, 0.2, 0.5, 0.8, 1.0] {
+                    let v = p.through(behind);
+                    for t in [p.tint.0, p.tint.1] {
+                        let seen = Color { r: v, g: v, b: v, a: 1.0 }.mix(t.alpha(1.0), t.a);
+                        assert!(p.text.contrast(seen) > 4.5, "dark {dark} hue {h} over {behind}: {}", p.text.contrast(seen));
+                    }
+                }
             }
         }
     }

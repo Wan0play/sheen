@@ -10,6 +10,7 @@ use windows::Win32::System::WinRT::Graphics::Direct2D::*;
 pub enum Value {
     F32(f32),
     U32(u32),
+    Bool(bool),
 }
 
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
@@ -22,6 +23,18 @@ pub struct Effect {
 impl Effect {
     pub fn saturation(source: IGraphicsEffectSource, amount: f32) -> IGraphicsEffect {
         Effect { id: CLSID_D2D1Saturation, values: vec![Value::F32(amount)], source }.into()
+    }
+    /// Every colour channel becomes `most * x ^ bend + least`; the alpha channel stays. With a `bend` below one, dark
+    /// things are let through nearly as they are, and bright ones are held back.
+    pub fn curve(source: IGraphicsEffectSource, most: f32, bend: f32, least: f32) -> IGraphicsEffect {
+        let mut values = vec![];
+        for on in [true, true, true, false] {
+            // Amplitude, exponent, offset, and whether to leave the channel alone.
+            let (a, e, o) = if on { (most, bend, least) } else { (1.0, 1.0, 0.0) };
+            values.extend([Value::F32(a), Value::F32(e), Value::F32(o), Value::Bool(!on)]);
+        }
+        values.push(Value::Bool(true));
+        Effect { id: CLSID_D2D1GammaTransfer, values, source }.into()
     }
     pub fn blur(source: IGraphicsEffectSource, sigma: f32) -> IGraphicsEffect {
         // Deviation, optimisation (balanced), border (hard: no transparent edge creeping in).
@@ -52,6 +65,7 @@ impl IGraphicsEffectD2D1Interop_Impl for Effect_Impl {
         match self.values.get(i as usize) {
             Some(Value::F32(v)) => PropertyValue::CreateSingle(*v)?.cast(),
             Some(Value::U32(v)) => PropertyValue::CreateUInt32(*v)?.cast(),
+            Some(Value::Bool(v)) => PropertyValue::CreateBoolean(*v)?.cast(),
             None => Err(E_INVALIDARG.into()),
         }
     }

@@ -379,6 +379,8 @@ fn age(p: &std::path::Path) -> Option<i64> {
 pub struct Found {
     /// Accounts T3 Code knows; `None` when it is not on this PC.
     pub t3: Option<usize>,
+    /// Services the tool of Antigravity told about; `None` when it is not on this PC.
+    pub antigravity: Option<usize>,
     /// Accounts in each source of one's own.
     pub own: Vec<usize>,
 }
@@ -411,7 +413,9 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
         // It reads all accounts together, so one that stayed behind was removed there.
         let newest = t3.iter().map(|p| p.seen).max().unwrap_or(0);
         t3.retain(|p| p.seen > newest - 86400);
-        let mut found = Found { t3: files.map(|_| t3.len()), own: vec![] };
+        let agy = if cfg.antigravity { agy().map(|exe| antigravity(&exe)) } else { None };
+        let mut found = Found { t3: files.map(|_| t3.len()), antigravity: agy.as_ref().map(|a| a.len()), own: vec![] };
+        all.extend(agy.into_iter().flatten());
         if cfg.t3 {
             all.extend(t3);
         }
@@ -424,12 +428,14 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
             all.extend(own);
         }
         all = usage::merge(all);
-        // Claude and Codex first, accounts of one service together.
+        // Claude first, then Gemini, Antigravity and Codex, accounts of one service together.
         let maker: Vec<String> = all.iter().map(|p| p.maker.clone()).collect();
         all.sort_by_key(|p| match p.id.as_str() {
             "claude" => 0,
-            "codex" => 1,
-            _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
+            "gemini" => 1,
+            "antigravity" => 2,
+            "codex" => 3,
+            _ => 4 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
         });
         link.send(Msg::Limits(all, found));
     });
@@ -445,6 +451,50 @@ fn fetched(url: &str) -> String {
     kept.retain(|k| k.0 != url);
     kept.push((url.into(), Instant::now(), text.clone()));
     text
+}
+/// Where the command line tool of Antigravity is.
+fn agy() -> Option<PathBuf> {
+    let under = |var: &str, rest: &[&str]| std::env::var_os(var).map(PathBuf::from).into_iter().flat_map(|d| rest.iter().map(move |r| d.join(r)).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let mut places = under("LOCALAPPDATA", &[r"agy\bin\agy.exe", r"Programs\agy\bin\agy.exe", r"agy\agy.exe"]);
+    places.extend(under("USERPROFILE", &[r".gemini\bin\agy.exe", r".local\bin\agy.exe"]));
+    // Only whole paths: an empty or relative entry would mean whatever folder this was started in.
+    places.extend(std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).filter(|d| d.is_absolute()).map(|d| d.join("agy.exe")).collect::<Vec<_>>()));
+    places.into_iter().find(|p| p.is_file())
+}
+/// It asks Google and takes a few seconds, so not more often than every five minutes, whatever the answer was.
+fn antigravity(exe: &std::path::Path) -> Vec<Plan> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    static KEPT: Mutex<Option<(Instant, Vec<Plan>)>> = Mutex::new(None);
+    // Held while it runs, so that nobody starts a second one in the meantime.
+    let mut kept = KEPT.lock().unwrap();
+    if let Some((_, plans)) = kept.as_ref().filter(|k| k.0.elapsed().as_secs() < 290) {
+        return plans.clone();
+    }
+    let ask = || {
+        const NO_WINDOW: u32 = 0x0800_0000;
+        let mut p = Command::new(exe).args(["usage", "--json"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(NO_WINDOW).spawn().ok()?;
+        // Read on the side: with a full pipe it would never end.
+        let mut from = p.stdout.take()?;
+        let text = std::thread::spawn(move || {
+            let mut b = vec![];
+            std::io::Read::read_to_end(&mut std::io::Read::take(&mut from, 1 << 20), &mut b).ok().map(|_| b)
+        });
+        let since = Instant::now();
+        // It may never answer, and the other limits must not wait for that.
+        while matches!(p.try_wait(), Ok(None)) {
+            if since.elapsed() > Duration::from_secs(20) {
+                let _ = p.kill();
+                let _ = p.wait();
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Some(usage::antigravity(&String::from_utf8_lossy(&text.join().ok()??), os::util::now()))
+    };
+    let plans = ask().unwrap_or_default();
+    *kept = Some((Instant::now(), plans.clone()));
+    plans
 }
 fn codex() -> Option<Plan> {
     use std::io::{Read, Seek, SeekFrom};

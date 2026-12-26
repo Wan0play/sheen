@@ -211,11 +211,11 @@ fn rows(l: &mut List, p: Page) {
             );
             if let Some(q) = l.row(tr("Tint"), tr("How strongly the glass is coloured"), 230.0) {
                 let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
-                l.ui.slider(r, (cfg.look.tint - 0.3) / 0.65, None, tr("Tint"), Slide::Tint);
+                l.ui.slider(r, (cfg.look.tint - 0.05) / 0.9, None, tr("Tint"), Slide::Tint);
             }
-            if let Some(q) = l.row(tr("Glow"), tr("The accent lights the edges of the glass"), 230.0) {
+            if let Some(q) = l.row(tr("Light"), tr("Reflections follow the pointer"), 230.0) {
                 let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
-                l.ui.slider(r, cfg.look.glow, None, tr("Glow"), Slide::Glow);
+                l.ui.slider(r, cfg.look.light, None, tr("Light"), Slide::Light);
             }
             accent(l);
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
@@ -373,6 +373,13 @@ fn rows(l: &mut List, p: Page) {
             } else {
                 l.button("Claude Code", tr("Reads your limits from its status line, never your account"), tr("Connect"), Act::ClaudeSetup);
             }
+            let sub = match st.found.antigravity {
+                _ if !cfg.ai.antigravity => tr("Asks the command line tool of Antigravity").to_string(),
+                None => tr("Needs agy, the command line tool of Antigravity").to_string(),
+                Some(0) => tr("No limits in there").to_string(),
+                Some(n) => plural(n as u64, "account with limits", "accounts with limits", ["konto z limitami", "konta z limitami", "kont z limitami"]),
+            };
+            l.toggle("Gemini, Antigravity", &sub, cfg.ai.antigravity, |c| c.ai.antigravity ^= true);
             l.toggle("Codex", tr("Reads what it writes down on this PC"), cfg.ai.codex, |c| c.ai.codex ^= true);
             for (i, s) in cfg.ai.sources.iter().enumerate() {
                 let name = if s.starts_with("https://") { short_url(s) } else { smooth_platform::util::file_stem(s) };
