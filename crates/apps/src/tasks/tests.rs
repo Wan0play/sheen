@@ -1,0 +1,117 @@
+use super::*;
+use crate::canvas::Nothing;
+
+const SIZE: (f32, f32) = (1100.0, 700.0);
+fn proc(pid: u32, name: &str, cpu: f32, mb: u64, window: bool) -> Proc {
+    Proc { pid, exe: format!("C:\\{name}.exe"), name: name.into(), cpu, memory: mb << 20, windows: if window { vec![format!("{name} window")] } else { vec![] }, ..Default::default() }
+}
+fn some() -> Tasks {
+    let mut t = Tasks::default();
+    let mut v = vec![proc(1, "back", 0.5, 10, false), proc(2, "web", 0.01, 300, true), proc(3, "web", 0.02, 100, false), proc(4, "edit", 0.1, 50, true)];
+    v.push(Proc { pid: 5, name: "System".into(), vital: true, ..Default::default() });
+    t.hear(Msg::Now(Box::new(Now { procs: v, memory: 1, memory_total: 2, ..Default::default() })), 1.0);
+    t
+}
+fn frame(t: &mut Tasks, i: &mut Input) {
+    let p = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    t.frame(&mut Nothing, i, &p, SIZE);
+    i.settle();
+    i.now += 0.016;
+}
+fn input() -> Input {
+    Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() }
+}
+
+#[test]
+fn programs_are_grouped_and_those_with_windows_come_first() {
+    let t = some();
+    let v: Vec<_> = t.groups.iter().map(|g| (g.name.as_str(), g.procs.len(), g.app)).collect();
+    assert_eq!(v, [("edit", 1, true), ("web", 2, true), ("back", 1, false), ("System", 1, false)]);
+    assert_eq!(t.groups[1].memory, 400 << 20);
+    assert!((t.groups[1].cpu - 0.03).abs() < 1e-6);
+}
+#[test]
+fn a_group_opens_and_one_of_it_can_be_ended() {
+    let (mut t, mut i) = (some(), input());
+    i.keys = vec![Key::Down];
+    frame(&mut t, &mut i);
+    i.keys = vec![Key::Down];
+    frame(&mut t, &mut i);
+    assert_eq!(t.pids(), [3, 2]);
+    i.keys = vec![Key::Right];
+    frame(&mut t, &mut i);
+    i.keys = vec![Key::Down];
+    frame(&mut t, &mut i);
+    assert_eq!(t.pids(), [3]);
+    t.asks();
+    i.keys = vec![Key::Delete];
+    frame(&mut t, &mut i);
+    assert_eq!(t.asks(), [Ask::End(vec![3])]);
+}
+#[test]
+fn windows_itself_is_not_ended() {
+    let (mut t, mut i) = (some(), input());
+    t.chosen = Some(("System".into(), 0));
+    t.asks();
+    i.keys = vec![Key::Delete];
+    frame(&mut t, &mut i);
+    assert!(!t.asks().iter().any(|a| matches!(a, Ask::End(_))));
+    assert!(t.say.is_some());
+}
+#[test]
+fn the_filter_looks_at_names_numbers_and_titles() {
+    let (mut t, mut i) = (some(), input());
+    i.ctrl = true;
+    i.keys = vec![Key::Char('F')];
+    frame(&mut t, &mut i);
+    i.ctrl = false;
+    i.text = "edit win".into();
+    frame(&mut t, &mut i);
+    assert_eq!(t.groups.len(), 1);
+    // It stays when new numbers come.
+    let n = t.now.clone();
+    t.hear(Msg::Now(Box::new(n)), 2.0);
+    assert_eq!(t.groups.len(), 1);
+    i.keys = vec![Key::Escape];
+    frame(&mut t, &mut i);
+    assert_eq!(t.groups.len(), 4);
+}
+#[test]
+fn something_new_is_run() {
+    let (mut t, mut i) = (some(), input());
+    i.ctrl = true;
+    i.keys = vec![Key::Char('N')];
+    frame(&mut t, &mut i);
+    i.ctrl = false;
+    i.text = " calc ".into();
+    frame(&mut t, &mut i);
+    t.asks();
+    i.keys = vec![Key::Enter];
+    frame(&mut t, &mut i);
+    assert_eq!(t.asks(), [Ask::Run("calc".into(), false)]);
+    assert!(t.running.is_none());
+}
+#[test]
+fn history_ends_and_every_page_can_be_drawn() {
+    let (mut t, mut i) = (some(), input());
+    for n in 0..200 {
+        let mut x = t.now.clone();
+        (x.cpu, x.cores) = (n as f32 / 200.0, vec![0.1; 16]);
+        x.nets = vec![NetNow { name: "a".into(), down: 1e9, up: f64::from(n), speed: 0 }];
+        t.hear(Msg::Now(Box::new(x)), n as f64);
+    }
+    assert_eq!(t.history["cpu"].len(), KEEP);
+    assert!(t.most("net a") >= 1e9);
+    let p = Palette::new(false, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    for page in [Page::Procs, Page::Speed, Page::Starts, Page::Services] {
+        t.turn(page, 1.0);
+        for what in ["cpu", "memory", "net a", "gone"] {
+            t.what = what.into();
+            t.cores ^= true;
+            for s in [(1.0, 1.0), (300.0, 200.0), (3440.0, 1400.0)] {
+                t.frame(&mut Nothing, &i, &p, s);
+            }
+        }
+    }
+    i.now += 1.0;
+}

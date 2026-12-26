@@ -1,0 +1,1169 @@
+//! The task manager: what runs, what it costs, and what starts by itself. The host measures; this decides and draws.
+use crate::canvas::Picture;
+use crate::text::{bytes, count, natural, rate, span};
+use crate::ui::{g, id, nth, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
+use crate::{rect, Canvas, Color, Palette, Rect};
+use smooth_core::edit::TextBox;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Proc {
+    pub pid: u32,
+    pub parent: u32,
+    pub exe: String,
+    /// What the program calls itself, or the name of its file.
+    pub name: String,
+    /// The titles of its windows.
+    pub windows: Vec<String>,
+    pub hung: bool,
+    /// 0–1 of the whole processor.
+    pub cpu: f32,
+    pub memory: u64,
+    /// Bytes a second, read and written.
+    pub disk: f64,
+    pub gpu: f32,
+    pub threads: u32,
+    pub handles: u32,
+    /// Slowed down on purpose.
+    pub eco: bool,
+    /// Windows itself; ending it ends everything.
+    pub vital: bool,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DiskNow {
+    pub name: String,
+    pub busy: f32,
+    pub read: f64,
+    pub write: f64,
+    pub free: u64,
+    pub total: u64,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NetNow {
+    pub name: String,
+    pub down: f64,
+    pub up: f64,
+    /// Bits a second the connection could do.
+    pub speed: u64,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Now {
+    pub procs: Vec<Proc>,
+    pub cpu: f32,
+    pub cores: Vec<f32>,
+    pub cpu_name: String,
+    /// GHz.
+    pub clock: f32,
+    pub memory: u64,
+    pub memory_total: u64,
+    pub committed: u64,
+    pub commit_limit: u64,
+    pub cached: u64,
+    pub disks: Vec<DiskNow>,
+    pub nets: Vec<NetNow>,
+    /// Load of each kind of engine, the busiest first.
+    pub gpu: Vec<(String, f32)>,
+    pub gpu_name: String,
+    pub gpu_memory: u64,
+    pub gpu_total: u64,
+    pub gpu_heat: Option<u32>,
+    pub threads: u32,
+    pub handles: u32,
+    pub uptime: u64,
+    pub admin: bool,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Start {
+    pub name: String,
+    pub command: String,
+    pub exe: String,
+    /// Where Windows keeps it; the host understands this.
+    pub key: String,
+    pub on: bool,
+    /// Only an administrator can change it.
+    pub admin: bool,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Service {
+    pub name: String,
+    pub title: String,
+    pub pid: u32,
+    pub running: bool,
+    /// How it starts, in words.
+    pub mode: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    Realtime,
+    High,
+    Above,
+    Normal,
+    Below,
+    Low,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ask {
+    End(Vec<u32>),
+    EndTree(u32),
+    Priority(Vec<u32>, Priority),
+    Eco(Vec<u32>, bool),
+    /// Bring its window forward.
+    Show(u32),
+    Reveal(String),
+    Properties(String),
+    Web(String),
+    Say(String),
+    Picture(String),
+    Starts,
+    SetStart(Start, bool),
+    Services,
+    SetService(String, bool),
+    Run(String, bool),
+    Admin,
+}
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Now(Box<Now>),
+    Picture(String, Option<Arc<Picture>>),
+    Starts(Vec<Start>),
+    Services(Vec<Service>),
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Procs,
+    Speed,
+    Starts,
+    Services,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum By {
+    Name,
+    Cpu,
+    Memory,
+    Disk,
+    Gpu,
+}
+#[derive(Clone, Debug, PartialEq)]
+enum Do {
+    End,
+    EndTree(u32),
+    Set(Priority),
+    Eco(bool),
+    Show(u32),
+    Reveal(String),
+    Properties(String),
+    Web(String),
+    Copy(String),
+    Priorities,
+    Service(String, bool),
+}
+/// All processes of one program.
+#[derive(Clone, Debug, Default)]
+struct Group {
+    key: String,
+    name: String,
+    exe: String,
+    procs: Vec<Proc>,
+    app: bool,
+    cpu: f32,
+    memory: u64,
+    disk: f64,
+    gpu: f32,
+}
+enum Row {
+    Head(&'static str, usize),
+    Group(usize),
+    Proc(usize, usize),
+}
+
+const KEEP: usize = 62;
+const FIND: &str = "find";
+const RUN: &str = "run";
+
+pub struct Tasks {
+    pub page: Page,
+    now: Now,
+    /// When the last numbers came.
+    at: f64,
+    came: f64,
+    groups: Vec<Group>,
+    open: HashSet<String>,
+    chosen: Option<(String, u32)>,
+    by: By,
+    down: bool,
+    scroll: [Scroll; 4],
+    history: HashMap<String, VecDeque<f32>>,
+    what: String,
+    cores: bool,
+    pics: HashMap<String, Option<Arc<Picture>>>,
+    starts: Option<Vec<Start>>,
+    services: Option<Vec<Service>>,
+    mem: Memory,
+    menu: Option<Menu<Do>>,
+    running: Option<(f64, bool)>,
+    say: Option<(String, f64)>,
+    asks: Vec<Ask>,
+}
+
+impl Default for Tasks {
+    fn default() -> Self {
+        Tasks {
+            page: Page::Procs,
+            now: Now::default(),
+            at: 0.0,
+            came: 0.0,
+            groups: vec![],
+            open: HashSet::new(),
+            chosen: None,
+            by: By::Cpu,
+            down: true,
+            scroll: Default::default(),
+            history: HashMap::new(),
+            what: "cpu".into(),
+            cores: false,
+            pics: HashMap::new(),
+            starts: None,
+            services: None,
+            mem: Memory::default(),
+            menu: None,
+            running: None,
+            say: None,
+            asks: vec![],
+        }
+    }
+}
+
+impl Tasks {
+    pub fn asks(&mut self) -> Vec<Ask> {
+        std::mem::take(&mut self.asks)
+    }
+    pub fn typing(&self) -> bool {
+        self.mem.focus.is_some()
+    }
+    pub fn hear(&mut self, m: Msg, t: f64) {
+        match m {
+            Msg::Now(n) => {
+                self.now = *n;
+                self.at = t;
+                self.remember();
+                self.group();
+            }
+            Msg::Picture(k, p) => {
+                self.pics.insert(k, p);
+            }
+            Msg::Starts(v) => self.starts = Some(v),
+            Msg::Services(v) => self.services = Some(v),
+            Msg::Failed(s) => self.say = Some((s, t)),
+        }
+    }
+    fn remember(&mut self) {
+        let n = &self.now;
+        let part = |a: u64, b: u64| if b > 0 { a as f32 / b as f32 } else { 0.0 };
+        let mut v = vec![("cpu".to_string(), n.cpu), ("memory".into(), part(n.memory, n.memory_total)), ("gpu".into(), n.gpu.first().map_or(0.0, |g| g.1))];
+        v.extend(n.cores.iter().enumerate().map(|(i, c)| (format!("core {i}"), *c)));
+        v.extend(n.disks.iter().map(|d| (format!("disk {}", d.name), d.busy)));
+        for w in &n.nets {
+            v.push((format!("net {}", w.name), w.down as f32));
+            v.push((format!("up {}", w.name), w.up as f32));
+        }
+        for (k, x) in v {
+            let h = self.history.entry(k).or_default();
+            h.push_back(x);
+            while h.len() > KEEP {
+                h.pop_front();
+            }
+        }
+    }
+    fn group(&mut self) {
+        let mut v: Vec<Group> = vec![];
+        let mut at: HashMap<String, usize> = HashMap::new();
+        let q = self.mem.boxes.get(&id(FIND)).map_or(String::new(), |b| b.text.trim().to_lowercase());
+        for p in &self.now.procs {
+            if !q.is_empty() && !p.name.to_lowercase().contains(&q) && !p.exe.to_lowercase().contains(&q) && !p.pid.to_string().starts_with(&q) && !p.windows.iter().any(|w| w.to_lowercase().contains(&q)) {
+                continue;
+            }
+            // Those that hide their file stand alone, by name.
+            let key = if p.exe.is_empty() { p.name.clone() } else { p.exe.to_lowercase() };
+            let n = *at.entry(key.clone()).or_insert_with(|| {
+                v.push(Group { key, name: p.name.clone(), exe: p.exe.clone(), ..Default::default() });
+                v.len() - 1
+            });
+            let g = &mut v[n];
+            g.app |= !p.windows.is_empty();
+            (g.cpu, g.memory, g.disk, g.gpu) = (g.cpu + p.cpu, g.memory + p.memory, g.disk + p.disk, g.gpu + p.gpu);
+            g.procs.push(p.clone());
+        }
+        let (by, down) = (self.by, self.down);
+        let order = |a: (&str, f32, u64, f64, f32), b: (&str, f32, u64, f64, f32)| {
+            // Hundredths of a percent would make the list dance.
+            let r = |v: f32| (v * 1000.0).round() as i64;
+            let o = match by {
+                By::Name => natural(a.0, b.0),
+                By::Cpu => r(a.1).cmp(&r(b.1)),
+                By::Memory => (a.2 >> 20).cmp(&(b.2 >> 20)),
+                By::Disk => ((a.3 / 1e4) as i64).cmp(&((b.3 / 1e4) as i64)),
+                By::Gpu => r(a.4).cmp(&r(b.4)),
+            };
+            (if down { o.reverse() } else { o }).then_with(|| b.2.cmp(&a.2)).then_with(|| natural(a.0, b.0))
+        };
+        for g in &mut v {
+            g.gpu = g.gpu.min(1.0);
+            g.procs.sort_by(|a, b| order((&a.name, a.cpu, a.memory, a.disk, a.gpu), (&b.name, b.cpu, b.memory, b.disk, b.gpu)));
+        }
+        v.sort_by(|a, b| b.app.cmp(&a.app).then_with(|| order((&a.name, a.cpu, a.memory, a.disk, a.gpu), (&b.name, b.cpu, b.memory, b.disk, b.gpu))));
+        self.groups = v;
+    }
+    fn rows(&self) -> Vec<Row> {
+        let apps = self.groups.iter().filter(|g| g.app).count();
+        let mut out = vec![];
+        for (n, g) in self.groups.iter().enumerate() {
+            if n == 0 && apps > 0 {
+                out.push(Row::Head("Apps", apps));
+            }
+            if n == apps {
+                out.push(Row::Head("Background processes", self.groups.len() - apps));
+            }
+            out.push(Row::Group(n));
+            if self.open.contains(&g.key) && g.procs.len() > 1 {
+                out.extend((0..g.procs.len()).map(|k| Row::Proc(n, k)));
+            }
+        }
+        out
+    }
+    /// The processes that are chosen: one, or a whole program.
+    fn pids(&self) -> Vec<u32> {
+        let Some((key, pid)) = &self.chosen else { return vec![] };
+        let Some(g) = self.groups.iter().find(|g| g.key == *key) else { return vec![] };
+        g.procs.iter().filter(|p| *pid == 0 || p.pid == *pid).map(|p| p.pid).collect()
+    }
+    fn vital(&self) -> bool {
+        let v = self.pids();
+        self.now.procs.iter().any(|p| p.vital && v.contains(&p.pid))
+    }
+    fn act(&mut self, d: Do, ui: &Ui) {
+        let v = self.pids();
+        match d {
+            Do::End if !v.is_empty() => {
+                if self.vital() {
+                    self.say = Some(("Windows needs this one to run".into(), ui.i.now));
+                } else {
+                    self.asks.push(Ask::End(v));
+                }
+            }
+            Do::EndTree(p) => self.asks.push(Ask::EndTree(p)),
+            Do::Set(p) => self.asks.push(Ask::Priority(v, p)),
+            Do::Eco(on) => self.asks.push(Ask::Eco(v, on)),
+            Do::Show(p) => self.asks.push(Ask::Show(p)),
+            Do::Reveal(p) => self.asks.push(Ask::Reveal(p)),
+            Do::Properties(p) => self.asks.push(Ask::Properties(p)),
+            Do::Web(s) => self.asks.push(Ask::Web(s)),
+            Do::Copy(s) => self.asks.push(Ask::Say(s)),
+            Do::Priorities => {
+                let at = self.menu.as_ref().map_or(ui.i.mouse, |m| m.at);
+                let m = [("Realtime", Priority::Realtime), ("High", Priority::High), ("Above normal", Priority::Above), ("Normal", Priority::Normal), ("Below normal", Priority::Below), ("Low", Priority::Low)];
+                self.menu = Some(Menu::new(at, m.into_iter().map(|(n, p)| Item::new(g::SPEED, n, Do::Set(p))).collect(), ui.i.now));
+            }
+            Do::Service(s, on) => self.asks.push(Ask::SetService(s, on)),
+            _ => {}
+        }
+    }
+    fn turn(&mut self, p: Page, now: f64) {
+        if self.page != p {
+            (self.page, self.came) = (p, now);
+            match p {
+                Page::Starts => self.asks.push(Ask::Starts),
+                Page::Services => self.asks.push(Ask::Services),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn frame(&mut self, c: &mut dyn Canvas, i: &Input, p: &Palette, size: (f32, f32)) -> Out {
+        let mut mem = std::mem::take(&mut self.mem);
+        let mut ui = Ui::new(c, i, &mut mem, p, size);
+        ui.live = self.menu.is_none() && self.running.is_none();
+        if ui.live {
+            self.keys(&mut ui);
+        }
+        let mut a = rect(10.0, 0.0, size.0 - 20.0, size.1 - 10.0);
+        let top = a.cut_top(56.0);
+        let side = a.cut_left(188.0);
+        a.cut_left(10.0);
+        self.draw_top(&mut ui, top);
+        self.draw_side(&mut ui, side);
+        ui.card(a, 16.0);
+        let t = ui.since(self.came, 0.28);
+        ui.clip(a);
+        ui.c.layer(t);
+        let b = a.offset(0.0, (1.0 - t) * 12.0);
+        match self.page {
+            Page::Procs => self.draw_procs(&mut ui, b),
+            Page::Speed => self.draw_speed(&mut ui, b),
+            Page::Starts => self.draw_starts(&mut ui, b),
+            Page::Services => self.draw_services(&mut ui, b),
+        }
+        ui.c.unlayer();
+        ui.unclip();
+        if self.running.is_some() {
+            ui.live = true;
+            self.draw_run(&mut ui, size);
+        }
+        if let Some(mut m) = self.menu.take() {
+            ui.live = true;
+            match m.run(&mut ui) {
+                Picked::Nothing => self.menu = Some(m),
+                Picked::Gone => {}
+                Picked::One(d) => {
+                    let at = m.at;
+                    self.act(d, &ui);
+                    if let Some(n) = &mut self.menu {
+                        n.at = at;
+                    }
+                }
+            }
+            ui.out.moving = true;
+        }
+        if let Some((s, at)) = self.say.clone() {
+            let k = ui.since(at, 0.2);
+            if i.now - at > 4.5 {
+                self.say = None;
+            } else {
+                let w = (ui.width(&s, 13.0, 500) + 44.0).min(size.0 - 40.0);
+                let b = rect((size.0 - w) / 2.0, size.1 - 64.0 + (1.0 - k) * 10.0, w, 38.0);
+                ui.c.layer(k);
+                ui.float(b, 19.0);
+                ui.say_mid(&s, b.inset(14.0, 0.0), 13.0, 500, p.text);
+                ui.c.unlayer();
+                ui.again(at + 4.51);
+            }
+        }
+        let out = ui.finish();
+        let started = std::mem::take(&mut self.mem);
+        mem.boxes.extend(started.boxes);
+        mem.focus = started.focus.or(mem.focus);
+        self.mem = mem;
+        out
+    }
+    fn keys(&mut self, ui: &mut Ui) {
+        for k in ui.i.keys.clone() {
+            match k {
+                Key::Char('F') if ui.i.ctrl => ui.m.focus = Some(id(FIND)),
+                Key::Char(c @ '1'..='4') if ui.i.ctrl => self.turn([Page::Procs, Page::Speed, Page::Starts, Page::Services][c as usize - '1' as usize], ui.i.now),
+                Key::Tab if ui.i.ctrl => {
+                    let all = [Page::Procs, Page::Speed, Page::Starts, Page::Services];
+                    let n = all.iter().position(|p| *p == self.page).unwrap_or(0);
+                    self.turn(all[(n + if ui.i.shift { 3 } else { 1 }) % 4], ui.i.now);
+                }
+                _ if ui.m.focus.is_some() => {}
+                Key::Delete => self.act(Do::End, ui),
+                Key::Char('N') if ui.i.ctrl => self.ask_run(ui),
+                Key::Up | Key::Down if self.page == Page::Procs => {
+                    let rows: Vec<(String, u32)> = self
+                        .rows()
+                        .iter()
+                        .filter_map(|r| match r {
+                            Row::Head(..) => None,
+                            Row::Group(n) => Some((self.groups[*n].key.clone(), 0)),
+                            Row::Proc(n, k) => Some((self.groups[*n].key.clone(), self.groups[*n].procs[*k].pid)),
+                        })
+                        .collect();
+                    let at = rows.iter().position(|r| Some(r) == self.chosen.as_ref());
+                    let to = match (at, k) {
+                        (None, _) => 0,
+                        (Some(n), Key::Up) => n.saturating_sub(1),
+                        (Some(n), _) => (n + 1).min(rows.len().saturating_sub(1)),
+                    };
+                    self.chosen = rows.get(to).cloned();
+                    self.scroll[0].show(to as f32 * 38.0, 90.0, ui.size.1 - 180.0);
+                }
+                Key::Left | Key::Right => {
+                    if let Some((key, _)) = &self.chosen {
+                        if k == Key::Right {
+                            self.open.insert(key.clone());
+                        } else {
+                            self.open.remove(key);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn ask_run(&mut self, ui: &mut Ui) {
+        self.running = Some((ui.i.now, false));
+        ui.m.boxes.insert(id(RUN), TextBox::default());
+        ui.m.focus = Some(id(RUN));
+    }
+
+    fn draw_top(&mut self, ui: &mut Ui, r: Rect) {
+        let a = ui.frame(rect(0.0, 0.0, ui.size.0, 56.0));
+        ui.say("Task Manager", rect(r.x + 14.0, r.y, 180.0, r.h), 15.0, 600, ui.p.text);
+        let w = (a.right() - 330.0 - 210.0).clamp(140.0, 340.0);
+        let find = rect((ui.size.0 - w) / 2.0, r.y + 11.0, w, 34.0);
+        ui.card(find, 12.0);
+        let mut q = find.inset(12.0, 0.0);
+        ui.c.icon(g::SEARCH, q.cut_left(16.0), 13.5, ui.p.dim);
+        q.cut_left(8.0);
+        let i = id(FIND);
+        if !ui.typed(i).is_empty() {
+            let x = q.cut_right(24.0).center(22.0, 22.0);
+            if ui.icon_button("unfind", x, g::CLOSE, "", true) {
+                ui.m.boxes.remove(&i);
+                self.regroup(ui);
+            }
+        }
+        let t = ui.field(i, q, "Name, file or number", 13.0);
+        if t.escape {
+            ui.m.boxes.remove(&i);
+            ui.m.focus = None;
+        }
+        if t.changed || t.escape {
+            self.regroup(ui);
+            if !matches!(self.page, Page::Procs | Page::Services | Page::Starts) {
+                self.turn(Page::Procs, ui.i.now);
+            }
+        }
+    }
+    /// The filter is with `ui` while we draw.
+    fn regroup(&mut self, ui: &Ui) {
+        self.mem.boxes.insert(id(FIND), TextBox::new(ui.typed(id(FIND))));
+        self.group();
+        self.mem.boxes.clear();
+    }
+    fn draw_side(&mut self, ui: &mut Ui, side: Rect) {
+        let mut a = rect(side.x, side.y + 2.0, side.w, side.h);
+        for (n, (p, gl, name)) in [(Page::Procs, g::APPS, "Processes"), (Page::Speed, g::SPEED, "Performance"), (Page::Starts, g::POWER, "Startup apps"), (Page::Services, g::SERVICE, "Services")].into_iter().enumerate() {
+            let r = a.cut_top(40.0).inset(1.0, 2.0);
+            let i = nth(id("page"), n);
+            let on = self.page == p;
+            let h = ui.hit(i, r);
+            ui.glow(i, r, 11.0, h, on);
+            let m = ui.go(nth(i, 1), on as u8 as f32, 18.0);
+            ui.c.fill(rect(r.x + 3.0, r.cy() - 9.0 * m, 3.0, 18.0 * m), 1.5, ui.p.accent.alpha(m));
+            let mut q = r.inset(14.0, 0.0);
+            ui.c.icon(gl, q.cut_left(18.0), 15.5, if on { ui.p.accent } else { ui.p.dim });
+            q.cut_left(11.0);
+            ui.say(name, q, 13.0, if on { 600 } else { 400 }, ui.p.text);
+            if h.click {
+                self.turn(p, ui.i.now);
+            }
+        }
+        a.cut_top(14.0);
+        // The four that matter, always in sight.
+        let n = self.now.clone();
+        let part = |a: u64, b: u64| if b > 0 { a as f32 / b as f32 } else { 0.0 };
+        let mut v = vec![("cpu".to_string(), "CPU", n.cpu), ("memory".into(), "Memory", part(n.memory, n.memory_total))];
+        if !n.gpu_name.is_empty() {
+            v.push(("gpu".into(), "GPU", n.gpu.first().map_or(0.0, |g| g.1)));
+        }
+        if let Some(d) = n.disks.iter().max_by(|a, b| a.busy.total_cmp(&b.busy)) {
+            v.push((format!("disk {}", d.name), "Disk", d.busy));
+        }
+        // The page about performance has them already.
+        if self.page == Page::Speed {
+            v.clear();
+        }
+        for (k, name, x) in v {
+            if a.h < 118.0 {
+                break;
+            }
+            let r = a.cut_top(56.0).inset(1.0, 3.0);
+            let i = nth(id("mini"), id(&k) as usize);
+            let h = ui.hit(i, r);
+            ui.c.fill(r, 12.0, ui.p.card);
+            ui.glow(i, r, 12.0, h, false);
+            ui.lit(r, 12.0, 0.6);
+            let x = ui.go(nth(i, 1), x, 6.0);
+            self.graph(ui, rect(r.x + 1.0, r.y + 16.0, r.w - 2.0, r.h - 17.0), &k, 1.0, load(ui.p, x), 1.5);
+            ui.say(name, rect(r.x + 12.0, r.y + 5.0, 100.0, 20.0), 12.0, 500, ui.p.dim);
+            ui.say_right(&pct(x), rect(r.x, r.y + 5.0, r.w - 12.0, 20.0), 12.5, 600, ui.p.text);
+            if h.click {
+                self.what = k;
+                self.turn(Page::Speed, ui.i.now);
+            }
+        }
+        let mut b = rect(side.x, side.bottom() - 44.0, side.w, 40.0);
+        if !self.now.admin && self.at > 0.0 {
+            let w = ui.width("Run as administrator", 12.5, 500);
+            if w + 50.0 < b.w {
+                let (_, c) = ui.chip("admin", b.x + 1.0, b.y + 4.0, Some(g::SHIELD), "Run as administrator", false, false);
+                if c {
+                    self.asks.push(Ask::Admin);
+                }
+            }
+        }
+        b.cut_top(0.0);
+    }
+
+    fn icon_of(&mut self, exe: &str) -> Option<Arc<Picture>> {
+        if exe.is_empty() {
+            return None;
+        }
+        if let Some(p) = self.pics.get(exe) {
+            return p.clone();
+        }
+        self.pics.insert(exe.into(), None);
+        self.asks.push(Ask::Picture(exe.into()));
+        None
+    }
+    fn columns(&self, r: Rect) -> ([Rect; 5], Rect) {
+        let mut a = rect(r.x + 16.0, r.y, r.w - 40.0, r.h);
+        let mut out = [rect(0.0, r.y, 0.0, r.h); 5];
+        for n in (1..5).rev() {
+            let w = [0.0, 78.0, 96.0, 96.0, 78.0][n];
+            if a.w - w > 200.0 {
+                out[n] = a.cut_right(w);
+                a.cut_right(4.0);
+            }
+        }
+        out[0] = a;
+        (out, a)
+    }
+    fn draw_procs(&mut self, ui: &mut Ui, r: Rect) {
+        let mut a = r;
+        let mut bar = a.cut_top(48.0);
+        // What can be done with the one that is chosen.
+        let x = bar.x + 9.0;
+        let (w, c) = ui.chip("runnew", x, bar.y + 8.0, Some(g::ADD), "Run new task", false, false);
+        if c {
+            self.ask_run(ui);
+        }
+        let v = self.pids();
+        let eco = !v.is_empty() && self.now.procs.iter().filter(|p| v.contains(&p.pid)).all(|p| p.eco);
+        if !v.is_empty() {
+            let label = if v.len() > 1 { format!("End {} processes", v.len()) } else { "End task".into() };
+            let (w2, c) = ui.chip("end", x + w + 6.0, bar.y + 8.0, Some(g::STOP), &label, false, true);
+            if c {
+                self.act(Do::End, ui);
+            }
+            let (_, c) = ui.chip("eco", x + w + w2 + 12.0, bar.y + 8.0, Some(g::LEAF), if eco { "Full speed" } else { "Efficiency mode" }, false, false);
+            if c {
+                self.act(Do::Eco(!eco), ui);
+            }
+        }
+        bar.cut_right(18.0);
+        ui.say_right(&format!("{} processes", count(self.now.procs.len() as u64)), bar, 12.0, 400, ui.p.faint);
+        // The head: the whole computer above each column.
+        let head = a.cut_top(50.0);
+        let (c, _) = self.columns(head);
+        let n = &self.now;
+        let part = |a: u64, b: u64| if b > 0 { a as f32 / b as f32 } else { 0.0 };
+        let disk = n.disks.iter().map(|d| d.busy).fold(0.0, f32::max);
+        let whole = [0.0, n.cpu, part(n.memory, n.memory_total), disk, n.gpu.first().map_or(0.0, |g| g.1)];
+        for (k, (name, by)) in [("Name", By::Name), ("CPU", By::Cpu), ("Memory", By::Memory), ("Disk", By::Disk), ("GPU", By::Gpu)].into_iter().enumerate() {
+            if c[k].w < 20.0 {
+                continue;
+            }
+            let i = nth(id("by"), k);
+            let b = c[k].inset(-2.0, 2.0);
+            let h = ui.hit(i, b);
+            ui.glow(i, b, 9.0, h, false);
+            let on = self.by == by;
+            if k == 0 {
+                ui.say(name, rect(b.x + 4.0, b.y + 22.0, b.w, 20.0), 12.0, if on { 600 } else { 400 }, if on { ui.p.text } else { ui.p.dim });
+            } else {
+                let x = ui.go(nth(i, 1), whole[k], 6.0);
+                ui.say_right(&pct(x), rect(b.x, b.y + 3.0, b.w - 10.0, 22.0), 15.0, 600, if x > 0.85 { load(ui.p, x) } else { ui.p.text });
+                ui.say_right(name, rect(b.x, b.y + 24.0, b.w - 10.0, 18.0), 11.5, if on { 600 } else { 400 }, if on { ui.p.accent } else { ui.p.dim });
+            }
+            if h.click {
+                (self.by, self.down) = (by, if on { !self.down } else { by != By::Name });
+                self.regroup(ui);
+                ui.out.moving = true;
+            }
+        }
+        ui.c.fill(rect(a.x + 1.0, a.y - 1.0, a.w - 2.0, 1.0), 0.0, ui.p.line);
+        const H: f32 = 38.0;
+        let rows = self.rows();
+        ui.clip(a);
+        let at = self.scroll[0].at;
+        let mut y = a.y + 4.0 - at;
+        let mut total = 12.0;
+        let mut menu = None;
+        for row in &rows {
+            let h = match row {
+                Row::Head(..) => 34.0,
+                Row::Group(_) => H,
+                Row::Proc(..) => 32.0,
+            };
+            total += h;
+            let r = rect(a.x, y, a.w, h);
+            y += h;
+            if r.bottom() < a.y || r.y > a.bottom() {
+                continue;
+            }
+            match row {
+                Row::Head(s, n) => {
+                    ui.say(&format!("{s}  {n}"), rect(r.x + 18.0, r.y + 6.0, 200.0, r.h - 6.0), 12.0, 600, ui.p.faint);
+                }
+                Row::Group(n) => {
+                    let g = self.groups[*n].clone();
+                    let many = g.procs.len() > 1;
+                    let title = g.procs.iter().find_map(|p| p.windows.first().cloned());
+                    let hung = g.procs.iter().any(|p| p.hung);
+                    let eco = g.procs.iter().all(|p| p.eco);
+                    let h = self.draw_row(ui, r, (&g.key, 0), Line { name: &g.name, sub: title.as_deref(), exe: &g.exe, count: if many { g.procs.len() } else { 0 }, load: (g.cpu, g.memory, g.disk, g.gpu), hung, eco, deep: false });
+                    let fold = rect(r.x + 8.0, r.y, 24.0, r.h);
+                    if many {
+                        let open = self.open.contains(&g.key);
+                        let t = ui.go(nth(id("fold"), id(&g.key) as usize), open as u8 as f32, 18.0);
+                        ui.c.icon(if t > 0.5 { crate::ui::g::DOWN } else { crate::ui::g::RIGHT }, fold, 9.0, ui.p.dim);
+                    }
+                    if h.click || h.double {
+                        if many && (h.double || fold.contains(ui.i.mouse.0, ui.i.mouse.1)) {
+                            if !self.open.remove(&g.key) {
+                                self.open.insert(g.key.clone());
+                            }
+                        }
+                        self.chosen = Some((g.key.clone(), 0));
+                    }
+                    if h.right {
+                        self.chosen = Some((g.key.clone(), 0));
+                        menu = g.procs.iter().find(|p| !p.windows.is_empty()).or(g.procs.first()).cloned();
+                    }
+                }
+                Row::Proc(n, k) => {
+                    let (key, p) = (self.groups[*n].key.clone(), self.groups[*n].procs[*k].clone());
+                    let name = p.windows.first().cloned().unwrap_or_else(|| p.name.clone());
+                    let sub = format!("{}", p.pid);
+                    let h = self.draw_row(ui, r, (&key, p.pid), Line { name: &name, sub: Some(&sub), exe: "", count: 0, load: (p.cpu, p.memory, p.disk, p.gpu), hung: p.hung, eco: p.eco, deep: true });
+                    if h.click {
+                        self.chosen = Some((key.clone(), p.pid));
+                    }
+                    if h.right {
+                        self.chosen = Some((key, p.pid));
+                        menu = Some(p);
+                    }
+                }
+            }
+        }
+        if rows.is_empty() && self.at > 0.0 {
+            ui.say_mid("Nothing like that is running", rect(a.x, a.y + 60.0, a.w, 24.0), 14.0, 500, ui.p.dim);
+        }
+        let mut s = self.scroll[0];
+        s.run(ui, "procs", a, total);
+        self.scroll[0] = s;
+        ui.unclip();
+        if let Some(p) = menu {
+            let vital = self.vital();
+            let mut m = vec![Item::new(g::STOP, "End task", Do::End).keys("Del").when(!vital).alarm(), Item::new(g::STOP, "End process tree", Do::EndTree(p.pid)).when(!vital).alarm()];
+            if !p.windows.is_empty() {
+                m.insert(0, Item::new(g::WINDOW, "Bring to the front", Do::Show(p.pid)));
+            }
+            m.push(Item::new(g::LEAF, if eco { "Full speed" } else { "Efficiency mode" }, Do::Eco(!eco)).apart());
+            m.push(Item::new(g::SPEED, "Priority…", Do::Priorities));
+            let known = !p.exe.is_empty();
+            m.push(Item::new(g::FOLDER, "Open file location", Do::Reveal(p.exe.clone())).when(known).apart());
+            m.push(Item::new(g::GLOBE, "Search online", Do::Web(format!("{} {}", crate::text::name_of(&p.exe), p.name))));
+            m.push(Item::new(g::COPY, "Copy path", Do::Copy(p.exe.clone())).when(known));
+            m.push(Item::new(g::INFO, "Properties", Do::Properties(p.exe.clone())).when(known));
+            self.menu = Some(Menu::new(ui.i.mouse, m, ui.i.now));
+        }
+    }
+    fn draw_row(&mut self, ui: &mut Ui, r: Rect, who: (&str, u32), l: Line) -> Hit {
+        let i = nth(id(who.0), who.1 as usize);
+        let b = r.inset(7.0, 1.0);
+        let h = ui.hit(i, b);
+        let on = self.chosen.as_ref().is_some_and(|c| c.0 == who.0 && c.1 == who.1);
+        let s = ui.go(nth(i, 1), on as u8 as f32, 26.0);
+        if s > 0.004 {
+            ui.c.fill(b, 10.0, ui.p.accent.alpha(0.24 * s));
+            ui.c.stroke(b, 10.0, 1.0, ui.p.accent.alpha(0.38 * s));
+        }
+        ui.glow(i, b, 10.0, h, false);
+        if h.over {
+            ui.lit(b, 10.0, 0.4);
+        }
+        let (c, mut a) = self.columns(r);
+        a.cut_left(if l.deep { 48.0 } else { 18.0 });
+        if !l.deep {
+            let pic = a.cut_left(22.0).center(22.0, 22.0);
+            match self.icon_of(l.exe) {
+                Some(p) => ui.c.picture(&p, pic, 0.0, 1.0, false),
+                None => ui.c.icon(g::SERVICE, pic, 15.0, ui.p.faint),
+            }
+            a.cut_left(11.0);
+        }
+        let w = ui.width(l.name, 13.0, if l.deep { 400 } else { 500 }).min(a.w);
+        ui.say(l.name, a, 13.0, if l.deep { 400 } else { 500 }, ui.p.text);
+        let mut rest = rect(a.x + w + 8.0, a.y, a.w - w - 8.0, a.h);
+        if l.count > 0 && rest.w > 26.0 {
+            let s = l.count.to_string();
+            let k = ui.width(&s, 11.0, 600) + 12.0;
+            let t = rest.cut_left(k).center(k, 18.0);
+            ui.c.fill(t, 9.0, ui.p.track);
+            ui.say_mid(&s, t, 11.0, 600, ui.p.dim);
+            rest.cut_left(8.0);
+        }
+        if l.eco && rest.w > 20.0 {
+            ui.c.icon(g::LEAF, rest.cut_left(16.0), 12.0, ui.p.good);
+            rest.cut_left(4.0);
+        }
+        if l.hung && rest.w > 60.0 {
+            ui.say("Not responding", rest, 12.0, 500, ui.p.bad);
+        } else if let Some(s) = l.sub.filter(|s| *s != l.name && rest.w > 50.0) {
+            ui.say(s, rest, 12.0, 400, ui.p.faint);
+        }
+        let (cpu, mem, disk, gpu) = l.load;
+        let total = self.now.memory_total.max(1);
+        // The more it takes, the warmer its cell.
+        for (n, (v, s)) in [(cpu * 1.6, if cpu < 0.0005 { "0%".into() } else { format!("{:.1}%", cpu * 100.0) }), ((mem as f32 / total as f32) * 3.5, bytes(mem)), ((disk / 1.2e8) as f32, rate(disk)), (gpu * 1.3, if gpu < 0.0005 { "0%".into() } else { format!("{:.1}%", gpu * 100.0) })].into_iter().enumerate() {
+            let q = c[n + 1];
+            if q.w < 20.0 {
+                continue;
+            }
+            let v = ui.go(nth(i, 10 + n), v.clamp(0.0, 1.0), 7.0);
+            if v > 0.012 {
+                ui.c.fill(rect(q.x + 3.0, r.y + 3.0, q.w - 6.0, r.h - 6.0), 8.0, ui.p.accent.mix(ui.p.bad, ((v - 0.55) * 2.2).clamp(0.0, 1.0)).alpha(0.06 + 0.40 * v));
+            }
+            let quiet = s == "0%" || s == "0";
+            ui.say_right(&s, rect(q.x, q.y.max(r.y), q.w - 12.0, r.h), 12.5, 400, if quiet { ui.p.faint } else { ui.p.text });
+        }
+        h
+    }
+
+    /// The last minute of something. It flows: between two numbers the line keeps moving.
+    fn graph(&self, ui: &mut Ui, r: Rect, key: &str, most: f32, c: Color, width: f32) {
+        let Some(h) = self.history.get(key) else { return };
+        let mut v: Vec<f32> = std::iter::repeat_n(0.0, KEEP - h.len()).chain(h.iter().map(|x| (x / most).clamp(0.0, 1.0))).collect();
+        let step = r.w / (KEEP - 2) as f32;
+        let t = ((ui.i.now - self.at) as f32).clamp(0.0, 1.0);
+        // One number too many on the right, which slides in.
+        let last = v[KEEP - 1];
+        v.push(last);
+        ui.clip(r);
+        ui.c.chart(rect(r.x - t * step, r.y + 2.0, step * (v.len() - 1) as f32, r.h - 2.0), &v, width, c, true);
+        ui.unclip();
+        ui.out.moving = true;
+    }
+    fn draw_speed(&mut self, ui: &mut Ui, r: Rect) {
+        let n = self.now.clone();
+        let part = |a: u64, b: u64| if b > 0 { a as f32 / b as f32 } else { 0.0 };
+        // A list of everything that is measured, then one of them in full.
+        let mut list = vec![("cpu".to_string(), "CPU".to_string(), pct(n.cpu), g::CPU), ("memory".into(), "Memory".into(), format!("{} of {}", bytes(n.memory), bytes(n.memory_total)), g::MEMORY)];
+        if !n.gpu_name.is_empty() {
+            list.push(("gpu".into(), "GPU".into(), format!("{}{}", pct(n.gpu.first().map_or(0.0, |g| g.1)), n.gpu_heat.map_or(String::new(), |t| format!(", {t} °C"))), g::DESKTOP));
+        }
+        list.extend(n.disks.iter().map(|d| (format!("disk {}", d.name), format!("Disk {}", d.name), format!("{} busy", pct(d.busy)), g::DRIVE)));
+        list.extend(n.nets.iter().map(|w| (format!("net {}", w.name), w.name.clone(), format!("↓ {}  ↑ {}", rate(w.down), rate(w.up)), g::NETWORK)));
+        let mut a = r.inset(14.0, 14.0);
+        let mut left = a.cut_left(if r.w > 700.0 { 214.0 } else { 0.0 });
+        a.cut_left(if left.w > 0.0 { 20.0 } else { 0.0 });
+        if left.w > 0.0 {
+            let view = rect(left.x, left.y, left.w + 8.0, left.h);
+            ui.clip(view);
+            let top = left.y;
+            left.y -= self.scroll[1].at;
+            left.h = 1e4;
+            for (k, (key, name, sub, gl)) in list.iter().enumerate() {
+                let c = left.cut_top(66.0);
+                let b = rect(c.x, c.y, c.w - 2.0, 60.0);
+                let i = nth(id("what"), k);
+                let h = ui.hit(i, b);
+                let on = *key == self.what;
+                ui.c.fill(b, 13.0, ui.p.card);
+                ui.glow(i, b, 13.0, h, on);
+                if on {
+                    ui.c.stroke(b, 13.0, 1.0, ui.p.accent.alpha(0.6));
+                }
+                ui.lit(b, 13.0, 0.6);
+                let g = rect(b.x + 10.0, b.y + 10.0, 58.0, b.h - 20.0);
+                ui.c.fill(g, 8.0, ui.p.well);
+                self.graph(ui, g, key, self.most(key), tone(ui.p, key), 1.4);
+                let mut q = rect(g.right() + 11.0, b.y + 10.0, b.w - 86.0, 20.0);
+                ui.c.icon(*gl, q.cut_left(15.0), 13.0, tone(ui.p, key));
+                q.cut_left(7.0);
+                ui.say(name, q, 13.0, 600, ui.p.text);
+                ui.say(sub, rect(g.right() + 11.0, b.y + 31.0, b.w - 84.0, 18.0), 11.5, 400, ui.p.dim);
+                if h.click {
+                    self.what = key.clone();
+                }
+            }
+            let total = left.y + self.scroll[1].at - top;
+            let mut s = self.scroll[1];
+            s.run(ui, "whats", view, total);
+            self.scroll[1] = s;
+            ui.unclip();
+        }
+        let key = if list.iter().any(|l| l.0 == self.what) { self.what.clone() } else { "cpu".into() };
+        let c = tone(ui.p, &key);
+        let head = a.cut_top(40.0);
+        let foot = a.cut_bottom(118.0);
+        a.cut_top(8.0);
+        a.cut_bottom(14.0);
+        let mut facts: Vec<(&str, String)> = vec![];
+        let (title, sub, big) = match key.as_str() {
+            "cpu" => {
+                facts.push(("In use", pct(n.cpu)));
+                if n.clock > 0.0 {
+                    facts.push(("Speed", format!("{:.2} GHz", n.clock)));
+                }
+                facts.extend([("Processes", count(n.procs.len() as u64)), ("Threads", count(n.threads as u64)), ("Handles", count(n.handles as u64)), ("Up time", span(n.uptime)), ("Logical processors", n.cores.len().to_string())]);
+                ("CPU".to_string(), n.cpu_name.clone(), n.cpu)
+            }
+            "memory" => {
+                facts.extend([("In use", bytes(n.memory)), ("Available", bytes(n.memory_total.saturating_sub(n.memory))), ("Cached", bytes(n.cached)), ("Committed", format!("{} of {}", bytes(n.committed), bytes(n.commit_limit)))]);
+                ("Memory".into(), bytes(n.memory_total), part(n.memory, n.memory_total))
+            }
+            "gpu" => {
+                facts.extend(n.gpu.iter().take(4).map(|g| (engine(&g.0), pct(g.1))));
+                facts.push(("Video memory", if n.gpu_total > 0 { format!("{} of {}", bytes(n.gpu_memory), bytes(n.gpu_total)) } else { bytes(n.gpu_memory) }));
+                if let Some(t) = n.gpu_heat {
+                    facts.push(("Temperature", format!("{t} °C")));
+                }
+                ("GPU".into(), n.gpu_name.clone(), n.gpu.first().map_or(0.0, |g| g.1))
+            }
+            k if k.starts_with("disk ") => {
+                let d = n.disks.iter().find(|d| k == format!("disk {}", d.name)).cloned().unwrap_or_default();
+                facts.extend([("Active time", pct(d.busy)), ("Read", rate(d.read)), ("Write", rate(d.write)), ("Free", format!("{} of {}", bytes(d.free), bytes(d.total)))]);
+                (format!("Disk {}", d.name), String::new(), d.busy)
+            }
+            k => {
+                let w = n.nets.iter().find(|w| k == format!("net {}", w.name)).cloned().unwrap_or_default();
+                facts.extend([("Receive", rate(w.down)), ("Send", rate(w.up)), ("Connection", if w.speed > 0 { format!("{} Mbit/s", w.speed / 1_000_000) } else { "–".into() })]);
+                (w.name.clone(), String::new(), -1.0)
+            }
+        };
+        ui.say(&title, rect(head.x, head.y, head.w * 0.5, head.h), 23.0, 600, ui.p.text);
+        ui.say_right(&sub, rect(head.x + head.w * 0.35, head.y, head.w * 0.65 - if key == "cpu" { 98.0 } else { 0.0 }, head.h), 13.0, 400, ui.p.dim);
+        if key == "cpu" {
+            let w = 92.0;
+            let (_, c) = ui.chip("cores", head.right() - w + 4.0, head.y + 4.0, None, if self.cores { "One graph" } else { "All cores" }, false, self.cores);
+            if c {
+                self.cores ^= true;
+            }
+        }
+        if key == "cpu" && self.cores && !n.cores.is_empty() {
+            let k = n.cores.len();
+            let cols = ((k as f32 * a.w / a.h.max(1.0) / 1.6).sqrt().round() as usize).clamp(1, k);
+            let rows = k.div_ceil(cols);
+            let (w, h) = (a.w / cols as f32, a.h / rows as f32);
+            for x in 0..k {
+                let b = rect(a.x + (x % cols) as f32 * w, a.y + (x / cols) as f32 * h, w - 6.0, h - 6.0);
+                ui.c.fill(b, 9.0, ui.p.well);
+                self.graph(ui, b, &format!("core {x}"), 1.0, c, 1.5);
+                ui.say(&format!("{x}"), rect(b.x + 8.0, b.y + 4.0, 30.0, 16.0), 10.5, 500, ui.p.faint);
+            }
+        } else {
+            ui.c.fill(a, 14.0, ui.p.well);
+            for q in 1..4 {
+                ui.c.fill(rect(a.x + 1.0, (a.y + a.h * q as f32 / 4.0).round(), a.w - 2.0, 1.0), 0.0, ui.p.line.alpha(ui.p.line.a * 0.6));
+            }
+            for q in 1..6 {
+                ui.c.fill(rect((a.x + a.w * q as f32 / 6.0).round(), a.y + 1.0, 1.0, a.h - 2.0), 0.0, ui.p.line.alpha(ui.p.line.a * 0.35));
+            }
+            let most = self.most(&key);
+            if let Some(name) = key.strip_prefix("net ") {
+                self.graph(ui, a, &format!("up {name}"), most, ui.p.warn, 1.8);
+            }
+            self.graph(ui, a, &key, most, c, 2.4);
+            ui.c.stroke(a, 14.0, 1.0, Color::WHITE.alpha(0.06));
+            ui.lit(a, 14.0, 0.7);
+            ui.say_right(&if big < 0.0 { rate(most as f64) } else { "100%".into() }, rect(a.x, a.y + 5.0, a.w - 12.0, 18.0), 11.0, 400, ui.p.faint);
+            ui.say("60 seconds", rect(a.x + 12.0, a.bottom() - 23.0, 120.0, 18.0), 11.0, 400, ui.p.faint);
+            if big >= 0.0 {
+                let v = ui.go(id("big"), big, 5.0);
+                ui.say(&pct(v), rect(a.x + 16.0, a.y + 10.0, 180.0, 50.0), 38.0, 600, ui.p.text);
+            }
+        }
+        let cols = facts.len().min(((foot.w / 118.0) as usize).max(2)).max(1);
+        let w = foot.w / cols as f32;
+        for (k, (name, v)) in facts.iter().enumerate() {
+            let q = rect(foot.x + (k % cols) as f32 * w, foot.y + (k / cols) as f32 * 56.0, w - 8.0, 50.0);
+            if q.bottom() > foot.bottom() + 8.0 {
+                break;
+            }
+            ui.say(name, rect(q.x, q.y + 2.0, q.w, 18.0), 11.5, 400, ui.p.dim);
+            ui.say(v, rect(q.x, q.y + 20.0, q.w, 24.0), 15.5, 600, ui.p.text);
+        }
+    }
+    /// The top of a graph: all of it, or for a network something round above the most there was.
+    fn most(&self, key: &str) -> f32 {
+        let Some(name) = key.strip_prefix("net ") else { return 1.0 };
+        let top = [format!("net {name}"), format!("up {name}")].iter().filter_map(|k| self.history.get(k)).flatten().fold(0.0f32, |a, b| a.max(*b));
+        let mut m = 131_072.0;
+        while m < top * 1.1 {
+            m *= 2.0;
+        }
+        m
+    }
+
+    fn draw_starts(&mut self, ui: &mut Ui, r: Rect) {
+        let mut a = r;
+        let head = a.cut_top(54.0).inset(18.0, 0.0);
+        ui.say("What starts with Windows", head, 15.0, 600, ui.p.text);
+        let q = ui.typed(id(FIND)).to_lowercase();
+        let v: Vec<Start> = self.starts.iter().flatten().filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q)).cloned().collect();
+        ui.say_right(&format!("{} on, {} off", v.iter().filter(|s| s.on).count(), v.iter().filter(|s| !s.on).count()), head, 12.0, 400, ui.p.faint);
+        ui.clip(a);
+        let mut b = rect(a.x + 10.0, a.y - self.scroll[2].at, a.w - 28.0, 1e5);
+        for s in &v {
+            let c = b.cut_top(58.0).inset(0.0, 2.0);
+            let i = nth(id("start"), id(&s.key) as usize);
+            if c.bottom() < a.y || c.y > a.bottom() {
+                continue;
+            }
+            let h = ui.hit(i, c);
+            ui.glow(i, c, 12.0, h, false);
+            let mut q = c.inset(12.0, 0.0);
+            let sw = q.cut_right(44.0);
+            if s.admin && !self.now.admin {
+                ui.c.icon(g::SHIELD, sw, 15.0, ui.p.faint);
+                ui.tip(i, sw, ui.over(sw), "Only an administrator can change this one");
+            } else if ui.toggle(nth(i, 1), sw, s.on) {
+                self.asks.push(Ask::SetStart(s.clone(), !s.on));
+                if let Some(x) = self.starts.iter_mut().flatten().find(|x| x.key == s.key) {
+                    x.on = !s.on;
+                }
+            }
+            let pic = q.cut_left(28.0).center(28.0, 28.0);
+            match self.icon_of(&s.exe) {
+                Some(p) => ui.c.picture(&p, pic, 0.0, if s.on { 1.0 } else { 0.45 }, false),
+                None => ui.c.icon(g::APPS, pic, 17.0, ui.p.faint),
+            }
+            q.cut_left(14.0);
+            q.cut_right(12.0);
+            let col = if s.on { ui.p.text } else { ui.p.dim };
+            ui.say(&s.name, rect(q.x, c.y + 8.0, q.w, 20.0), 13.5, 500, col);
+            ui.say(&s.command, rect(q.x, c.y + 28.0, q.w, 18.0), 11.5, 400, ui.p.faint);
+        }
+        if self.starts.is_some() && v.is_empty() {
+            ui.say_mid("Nothing here", rect(a.x, a.y + 60.0, a.w, 24.0), 14.0, 500, ui.p.dim);
+        }
+        let mut s = self.scroll[2];
+        s.run(ui, "starts", a, v.len() as f32 * 58.0 + 14.0);
+        self.scroll[2] = s;
+        ui.unclip();
+    }
+    fn draw_services(&mut self, ui: &mut Ui, r: Rect) {
+        let mut a = r;
+        let head = a.cut_top(54.0).inset(18.0, 0.0);
+        ui.say("Services", head, 15.0, 600, ui.p.text);
+        let q = ui.typed(id(FIND)).to_lowercase();
+        let v: Vec<Service> = self.services.iter().flatten().filter(|s| q.is_empty() || s.title.to_lowercase().contains(&q) || s.name.to_lowercase().contains(&q)).cloned().collect();
+        ui.say_right(&format!("{} of {} running", v.iter().filter(|s| s.running).count(), v.len()), head, 12.0, 400, ui.p.faint);
+        ui.clip(a);
+        const H: f32 = 36.0;
+        let at = self.scroll[3].at;
+        let first = (at / H).floor().max(0.0) as usize;
+        for (k, s) in v.iter().enumerate().skip(first).take((a.h / H) as usize + 2) {
+            let c = rect(a.x + 8.0, a.y + k as f32 * H - at, a.w - 26.0, H).inset(0.0, 1.0);
+            let i = nth(id("service"), id(&s.name) as usize);
+            let h = ui.hit(i, c);
+            ui.glow(i, c, 9.0, h, false);
+            let mut q = c.inset(12.0, 0.0);
+            let dot = q.cut_left(16.0);
+            ui.c.circle(dot.x + 5.0, dot.cy(), 4.0, if s.running { ui.p.good } else { ui.p.track });
+            ui.say_right(&if s.pid > 0 { s.pid.to_string() } else { String::new() }, q.cut_right(56.0), 12.0, 400, ui.p.faint);
+            if q.w > 420.0 {
+                ui.say(&s.mode, q.cut_right(110.0), 12.0, 400, ui.p.dim);
+                ui.say(&s.name, q.cut_right(170.0), 12.0, 400, ui.p.faint);
+            }
+            ui.say(&s.title, q, 13.0, 400, if s.running { ui.p.text } else { ui.p.dim });
+            if h.right {
+                let m = vec![
+                    Item::new(g::PLAY, "Start", Do::Service(s.name.clone(), true)).when(!s.running),
+                    Item::new(g::STOP, "Stop", Do::Service(s.name.clone(), false)).when(s.running),
+                    Item::new(g::GLOBE, "Search online", Do::Web(format!("{} Windows service", s.title))).apart(),
+                    Item::new(g::COPY, "Copy the name", Do::Copy(s.name.clone())),
+                ];
+                self.menu = Some(Menu::new(ui.i.mouse, m, ui.i.now));
+            }
+        }
+        let mut s = self.scroll[3];
+        s.run(ui, "services", a, v.len() as f32 * H + 10.0);
+        self.scroll[3] = s;
+        ui.unclip();
+    }
+    fn draw_run(&mut self, ui: &mut Ui, size: (f32, f32)) {
+        let Some((at, admin)) = self.running else { return };
+        let t = ui.since(at, 0.2);
+        ui.c.fill(rect(0.0, 0.0, size.0, size.1), 0.0, Color::BLACK.alpha(0.35 * t));
+        let r = rect((size.0 - 470.0) / 2.0, size.1 * 0.28 + (1.0 - t) * 14.0, 470.0, 168.0);
+        ui.c.layer(t);
+        ui.float(r, 22.0);
+        let mut a = r.inset(22.0, 16.0);
+        ui.say("Run new task", a.cut_top(28.0), 16.0, 600, ui.p.text);
+        a.cut_top(6.0);
+        let f = a.cut_top(38.0);
+        ui.c.fill(f, 11.0, ui.p.well);
+        ui.c.stroke(f, 11.0, 1.0, ui.p.accent.alpha(0.7));
+        let e = ui.field(id(RUN), f.inset(13.0, 0.0), "A program, folder, document or address", 13.5);
+        a.cut_top(12.0);
+        let mut b = a.cut_top(34.0);
+        if ui.toggle(id("asadmin"), b.cut_left(42.0), admin) {
+            self.running = Some((at, !admin));
+            ui.m.focus = Some(id(RUN));
+        }
+        b.cut_left(8.0);
+        ui.say("With administrator rights", b, 13.0, 400, ui.p.dim);
+        let (_, go) = ui.chip("go", b.right() - 58.0, b.y + 1.0, None, "Run", false, true);
+        ui.c.unlayer();
+        if e.enter || go {
+            let s = ui.typed(id(RUN)).trim().to_string();
+            if !s.is_empty() {
+                self.asks.push(Ask::Run(s, admin));
+            }
+            self.running = None;
+            ui.m.focus = None;
+        } else if e.escape || ui.i.press[0] && !r.contains(ui.i.mouse.0, ui.i.mouse.1) {
+            self.running = None;
+            ui.m.focus = None;
+        }
+    }
+}
+
+struct Line<'a> {
+    name: &'a str,
+    sub: Option<&'a str>,
+    exe: &'a str,
+    count: usize,
+    load: (f32, u64, f64, f32),
+    hung: bool,
+    eco: bool,
+    deep: bool,
+}
+
+fn pct(v: f32) -> String {
+    format!("{:.0}%", v.clamp(0.0, 1.0) * 100.0)
+}
+fn load(p: &Palette, v: f32) -> Color {
+    if v > 0.9 {
+        p.bad
+    } else if v > 0.75 {
+        p.warn
+    } else {
+        p.accent
+    }
+}
+/// Each thing keeps its colour, taken from the accent by turning it.
+fn tone(p: &Palette, key: &str) -> Color {
+    let (h, s, l) = p.accent.hsl();
+    let by = match key.split(' ').next().unwrap_or("") {
+        "cpu" => 0.0,
+        "memory" => 52.0,
+        "gpu" => 104.0,
+        "disk" => -58.0,
+        _ => 180.0,
+    };
+    Color::from_hsl(h + by, s.max(0.5), l.clamp(0.55, 0.72))
+}
+fn engine(s: &str) -> &'static str {
+    match s.replace(' ', "").as_str() {
+        "3D" => "3D",
+        "Copy" => "Copying",
+        "VideoDecode" => "Decoding video",
+        "VideoEncode" => "Encoding video",
+        "VideoProcessing" => "Processing video",
+        s if s.starts_with("Compute") => "Computing",
+        "HighPriorityCompute" => "Urgent computing",
+        "HighPriority3D" => "Urgent 3D",
+        _ => "Other work",
+    }
+}
+
+#[cfg(test)]
+mod tests;
