@@ -245,11 +245,19 @@ impl Gfx {
         if w == 0 || h == 0 {
             return Ok(Vec::new());
         }
-        let need = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)).ok_or_else(|| Error::new(E_INVALIDARG, "offscreen dimensions overflow"))?;
+        if w > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || h > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION {
+            return Err(Error::new(E_INVALIDARG, "offscreen dimensions exceed maximum texture size"));
+        }
+        let need_u32 = w.checked_mul(h).and_then(|n| n.checked_mul(4)).ok_or_else(|| Error::new(E_INVALIDARG, "offscreen dimensions overflow"))?;
+        let need = need_u32 as usize;
         let row_bytes = (w as usize).checked_mul(4).ok_or_else(|| Error::new(E_INVALIDARG, "offscreen stride overflow"))?;
         let res = unsafe {
             (|| -> Result<Vec<u8>> {
                 let dc = self.device.borrow().CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+                let max_dim = dc.GetMaximumBitmapSize();
+                if w > max_dim || h > max_dim {
+                    return Err(Error::new(E_INVALIDARG, "offscreen dimensions exceed device maximum bitmap size"));
+                }
                 let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
                 let mut props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..Default::default() };
                 let size = D2D_SIZE_U { width: w, height: h };

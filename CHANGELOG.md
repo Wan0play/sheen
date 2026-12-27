@@ -3,6 +3,40 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 1.1.0
+
+### New
+
+- **Files file-picker parity & long paths:** Save dialogs, folder pickers, and customized file dialogs now work with Files, destructive
+  actions stay safely disabled while picking, and paths longer than 260 characters (`\\?\` and `\\?\UNC\`) work end to end.
+- **File operations queue, conflict prompts & redo:** Background copies, moves, deletes, and ZIP archives now show live progress with
+  cancellation, ask Skip / Replace / Keep both on conflicts, support both Undo and Redo, and undo cross-volume folder moves cleanly.
+- **Task Manager power features:** Added a Command Line column, CPU affinity editor, crash-dump creation, Service startup-type switching
+  (Automatic / Manual / Disabled), a multi-GPU selector, and saved sort, grouping, and expansion preferences.
+- **International typing & scrollable popups:** Added IME composition and candidate positioning, double-click word selection, `Ctrl+Z` /
+  `Ctrl+Y` undo in text fields, path-aware word navigation, scrollable context menus, and scrollable Glance text previews.
+- **Modern Wi-Fi & accessibility:** Added WPA3-SAE, WPA, and Open Wi-Fi profiles plus multi-adapter support, interactive keyboard and
+  accessibility targets for paired Bluetooth devices and top CPU/Memory/GPU processes, and scrollable high-DPI panels across every view.
+- **Stronger update verification:** Added Authenticode and Ed25519 release signature checks and a deterministic readiness handshake between
+  updating copies.
+
+### Faster
+
+- **Lower idle CPU & zero-polling telemetry:** Background loops pause automatically when the bar is hidden, the display is off, or a game
+  is full screen. Audio capture uses event-driven WASAPI with precomputed FFT tables; notifications use filesystem change watches and a
+  single batched query; Files enumerates folders with `FindFirstFileExW`; and search, clipboard stash, and Direct2D brushes/text/shadows
+  use pre-folded matching and bounded LRU caches.
+- **Non-blocking tray, keyboard & storage:** Keyboard hooks dispatch through a lock-free ring buffer, Explorer tray forwarding runs off the
+  UI thread with existing-icon hydration, taskbar placement runs in-process without helper subprocesses, and config/log reads no longer
+  stall the UI thread.
+
+### Fixed
+
+- Fixed dozens of edge-case bugs across every crate and helper script, including taskbar restore guards with `--try`, `Win+L` and
+  `Ctrl+Alt+Tab` keyboard handling, AltGr text input, unclickable Task Manager startup toggles, ZIP self-packing and bomb limits, junction
+  search cycles, Polish translation key collisions, calendar recurrence and IANA/Windows timezones without `VTIMEZONE`, GPU device-loss
+  recovery, and high-DPI panel clipping.
+
 ## 1.0.4
 
 ### Faster

@@ -46,7 +46,7 @@ mod tests {
     fn gfx_ids_separate_and_offscreen_guards() {
         with_gfx(|| {
             let bmp = Bitmap::new(2, 2, vec![255; 16]);
-            let g1 = Gfx::fast().expect("g1");
+            let g1 = Gfx::new().expect("g1");
             let id1 = g1.id();
 
             // Zero-dimension offscreen returns empty without error.
@@ -67,7 +67,7 @@ mod tests {
 
             // Second Gfx also starts at generation 1, has a distinct id, and must re-upload `bmp`
             // instead of reusing `g1`'s ID2D1Bitmap1 (which would fail with WRONG_RESOURCE_DOMAIN).
-            let g2 = Gfx::fast().expect("g2");
+            let g2 = Gfx::new().expect("g2");
             assert_ne!(id1, g2.id());
             assert_eq!(g1.generation(), g2.generation());
             let px2 = g2.offscreen(4, 4, 1.0, |p| {
