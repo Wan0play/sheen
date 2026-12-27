@@ -3,6 +3,14 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 1.1.1
+
+### Fixed
+
+- Pressing the Windows key during fullscreen games or fullscreen videos no longer opens both the old Windows Start menu and Sheen's Start
+  menu together or glitches the bar. The Windows key release is now masked atomically, leaving game mode no longer triggers a delayed bar
+  rebuild, and elevated-game Start handoffs dismiss Windows Start cleanly before opening Sheen's Start.
+
 ## 1.1.0
 
 ### New

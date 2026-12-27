@@ -118,6 +118,17 @@ pub struct Unsaved {
 /// Something is being started. Until its window comes, the keyboard stays where it was, and that may be
 /// with us. Windows lets the new window have it only sometimes: not after the next key, and that is
 /// already the release of Enter; and not if a program hands the work to a copy that is running, as browsers do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Instead {
+    /// Window that had focus before Windows Start popped up.
+    under: isize,
+    /// Number of `Esc` dismissal attempts sent while Windows Start held foreground.
+    tries: u8,
+    /// True when Sheen's Start was already open and merely lost focus to Windows Start.
+    reopen_only: bool,
+}
+
+/// The window that was in front when the Start menu of Windows opened. Ours is about to.
 struct Passing {
     /// Who had the keyboard at the start, and who gets it back if nothing comes.
     holder: isize,
@@ -209,7 +220,7 @@ pub struct App {
     pub revealed: Option<isize>,
     pub game: bool,
     /// The window that was in front when the Start menu of Windows opened. Ours is about to.
-    instead: Option<isize>,
+    instead: Option<Instead>,
     visible: bool,
     listening: bool,
     used: (String, i64),
@@ -778,9 +789,20 @@ impl App {
                     self.tray_foreground(false);
                     return;
                 }
-                // Clicking anywhere else closes what is open.
+                // Clicking anywhere else closes what is open — unless Windows Start just popped up
+                // on top of our Start menu, in which case dismiss Windows Start and reclaim focus.
                 if !on && !self.soft && self.shown.panel.is_some() && !matches!(self.panel(), Some(What::Switcher | What::Welcome(_))) {
-                    self.close(false);
+                    if self.st.cfg.general.win_key && !self.run.trial && self.panel() == Some(&What::Start) && wins::is_start(wins::foreground()) {
+                        if self.st.cfg.general.replace_taskbar {
+                            taskbar::cover();
+                        }
+                        if self.instead.is_none() {
+                            self.instead = Some(Instead { under: self.before, tries: 0, reopen_only: true });
+                            self.after(Tick::Instead, 40);
+                        }
+                    } else {
+                        self.close(false);
+                    }
                 } else if !on {
                     self.close_menu();
                 }
@@ -1040,9 +1062,15 @@ impl App {
                 if self.mixed_glass() || self.game {
                     self.after(Tick::Look, 40);
                 }
-                // It changes hands twice while it opens, and what comes in between would be closed by that.
+                // Hide Explorer's taskbar immediately if Windows Start pops up, and hand off
+                // cleanly once Start finishes its opening focus transition.
                 if self.st.cfg.general.win_key && !self.run.trial && wins::is_start(wins::foreground()) {
-                    self.after(Tick::Instead, 150);
+                    if self.st.cfg.general.replace_taskbar {
+                        taskbar::cover();
+                    }
+                    if self.instead.is_none() {
+                        self.after(Tick::Instead, 80);
+                    }
                 }
             }
             Msg::Windows(wins::Change::Moved) => {
@@ -1656,7 +1684,7 @@ impl App {
             }
         }
         // Whoever called the bar into a game has it until it is closed again.
-        let called = !self.soft && self.panel().is_some_and(|w| !matches!(w, What::Welcome(_))) || self.shown.menu.is_some();
+        let called = !self.soft && self.panel().is_some_and(|w| !matches!(w, What::Welcome(_))) || self.shown.menu.is_some() || self.instead.is_some();
         let game = self.st.cfg.games.step_aside && !covered.is_empty() && !called && {
             let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
             let known = exe.contains("\\steamapps\\common\\") || matches_game_exe(&exe, &self.st.cfg.games.exes) || wins::listed_game(&exe);
@@ -1670,20 +1698,13 @@ impl App {
                 for t in [Tick::Look, Tick::Agents, Tick::Limits, Tick::Stats] {
                     self.cancel(t);
                 }
-            } else {
-                self.take_over();
-                if self.visible {
-                    self.after(Tick::Look, 0);
-                    if self.st.cfg.alerts.agents != Agents::Off {
-                        self.after(Tick::Agents, 0);
-                    }
-                    self.after(Tick::Limits, 0);
+                for s in &self.screens {
+                    s.vanish(true);
                 }
+                self.dirty |= topic::CLOCK;
+            } else {
+                self.leave_game();
             }
-            for s in &self.screens {
-                s.vanish(game);
-            }
-            self.dirty |= topic::CLOCK;
         }
         if let Some(m) = self.revealed {
             // Shown by the pointer at the edge; hidden again once the pointer is elsewhere.
@@ -1698,42 +1719,88 @@ impl App {
         self.covered = covered;
         self.aside();
     }
+    /// Resume keys, overlay visibility, and background ticks when leaving fullscreen game mode
+    /// without blocking on `taskbar::finish` or churning AppBar reservations (`SPI_SETWORKAREA`).
+    fn leave_game(&mut self) {
+        self.take_keys();
+        if !self.run.trial && self.st.cfg.general.replace_taskbar {
+            taskbar::cover();
+        }
+        for s in &self.screens {
+            s.vanish(false);
+        }
+        if self.visible {
+            self.after(Tick::Look, 400);
+            if self.st.cfg.alerts.agents != Agents::Off {
+                self.after(Tick::Agents, 400);
+            }
+            self.after(Tick::Limits, 1000);
+        }
+        self.dirty |= topic::CLOCK;
+    }
     /// The Windows key was pressed in a game: be there again, before anything opens.
     pub fn step_in(&mut self) {
         if std::mem::take(&mut self.game) {
-            self.take_over();
-            for s in &self.screens {
-                s.vanish(false);
-            }
-            if self.visible {
-                self.after(Tick::Look, 0);
-                if self.st.cfg.alerts.agents != Agents::Off {
-                    self.after(Tick::Agents, 0);
-                }
-                self.after(Tick::Limits, 0);
-            }
-            self.dirty |= topic::CLOCK;
+            self.leave_game();
         }
     }
     /// Keys never reach us from a program that runs as administrator, and some games do. Windows then opens its own Start
-    /// menu, so ours takes its place.
+    /// menu, so ours dismisses it cleanly and takes its place without both overlapping.
     fn instead_of_start(&mut self) {
-        if let Some(under) = self.instead.take() {
+        const MAX_DISMISS_TRIES: u8 = 4;
+        if let Some(mut state) = self.instead.take() {
+            if !self.run.trial && self.st.cfg.general.replace_taskbar {
+                taskbar::cover();
+            }
+            if wins::is_start(wins::foreground()) && state.tries < MAX_DISMISS_TRIES {
+                // Safe: Windows Start is confirmed to own foreground right now, so Esc never hits the game.
+                keys::escape();
+                state.tries += 1;
+                self.instead = Some(state);
+                self.after(Tick::Instead, 60);
+                return;
+            }
             self.step_in();
-            self.open(What::Start, None, None);
-            // The keyboard goes back to the game afterwards.
-            self.before = under;
+            if state.reopen_only && self.panel() == Some(&What::Start) {
+                self.aside();
+                if let Some(mon) = self.shown.panel.as_ref().map(|p| p.monitor) {
+                    if let Some(s) = self.screen(mon) {
+                        s.raise();
+                        if !self.run.hands_off {
+                            win::focus(s.input);
+                        }
+                    }
+                }
+            } else {
+                self.open(What::Start, None, None);
+                if state.under != 0 && !wins::is_start(state.under) {
+                    self.before = state.under;
+                }
+            }
+            if !self.run.trial && self.st.cfg.general.replace_taskbar {
+                self.after(Tick::Cover, 150);
+            }
             return;
         }
         if self.run.hands_off || !wins::is_start(wins::foreground()) {
             return;
         }
-        let Some((under, pid)) = self.st.wins.iter().find(|w| !w.minimized).map(|w| (w.hwnd, w.pid)) else { return };
-        if wins::fullscreen(under).is_some() || wins::elevated(pid) {
-            // It keeps the keyboard for itself as long as it is open.
+        let under = if self.st.active != 0 && !wins::is_start(self.st.active) && wins::exists(self.st.active) {
+            self.st.active
+        } else {
+            self.st.wins.iter().find(|w| !w.minimized && !wins::is_start(w.hwnd)).map(|w| w.hwnd).unwrap_or(0)
+        };
+        let under_pid = if under != 0 { wins::pid(util::hwnd(under)) } else { 0 };
+        let replace =
+            should_replace_windows_start(self.game, !self.covered.is_empty(), wins::game_running(), under != 0 && wins::fullscreen(under).is_some(), under_pid != 0 && wins::elevated(under_pid));
+        if replace {
+            if !self.run.trial && self.st.cfg.general.replace_taskbar {
+                taskbar::cover();
+            }
+            // Windows Start owns foreground right now; dismiss it and confirm it closed before opening ours.
             keys::escape();
-            self.instead = Some(under);
-            self.after(Tick::Instead, 120);
+            self.instead = Some(Instead { under, tries: 1, reopen_only: false });
+            self.after(Tick::Instead, 60);
         }
     }
     /// Show as much of the bar on each screen as is wanted there.
@@ -1893,11 +1960,14 @@ impl App {
             self.prepare(&what);
         }
         self.dirty |= topic::VIEW;
+        self.aside();
         if what != What::Switcher && !self.run.hands_off {
-            if let Some(h) = self.screen(monitor).map(|s| s.input) {
+            if let Some(s) = self.screen(monitor) {
+                s.raise();
+                let h = s.input;
                 let front = wins::foreground();
                 if front != h {
-                    if !self.screens.iter().any(|s| s.input == front) {
+                    if !self.screens.iter().any(|s| s.input == front) && !wins::is_start(front) {
                         self.before = front;
                     }
                     win::focus(h);
@@ -1973,6 +2043,8 @@ impl App {
     pub fn close(&mut self, back: bool) {
         self.clear_tray_menu();
         self.close_menu();
+        self.cancel(Tick::Instead);
+        self.instead = None;
         self.shown.tip = None;
         let Some(p) = self.shown.panel.take() else { return };
         self.commit_field();
@@ -1989,8 +2061,10 @@ impl App {
         self.later(Tick::Trim, 5000);
         let mine = wins::foreground();
         if back && self.before != 0 && self.screens.iter().any(|s| s.input == mine) {
-            // The window that was in front may be the one that was just closed.
-            let next = Some(self.before).filter(|w| wins::exists(*w)).or_else(|| self.st.wins.iter().find(|w| !w.minimized && wins::exists(w.hwnd)).map(|w| w.hwnd));
+            // The window that was in front may be the one that was just closed; never re-focus Windows Start.
+            let next = Some(self.before)
+                .filter(|w| !wins::is_start(*w) && wins::exists(*w))
+                .or_else(|| self.st.wins.iter().find(|w| !w.minimized && !wins::is_start(w.hwnd) && wins::exists(w.hwnd)).map(|w| w.hwnd));
             if let Some(w) = next {
                 wins::activate(w);
             }
@@ -2515,6 +2589,10 @@ fn code_pill_deadline(c: &Code, now: Instant, secs: Duration) -> Option<Instant>
     Some(c.until)
 }
 
+fn should_replace_windows_start(game: bool, covered: bool, quns_game: bool, under_fullscreen: bool, under_elevated: bool) -> bool {
+    game || covered || quns_game || under_fullscreen || under_elevated
+}
+
 fn matches_game_exe(exe: &str, exes: &[String]) -> bool {
     let exe_low = exe.to_lowercase();
     if exe_low.is_empty() {
@@ -2563,5 +2641,15 @@ mod tests {
         assert!(matches_game_exe(r"D:\Games\game.exe", &exes));
         assert!(matches_game_exe(r"D:\Epic\Foo\Binaries\Win64\client.exe", &exes));
         assert!(!matches_game_exe(r"D:\Epic\Foo\other_client.exe", &exes));
+    }
+
+    #[test]
+    fn windows_start_replacement_triggers_in_fullscreen_and_elevated_contexts() {
+        assert!(!should_replace_windows_start(false, false, false, false, false));
+        assert!(should_replace_windows_start(true, false, false, false, false));
+        assert!(should_replace_windows_start(false, true, false, false, false));
+        assert!(should_replace_windows_start(false, false, true, false, false));
+        assert!(should_replace_windows_start(false, false, false, true, false));
+        assert!(should_replace_windows_start(false, false, false, false, true));
     }
 }

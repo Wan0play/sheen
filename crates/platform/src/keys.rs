@@ -313,11 +313,45 @@ struct Running {
 
 const OURS: usize = 0x534d_4f4f;
 
-fn mask_key() {
-    const NOTHING: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
-    unsafe {
-        SendInput(&[press(NOTHING, false), press(NOTHING, true)], size_of::<INPUT>() as i32);
+fn press_with_scan(v: VIRTUAL_KEY, up: bool) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(v.0 as u32, MAPVK_VK_TO_VSC) } as u16;
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if up {
+        flags |= KEYEVENTF_KEYUP;
     }
+    if matches!(v, VK_LWIN | VK_RWIN | VK_RMENU | VK_RCONTROL) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: v, wScan: scan, dwFlags: flags, dwExtraInfo: OURS, ..Default::default() } } }
+}
+
+/// Atomically inject a dummy mask key before releasing `vk` so Windows never sees a bare
+/// `Win` or `Alt` press even under fullscreen/game input load. Returns `true` when the kernel
+/// accepted all 3 events (meaning the caller must swallow the physical key-up).
+fn mask_release(vk: VIRTUAL_KEY) -> bool {
+    const NOTHING: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+    let batch = [press_with_scan(NOTHING, false), press_with_scan(NOTHING, true), press_with_scan(vk, true)];
+    unsafe { SendInput(&batch, size_of::<INPUT>() as i32) as usize == batch.len() }
+}
+
+/// Resolve a hook verdict into `(key_to_post, swallow_physical_event)`.
+/// When `v.mask` is requested on a modifier release, we inject `[mask down, mask up, vk up]`
+/// atomically and swallow the physical release so the release can never race ahead of the mask.
+/// If UIPI/elevation blocks `SendInput`, we let the physical release pass through (avoiding a
+/// stuck modifier) and suppress immediate `Key::Win` so `instead_of_start` replaces Windows
+/// Start cleanly instead of opening both Start menus at once.
+fn resolve_verdict(v: &Verdict, down: bool, vk: u16, mask_ok: impl FnOnce(VIRTUAL_KEY) -> bool) -> (Option<Key>, bool) {
+    if v.mask && !down && !v.swallow {
+        if mask_ok(VIRTUAL_KEY(vk)) {
+            return (v.key, true);
+        }
+        let key = match v.key {
+            Some(Key::Win) => None,
+            other => other,
+        };
+        return (key, false);
+    }
+    (v.key, v.swallow)
 }
 
 fn press(v: VIRTUAL_KEY, up: bool) -> INPUT {
@@ -355,7 +389,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     tasks: TASKS.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
                 };
-                let v = STATE.with_borrow_mut(|(m, post)| {
+                let (v, tx) = STATE.with_borrow_mut(|(m, post)| {
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
                     let v = VIRTUAL_KEY(k.vkCode as u16);
                     if v == VK_SNAPSHOT || down && v == VK_S && held(VK_SHIFT) && (held(VK_LWIN) || held(VK_RWIN)) {
@@ -369,20 +403,17 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                             tx.send(Key::SwitchDone);
                         }
                     }
-                    let v = m.step(k.vkCode as u16, down, &on);
-                    if let (Some(key), Some(tx)) = (v.key, post.as_ref()) {
-                        // Before the shell gets to it, so the next key already goes to the switcher.
-                        if matches!(key, Key::Switch(_)) {
-                            SWITCHING.store(true, Relaxed);
-                        }
-                        tx.send(key);
-                    }
-                    v
+                    (m.step(k.vkCode as u16, down, &on), post.clone())
                 });
-                if v.mask {
-                    mask_key();
+                let (key, swallow) = resolve_verdict(&v, down, k.vkCode as u16, mask_release);
+                if let (Some(key), Some(tx)) = (key, tx.as_ref()) {
+                    // Before the shell gets to it, so the next key already goes to the switcher.
+                    if matches!(key, Key::Switch(_)) {
+                        SWITCHING.store(true, Relaxed);
+                    }
+                    tx.send(key);
                 }
-                if v.swallow {
+                if swallow {
                     return LRESULT(1);
                 }
             }
@@ -661,5 +692,32 @@ mod tests {
         }
         t.join().unwrap();
         assert_eq!(got, (0..2000u16).collect::<Vec<_>>());
+    }
+    #[test]
+    fn resolve_verdict_swallows_masked_win_release_and_avoids_uipi_double_start() {
+        let win_up = Verdict { swallow: false, mask: true, key: Some(Key::Win) };
+        let mut called = None;
+        let (key, swallow) = resolve_verdict(&win_up, false, LWIN, |vk| {
+            called = Some(vk);
+            true
+        });
+        assert_eq!(called, Some(VK_LWIN));
+        assert_eq!(key, Some(Key::Win));
+        assert!(swallow, "physical Win release must be swallowed when atomic [mask, win-up] succeeded");
+
+        // When UIPI blocks SendInput, do not swallow Win release (no stuck modifier) and do not
+        // emit immediate Key::Win on top of Windows Start (instead_of_start handles it cleanly).
+        let (key, swallow) = resolve_verdict(&win_up, false, LWIN, |_| false);
+        assert_eq!(key, None);
+        assert!(!swallow);
+
+        // Kept Win shortcut release (e.g. Win+E) still masks & swallows when SendInput succeeds.
+        let kept_up = Verdict { swallow: false, mask: true, key: None };
+        assert_eq!(resolve_verdict(&kept_up, false, LWIN, |_| true), (None, true));
+
+        // Alt+Tab SwitchDone still fires even if SendInput is blocked so switcher never sticks.
+        let alt_up = Verdict { swallow: false, mask: true, key: Some(Key::SwitchDone) };
+        assert_eq!(resolve_verdict(&alt_up, false, ALT, |_| false), (Some(Key::SwitchDone), false));
+        assert_eq!(resolve_verdict(&alt_up, false, ALT, |_| true), (Some(Key::SwitchDone), true));
     }
 }

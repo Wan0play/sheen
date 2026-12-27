@@ -193,8 +193,11 @@ pub fn foreground() -> isize {
 }
 /// The Start menu of Windows, or the search it turns into.
 pub fn is_start(h: isize) -> bool {
+    if h == 0 {
+        return false;
+    }
     let w = hwnd(h);
-    class(w) == "Windows.UI.Core.CoreWindow" && crate::util::process_path(pid(w)).is_some_and(|p| start_menu(&p))
+    crate::util::process_path(pid(w)).is_some_and(|p| start_menu(&p))
 }
 fn start_menu(exe: &str) -> bool {
     matches!(file_stem(exe).to_lowercase().as_str(), "startmenuexperiencehost" | "searchhost" | "searchapp")
