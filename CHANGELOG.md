@@ -3,6 +3,13 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 1.1.2
+
+### Fixed
+
+- "Keep space for windows" reserves space at the edge of every screen again so maximised windows stop above the bar instead of going
+  underneath it. Restored synchronous Explorer forwarding for Windows AppBar messages and cross-process `ABM_SETPOS` placement.
+
 ## 1.1.1
 
 ### Fixed

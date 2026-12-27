@@ -3,7 +3,9 @@
 //! Before anything is hidden the original state is written to a file. As long as that file
 //! exists the taskbar is ours to restore: on exit, by the guard process, or on the next start.
 use crate::util::data_dir;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
@@ -11,7 +13,7 @@ use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, CREATE_NO_WINDOW};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -292,8 +294,27 @@ fn place_rect(hwnd: isize, edge: u32, rc: RECT) {
     d.uEdge = edge;
     d.rc = rc;
     // No ABM_QUERYPOS: the bar's place is fixed, only the reservation matters.
-    // Executed in-process on taskbar's async worker; `tray` forwards off-thread to Explorer's `Shell_TrayWnd` so Sheen never deadlocks.
     unsafe { SHAppBarMessage(ABM_SETPOS, &mut d) };
+}
+
+/// Windows gives the rectangle of a strip (`ABM_SETPOS`) to the process that owns `Shell_TrayWnd`
+/// via `SHAllocShared`. When our tray host is in front (or starting up), calling `SHAppBarMessage`
+/// from our own process makes `SHAllocShared` pass a raw in-process heap address that Explorer
+/// cannot read when forwarded. Spawning `--strip` from a separate PID always forces a real
+/// cross-process section handle with zero race against `tray::start`.
+fn send_out(strip: [i64; 6]) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(mut child) = Command::new(exe).arg(PLACE).args(strip.map(|n| n.to_string())).creation_flags(CREATE_NO_WINDOW.0).spawn() else { return };
+    // If Explorer hangs, so does whoever asks it, and the next request must not wait for that.
+    let since = Instant::now();
+    while matches!(child.try_wait(), Ok(None)) {
+        if since.elapsed() > Duration::from_secs(3) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Reserves a strip along the screen edge, so maximised windows do not go under the bar.
@@ -312,7 +333,7 @@ impl Strip {
     pub fn set(&self, m: &crate::util::Monitor, top: bool, height: i32) {
         let hwnd = self.hwnd;
         let (edge, rc) = strip_rect(m, top, height);
-        ask(move |_| place_rect(hwnd, edge, rc));
+        ask(move |_| send_out([hwnd as i64, edge as i64, rc.left as i64, rc.top as i64, rc.right as i64, rc.bottom as i64]));
     }
 }
 impl Drop for Strip {
@@ -327,7 +348,7 @@ impl Drop for Strip {
 /// How a second copy of the program is told to place a strip, see `place`.
 pub const PLACE: &str = "--strip";
 
-/// Legacy `--strip` entrypoint kept for CLI backwards compatibility; `Strip::set` now runs in-process on the async worker.
+/// Helper entrypoint invoked by `send_out` when Sheen's own tray host owns the frontmost `Shell_TrayWnd`.
 pub fn place(args: &[String]) {
     let n: Vec<i64> = args.iter().filter_map(|a| a.parse().ok()).collect();
     let [h, edge, left, top, right, bottom] = n[..] else { return };

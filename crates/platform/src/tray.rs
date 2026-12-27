@@ -271,12 +271,27 @@ fn explorer() -> Option<HWND> {
     crate::taskbar::explorer_bars().into_iter().next()
 }
 
-fn forward_sync(m: u32, w: WPARAM, l: LPARAM) {
-    let Some(h) = explorer() else { return };
+fn forward_sync_result(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let Some(h) = explorer() else { return LRESULT(0) };
     let mut out = 0usize;
     unsafe {
-        let _ = SendMessageTimeoutW(h, m, w, l, SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 1500, Some(&mut out));
+        if SendMessageTimeoutW(h, m, w, l, SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 1500, Some(&mut out)).0 != 0 {
+            LRESULT(out as isize)
+        } else {
+            LRESULT(0)
+        }
     }
+}
+
+fn forward_sync(m: u32, w: WPARAM, l: LPARAM) {
+    let _ = forward_sync_result(m, w, l);
+}
+
+/// Non-tray `WM_COPYDATA` messages (`dwData == 0` for `SHAppBarMessage`, `dwData == 3` for
+/// `Shell_NotifyIconGetRect`, etc.) carry caller-owned `SHAllocShared` handles that are freed as
+/// soon as `WM_COPYDATA` returns and require Explorer's synchronous `LRESULT`.
+fn needs_sync_copydata(dw_data: usize) -> bool {
+    dw_data != 1
 }
 
 fn can_forward_user(m: u32, w: usize, l: isize, is_win: impl Fn(isize) -> bool) -> bool {
@@ -308,6 +323,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     return LRESULT(0);
                 }
                 let c = &*(l.0 as *const COPYDATASTRUCT);
+                // AppBar (`dwData == 0`) and icon-rect (`dwData == 3`) calls pass `SHAllocShared`
+                // handles freed on return and expect Explorer's actual `LRESULT`: forward synchronously.
+                if needs_sync_copydata(c.dwData) {
+                    return forward_sync_result(m, w, l);
+                }
                 let len = (c.cbData as usize).min(64 * 1024);
                 let bytes = if !c.lpData.is_null() && len > 0 { std::slice::from_raw_parts(c.lpData as *const u8, len).to_vec() } else { Vec::new() };
                 HOST.with_borrow(|host| {
@@ -315,7 +335,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         let _ = tx.try_send(ForwardMsg::CopyData { wparam: w.0, dw_data: c.dwData, bytes: bytes.clone() });
                     }
                 });
-                if c.dwData != 1 || c.lpData.is_null() {
+                if c.lpData.is_null() {
                     return LRESULT(1);
                 }
                 let Some(r) = parse(&bytes) else { return LRESULT(1) };
@@ -947,5 +967,12 @@ mod tests {
         assert!(merge_hydrated(&mut list, discovered));
         assert_eq!(list.len(), 2);
         assert!(!merge_hydrated(&mut list, vec![Icon { hwnd: 99, uid: 5, tip: "steam".into(), ..Default::default() }]));
+    }
+
+    #[test]
+    fn appbar_and_non_tray_copydata_require_synchronous_forwarding() {
+        assert!(needs_sync_copydata(0), "SHAppBarMessage (dwData=0) must forward synchronously while SHAllocShared is live");
+        assert!(needs_sync_copydata(3), "Shell_NotifyIconGetRect (dwData=3) must forward synchronously for its LRESULT");
+        assert!(!needs_sync_copydata(1), "Shell_NotifyIcon icon updates (dwData=1) can forward asynchronously");
     }
 }
