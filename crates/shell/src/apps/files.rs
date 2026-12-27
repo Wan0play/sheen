@@ -26,6 +26,7 @@ struct FilesApp {
     news: Receiver<Msg>,
     watch: Option<disk::Watch>,
     watched: Option<String>,
+    has_sides: bool,
     /// The search that is under way; any other one is over.
     search: Arc<AtomicU64>,
     wanted: Arc<Wanted>,
@@ -95,20 +96,26 @@ impl FilesApp {
                 self.search.store(0, Relaxed);
                 self.wanted.list.lock().unwrap_or_else(|e| e.into_inner()).clear();
             }
-            Ask::Sides => util::thread("drives", move || {
-                let user = util::user_name();
-                let user = user.split_whitespace().next().unwrap_or_default().to_string();
-                let (spots, drives) = (disk::spots(), disk::drives());
-                link.send(Msg::Sides { spots: spots.clone(), drives: drives.clone(), recent: vec![], user: user.clone() });
-                link.send(Msg::Sides { spots, drives, recent: disk::recent(), user });
-            }),
+            Ask::Sides => {
+                let first = !self.has_sides;
+                self.has_sides = true;
+                util::thread("drives", move || {
+                    let user = util::user_name();
+                    let user = user.split_whitespace().next().unwrap_or_default().to_string();
+                    let (spots, drives) = (disk::spots(), disk::drives());
+                    if first {
+                        link.send(Msg::Sides { spots: spots.clone(), drives: drives.clone(), recent: vec![], user: user.clone() });
+                    }
+                    link.send(Msg::Sides { spots, drives, recent: disk::recent(), user });
+                });
+            }
             Ask::Watch(dir) => {
                 if dir != self.watched {
                     self.watch = dir.as_ref().and_then(|d| {
                         let own = d.clone();
                         disk::Watch::new(d, move || link.send(Msg::Changed(own.clone())))
                     });
-                    self.watched = dir;
+                    self.watched = if self.watch.is_some() { dir } else { None };
                 }
             }
             Ask::Op(op) => Self::op(&link, op),
@@ -163,6 +170,7 @@ impl FilesApp {
             Ask::Save(s) => {
                 let _ = std::fs::write(crate::app::file(KEPT), s);
             }
+            Ask::ClearClip => return Some(Box::new(|_| hand::clear_clip())),
         }
         None
     }
@@ -238,7 +246,7 @@ fn app(win: isize, make: impl FnOnce(&str) -> Files, ready: impl FnOnce(&Link<Ms
     let post = link.clone();
     hand::accept(win, Box::new(move |op| FilesApp::op(&post, op)));
     ready(&link);
-    Box::new(FilesApp { f: make(&kept), link, news, watch: None, watched: None, search: Default::default(), wanted })
+    Box::new(FilesApp { f: make(&kept), link, news, watch: None, watched: None, has_sides: false, search: Default::default(), wanted })
 }
 
 /// Choose files for the program that opened this dialog of Windows. The dialog is there all the time, but cannot be seen.

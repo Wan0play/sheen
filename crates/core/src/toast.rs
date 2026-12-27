@@ -52,7 +52,12 @@ pub fn face(xml: &str) -> Option<Face> {
     let mut rest = xml;
     while let Some(i) = rest.find("<image") {
         rest = &rest[i + 6..];
-        let tag = &rest[..rest.find('>')?];
+        let end = end_of_tag(rest)?;
+        let tag = &rest[..end];
+        rest = &rest[end + 1..];
+        if !tag.starts_with(char::is_whitespace) {
+            continue;
+        }
         if attr(tag, "placement").is_some_and(|p| p.eq_ignore_ascii_case("appLogoOverride")) {
             let path = file(&attr(tag, "src")?)?;
             return Some(Face { path, round: attr(tag, "hint-crop").is_some_and(|c| c.eq_ignore_ascii_case("circle")) });
@@ -80,17 +85,31 @@ fn is_link(s: &str) -> bool {
 }
 
 fn attr(tag: &str, name: &str) -> Option<String> {
-    let mut at = 0;
+    let mut s = tag;
     loop {
-        let i = at + tag[at..].find(name)?;
-        at = i + name.len();
-        let Some(v) = tag[at..].trim_start().strip_prefix('=').map(str::trim_start) else { continue };
-        if !tag[..i].ends_with(char::is_whitespace) {
+        s = s.trim_start();
+        if s.is_empty() || s == "/" {
+            return None;
+        }
+        let end = s.find(|c: char| c.is_whitespace() || c == '=' || c == '/').unwrap_or(s.len());
+        if end == 0 {
+            let c = s.chars().next()?;
+            s = &s[c.len_utf8()..];
             continue;
         }
+        let key = &s[..end];
+        s = s[end..].trim_start();
+        let Some(after_eq) = s.strip_prefix('=') else {
+            continue;
+        };
+        let v = after_eq.trim_start();
         let q = v.chars().next().filter(|c| matches!(c, '"' | '\''))?;
         let v = &v[1..];
-        return Some(plain(&v[..v.find(q)?]));
+        let close = v.find(q)?;
+        if key == name {
+            return Some(plain(&v[..close]));
+        }
+        s = &v[close + 1..];
     }
 }
 fn plain(s: &str) -> String {
@@ -163,6 +182,8 @@ mod tests {
         assert_eq!(face(r#"<toast><image placement="hero" src="C:\a.png"/><image placement="appLogoOverride" hint-crop="circle" src="C:\b &amp; c.png"/></toast>"#), f(r"C:\b & c.png", true));
         assert_eq!(face("<image src='file:///C%3A%5CTemp%5Cz%C4%85b.png' placement = 'appLogoOverride'/>"), f(r"C:\Temp\ząb.png", false));
         assert_eq!(face(r#"<image id="1" placement="appLogoOverride" src="C:\Temp/x"/>"#), f(r"C:\Temp\x", false));
+        assert_eq!(face(r#"<image alt="a>b" placement="appLogoOverride" src="C:\a.png"/>"#), f(r"C:\a.png", false));
+        assert_eq!(face(r#"<images placement="appLogoOverride" src="C:\a.png"/>"#), None);
     }
     #[test]
     fn finds_where_a_click_leads() {
@@ -189,6 +210,7 @@ mod tests {
             r#"<toast activationType="protocol" launch="shell:AppsFolder\x"/>"#,
             r#"<toast activationType="protocol" launch=" ms-settings:printers"/>"#,
             r#"<toast activationType="protocol" launch="1a:b"/>"#,
+            r#"<toast title="see activationType='protocol'" activationType="foreground" launch="https://x"/>"#,
         ] {
             assert_eq!(link(x), None, "{x}");
         }

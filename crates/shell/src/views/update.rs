@@ -32,17 +32,18 @@ fn places<'a>(sh: &Shared, r: &'a Release, w: f32) -> (Vec<(&'a Note, Rect)>, f3
     (list.collect(), y)
 }
 /// Room for what went wrong, if something did.
-fn trouble(st: &State, sh: &Shared) -> f32 {
+fn trouble(st: &State, sh: &Shared, ctx: Ctx) -> f32 {
     match &st.update.stage {
-        Stage::Failed(e) => 16.0 + sh.measure(e, 12.5, 400, Some(W - 2.0 * PAD)).1.ceil().min(68.0),
+        Stage::Failed(e) => 16.0 + sh.measure(e, 12.5, 400, Some(W.min(ctx.w - 24.0) - 2.0 * PAD)).1.ceil().min((ctx.h - 220.0).max(68.0)),
         _ => 0.0,
     }
 }
 
 pub fn size(st: &State, sh: &Shared, ctx: Ctx) -> (f32, f32) {
-    let notes = st.update.release.as_ref().map_or(0.0, |r| places(sh, r, W - 2.0 * PAD).1);
+    let w = W.min(ctx.w - 24.0);
+    let notes = st.update.release.as_ref().map_or(0.0, |r| places(sh, r, w - 2.0 * PAD).1);
     let notes = if notes > 0.0 { notes.min(NOTES) + 16.0 } else { 0.0 };
-    (W, (PAD + HEAD + notes + trouble(st, sh) + 18.0 + FOOT + PAD - 4.0).min(ctx.h - 24.0))
+    (w, (PAD + HEAD + notes + trouble(st, sh, ctx) + 18.0 + FOOT + PAD - 4.0).min(ctx.h - 24.0))
 }
 
 pub fn draw(ui: &mut Ui) {
@@ -69,8 +70,8 @@ pub fn draw(ui: &mut Ui) {
     let mut foot = a.cut_bottom(FOOT);
     a.cut_bottom(18.0);
     if let Stage::Failed(e) = &u.stage {
-        let r = a.cut_bottom(trouble(st, ui.p.shared()));
-        ui.para(e, rect(r.x, r.y + 16.0, r.w, r.h - 16.0), 12.5, c.bad);
+        let r = a.cut_bottom(trouble(st, ui.p.shared(), ui.ctx).min((a.h - 40.0).max(0.0)));
+        ui.para(e, rect(r.x, r.y + 16.0, r.w, (r.h - 16.0).max(0.0)), 12.5, c.bad);
     }
     if let Some(r) = &u.release {
         a.cut_top(16.0);

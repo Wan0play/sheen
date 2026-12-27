@@ -163,12 +163,13 @@ pub struct Bitmap {
     pub h: u32,
     /// Premultiplied BGRA.
     pub bgra: Vec<u8>,
-    gpu: RefCell<Option<(u64, ID2D1Bitmap1)>>,
+    gpu: RefCell<Option<(u64, u64, ID2D1Bitmap1)>>,
 }
 
 impl Bitmap {
     pub fn new(w: u32, h: u32, bgra: Vec<u8>) -> Rc<Bitmap> {
-        assert_eq!(bgra.len(), (w * h * 4) as usize);
+        let need = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)).expect("bitmap dimensions overflow");
+        assert_eq!(bgra.len(), need);
         Rc::new(Bitmap { w, h, bgra, gpu: RefCell::new(None) })
     }
 }
@@ -210,7 +211,7 @@ impl<'a> Painter<'a> {
     }
     /// Whether any of `a` shows.
     pub fn sees(&self, a: Rect) -> bool {
-        a.x < self.seen.right() && a.right() > self.seen.x && a.y < self.seen.bottom() && a.bottom() > self.seen.y
+        a.w > 0.0 && a.h > 0.0 && a.x < self.seen.right() && a.right() > self.seen.x && a.y < self.seen.bottom() && a.bottom() > self.seen.y
     }
     fn brush(&self, col: Color) -> Option<ID2D1SolidColorBrush> {
         unsafe { self.dc.CreateSolidColorBrush(&c(col), None).ok() }
@@ -298,11 +299,15 @@ impl<'a> Painter<'a> {
     }
     /// A smooth line through `values` (0..=1, left to right), optionally with a soft fill below.
     pub fn chart(&self, a: Rect, values: &[f32], width: f32, col: Color, fill: bool) {
-        if values.len() < 2 {
+        if values.len() < 2 || a.w <= 0.0 || a.h <= 0.0 {
             return;
         }
         let step = a.w / (values.len() - 1) as f32;
-        let p = |i: usize| (a.x + i as f32 * step, a.bottom() - values[i].clamp(0.0, 1.0) * a.h);
+        let p = |i: usize| {
+            let v = values[i];
+            let norm = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+            (a.x + i as f32 * step, a.bottom() - norm * a.h)
+        };
         let curve = |s: &ID2D1GeometrySink| unsafe {
             for i in 1..values.len() {
                 let (p0, p1) = (p(i - 1), p(i));
@@ -333,7 +338,7 @@ impl<'a> Painter<'a> {
     }
     /// One line, vertically centred in `a`, ending with an ellipsis when it does not fit.
     pub fn text(&self, s: &str, a: Rect, t: TextStyle) {
-        if s.is_empty() || a.w <= 0.0 || !self.sees(a) {
+        if s.is_empty() || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
             return;
         }
         let Some(b) = self.brush(t.color) else { return };
@@ -367,9 +372,17 @@ impl<'a> Painter<'a> {
         }
     }
     fn upload(&self, b: &Bitmap) -> Option<ID2D1Bitmap1> {
-        let gen = self.gfx.generation();
-        if let Some((g, x)) = b.gpu.borrow().as_ref() {
-            if *g == gen {
+        if b.w == 0 || b.h == 0 {
+            return None;
+        }
+        let need = (b.w as usize).checked_mul(b.h as usize)?.checked_mul(4)?;
+        if b.bgra.len() < need {
+            return None;
+        }
+        let pitch = b.w.checked_mul(4)?;
+        let key = (self.gfx.id(), self.gfx.generation());
+        if let Some((id, g, x)) = b.gpu.borrow().as_ref() {
+            if (*id, *g) == key {
                 return Some(x.clone());
             }
         }
@@ -377,7 +390,7 @@ impl<'a> Painter<'a> {
             self.dc.CreateBitmap(
                 D2D_SIZE_U { width: b.w, height: b.h },
                 Some(b.bgra.as_ptr() as _),
-                b.w * 4,
+                pitch,
                 &D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
                     dpiX: 96.0,
@@ -387,12 +400,12 @@ impl<'a> Painter<'a> {
             )
         }
         .ok()?;
-        *b.gpu.borrow_mut() = Some((gen, made.clone()));
+        *b.gpu.borrow_mut() = Some((key.0, key.1, made.clone()));
         Some(made)
     }
     /// The image covering `a` (cropped, never stretched), with rounded corners.
     pub fn image(&self, b: &Bitmap, a: Rect, radius: f32, opacity: f32) {
-        if !self.sees(a) {
+        if b.w == 0 || b.h == 0 || !self.sees(a) {
             return;
         }
         let Some(img) = self.upload(b) else { return };
@@ -409,7 +422,7 @@ impl<'a> Painter<'a> {
     }
     /// The whole image inside `a`, keeping its shape.
     pub fn image_fit(&self, b: &Bitmap, a: Rect, opacity: f32) {
-        if !self.sees(a) {
+        if b.w == 0 || b.h == 0 || !self.sees(a) {
             return;
         }
         let Some(img) = self.upload(b) else { return };
@@ -442,6 +455,15 @@ impl<'a> Painter<'a> {
     }
     /// Black pixels of a rounded, blurred box: the shadow texture.
     pub(crate) fn raw(&self, w: u32, h: u32, bgra: &[u8]) {
+        if w == 0 || h == 0 || self.scale <= 0.0 {
+            return;
+        }
+        let Some(need) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
+        if bgra.len() < need {
+            return;
+        }
         let b = Bitmap { w, h, bgra: bgra.to_vec(), gpu: RefCell::new(None) };
         if let Some(img) = self.upload(&b) {
             unsafe { self.dc.DrawBitmap(&img, Some(&r(rect(0.0, 0.0, w as f32 / self.scale, h as f32 / self.scale))), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }

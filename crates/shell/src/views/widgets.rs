@@ -19,7 +19,7 @@ pub const PREVIEW: (f32, f32) = (230.0, 170.0);
 pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
     let max = ctx.h - 90.0;
     match w {
-        What::Weather => (400.0, 376.0),
+        What::Weather => (400.0, 376.0f32.min(max)),
         What::Windows(id) => {
             let n = st.windows_on(id, ctx.monitor).len().max(1);
             let cols = n.min(4) as f32;
@@ -28,12 +28,12 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
         }
         What::Widget(i) => match i {
             Island::Gpu => (360.0, (PAD * 2.0 + 122.0 + 60.0 + 64.0 + 34.0 + TOP as f32 * 38.0).min(max)),
-            Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
-            Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
-            Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
+            Island::Memory | Island::Cpu => (340.0, (PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0).min(max)),
+            Island::Network => (340.0, (PAD * 2.0 + 30.0 + 150.0 + 66.0).min(max)),
+            Island::Disk => (330.0, (PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0).min(max)),
             Island::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) - 10.0 }).min(max).min(620.0)),
-            Island::Github => (400.0, 260.0),
-            Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
+            Island::Github => (400.0, 260.0f32.min(max)),
+            Island::ScreenTime => (350.0, (PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0).min(max)),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
             Island::Apps => {
                 let n = st.tasks_on(ctx.monitor).len().saturating_sub(ctx.apps).max(1);
@@ -165,22 +165,15 @@ pub fn draw(ui: &mut Ui, w: &What) {
         Island::Disk => {
             title(ui, &mut a, tr("Disks"), "");
             a.cut_top(4.0);
-            for d in &st.stats.disks {
-                let r = a.cut_top(72.0).inset(0.0, 4.0);
-                ui.card(r);
-                let mut q = r.inset(14.0, 11.0);
-                let name = if d.label.is_empty() { format!("{} {}:", tr("Disk"), d.letter) } else { format!("{} ({}:)", d.label, d.letter) };
-                let mut t = q.cut_top(20.0);
-                ui.right(&format!("{} {} · {} {}", percent(d.busy), tr("active"), bytes(d.free), tr("free")), t.cut_right(180.0), 12.0, 400, c.dim);
-                ui.text(&name, t, 13.0, 600, c.text);
-                let b = rect(q.x, q.bottom() - 10.0, q.w, 7.0);
-                let v = 1.0 - d.free as f32 / d.total.max(1) as f32;
-                ui.p.fill(b, 3.5, c.track);
-                ui.p.fill(rect(b.x, b.y, (b.w * v).max(7.0), b.h), 3.5, load_color(&c, v));
-                ui.spot(r, &name, 16.0, Act::Url(format!("{}:\\", d.letter)));
+            let foot = a.cut_bottom(34.0);
+            a.cut_bottom(6.0);
+            ui.button(foot, None, tr("Free up space"), Kind::Normal, Act::Url("ms-settings:storagesense".into()));
+            let need = st.stats.disks.len() as f32 * 72.0;
+            if need > a.h {
+                ui.out.body = Some((a, need));
+            } else {
+                draw_disks(ui, a);
             }
-            a.cut_top(6.0);
-            ui.button(a.cut_top(34.0), None, tr("Free up space"), Kind::Normal, Act::Url("ms-settings:storagesense".into()));
         }
         Island::Ai => limits(ui, a),
         Island::Github => github(ui, a),
@@ -196,20 +189,51 @@ pub fn draw(ui: &mut Ui, w: &What) {
         Island::Apps => {
             let tasks = st.tasks_on(ui.ctx.monitor);
             let rest = &tasks[ui.ctx.apps.min(tasks.len())..];
-            for (n, t) in rest.iter().enumerate() {
-                let r = rect(12.0 + (n % 5) as f32 * 84.0, 12.0 + (n / 5) as f32 * 86.0, 84.0, 86.0).inset(2.0, 2.0);
-                let name = st.app_name(&t.id);
-                let s = ui.spot(r, &name, 14.0, Act::App(t.id.clone()));
-                s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
-                ui.picture(&IconRef::App(t.id.clone()), rect(r.cx() - 18.0, r.y + 12.0, 36.0, 36.0));
-                ui.center(&name, rect(r.x + 4.0, r.bottom() - 26.0, r.w - 8.0, 18.0), 11.5, 400, c.text);
-                if !t.windows.is_empty() {
-                    let col = if st.alert(t) { c.warn } else { c.accent };
-                    ui.p.fill(rect(r.cx() - 3.0, r.y + 51.0, 6.0, 3.0), 1.5, col);
-                }
+            let need = rest.len().div_ceil(5) as f32 * 86.0;
+            let area = ui.p.area().inset(12.0, 12.0);
+            if need > area.h {
+                ui.out.body = Some((area, need));
+            } else {
+                draw_apps(ui, area, rest);
             }
         }
         _ => {}
+    }
+}
+
+fn draw_disks(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    for d in &st.stats.disks {
+        let r = a.cut_top(72.0).inset(0.0, 4.0);
+        ui.card(r);
+        let mut q = r.inset(14.0, 11.0);
+        let name = if d.label.is_empty() { format!("{} {}:", tr("Disk"), d.letter) } else { format!("{} ({}:)", d.label, d.letter) };
+        let mut t = q.cut_top(20.0);
+        ui.right(&format!("{} {} · {} {}", percent(d.busy), tr("active"), bytes(d.free), tr("free")), t.cut_right(180.0), 12.0, 400, c.dim);
+        ui.text(&name, t, 13.0, 600, c.text);
+        let b = rect(q.x, q.bottom() - 10.0, q.w, 7.0);
+        let v = if d.total > 0 { (1.0 - d.free as f32 / d.total as f32).clamp(0.0, 1.0) } else { 0.0 };
+        ui.p.fill(b, 3.5, c.track);
+        if v > 0.0 {
+            ui.p.fill(rect(b.x, b.y, (b.w * v).max(7.0), b.h), 3.5, load_color(&c, v));
+        }
+        ui.spot(r, &name, 16.0, Act::Url(format!("{}:\\", d.letter)));
+    }
+}
+
+fn draw_apps(ui: &mut Ui, area: Rect, rest: &[sheen_core::tasks::Task]) {
+    let (st, c) = (ui.st, ui.c);
+    for (n, t) in rest.iter().enumerate() {
+        let r = rect(area.x + (n % 5) as f32 * 84.0, area.y + (n / 5) as f32 * 86.0, 84.0, 86.0).inset(2.0, 2.0);
+        let name = st.app_name(&t.id);
+        let s = ui.spot(r, &name, 14.0, Act::App(t.id.clone()));
+        s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
+        ui.picture(&IconRef::App(t.id.clone()), rect(r.cx() - 18.0, r.y + 12.0, 36.0, 36.0));
+        ui.center(&name, rect(r.x + 4.0, r.bottom() - 26.0, r.w - 8.0, 18.0), 11.5, 400, c.text);
+        if !t.windows.is_empty() {
+            let col = if st.alert(t) { c.warn } else { c.accent };
+            ui.p.fill(rect(r.cx() - 3.0, r.y + 51.0, 6.0, 3.0), 1.5, col);
+        }
     }
 }
 
@@ -251,7 +275,16 @@ fn top(ui: &mut Ui, mut a: Rect, memory: bool) {
 
 fn weather(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
-    let Some(w) = &st.weather else { return };
+    let Some(w) = &st.weather else {
+        let town = st.cfg.weather.town.as_ref().map(|t| t.name.as_str()).unwrap_or("");
+        if town.is_empty() {
+            ui.empty(rect(a.x, a.y, a.w, (a.h - 46.0).max(0.0)), g::GLOBE, tr("Weather"), tr("Open settings"));
+            ui.button(a.cut_bottom(36.0), None, tr("Open settings"), Kind::Normal, Act::Open(What::Settings(Page::Feeds)));
+        } else {
+            ui.empty(a, g::GLOBE, town, tr("Nothing to show yet"));
+        }
+        return;
+    };
     let town = st.cfg.weather.town.as_ref().map_or("", |t| t.name.as_str());
     let mut h = a.cut_top(64.0);
     ui.p.text(sky_glyph(w.sky, w.day), h.cut_left(60.0), Ui::style(42.0, 400, c.text, sheen_compose::Align::Left));
@@ -535,14 +568,17 @@ fn app_windows(ui: &mut Ui, id: &str) {
         super::home::transport_keys(ui, keys, p.playing, p.can_prev.then(|| cmd(Button::Previous)), p.can_play_pause.then(|| cmd(toggle)), p.can_next.then(|| cmd(Button::Next)));
     }
     let rows = list.len().div_ceil(4).max(1);
-    let step = ((area.h - 20.0) / rows as f32).min(176.0);
-    for (n, w) in list.iter().enumerate() {
+    let max_rows = (((area.h - 20.0) / 88.0).floor() as usize).max(1);
+    let shown_rows = rows.min(max_rows);
+    let step = ((area.h - 20.0) / shown_rows as f32).clamp(88.0, 176.0);
+    for (n, w) in list.iter().take(shown_rows * 4).enumerate() {
         let r = rect(13.0 + (n % 4) as f32 * 236.0, 13.0 + (n / 4) as f32 * step, PREVIEW.0, step - 6.0);
         let on = w.hwnd == st.active;
         if on {
             ui.p.fill(r, 15.0, c.accent.alpha(0.18));
         }
-        ui.spot(r, &w.title, 15.0, Act::Window(w.hwnd)).role = Role::Radio(on);
+        let title = if w.title.is_empty() { st.owner.get(&w.hwnd).map(|id| st.app_name(id)).unwrap_or_default() } else { w.title.clone() };
+        ui.spot(r, &title, 15.0, Act::Window(w.hwnd)).role = Role::Radio(on);
         preview(ui, w, r, true, player);
     }
 }
@@ -550,10 +586,11 @@ fn app_windows(ui: &mut Ui, id: &str) {
 fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool, player: Option<&Player>) {
     let mut h = rect(r.x + 10.0, r.y + 4.0, r.w - 14.0, 28.0);
     let x = h.cut_right(26.0);
+    let title = if w.title.is_empty() { ui.st.owner.get(&w.hwnd).map(|id| ui.st.app_name(id)).unwrap_or_default() } else { w.title.clone() };
     if closes {
-        ui.icon_button(x.center(24.0, 24.0), g::CLOSE, &format!("{} {}", tr("Close"), w.title), Act::CloseWindow(w.hwnd));
+        ui.icon_button(x.center(24.0, 24.0), g::CLOSE, &format!("{} {}", tr("Close"), title), Act::CloseWindow(w.hwnd));
     }
-    ui.text(&w.title, h, 12.0, 400, ui.c.text);
+    ui.text(&title, h, 12.0, 400, ui.c.text);
     let shot = rect(r.x + 8.0, r.y + 34.0, r.w - 16.0, r.h - 42.0);
     if shot.h <= 0.0 {
         return;
@@ -561,7 +598,8 @@ fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool, player: Option<&Player>)
     ui.p.fill(shot, 9.0, ui.c.card);
     if !w.minimized {
         ui.out.thumbs.push((w.hwnd, shot));
-    } else if let Some(id) = ui.st.owner.get(&w.hwnd) {
+    } else {
+        let id = ui.st.owner.get(&w.hwnd);
         if let (Some(p), Some(t), Some(cover)) = (player, &ui.st.track, &ui.st.cover) {
             if shot.h > 24.0 && p.app.eq_ignore_ascii_case(&t.app) {
                 let side = (shot.h - 16.0).min(104.0);
@@ -571,13 +609,30 @@ fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool, player: Option<&Player>)
                 return;
             }
         }
-        ui.picture(&IconRef::App(id.clone()), shot.center(40.0, 40.0));
+        let icon_size = 40.0f32.min(shot.h - 8.0).max(16.0);
+        if let Some(id) = id {
+            ui.picture(&IconRef::App(id.clone()), shot.center(icon_size, icon_size));
+        } else if !w.exe.is_empty() {
+            ui.picture(&IconRef::App(w.exe.clone()), shot.center(icon_size, icon_size));
+        } else {
+            ui.p.icon(g::WINDOW, shot.center(icon_size, icon_size), icon_size * 0.6, ui.c.dim);
+        }
     }
 }
 
 pub fn body(ui: &mut Ui, w: &What) {
     let st = ui.st;
     let mut a = ui.p.area();
+    if *w == What::Widget(Island::Disk) {
+        draw_disks(ui, a);
+        return;
+    }
+    if *w == What::Widget(Island::Apps) {
+        let tasks = st.tasks_on(ui.ctx.monitor);
+        let rest = &tasks[ui.ctx.apps.min(tasks.len())..];
+        draw_apps(ui, a, rest);
+        return;
+    }
     if *w == What::Widget(Island::Ai) {
         let all: Vec<_> = plans(st).cloned().collect();
         for p in &all {

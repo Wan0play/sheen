@@ -76,7 +76,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
         s.detail = detail(st, i);
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
-        s.tip = (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone());
+        s.tip = (i == Island::Ai && st.cfg.ai.detail == Detail::Rings && !s.detail.is_empty()).then(|| s.detail.clone());
     }
     island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st, ctx, i);
 }
@@ -549,8 +549,8 @@ pub fn music_color(st: &State) -> Color {
 
 /// Where the picture of a screenshot sits in the pill.
 pub fn shot_place(st: &State) -> Option<Rect> {
-    let p = st.stash.get(st.shot?.id)?.picture?;
-    let w = (SHOT_H * p.w as f32 / p.h.max(1) as f32).clamp(SHOT_H, 64.0).round();
+    let item = st.stash.get(st.shot?.id)?;
+    let w = item.picture.map_or(SHOT_H, |p| (SHOT_H * p.w as f32 / p.h.max(1) as f32).clamp(SHOT_H, 64.0).round());
     Some(rect(SHOT_GAP, (PILL_H - SHOT_H) / 2.0, w, SHOT_H))
 }
 
@@ -567,7 +567,7 @@ fn pill(f: &mut Flow, st: &State) {
         Pill::Agents => {
             let list = st.busy_agents();
             let Some(a) = list.first() else { return };
-            let waits = a.phase.waits();
+            let waits = list.iter().any(|a| a.phase.waits());
             f.gap(11.0);
             f.add(26.0, |ui, r| match st.t3() {
                 Some(a) => ui.picture(&IconRef::App(a.id.clone()), r.center(26.0, 26.0)),
@@ -662,10 +662,12 @@ fn pill(f: &mut Flow, st: &State) {
             });
             f.gap(13.0);
             let body = n.body.replace('\n', " · ");
-            let w = f.sh.measure(&n.title, 13.5, 600, None).0.max(f.sh.measure(&body, 12.5, 400, None).0).clamp(150.0, 330.0).ceil() + 2.0;
+            let title = if n.title.is_empty() { &n.app } else { &n.title };
+            let sub = if body.is_empty() { &n.app } else { &body };
+            let w = f.sh.measure(title, 13.5, 600, None).0.max(f.sh.measure(sub, 12.5, 400, None).0).clamp(150.0, 330.0).ceil() + 2.0;
             f.add(w, |ui, r| {
-                ui.text(if n.title.is_empty() { &n.app } else { &n.title }, rect(r.x, 11.0, r.w, 20.0), 13.5, 600, c.text);
-                ui.text(if body.is_empty() { &n.app } else { &body }, rect(r.x, 31.0, r.w, 18.0), 12.5, 400, c.dim);
+                ui.text(title, rect(r.x, 11.0, r.w, 20.0), 13.5, 600, c.text);
+                ui.text(sub, rect(r.x, 31.0, r.w, 18.0), 12.5, 400, c.dim);
             });
             f.gap(8.0);
             f.add(30.0, |ui, r| {
@@ -674,11 +676,13 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(12.0);
         }
         Pill::Shot => {
-            let Some((shot, item, place)) = st.shot.and_then(|s| Some((s, st.stash.get(s.id)?, shot_place(st)?))) else { return };
+            let Some(shot) = st.shot else { return };
+            let item = st.stash.get(shot.id);
+            let place = shot_place(st).unwrap_or_else(|| rect(SHOT_GAP, (PILL_H - SHOT_H) / 2.0, SHOT_H, SHOT_H));
             f.gap(SHOT_GAP);
             f.add(place.w, |ui, r| {
                 let r = r.center(place.w, place.h);
-                match item.face().and_then(|p| st.icon(&format!("{}{p}", crate::icons::BIG))) {
+                match item.and_then(|i| i.face()).and_then(|p| st.icon(&format!("{}{p}", crate::icons::BIG))) {
                     Some(b) if !shot.away => {
                         ui.p.image(&b, r, SHOT_ROUND, 1.0);
                         ui.p.stroke(r, SHOT_ROUND, 1.0, c.line);

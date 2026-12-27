@@ -388,6 +388,8 @@ fn only_the_kinds_that_were_asked_for() {
     assert_eq!(w("Custom Files"), None, "Windows leaves the endings out if it hides those of files");
     assert_eq!(w("Backup (old) (*.tar.gz)"), Some(vec![".tar.gz".into()]));
     assert_eq!(w("Odd (*.p?g)"), None);
+    assert_eq!(w("Files ) (*.txt"), None);
+    assert_eq!(w("Backup (old) ("), None);
 }
 #[test]
 fn escape_closes_only_a_window_that_was_asked() {
@@ -398,4 +400,71 @@ fn escape_closes_only_a_window_that_was_asked() {
     let mut r = Rig::new();
     r.key(Key::Escape);
     assert!(r.out.cmds.is_empty());
+}
+#[test]
+fn undoing_copy_does_not_ping_pong_and_cut_paste_clears_clip_only_on_success() {
+    let mut r = Rig::new();
+    r.frame();
+    let del = Op::Delete { paths: vec!["E:\\a\\copy.txt".into()], forever: false };
+    r.f.hear(Msg::Done { made: vec!["E:\\a\\copy.txt".into()], undo: Some(del.clone()), error: None }, r.i.now);
+    r.f.asks();
+    r.ctrl(Key::Char('Z'));
+    assert_eq!(r.f.asks(), [Ask::Op(del)]);
+    // The undo's own Delete returns an Op::Back, which must not be pushed back onto undo.
+    let back = Op::Back { pairs: vec![("bin".into(), "E:\\a\\copy.txt".into())] };
+    r.f.hear(Msg::Done { made: vec![], undo: Some(back), error: None }, r.i.now);
+    r.f.asks();
+    r.ctrl(Key::Char('Z'));
+    assert!(r.f.asks().is_empty());
+
+    // Cut-paste emits Ask::ClearClip only when made is non-empty.
+    r.f.hear(Msg::Clip { files: true, cut: vec!["E:\\b\\x.txt".into()] }, r.i.now);
+    r.ctrl(Key::Char('V'));
+    assert!(r.f.asks().contains(&Ask::Paste { into: "E:\\a".into() }));
+    r.f.hear(Msg::Done { made: vec![], undo: None, error: Some("cancelled".into()) }, r.i.now);
+    assert!(!r.f.asks().contains(&Ask::ClearClip));
+
+    r.ctrl(Key::Char('V'));
+    r.f.asks();
+    r.f.hear(Msg::Done { made: vec!["E:\\a\\x.txt".into()], undo: Some(Op::Back { pairs: vec![("E:\\a\\x.txt".into(), "E:\\b\\x.txt".into())] }), error: None }, r.i.now);
+    assert!(r.f.asks().contains(&Ask::ClearClip));
+}
+#[test]
+fn wanted_retries_within_three_seconds_and_background_tab_does_not_steal_focus() {
+    let mut r = Rig::new();
+    r.f.tab().want = vec!["E:\\a\\soon.txt".into()];
+    r.f.tab().came = 1.0;
+    // Missing at t=2.0 (< 3s): retained.
+    r.f.refresh();
+    r.list(&[("other.txt", false, 1)]);
+    assert_eq!(r.f.tab().want, vec!["E:\\a\\soon.txt"]);
+    // Missing at t=5.0 (> 3s): dropped.
+    r.i.now = 5.0;
+    r.f.refresh();
+    r.list(&[("other.txt", false, 1)]);
+    assert!(r.f.tab().want.is_empty());
+
+    // Background tab with pending rename must not steal focus from the active tab.
+    r.f.tab().want = vec!["E:\\a\\New folder".into()];
+    r.f.tab().rename = true;
+    r.f.refresh();
+    let asks = r.f.asks();
+    let Some(Ask::List { tab, gen, .. }) = asks.iter().find(|a| matches!(a, Ask::List { .. })) else { panic!() };
+    r.ctrl(Key::Char('T'));
+    assert_eq!(r.f.on, 1);
+    r.f.hear(Msg::Listed { tab: *tab, gen: *gen, result: Ok(vec![entry("E:\\a", "New folder", true, 0)]) }, r.i.now);
+    assert!(!r.f.typing() && r.f.rename.is_none(), "background tab must not steal focus");
+    // Switching back to tab 0 activates the deferred rename.
+    r.ctrl(Key::Char('1'));
+    assert_eq!(r.f.on, 0);
+    assert!(r.f.typing() && r.f.rename.is_some());
+}
+#[test]
+fn altgr_type_ahead_selects_matching_file() {
+    let mut r = Rig::new();
+    r.frame();
+    (r.i.ctrl, r.i.alt) = (true, true);
+    r.i.text = "b1".into();
+    r.frame();
+    assert_eq!(r.chosen(), ["b10.txt"]);
 }

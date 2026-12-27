@@ -39,6 +39,7 @@ $script:CanLook = $true
 
 function Write-Log([string]$text) {
     $line = '{0:HH:mm:ss} {1}' -f (Get-Date), $text
+    [void][IO.Directory]::CreateDirectory($Data)
     # both halves write to this file: one waits for the other
     for ($i = 0; $i -lt 40; $i++) {
         try { [IO.File]::AppendAllText($Log, $line + "`r`n"); return } catch { Start-Sleep -Milliseconds 50 }
@@ -282,18 +283,36 @@ function Restore-FolderVerbs {
     for ($i = 0; $i -lt $Verbs.Count; $i++) {
         $verb = $Verbs[$i]
         $saved = Join-Path $Pf "rust-explorer\folders-$i.reg"
+        $tmp = $null
+        $pre = $null
         try {
             if (Test-Path -LiteralPath $saved) {
                 $text = Convert-FolderExport ([IO.File]::ReadAllText($saved, [Text.Encoding]::Unicode)) $verb
-                $tmp = Join-Path $Pf "rust-explorer\restore-$i.reg"
+                $id = [Guid]::NewGuid().ToString('N')
+                $tmp = Join-Path $env:TEMP "sheen-restore-$i-$id.reg"
                 [IO.File]::WriteAllText($tmp, $text, [Text.Encoding]::Unicode)
+                if (Test-Key "HKCU\$verb") {
+                    $pre = Join-Path $env:TEMP "sheen-prev-$i-$id.reg"
+                    $exp = Invoke-Exe "$Sys\reg.exe" "export `"$(Resolve-UserPath "HKCU\$verb")`" `"$pre`" /y"
+                    if ($exp.Code -ne 0) { $pre = $null }
+                }
                 Remove-RegTree "HKCU\$verb"
                 $r = Invoke-Exe "$Sys\reg.exe" "import `"$tmp`""
-                if ($r.Code -ne 0) { throw $r.Text }
+                if ($r.Code -ne 0) {
+                    if ($pre -and (Test-Path -LiteralPath $pre)) {
+                        [void](Invoke-Exe "$Sys\reg.exe" "import `"$pre`"")
+                    }
+                    throw $r.Text
+                }
             } elseif (Test-OurFolderVerb $verb) {
                 Remove-RegTree "HKCU\$verb"
             }
-        } catch { $bad += "${verb}: $($_.Exception.Message)" }
+        } catch {
+            $bad += "${verb}: $($_.Exception.Message)"
+        } finally {
+            if ($tmp -and (Test-Path -LiteralPath $tmp)) { [IO.File]::Delete($tmp) }
+            if ($pre -and (Test-Path -LiteralPath $pre)) { [IO.File]::Delete($pre) }
+        }
     }
     if ($bad) { throw ($bad -join '; ') }
 }
@@ -301,6 +320,9 @@ function Restore-FolderVerbs {
 # ---------- the administrator half ----------
 
 function Save-Backup {
+    if ((Test-Path -LiteralPath $Backup) -and @(Get-ChildItem -LiteralPath $Backup -Force -ErrorAction SilentlyContinue).Count -gt 0) {
+        return
+    }
     [void][IO.Directory]::CreateDirectory($Backup)
     $keys = [ordered]@{
         'winrust-state' = $State
@@ -658,6 +680,7 @@ function Invoke-Front {
     }
     Wait-Enter 'Press Enter to begin, or close this window to stop'
 
+    [void][IO.Directory]::CreateDirectory($Data)
     [IO.File]::WriteAllText($Log, "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') begin, tweaks kept: $keep`r`n")
     Clear-Signals
 
@@ -730,7 +753,7 @@ function Invoke-Front {
     } else {
         Write-Lines 'Done. WinRust is gone, and Sheen starts with Windows from now on.'
     }
-    Write-Lines 'If anything looks wrong, run "Stop and restore taskbar.cmd".'
+    Write-Lines 'If anything looks wrong, run "Stop Sheen.cmd".'
     Wait-Enter 'Press Enter to close'
 }
 

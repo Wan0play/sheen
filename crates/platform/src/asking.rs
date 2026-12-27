@@ -80,43 +80,59 @@ pub fn rescue() {
 
 /// Call `front` whenever the dialog gets the keyboard, and `gone` when it is closed by somebody else.
 pub fn follow(h: isize, front: impl Fn() + 'static, gone: impl Fn() + 'static) {
-    type Calls = (isize, Box<dyn Fn()>, Box<dyn Fn()>);
-    thread_local!(static CALLS: std::cell::RefCell<Option<Calls>> = const { std::cell::RefCell::new(None) });
+    type Calls = (isize, Box<dyn Fn()>, Box<dyn Fn()>, bool);
+    thread_local! {
+        static CALLS: std::cell::RefCell<Option<Calls>> = const { std::cell::RefCell::new(None) };
+        static HOOKS: std::cell::RefCell<[HWINEVENTHOOK; 3]> = const { std::cell::RefCell::new([HWINEVENTHOOK(std::ptr::null_mut()); 3]) };
+    }
     unsafe extern "system" fn hook(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
         if obj != OBJID_WINDOW.0 || child != 0 {
             return;
         }
-        CALLS.with_borrow(|c| {
-            if let Some((w, front, gone)) = c.as_ref().filter(|c| c.0 == id(h)) {
+        CALLS.with_borrow_mut(|c| {
+            if let Some((w, front, gone, quitting)) = c.as_mut().filter(|c| c.0 == id(h)) {
                 match ev {
-                    EVENT_SYSTEM_FOREGROUND => front(),
-                    _ if !there(*w) => gone(),
+                    EVENT_SYSTEM_FOREGROUND if !*quitting => front(),
+                    _ if !*quitting && !there(*w) => {
+                        *quitting = true;
+                        gone();
+                        unsafe { PostQuitMessage(0) };
+                    }
                     _ => {}
                 }
             }
         });
     }
     unsafe {
-        CALLS.set(Some((h, Box::new(front), Box::new(gone))));
+        CALLS.set(Some((h, Box::new(front), Box::new(gone), false)));
         let mut p = 0;
         let t = GetWindowThreadProcessId(hwnd(h), Some(&mut p));
-        for (a, b) in [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY), (EVENT_OBJECT_HIDE, EVENT_OBJECT_HIDE)] {
-            SetWinEventHook(a, b, None, Some(hook), p, t, WINEVENT_OUTOFCONTEXT);
+        if t != 0 {
+            let events = [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY), (EVENT_OBJECT_HIDE, EVENT_OBJECT_HIDE)];
+            HOOKS.set(events.map(|(a, b)| SetWinEventHook(a, b, None, Some(hook), p, t, WINEVENT_OUTOFCONTEXT)));
         }
         // It may have happened before anybody listened.
-        CALLS.with_borrow(|c| {
-            if let Some((w, front, gone)) = c {
+        CALLS.with_borrow_mut(|c| {
+            if let Some((w, front, gone, quitting)) = c.as_mut() {
                 if !there(*w) {
+                    *quitting = true;
                     gone();
+                    PostQuitMessage(0);
                 } else if GetForegroundWindow() == hwnd(*w) {
                     front();
                 }
             }
         });
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+        while GetMessageW(&mut m, None, 0, 0).0 > 0 {
             DispatchMessageW(&m);
         }
+        for hk in HOOKS.replace([HWINEVENTHOOK(std::ptr::null_mut()); 3]) {
+            if !hk.is_invalid() {
+                let _ = UnhookWinEvent(hk);
+            }
+        }
+        CALLS.set(None);
     }
 }
 /// Nobody sees it from here on. `false` where Windows does not let us, because the program is an administrator's.

@@ -307,7 +307,10 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
         let show = CreateWindowExW(common | WS_EX_TRANSPARENT | WS_EX_LAYERED, CLASS, w!(""), WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None)?;
         let _ = SetLayeredWindowAttributes(show, COLORREF(0), 255, LWA_ALPHA);
         let input = CreateWindowExW(common, CLASS, &HSTRING::from(sheen_core::APP), WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None).inspect_err(|_| destroy(id(show)))?;
-        SetWindowRgn(input, Some(CreateRectRgn(0, 0, 0, 0)), false);
+        let init = CreateRectRgn(0, 0, 0, 0);
+        if SetWindowRgn(input, Some(init), false) == 0 {
+            let _ = DeleteObject(init.into());
+        }
         for h in [show, input] {
             let on = BOOL(1);
             use windows::Win32::Graphics::Dwm::*;
@@ -327,7 +330,9 @@ pub fn region(input: isize, boxes: &[(i32, i32, i32, i32, i32)]) {
             CombineRgn(Some(all), Some(all), Some(one), RGN_OR);
             let _ = DeleteObject(one.into());
         }
-        SetWindowRgn(hwnd(input), Some(all), false);
+        if SetWindowRgn(hwnd(input), Some(all), false) == 0 {
+            let _ = DeleteObject(all.into());
+        }
     }
 }
 pub fn visible(h: isize, on: bool) {
@@ -392,9 +397,14 @@ pub fn caret(h: isize, x: i32, y: i32, height: i32) {
     }
 }
 
-/// Whether an instance is running and has come far enough to be spoken to.
-pub fn there() -> bool {
-    unsafe { FindWindowW(HOST, &home()).is_ok() }
+/// Process id of the running instance that owns the host window, if any.
+pub fn host_pid() -> Option<u32> {
+    unsafe {
+        let h = FindWindowW(HOST, &home()).ok()?;
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        (pid != 0).then_some(pid)
+    }
 }
 /// Send a request to the instance that is already running.
 pub fn call(c: Call) -> Option<u32> {

@@ -289,7 +289,12 @@ impl Overlay {
         for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
             s.redo(&cx, &self.style)?;
         }
-        self.target = None;
+        if let Some(t) = self.target.take() {
+            let kids = self.panels.Children()?;
+            for f in t {
+                let _ = kids.Remove(&f.visual);
+            }
+        }
         self.settle(Duration::ZERO)
     }
     /// Whether anything but the wallpaper is behind the islands.

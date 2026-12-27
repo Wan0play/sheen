@@ -5,7 +5,7 @@ use crate::state::*;
 use crate::ui::*;
 use sheen_core::config::*;
 use sheen_core::date::minutes;
-use sheen_core::i18n::{plural, tr};
+use sheen_core::i18n::{plural, tr, tr_ctx};
 use sheen_core::release::Version;
 use sheen_core::usage::seats;
 use sheen_core::{rect, Rect};
@@ -43,8 +43,9 @@ pub fn draw(ui: &mut Ui, p: Page) {
     top.cut_left(10.0);
     ui.text(sheen_core::APP, top, 15.0, 600, c.text);
     nav.cut_top(6.0);
+    let row_h = ((nav.h - 6.0) / Page::ALL.len() as f32).clamp(28.0, 40.0);
     for x in Page::ALL {
-        let r = nav.cut_top(40.0).inset(0.0, 1.5);
+        let r = nav.cut_top(row_h).inset(0.0, 1.5);
         let on = x == p;
         let (gl, name) = page(x);
         if on {
@@ -215,9 +216,9 @@ fn rows(l: &mut List, p: Page) {
                 let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
                 l.ui.slider(r, (cfg.look.tint - 0.05) / 0.9, None, tr("Tint"), Slide::Tint);
             }
-            if let Some(q) = l.row(tr("Light"), tr("Reflections follow the pointer"), 230.0) {
+            if let Some(q) = l.row(tr_ctx("Light|glass", "Light"), tr("Reflections follow the pointer"), 230.0) {
                 let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
-                l.ui.slider(r, cfg.look.light, None, tr("Light"), Slide::Light);
+                l.ui.slider(r, cfg.look.light, None, tr_ctx("Light|glass", "Light"), Slide::Light);
             }
             accent(l);
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
@@ -495,13 +496,16 @@ const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "use
 fn accent(l: &mut List) {
     let st = l.ui.st;
     let cur = st.cfg.look.accent.clone();
-    let Some(q) = l.row(tr("Accent"), tr("Automatic follows the wallpaper"), 321.0) else { return };
+    let ctl = 321.0f32.min((l.a.w * 0.65).max(160.0));
+    let Some(q) = l.row(tr("Accent"), tr("Automatic follows the wallpaper"), ctl) else { return };
     let c = l.ui.c;
     let choices = ["", "windows", "#7aa2f7", "#a78bfa", "#f472b6", "#fb7185", "#fb923c", "#facc15", "#4ade80", "#2dd4bf"];
+    let step = (ctl / choices.len() as f32).min(31.0);
+    let side = (step - 5.0).clamp(14.0, 26.0);
     let mut x = q.right();
     for hex in choices.iter().rev() {
-        let r = rect(x - 28.0, q.cy() - 13.0, 26.0, 26.0);
-        x -= 31.0;
+        let r = rect(x - side - 2.0, q.cy() - side / 2.0, side, side);
+        x -= step;
         let letter = match *hex {
             "" => "A",
             "windows" => "W",
@@ -509,12 +513,12 @@ fn accent(l: &mut List) {
         };
         let own = st.look.accent.filter(|_| *hex == "windows").map(|c| sheen_core::color::readable(sheen_core::color::rgb(c)));
         let col = own.or(sheen_core::color::Color::parse(hex)).unwrap_or(st.accent);
-        l.ui.p.circle(r.cx(), r.cy(), 10.0, col);
+        l.ui.p.circle(r.cx(), r.cy(), side * (10.0 / 26.0), col);
         if !letter.is_empty() {
             l.ui.center(letter, r, 11.0, 600, sheen_core::color::rgb(0x101014));
         }
         if *hex == cur {
-            l.ui.p.ring(r.cx(), r.cy(), 12.6, 1.8, 1.0, c.text, c.text);
+            l.ui.p.ring(r.cx(), r.cy(), side * (12.6 / 26.0), 1.8, 1.0, c.text, c.text);
         }
         let v = hex.to_string();
         let name = match *hex {

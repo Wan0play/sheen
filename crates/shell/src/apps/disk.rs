@@ -84,10 +84,10 @@ pub fn list(p: &Place) -> std::result::Result<Vec<Entry>, String> {
             Ok(read
                 .flatten()
                 .filter_map(|f| {
-                    // What comes with the listing itself; nothing is opened for it.
-                    let m = f.metadata().ok()?;
                     let name = f.file_name().to_string_lossy().into_owned();
                     let path = join(dir, &name);
+                    // Fall back to symlink metadata so dangling links remain visible and deletable.
+                    let m = f.metadata().or_else(|_| std::fs::symlink_metadata(&path)).ok()?;
                     Some(entry(name, path, &m))
                 })
                 .collect())
@@ -265,20 +265,26 @@ pub fn search(root: &str, query: &str, go: impl Fn() -> bool, mut found: impl Fn
     let mut n = 0;
     // The nearest folders first.
     while let Some(dir) = left.pop_front() {
-        if !go() || n > 20_000 {
+        if !go() {
             return;
         }
+        if n > 20_000 {
+            break;
+        }
         for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let Ok(m) = f.metadata() else { continue };
             let name = f.file_name().to_string_lossy().into_owned();
             let path = join(&dir, &name);
+            let Ok(m) = std::fs::symlink_metadata(&path) else { continue };
             // A folder that is only a link would lead around in circles.
-            if m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+            if m.is_dir() && !m.file_type().is_symlink() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
                 left.push_back(path.clone());
             }
             if raw::matches(&name, &words) && (seen.is_empty() || !seen.contains(&path.to_lowercase())) {
                 n += 1;
                 batch.push(entry(name, path, &m));
+                if n > 20_000 {
+                    break;
+                }
             }
         }
         if !batch.is_empty() && told.elapsed().as_millis() > 120 {
@@ -286,7 +292,7 @@ pub fn search(root: &str, query: &str, go: impl Fn() -> bool, mut found: impl Fn
             told = std::time::Instant::now();
         }
     }
-    if go() {
+    if go() && !batch.is_empty() {
         found(batch);
     }
 }

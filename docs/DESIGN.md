@@ -307,6 +307,6 @@ Every file is written next to the old one and then swapped in, so a power cut le
 
 ## Left out on purpose
 
-- An assistant to chat with: not before 1.0. It needs keys, a renderer for answers, and a good reason to be in a shell.
-- Updates that install themselves: a shell should not restart in the middle of something.
+- An assistant to chat with: it needs keys, a renderer for answers, and a good reason to be in a shell.
+- Updates that restart mid-work: automatic updates wait until the PC has been idle for a minute with no open panel, timer, or full-screen app.
 - Replacing Win+Tab and virtual desktops: Windows has no public interface for them.

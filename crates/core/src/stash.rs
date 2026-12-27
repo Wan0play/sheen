@@ -178,10 +178,24 @@ pub fn is_shot(program: &str, keys: Option<u64>) -> bool {
     TAKERS.iter().any(|t| p.starts_with(t)) || HELPERS.contains(&p) && keys.is_some_and(|s| s <= 60)
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Stash {
     pub items: Vec<StashItem>,
     next: u64,
+}
+
+impl<'de> Deserialize<'de> for Stash {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Raw {
+            items: Vec<StashItem>,
+            next: u64,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let max_id = raw.items.iter().map(|i| i.id).max().unwrap_or(0);
+        Ok(Self { items: raw.items, next: raw.next.max(max_id) })
+    }
 }
 
 impl Stash {
@@ -194,6 +208,10 @@ impl Stash {
 
     /// The same thing copied again moves up. Returns image files that fell out.
     pub fn push(&mut self, kind: StashKind, at: i64, picture: Option<Picture>) -> Vec<String> {
+        let max_id = self.items.iter().map(|i| i.id).max().unwrap_or(0);
+        if self.next < max_id {
+            self.next = max_id;
+        }
         let mut new = match self.items.iter().position(|x| x.kind == kind) {
             Some(i) => self.items.remove(i),
             None => {
@@ -378,8 +396,11 @@ mod tests {
     }
     #[test]
     fn reads_what_older_versions_wrote() {
-        let s: Stash = serde_json::from_str(r#"{"items":[{"id":7,"at":5,"pinned":true,"kind":{"Image":"x.png"}}],"next":7}"#).unwrap();
+        let mut s: Stash = serde_json::from_str(r#"{"items":[{"id":7,"at":5,"pinned":true,"kind":{"Image":"x.png"}}],"next":2}"#).unwrap();
         assert_eq!((s.items[0].picture, s.items[0].pinned), (None, true));
         assert!(!serde_json::to_string(&s).unwrap().contains("picture"));
+        s.push(text("new"), 6, None);
+        assert_ne!(s.items[0].id, s.items[1].id);
+        assert!(s.items[0].id >= 8);
     }
 }

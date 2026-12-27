@@ -135,10 +135,21 @@ pub fn command(line: &str, there: impl Fn(&str) -> bool) -> (String, String) {
     }
 }
 
+fn normalize_path(p: &str) -> String {
+    let p = p.replace('/', "\\").to_lowercase();
+    if let Some(r) = p.strip_prefix("\\\\?\\unc\\") {
+        format!("\\\\{r}")
+    } else if let Some(r) = p.strip_prefix("\\\\?\\") {
+        r.to_string()
+    } else {
+        p
+    }
+}
+
 /// Two paths on the same disk, or in the same share: between those things are moved, not copied.
 pub fn same_disk(a: &str, b: &str) -> bool {
     fn root(p: &str) -> String {
-        let p = p.to_lowercase();
+        let p = normalize_path(p);
         match p.strip_prefix("\\\\") {
             Some(r) => r.split('\\').take(2).collect::<Vec<_>>().join("\\"),
             None => p.chars().take(2).collect(),
@@ -148,8 +159,9 @@ pub fn same_disk(a: &str, b: &str) -> bool {
 }
 /// Whether `p` is `dir` or somewhere below it.
 pub fn within(p: &str, dir: &str) -> bool {
-    let (p, d) = (p.trim_end_matches('\\').to_lowercase(), dir.trim_end_matches('\\').to_lowercase());
-    p == d || p.strip_prefix(&d).is_some_and(|r| r.starts_with('\\'))
+    let (p, d) = (normalize_path(p), normalize_path(dir));
+    let (p, d) = (p.trim_end_matches('\\'), d.trim_end_matches('\\'));
+    p == d || p.strip_prefix(d).is_some_and(|r| r.starts_with('\\'))
 }
 /// `name`, or `name (2)` and so on: the first that is not there yet.
 pub fn free_name(name: &str, dir: bool, there: impl Fn(&str) -> bool) -> String {
@@ -158,7 +170,7 @@ pub fn free_name(name: &str, dir: bool, there: impl Fn(&str) -> bool) -> String 
     }
     let dot = if dir { None } else { name.rfind('.').filter(|i| *i > 0) };
     let (stem, ext) = dot.map_or((name, ""), |i| name.split_at(i));
-    (2..).map(|n| format!("{stem} ({n}){ext}")).find(|n| !there(n)).unwrap_or_else(|| name.into())
+    (2..=100_000).map(|n| format!("{stem} ({n}){ext}")).find(|n| !there(n)).unwrap_or_else(|| name.into())
 }
 /// Does a name have every word of a search in it? `*` and `?` stand for anything and one letter, as they always did.
 pub fn matches(name: &str, words: &[String]) -> bool {
@@ -254,12 +266,14 @@ mod tests {
     #[test]
     fn disks_folders_and_free_names() {
         assert!(same_disk("E:\\a", "e:\\b") && !same_disk("E:\\a", "D:\\a"));
+        assert!(same_disk(r"\\?\C:\a", r"C:\b") && same_disk(r"\\?\UNC\pc\s\a", r"//PC/S/b"));
         assert!(same_disk("\\\\pc\\s\\a", "\\\\PC\\S\\b") && !same_disk("\\\\pc\\s\\a", "\\\\pc\\t"));
-        assert!(within("E:\\a\\b", "E:\\A") && within("E:\\a", "E:\\a\\") && !within("E:\\ab", "E:\\a"));
+        assert!(within("E:\\a\\b", "E:\\A") && within(r"\\?\E:\a\b", "E:/A") && within("E:\\a", "E:\\a\\") && !within("E:\\ab", "E:\\a"));
         let there = |n: &str| ["a.txt", "a (2).txt", "x.y"].contains(&n);
         assert_eq!(free_name("a.txt", false, there), "a (3).txt");
         assert_eq!(free_name("x.y", true, there), "x.y (2)");
         assert_eq!(free_name("new", false, there), "new");
+        assert_eq!(free_name("loop.txt", false, |_| true), "loop.txt");
     }
     #[test]
     fn searching_names() {

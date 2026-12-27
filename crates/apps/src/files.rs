@@ -165,6 +165,7 @@ pub enum Ask {
     EmptyBin,
     Glance(String),
     Save(String),
+    ClearClip,
     /// For the program that asked for files. The window closes then.
     Answer(Answer),
 }
@@ -181,7 +182,9 @@ impl Wish {
     /// How the names of the kind that is on may end. `None` if anything goes, or if Windows does not tell.
     fn ends(&self) -> Option<Vec<String>> {
         let k = self.kinds.get(self.kind)?;
-        let list = &k[k.rfind('(')? + 1..k.rfind(')')?];
+        let end = k.rfind(')')?;
+        let start = k[..end].rfind('(')? + 1;
+        let list = &k[start..end];
         let v: Vec<&str> = list.split([';', ',']).map(str::trim).filter(|p| !p.is_empty()).collect();
         // Anything but a plain ending is more than we understand.
         (!v.is_empty() && v.iter().all(|p| p.starts_with("*.") && p.len() > 2 && !p[1..].contains(['*', '?']))).then(|| v.iter().map(|p| p[1..].to_lowercase()).collect())
@@ -419,6 +422,8 @@ pub struct Files {
     glance: Option<(String, f64)>,
     texts: HashMap<String, Option<String>>,
     undo: Vec<Op>,
+    undoing: bool,
+    cut_paste: bool,
     say: Option<(String, f64, bool)>,
     /// What takes a while and is not done yet.
     work: Option<(&'static str, f64)>,
@@ -521,6 +526,8 @@ impl Files {
             glance: None,
             texts: HashMap::new(),
             undo: vec![],
+            undoing: false,
+            cut_paste: false,
             say: None,
             work: None,
             typed: (String::new(), 0.0),
@@ -654,6 +661,9 @@ impl Files {
     /// Another tab is on, which may have missed something.
     fn arrive_again(&mut self) {
         self.leave_fields();
+        if std::mem::take(&mut self.tab().rename) && !self.t().chosen.is_empty() {
+            self.start_rename();
+        }
         let q = self.t().query.clone();
         self.mem.boxes.insert(id(SEARCH), TextBox::new(&q));
         self.asks.push(Ask::Watch(self.t().place.path().map(str::to_string)));
@@ -824,7 +834,7 @@ impl Files {
                     }
                 }
                 self.arrange();
-                self.choose_wanted(now);
+                self.choose_wanted(now, n == on);
                 self.on = on.min(self.tabs.len() - 1);
             }
             Msg::Found { tab, gen, found, done } => {
@@ -849,7 +859,13 @@ impl Files {
             }
             Msg::Done { made, undo, error } => {
                 self.work = None;
-                if let Some(u) = undo {
+                let undoing = std::mem::take(&mut self.undoing);
+                let cut_paste = std::mem::take(&mut self.cut_paste);
+                if cut_paste && !made.is_empty() && matches!(undo.as_ref(), Some(Op::Back { .. })) {
+                    self.cut.clear();
+                    self.asks.push(Ask::ClearClip);
+                }
+                if let Some(u) = undo.filter(|_| !undoing) {
                     self.undo.push(u);
                 }
                 if let Some(e) = error {
@@ -871,7 +887,7 @@ impl Files {
             Msg::Clip { files, cut } => (self.can_paste, self.cut) = (files, cut.into_iter().collect()),
         }
     }
-    fn choose_wanted(&mut self, now: f64) {
+    fn choose_wanted(&mut self, now: f64, active: bool) {
         let t = &mut self.tabs[self.on];
         let want = std::mem::take(&mut t.want);
         if want.is_empty() {
@@ -881,18 +897,19 @@ impl Files {
         let hits: Vec<usize> = (0..t.shown.len()).filter(|n| want.iter().any(|w| same(w, &t.all[t.shown[*n]].path))).collect();
         let Some(first) = hits.first().copied() else {
             // It may not have been written yet.
-            if now - t.came > 3.0 {
+            if now - t.came < 3.0 {
                 t.want = want;
             }
             return;
         };
         t.chosen = hits.iter().map(|n| t.all[t.shown[*n]].path.clone()).collect();
         (t.at, t.anchor) = (Some(first), first);
-        let rename = std::mem::take(&mut t.rename);
-        if rename {
-            self.start_rename();
+        if active {
+            if std::mem::take(&mut t.rename) {
+                self.start_rename();
+            }
+            self.bring(first);
         }
-        self.bring(first);
     }
     /// Where a drop at this point would go: a folder.
     pub fn target(&self, x: f32, y: f32, size: (f32, f32)) -> Option<String> {
@@ -911,6 +928,9 @@ impl Files {
         l.list.contains(x, y).then(|| self.t().place.path().map(str::to_string)).flatten()
     }
     pub fn drop_over(&mut self, target: Option<String>) {
+        if target.is_none() {
+            self.cut_paste = false;
+        }
         self.over = target;
     }
 
@@ -943,39 +963,58 @@ impl Files {
             }
             Do::Paste => {
                 if let Some(into) = dir {
+                    self.cut_paste = !self.cut.is_empty();
                     self.asks.push(Ask::Paste { into });
                 }
             }
             Do::Rename => self.start_rename(),
-            Do::Delete if !paths.is_empty() => self.asks.push(Ask::Op(Op::Delete { paths, forever: place == Place::Bin })),
-            Do::Forever if !paths.is_empty() => self.asks.push(Ask::Op(Op::Delete { paths, forever: true })),
+            Do::Delete if !paths.is_empty() => {
+                self.undoing = false;
+                self.cut_paste = false;
+                self.asks.push(Ask::Op(Op::Delete { paths, forever: place == Place::Bin }));
+            }
+            Do::Forever if !paths.is_empty() => {
+                self.undoing = false;
+                self.cut_paste = false;
+                self.asks.push(Ask::Op(Op::Delete { paths, forever: true }));
+            }
             Do::Restore => {
                 let pairs = self.t().chosen().into_iter().filter(|e| !e.from.is_empty()).map(|e| (e.path.clone(), join(&e.from, &e.name))).collect();
+                self.undoing = false;
+                self.cut_paste = false;
                 self.asks.push(Ask::Op(Op::Back { pairs }));
             }
             Do::EmptyBin => self.asks.push(Ask::EmptyBin),
             Do::NewFolder => {
                 if let Some(into) = dir {
                     self.tab().rename = true;
+                    self.undoing = false;
+                    self.cut_paste = false;
                     self.asks.push(Ask::Op(Op::NewFolder { into }));
                 }
             }
             Do::NewFile(name) => {
                 if let Some(into) = dir {
                     self.tab().rename = true;
+                    self.undoing = false;
+                    self.cut_paste = false;
                     self.asks.push(Ask::Op(Op::NewFile { into, name: name.into() }));
                 }
             }
             Do::Zip => {
                 if let (Some(into), false) = (dir, paths.is_empty()) {
                     self.work = Some(("Compressing…", now));
+                    self.undoing = false;
+                    self.cut_paste = false;
                     self.asks.push(Ask::Op(Op::Zip { paths, into }));
                 }
             }
             Do::Unzip => {
                 for path in paths {
-                    self.work = Some(("Extracting…", now));
                     if let Some(into) = parent_of(&path) {
+                        self.work = Some(("Extracting…", now));
+                        self.undoing = false;
+                        self.cut_paste = false;
                         self.asks.push(Ask::Op(Op::Unzip { path, into }));
                     }
                 }
@@ -1015,6 +1054,8 @@ impl Files {
             }
             Do::Undo => {
                 if let Some(op) = self.undo.pop() {
+                    self.undoing = true;
+                    self.cut_paste = false;
                     self.asks.push(Ask::Op(op));
                 }
             }
@@ -1091,6 +1132,8 @@ impl Files {
             if let Some(e) = words::bad_name(&name) {
                 self.say = Some((e.into(), now, true));
             } else {
+                self.undoing = false;
+                self.cut_paste = false;
                 self.asks.push(Ask::Op(Op::Rename { path, name }));
             }
         }
@@ -1438,7 +1481,7 @@ impl Files {
         if now - self.typed.1 > 0.9 {
             self.typed.0.clear();
         }
-        if !typing && !i.ctrl && !i.alt && !(i.text.trim().is_empty() && self.typed.0.is_empty()) && !i.text.is_empty() {
+        if !typing && i.plain() && !(i.text.trim().is_empty() && self.typed.0.is_empty()) && !i.text.is_empty() {
             self.typed.0 += &i.text.to_lowercase();
             self.typed.1 = now;
             let q = self.typed.0.clone();

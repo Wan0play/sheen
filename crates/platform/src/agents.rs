@@ -17,11 +17,17 @@ fn database(root: &Path) -> PathBuf {
 /// Changes whenever something was written, and costs next to nothing to ask for. `None` when T3 Code has
 /// not been used on this computer.
 pub fn stamp(root: &Path) -> Option<(u64, SystemTime)> {
+    let of = |p: PathBuf| {
+        let m = File::open(p).ok()?.metadata().ok()?;
+        Some((m.len(), m.modified().ok()?))
+    };
     let db = database(root);
-    // New entries go to a second file first, which is not there while the program is closed. The time
-    // in the folder lags behind, only an open file tells the real one.
-    let m = File::open(db.with_extension("sqlite-wal")).or_else(|_| File::open(&db)).ok()?.metadata().ok()?;
-    Some((m.len(), m.modified().ok()?))
+    // Combine both the main database and WAL so writes/checkpoints on either file are detected.
+    let (db_len, db_time) = of(db.clone())?;
+    match of(db.with_extension("sqlite-wal")) {
+        Some((wal_len, wal_time)) => Some((db_len ^ wal_len.rotate_left(17).wrapping_add(1), db_time.max(wal_time))),
+        None => Some((db_len, db_time)),
+    }
 }
 
 /// Only what has moved in the last days, and of a conversation nothing but its title.
@@ -58,4 +64,34 @@ pub fn link(root: &Path, thread: &str) -> Option<String> {
     let env = std::fs::read_to_string(root.join(r"userdata\environment-id")).ok()?;
     let e = sheen_core::search::encode;
     Some(format!("t3code://threads/{}/{}", e(env.trim()), e(thread)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stamp_detects_changes_in_either_main_db_or_wal() {
+        let root = std::env::temp_dir().join(format!("sheen-agents-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("userdata");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("statev2.sqlite");
+        let wal = dir.join("statev2.sqlite-wal");
+
+        assert!(stamp(&root).is_none());
+        std::fs::write(&db, b"abc").unwrap();
+        let s0 = stamp(&root).unwrap();
+
+        std::fs::write(&wal, b"12345").unwrap();
+        let s1 = stamp(&root).unwrap();
+        assert_ne!(s0, s1);
+
+        // Changing main db while wal stays untouched must still change the stamp.
+        std::fs::write(&db, b"abcdef").unwrap();
+        let s2 = stamp(&root).unwrap();
+        assert_ne!(s1, s2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

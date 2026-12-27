@@ -10,11 +10,12 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
-use windows::core::{w, Error, HSTRING};
-use windows::Win32::Foundation::E_FAIL;
+use windows::core::{w, Error, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows::Win32::System::Threading::{WaitForSingleObject, CREATE_NO_WINDOW};
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 type Done = windows::core::Result<()>;
@@ -67,9 +68,49 @@ pub fn forget_folders() {
 const INSTEAD: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
 pub const EVERYWHERE: &str = "--tasks-everywhere";
 
+fn debugger() -> Option<String> {
+    util::reg_text(HKEY_LOCAL_MACHINE, INSTEAD, "Debugger")
+}
+fn is_sheen_debugger(c: &str) -> bool {
+    c.to_lowercase().contains("sheen.exe")
+}
+fn matches_exe_debugger(c: &str, path: &Path) -> bool {
+    let p = path.to_string_lossy().to_lowercase();
+    !p.is_empty() && c.to_lowercase().contains(&p)
+}
+fn system32(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+fn run_elevated(target: &Path, args: &str) -> bool {
+    let file = HSTRING::from(target.as_os_str());
+    let params = HSTRING::from(args);
+    let dir = target.parent().filter(|p| p.is_dir()).map(|p| HSTRING::from(p.as_os_str()));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe {
+        if ShellExecuteExW(&mut info).is_err() {
+            return false;
+        }
+        if !info.hProcess.is_invalid() {
+            let _ = WaitForSingleObject(info.hProcess, 15_000);
+            let _ = CloseHandle(info.hProcess);
+        }
+        true
+    }
+}
+
 /// Our Task Manager opens wherever that of Windows would: from Ctrl+Alt+Del, other programs, the Run box.
 pub fn tasks_everywhere() -> bool {
-    util::reg_text(HKEY_LOCAL_MACHINE, INSTEAD, "Debugger").is_some_and(|c| c.contains(&*exe().to_string_lossy()))
+    debugger().is_some_and(|c| matches_exe_debugger(&c, &exe()))
 }
 /// Runs in a copy of the program that was started as administrator.
 pub fn set_tasks_everywhere(on: bool) -> Done {
@@ -77,7 +118,7 @@ pub fn set_tasks_everywhere(on: bool) -> Done {
         return util::reg_set_text(HKEY_LOCAL_MACHINE, INSTEAD, "Debugger", &format!("\"{}\" --tasks", exe().display()));
     }
     // Somebody else's entry stays.
-    if util::reg_text(HKEY_LOCAL_MACHINE, INSTEAD, "Debugger").is_some_and(|c| c.to_lowercase().contains("sheen.exe")) {
+    if debugger().is_some_and(|c| is_sheen_debugger(&c)) {
         util::reg_delete(HKEY_LOCAL_MACHINE, INSTEAD, "Debugger");
     }
     Ok(())
@@ -136,6 +177,9 @@ pub fn install() -> Done {
         if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() {
             util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{path}\""))?;
         }
+        if debugger().is_some_and(|c| is_sheen_debugger(&c) && !matches_exe_debugger(&c, &to)) {
+            run_elevated(&to, &format!("{EVERYWHERE} on"));
+        }
         Command::new(&to).spawn().map_err(wrong)?;
     }
     Ok(())
@@ -159,16 +203,16 @@ pub fn uninstall() -> Done {
         return Ok(());
     }
     let to = home().join("sheen.exe");
-    call(Call::Quit);
-    std::thread::sleep(Duration::from_millis(1500));
+    if let Some(pid) = call(Call::Quit) {
+        crate::guard::ended(pid, Duration::from_secs(5));
+    }
     taskbar::restore();
     let _ = claude_undo();
     set_autostart(false)?;
     forget_folders();
-    if tasks_everywhere() {
+    if debugger().is_some_and(|c| is_sheen_debugger(&c)) {
         // Without this, Windows would look for a Task Manager that is gone.
-        util::run(&exe().to_string_lossy(), &format!("{EVERYWHERE} off"), true);
-        std::thread::sleep(Duration::from_secs(1));
+        run_elevated(&exe(), &format!("{EVERYWHERE} off"));
     }
     let _ = std::fs::remove_file(shortcut());
     if exe() == to {
@@ -185,7 +229,7 @@ pub fn uninstall() -> Done {
         // A running program cannot delete itself, so a command does it a moment later:
         // this one file, and its folder if nothing else is in it.
         let line = format!("/C ping -n 4 127.0.0.1 >nul & del /q \"{}\" & rmdir \"{}\"", to.display(), home().display());
-        Command::new("cmd.exe").raw_arg(line).current_dir(std::env::temp_dir()).creation_flags(CREATE_NO_WINDOW.0).spawn().map_err(wrong)?;
+        Command::new(system32("cmd.exe")).raw_arg(line).current_dir(std::env::temp_dir()).creation_flags(CREATE_NO_WINDOW.0).spawn().map_err(wrong)?;
     } else {
         let _ = std::fs::remove_file(&to);
         let _ = std::fs::remove_dir(home());
@@ -301,7 +345,7 @@ pub fn claude_line() {
     if let Ok(line) = std::fs::read_to_string(earlier_line()) {
         let bash = (std::env::var_os("MSYSTEM").is_some() || std::env::var_os("SHELL").is_some()).then(git_bash).flatten();
         let args = if bash.is_some() { &["-c"][..] } else { &["-NoProfile", "-Command"][..] };
-        let mut c = Command::new(bash.unwrap_or("powershell.exe".into()));
+        let mut c = Command::new(bash.unwrap_or_else(|| system32(r"WindowsPowerShell\v1.0\powershell.exe")));
         c.args(args).arg(line).stdin(Stdio::piped()).creation_flags(CREATE_NO_WINDOW.0);
         if let Ok(mut p) = c.spawn() {
             if let Some(mut i) = p.stdin.take() {

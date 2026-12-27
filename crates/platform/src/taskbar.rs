@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -43,11 +43,14 @@ pub fn explorer_bars() -> Vec<HWND> {
 fn data(h: HWND) -> APPBARDATA {
     APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: h, ..Default::default() }
 }
-fn set_state(state: u32) {
+fn set_state(state: u32) -> bool {
     if let Some(h) = explorer_bars().first() {
         let mut d = data(*h);
         d.lParam = LPARAM(state as isize);
         unsafe { SHAppBarMessage(ABM_SETSTATE, &mut d) };
+        true
+    } else {
+        false
     }
 }
 
@@ -84,27 +87,9 @@ pub fn finish(time: Duration) -> bool {
 
 /// It is being given back, so nobody may hide it again.
 static RETURNED: AtomicBool = AtomicBool::new(false);
+static STATE_LOCK: Mutex<()> = Mutex::new(());
 
-pub fn hidden() -> bool {
-    note().exists()
-}
-pub fn hide() {
-    ask(|| {
-        let state = (!hidden()).then(|| unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) } as u32);
-        if state.is_some_and(|s| sheen_core::store::write_atomic(&note(), s.to_string().as_bytes()).is_err()) {
-            return;
-        }
-        RETURNED.store(false, SeqCst);
-        // Out of sight first: that needs no answer.
-        cover();
-        if state.is_some() {
-            set_state(ABS_AUTOHIDE);
-            cover();
-        }
-    });
-}
-/// Hide what Explorer has shown again.
-pub fn cover() {
+fn cover_unlocked() {
     if RETURNED.load(SeqCst) || !hidden() {
         return;
     }
@@ -117,13 +102,39 @@ pub fn cover() {
         }
     }
 }
+
+pub fn hidden() -> bool {
+    note().exists()
+}
+pub fn hide() {
+    ask(|| {
+        let _g = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let state = (!hidden()).then(|| unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) } as u32);
+        if state.is_some_and(|s| sheen_core::store::write_atomic(&note(), s.to_string().as_bytes()).is_err()) {
+            return;
+        }
+        RETURNED.store(false, SeqCst);
+        // Out of sight first: that needs no answer.
+        cover_unlocked();
+        if state.is_some() {
+            set_state(ABS_AUTOHIDE);
+            cover_unlocked();
+        }
+    });
+}
+/// Hide what Explorer has shown again.
+pub fn cover() {
+    let Ok(_g) = STATE_LOCK.try_lock() else { return };
+    cover_unlocked();
+}
 /// After Explorer restarted: its new taskbar knows nothing of the old one.
 pub fn cover_again() {
     cover();
     ask(|| {
+        let _g = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !RETURNED.load(SeqCst) && hidden() {
             set_state(ABS_AUTOHIDE);
-            cover();
+            cover_unlocked();
         }
     });
 }
@@ -136,6 +147,7 @@ pub fn give_back(time: Duration) {
 }
 /// Put everything back. Safe to call at any time, from any process, but it waits for Explorer.
 pub fn restore() {
+    let _g = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(t) = std::fs::read_to_string(note()) else { return };
     let bars = explorer_bars();
     if bars.is_empty() {
@@ -151,9 +163,10 @@ pub fn restore() {
         }
     };
     show();
-    set_state(t.trim().parse().unwrap_or(ABS_ALWAYSONTOP));
-    // Not before Explorer has answered. If it never does, there still is something for the guard to go by.
-    let _ = std::fs::remove_file(note());
+    // Only delete note() if Explorer was still present when ABM_SETSTATE ran.
+    if set_state(t.trim().parse().unwrap_or(ABS_ALWAYSONTOP)) {
+        let _ = std::fs::remove_file(note());
+    }
     // Another copy that is still running may have hidden it in the meantime.
     show();
 }
@@ -244,6 +257,8 @@ fn send_out(strip: [i64; 6]) {
     while matches!(child.try_wait(), Ok(None)) {
         if since.elapsed() > Duration::from_secs(3) {
             let _ = child.kill();
+            let _ = child.wait();
+            break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }

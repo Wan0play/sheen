@@ -271,9 +271,10 @@ impl Tasks {
         let mut v = vec![("cpu".to_string(), n.cpu), ("memory".into(), part(n.memory, n.memory_total)), ("gpu".into(), n.gpu.first().map_or(0.0, |g| g.1))];
         v.extend(n.cores.iter().enumerate().map(|(i, c)| (format!("core {i}"), *c)));
         v.extend(n.disks.iter().map(|d| (format!("disk {}", d.name), d.busy)));
-        for w in &n.nets {
-            v.push((format!("net {}", w.name), w.down as f32));
-            v.push((format!("up {}", w.name), w.up as f32));
+        for (idx, w) in n.nets.iter().enumerate() {
+            let k = net_key(&n.nets, idx);
+            v.push((format!("net {k}"), w.down as f32));
+            v.push((format!("up {k}"), w.up as f32));
         }
         for (k, x) in v {
             let h = self.history.entry(k).or_default();
@@ -364,7 +365,13 @@ impl Tasks {
                     self.asks.push(Ask::End(v));
                 }
             }
-            Do::EndTree(p) => self.asks.push(Ask::EndTree(p)),
+            Do::EndTree(p) => {
+                if self.vital() || self.now.procs.iter().any(|x| x.pid == p && x.vital) {
+                    self.say = Some(("Windows needs this one to run".into(), ui.i.now));
+                } else {
+                    self.asks.push(Ask::EndTree(p));
+                }
+            }
             Do::Set(p) => self.asks.push(Ask::Priority(v, p)),
             Do::Eco(on) => self.asks.push(Ask::Eco(v, on)),
             Do::Show(p) => self.asks.push(Ask::Show(p)),
@@ -489,23 +496,33 @@ impl Tasks {
                 Key::Delete => self.act(Do::End, ui),
                 Key::Char('N') if ui.i.ctrl => self.ask_run(ui),
                 Key::Up | Key::Down if self.page == Page::Procs => {
-                    let rows: Vec<(String, u32)> = self
-                        .rows()
-                        .iter()
-                        .filter_map(|r| match r {
-                            Row::Head(..) => None,
-                            Row::Group(n) => Some((self.groups[*n].key.clone(), 0)),
-                            Row::Proc(n, k) => Some((self.groups[*n].key.clone(), self.groups[*n].procs[*k].pid)),
-                        })
-                        .collect();
-                    let at = rows.iter().position(|r| Some(r) == self.chosen.as_ref());
+                    let mut y = 4.0f32;
+                    let mut rows = vec![];
+                    for r in self.rows() {
+                        let h = match r {
+                            Row::Head(..) => 34.0,
+                            Row::Group(_) => 38.0,
+                            Row::Proc(..) => 32.0,
+                        };
+                        match r {
+                            Row::Head(..) => {}
+                            Row::Group(n) => rows.push((self.groups[n].key.clone(), 0u32, y, h)),
+                            Row::Proc(n, k) => rows.push((self.groups[n].key.clone(), self.groups[n].procs[k].pid, y, h)),
+                        }
+                        y += h;
+                    }
+                    let at = rows.iter().position(|(key, pid, _, _)| self.chosen.as_ref().is_some_and(|c| c.0 == *key && c.1 == *pid));
                     let to = match (at, k) {
                         (None, _) => 0,
                         (Some(n), Key::Up) => n.saturating_sub(1),
                         (Some(n), _) => (n + 1).min(rows.len().saturating_sub(1)),
                     };
-                    self.chosen = rows.get(to).cloned();
-                    self.scroll[0].show(to as f32 * 38.0, 90.0, ui.size.1 - 180.0);
+                    if let Some((key, pid, ry, rh)) = rows.get(to) {
+                        self.chosen = Some((key.clone(), *pid));
+                        let view_h = (ui.size.1 - 164.0).max(1.0);
+                        let (show_y, show_h) = if to == 0 { (0.0, *ry + *rh) } else { (*ry, *rh + 8.0) };
+                        self.scroll[0].show(show_y, show_h, view_h);
+                    }
                 }
                 Key::Left | Key::Right => {
                     if let Some((key, _)) = &self.chosen {
@@ -781,6 +798,8 @@ impl Tasks {
         self.scroll[0] = s;
         ui.unclip();
         if let Some(p) = menu {
+            let v = self.pids();
+            let eco = !v.is_empty() && self.now.procs.iter().filter(|x| v.contains(&x.pid)).all(|x| x.eco);
             let vital = self.vital();
             let mut m = vec![Item::new(g::STOP, "End task", Do::End).keys("Del").when(!vital).alarm(), Item::new(g::STOP, "End process tree", Do::EndTree(p.pid)).when(!vital).alarm()];
             if !p.windows.is_empty() {
@@ -896,7 +915,11 @@ impl Tasks {
             list.push(("gpu".into(), "GPU".into(), format!("{}{}", pct(n.gpu.first().map_or(0.0, |g| g.1)), n.gpu_heat.map_or(String::new(), |t| format!(", {t} °C"))), g::DESKTOP));
         }
         list.extend(n.disks.iter().map(|d| (format!("disk {}", d.name), d.name.clone(), format!("{} busy", pct(d.busy)), g::DRIVE)));
-        list.extend(n.nets.iter().map(|w| (format!("net {}", w.name), w.name.clone(), format!("↓ {}  ↑ {}", rate(w.down), rate(w.up)), g::NETWORK)));
+        list.extend(n.nets.iter().enumerate().map(|(idx, w)| {
+            let k = net_key(&n.nets, idx);
+            let label = if k == w.name { w.name.clone() } else { k.clone() };
+            (format!("net {k}"), label, format!("↓ {}  ↑ {}", rate(w.down), rate(w.up)), g::NETWORK)
+        }));
         let mut a = r.inset(14.0, 14.0);
         let mut left = a.cut_left(if r.w > 700.0 { 214.0 } else { 0.0 });
         a.cut_left(if left.w > 0.0 { 20.0 } else { 0.0 });
@@ -981,7 +1004,7 @@ impl Tasks {
                 (d.name.clone(), String::new(), d.busy)
             }
             k => {
-                let w = n.nets.iter().find(|w| k == format!("net {}", w.name)).cloned().unwrap_or_default();
+                let w = n.nets.iter().enumerate().find(|(idx, _)| k == format!("net {}", net_key(&n.nets, *idx))).map(|(_, w)| w.clone()).unwrap_or_default();
                 facts.extend([("Receive", rate(w.down)), ("Send", rate(w.up)), ("Connection", if w.speed > 0 { format!("{} Mbit/s", w.speed / 1_000_000) } else { "–".into() })]);
                 (w.name.clone(), String::new(), -1.0)
             }
@@ -1065,11 +1088,13 @@ impl Tasks {
             if c.bottom() < a.y || c.y > a.bottom() {
                 continue;
             }
-            let h = ui.hit(i, c);
-            ui.glow(i, c, 12.0, h, false);
             let mut q = c.inset(12.0, 0.0);
             let sw = q.cut_right(44.0);
-            if s.admin && !self.now.admin {
+            let can_toggle = !(s.admin && !self.now.admin);
+            let sw_hit = sw.center(38.0, 21.0).inset(-4.0, -4.0);
+            let h = if can_toggle && ui.over(sw_hit) { Hit { over: true, ..Hit::default() } } else { ui.hit(i, c) };
+            ui.glow(i, c, 12.0, h, false);
+            if !can_toggle {
                 ui.c.icon(g::SHIELD, sw, 15.0, ui.p.faint);
                 ui.tip(i, sw, ui.over(sw), "Only an administrator can change this one");
             } else if ui.toggle(nth(i, 1), sw, s.on) {
@@ -1186,6 +1211,15 @@ struct Line<'a> {
     deep: bool,
 }
 
+fn net_key(nets: &[NetNow], idx: usize) -> String {
+    let name = &nets[idx].name;
+    let occ = nets[..=idx].iter().filter(|w| w.name == *name).count();
+    if occ <= 1 {
+        name.clone()
+    } else {
+        format!("{name} #{occ}")
+    }
+}
 fn pct(v: f32) -> String {
     format!("{:.0}%", v.clamp(0.0, 1.0) * 100.0)
 }

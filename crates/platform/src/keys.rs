@@ -63,6 +63,7 @@ struct Machine {
     kept: bool,
     alt: bool,
     shift: bool,
+    ctrl: bool,
     alt_kept: bool,
     down: [bool; 256],
     /// Keys whose press never got to Windows.
@@ -70,7 +71,7 @@ struct Machine {
 }
 impl Default for Machine {
     fn default() -> Self {
-        Self { win: false, used: false, kept: false, alt: false, shift: false, alt_kept: false, down: [false; 256], eaten: [false; 256] }
+        Self { win: false, used: false, kept: false, alt: false, shift: false, ctrl: false, alt_kept: false, down: [false; 256], eaten: [false; 256] }
     }
 }
 #[derive(Debug, PartialEq, Default)]
@@ -110,11 +111,14 @@ impl Machine {
         self.win &= h.win;
         self.alt &= h.alt;
         self.shift &= h.shift;
+        self.ctrl = h.ctrl;
         if !h.ctrl {
             self.down[VK_LCONTROL.0 as usize] = false;
             self.down[VK_RCONTROL.0 as usize] = false;
         }
         if !h.win {
+            self.used = false;
+            self.kept = false;
             self.down[VK_LWIN.0 as usize] = false;
             self.down[VK_RWIN.0 as usize] = false;
         }
@@ -140,7 +144,7 @@ impl Machine {
         match v {
             VK_LWIN | VK_RWIN => {
                 if down {
-                    if !was {
+                    if !was || !self.win {
                         (self.win, self.used, self.kept) = (true, false, false);
                     }
                 } else {
@@ -172,6 +176,7 @@ impl Machine {
                 return out;
             }
             VK_LCONTROL | VK_RCONTROL | VK_CONTROL => {
+                self.ctrl = self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize] || self.down[VK_CONTROL.0 as usize];
                 self.used |= self.win && down;
                 return out;
             }
@@ -188,7 +193,8 @@ impl Machine {
                 return Verdict { swallow: true, mask: false, key: (down && !(was && k == Key::Mute)).then_some(k) };
             }
         }
-        if v == VK_TAB && self.alt && !self.win && on.alt_tab {
+        let ctrl = self.ctrl || self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize];
+        if v == VK_TAB && self.alt && !ctrl && !self.win && on.alt_tab {
             self.alt_kept = true;
             return Verdict { swallow: true, mask: false, key: down.then_some(Key::Switch(self.shift)) };
         }
@@ -196,7 +202,6 @@ impl Machine {
             self.alt_kept = true;
             return Verdict { swallow: true, mask: false, key: down.then_some(Key::SwitchKey(vk)) };
         }
-        let ctrl = self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize];
         if v == VK_ESCAPE && on.tasks && ctrl && self.shift && !self.alt && !self.win {
             return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::Tasks) };
         }
@@ -220,6 +225,12 @@ impl Machine {
             }
             if down {
                 self.used = true;
+                // Win+L locks the screen, so the key releases go to Winlogon and never reach this hook.
+                if vk == 0x4C && !self.alt && !ctrl && !self.shift {
+                    self.win = false;
+                    self.down[VK_LWIN.0 as usize] = false;
+                    self.down[VK_RWIN.0 as usize] = false;
+                }
             }
         }
         out
@@ -227,8 +238,9 @@ impl Machine {
 }
 
 thread_local! {
-    static STATE: RefCell<(Machine, Option<Post<Key>>)> = RefCell::new((Machine::default(), None));
+    static STATE: RefCell<(Machine, Option<std::sync::mpsc::Sender<Key>>)> = RefCell::new((Machine::default(), None));
 }
+static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const OURS: usize = 0x534d_4f4f;
 
@@ -284,17 +296,17 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     if on.switching && !m.alt && !held(VK_MENU) {
                         // Alt was released where we could not see it.
                         SWITCHING.store(false, Relaxed);
-                        if let Some(p) = post.as_ref() {
-                            p(Key::SwitchDone);
+                        if let Some(tx) = post.as_ref() {
+                            let _ = tx.send(Key::SwitchDone);
                         }
                     }
                     let v = m.step(k.vkCode as u16, down, &on);
-                    if let (Some(key), Some(p)) = (v.key, post.as_ref()) {
+                    if let (Some(key), Some(tx)) = (v.key, post.as_ref()) {
                         // Before the shell gets to it, so the next key already goes to the switcher.
                         if matches!(key, Key::Switch(_)) {
                             SWITCHING.store(true, Relaxed);
                         }
-                        p(key);
+                        let _ = tx.send(key);
                     }
                     v
                 });
@@ -312,33 +324,43 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 
 /// Install the hook. Does nothing if it is already there.
 pub fn start(post: Post<Key>) {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if THREAD.load(Relaxed) != 0 {
         return;
     }
     let (tx, rx) = std::sync::mpsc::channel();
     crate::util::thread("keys", move || unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        STATE.set((Machine::default(), Some(post)));
-        let h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0);
+        let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) else {
+            let _ = tx.send(false);
+            return;
+        };
+        let (post_tx, post_rx) = std::sync::mpsc::channel::<Key>();
+        crate::util::thread("keys-post", move || {
+            while let Ok(key) = post_rx.recv() {
+                post(key);
+            }
+        });
+        STATE.set((Machine::default(), Some(post_tx)));
         THREAD.store(GetCurrentThreadId(), Relaxed);
-        let _ = tx.send(());
+        let _ = tx.send(true);
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {}
-        if let Ok(h) = h {
-            let _ = UnhookWindowsHookEx(h);
-        }
+        while GetMessageW(&mut m, None, 0, 0).0 > 0 {}
+        let _ = UnhookWindowsHookEx(h);
+        STATE.set((Machine::default(), None));
         THREAD.store(0, Relaxed);
     });
     let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
 }
 /// Remove the hook entirely.
 pub fn stop() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let t = THREAD.load(Relaxed);
     if t != 0 {
         unsafe {
             let _ = PostThreadMessageW(t, WM_QUIT, WPARAM(0), LPARAM(0));
         }
-        for _ in 0..50 {
+        for _ in 0..100 {
             if THREAD.load(Relaxed) == 0 {
                 break;
             }
@@ -426,13 +448,13 @@ mod tests {
     }
     #[test]
     fn releases_follow_their_presses() {
-        const CTRL: u16 = VK_LCONTROL.0;
+        const SHIFT: u16 = VK_LSHIFT.0;
         const W: u16 = 0x57;
         let mut m = Machine::default();
-        // AltGr is Ctrl and Alt together; W was held before.
-        run(&mut m, &ALL, &[(W, true), (CTRL, true), (VK_RMENU.0, true), (TAB, true)]);
+        // W and Shift were held before Alt+Tab.
+        run(&mut m, &ALL, &[(W, true), (SHIFT, true), (VK_RMENU.0, true), (TAB, true)]);
         let on = On { switching: true, ..ALL };
-        let v = run(&mut m, &on, &[(W, true), (W, false), (CTRL, false), (TAB, false), (0x31, true), (VK_RMENU.0, false)]);
+        let v = run(&mut m, &on, &[(W, true), (W, false), (SHIFT, false), (TAB, false), (0x31, true), (VK_RMENU.0, false)]);
         assert!(v[0].swallow, "repeats belong to the switcher");
         assert!(!v[1].swallow && !v[2].swallow, "Windows saw these go down");
         assert!(v[3].swallow, "and this one it did not");
@@ -448,6 +470,34 @@ mod tests {
         run(&mut m, &ALL, &[(LWIN, true), (0x4C, true)]);
         m.agree(0x41, Held { win: false, alt: false, shift: false, ctrl: false });
         assert_eq!(m.step(0x41, true, &ALL), Verdict::default(), "just the letter a");
+    }
+    #[test]
+    fn first_win_after_win_l_still_opens_start() {
+        let mut m = Machine::default();
+        // Win+L followed immediately by pressing and releasing LWin after unlock.
+        run(&mut m, &ALL, &[(LWIN, true), (0x4C, true)]);
+        let v = run(&mut m, &ALL, &[(LWIN, true), (LWIN, false)]);
+        assert_eq!(v[1], Verdict { swallow: false, mask: true, key: Some(Key::Win) });
+
+        // Also if Win was released while an elevated window was focused and agree observed !h.win.
+        let mut m = Machine::default();
+        run(&mut m, &ALL, &[(LWIN, true), (0x45, true)]);
+        m.agree(0x41, Held { win: false, alt: false, shift: false, ctrl: false });
+        let v = run(&mut m, &ALL, &[(LWIN, true), (LWIN, false)]);
+        assert_eq!(v[1], Verdict { swallow: false, mask: true, key: Some(Key::Win) });
+    }
+    #[test]
+    fn ctrl_alt_tab_and_altgr_tab_pass_through() {
+        for (ctrl, alt) in [(VK_LCONTROL.0, VK_LMENU.0), (VK_LCONTROL.0, VK_RMENU.0)] {
+            let mut m = Machine::default();
+            let v = run(&mut m, &ALL, &[(ctrl, true), (alt, true), (TAB, true), (TAB, false), (alt, false), (ctrl, false)]);
+            assert!(v.iter().all(|v| *v == Verdict::default()), "must not intercept Ctrl+Alt+Tab");
+        }
+        // Also when Ctrl was held before focus left an elevated window (agree sees h.ctrl == true).
+        let mut m = Machine::default();
+        run(&mut m, &ALL, &[(ALT, true)]);
+        m.agree(TAB, Held { win: false, alt: true, shift: false, ctrl: true });
+        assert_eq!(m.step(TAB, true, &ALL), Verdict::default());
     }
     #[test]
     fn everything_off_changes_nothing() {

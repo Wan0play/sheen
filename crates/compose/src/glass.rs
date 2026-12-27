@@ -132,10 +132,12 @@ pub struct Glass {
     pressed: Cell<bool>,
     lifted: Cell<f32>,
     fade_until: Cell<Option<Instant>>,
+    pop_in_until: Cell<Option<Instant>>,
     /// Blurs what other glass of the same window shows underneath.
     frost: RefCell<Option<SpriteVisual>>,
     /// The wallpaper over the live backdrop, and what to blur live once it is gone.
     cover: RefCell<Option<(SpriteVisual, CompositionBrush)>>,
+    static_backdrop: Cell<bool>,
     calm: Cell<bool>,
     /// When one of the two has covered the other, which can rest from then on.
     turned_at: Cell<Option<Instant>>,
@@ -209,7 +211,7 @@ impl Glass {
         let line = c.CreateRoundedRectangleGeometry()?;
         line.StartAnimation(h!("Offset"), &expr(h!("Vector2(g.px - g.w * g.ax + 0.5, g.py - g.h * g.ay + 0.5)"))?)?;
         line.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"))?)?;
-        line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Min(g.r, g.h / 2) - 0.5, Min(g.r, g.h / 2) - 0.5)"))?)?;
+        line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Max(Min(g.r, g.h / 2) - 0.5, 0), Max(Min(g.r, g.h / 2) - 0.5, 0))"))?)?;
         let shape = c.CreateSpriteShapeWithGeometry(&line)?;
         shape.SetStrokeThickness(1.0)?;
         rim.Shapes()?.Append(&shape)?;
@@ -245,8 +247,10 @@ impl Glass {
             pressed: Cell::new(false),
             lifted: Cell::new(0.0),
             fade_until: Cell::new(None),
+            pop_in_until: Cell::new(None),
             frost: RefCell::new(None),
             cover: RefCell::new(None),
+            static_backdrop: Cell::new(false),
             calm: Cell::new(false),
             turned_at: Cell::new(None),
         })
@@ -299,10 +303,14 @@ impl Glass {
         }
         // The wallpaper is drawn as if the sprite were the whole screen.
         let expr = |e: &HSTRING| self.expr(e);
-        if let Backdrop::Wallpaper(_) | Backdrop::Clear(Some(_)) = s.backdrop {
+        let static_bg = matches!(s.backdrop, Backdrop::Wallpaper(_) | Backdrop::Clear(Some(_)));
+        self.static_backdrop.set(static_bg);
+        if static_bg {
             self.backdrop.StopAnimation(h!("Offset"))?;
             self.backdrop.StopAnimation(h!("Size"))?;
             self.backdrop.SetOffset(Vector3::default())?;
+            put(&self.backdrop, h!("Offset.X"), 0.0)?;
+            put(&self.backdrop, h!("Offset.Y"), 0.0)?;
             self.backdrop.SetSize(self.rim.Size()?)?;
         } else {
             self.backdrop.StartAnimation(h!("Offset"), &expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
@@ -390,8 +398,13 @@ impl Glass {
         self.gleam.SetBrush(&band)?;
         self.gleam.SetRotationAngleInDegrees(18.0)?;
         self.aura_color(p.accent)?;
-        self.aura.StartAnimation(h!("Offset"), &self.expr(h!("Vector3(g.px - g.w * g.ax - g.w * 0.1, g.py - g.h * g.ay + g.h - Min(g.h, 130) * 0.75, 0)"))?)?;
-        self.aura.StartAnimation(h!("Size"), &self.expr(h!("Vector2(g.w * 1.2, Min(g.h, 130) * 1.5)"))?)
+        let aura_h = 130.0 * k;
+        let off = self.expr(h!("Vector3(g.px - g.w * g.ax - g.w * 0.1, g.py - g.h * g.ay + g.h - Min(g.h, m) * 0.75, 0)"))?;
+        off.SetScalarParameter(h!("m"), aura_h)?;
+        self.aura.StartAnimation(h!("Offset"), &off)?;
+        let sz = self.expr(h!("Vector2(g.w * 1.2, Min(g.h, m) * 1.5)"))?;
+        sz.SetScalarParameter(h!("m"), aura_h)?;
+        self.aura.StartAnimation(h!("Size"), &sz)
     }
     /// The colour of what plays.
     pub fn aura_color(&self, col: Color) -> Result<()> {
@@ -495,7 +508,15 @@ impl Glass {
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {
         let s = Vector2 { X: w, Y: h };
         self.rim.SetSize(s)?;
-        self.content.Parent()?.cast::<Visual>()?.SetSize(s)
+        self.edge.Parent()?.cast::<Visual>()?.SetSize(s)?;
+        self.content.Parent()?.cast::<Visual>()?.SetSize(s)?;
+        if let Some((v, _)) = &*self.cover.borrow() {
+            v.SetSize(s)?;
+        }
+        if self.static_backdrop.get() {
+            self.backdrop.SetSize(s)?;
+        }
+        Ok(())
     }
 
     /// Tie content of size `w`×`h` to the resting point: while the glass grows from its bottom
@@ -564,6 +585,7 @@ impl Glass {
     pub fn show(&self) -> Result<()> {
         self.visible.set(true);
         self.fade_until.set(None);
+        self.pop_in_until.set(None);
         self.root.SetIsVisible(true)?;
         fade(&self.root, None, 1.0, Duration::ZERO, Duration::ZERO)?;
         scale(&self.root, None, 1.0, None, Duration::ZERO)
@@ -571,6 +593,7 @@ impl Glass {
     pub fn hide(&self) -> Result<()> {
         self.visible.set(false);
         self.fade_until.set(None);
+        self.pop_in_until.set(None);
         self.root.SetIsVisible(false)
     }
     /// Give way a little under the finger.
@@ -578,8 +601,18 @@ impl Glass {
         if self.pressed.replace(down) == down {
             return Ok(());
         }
-        let r = self.target().rect;
-        self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
+        let popping = self.pop_in_until.get().is_some_and(|t| {
+            if Instant::now() < t {
+                true
+            } else {
+                self.pop_in_until.set(None);
+                false
+            }
+        });
+        if !popping {
+            let r = self.target().rect;
+            self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
+        }
         scale(&self.root, None, if down { 0.955 } else { 1.0 }, on, Duration::ZERO)
     }
     /// Rise towards the pointer by `dy` pixels; 0 to lie down again.
@@ -604,15 +637,20 @@ impl Glass {
         if time.is_zero() {
             return Ok(());
         }
+        self.pop_in_until.set(Some(Instant::now() + time));
         self.root.SetCenterPoint(Vector3 { X: from.0, Y: from.1, Z: 0.0 })?;
         fade(&self.root, Some(0.0), 1.0, time, Duration::ZERO)?;
         zoom(&self.root, Some(0.93), 1.0, time)
     }
     pub fn pop_out(&self, time: Duration) -> Result<()> {
-        if time.is_zero() || !self.visible() {
+        if time.is_zero() {
             return self.hide();
         }
+        if !self.visible() {
+            return if self.fade_until.get().is_some() { Ok(()) } else { self.hide() };
+        }
         self.visible.set(false);
+        self.pop_in_until.set(None);
         self.fade_until.set(Some(Instant::now() + time));
         fade(&self.root, None, 0.0, time, Duration::ZERO)?;
         zoom(&self.root, None, 0.96, time)

@@ -234,8 +234,13 @@ pub fn open(target: &str) -> bool {
 }
 pub fn run(target: &str, args: &str, admin: bool) -> bool {
     let dir = std::path::Path::new(target).parent().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let target_h = HSTRING::from(target);
+    let args_h = (!args.is_empty()).then(|| HSTRING::from(args));
+    let dir_h = (!dir.is_empty()).then(|| HSTRING::from(dir));
+    let args_p = args_h.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr()));
+    let dir_p = dir_h.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr()));
     unsafe {
-        let r = ShellExecuteW(None, if admin { w!("runas") } else { w!("open") }, &HSTRING::from(target), &HSTRING::from(args), &HSTRING::from(dir), SW_SHOWNORMAL);
+        let r = ShellExecuteW(None, if admin { w!("runas") } else { w!("open") }, &target_h, args_p, dir_p, SW_SHOWNORMAL);
         r.0 as isize > 32
     }
 }
@@ -255,14 +260,42 @@ pub fn earn_foreground() {
     }
 }
 
+struct ComGuard(bool);
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
-    let r = std::thread::Builder::new().name(name.into()).stack_size(512 * 1024).spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    let r = std::thread::Builder::new().name(name.into()).stack_size(512 * 1024).spawn(move || {
+        let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok());
         f();
     });
     if let Err(e) = r {
         eprintln!("cannot start a thread: {e}");
     }
+}
+
+/// Decouples an external command sender from internal callback clones so dropping
+/// the returned `Sender<T>` signals shutdown (`None`) even while callbacks hold `evt_tx`.
+pub(crate) fn relay<T: Send + 'static>(name: &str) -> (std::sync::mpsc::Sender<T>, std::sync::mpsc::Sender<Option<T>>, std::sync::mpsc::Receiver<Option<T>>) {
+    let (user_tx, user_rx) = std::sync::mpsc::channel::<T>();
+    let (evt_tx, evt_rx) = std::sync::mpsc::channel::<Option<T>>();
+    let relay_tx = evt_tx.clone();
+    if let Err(e) = std::thread::Builder::new().name(format!("{name}-rx")).stack_size(128 * 1024).spawn(move || {
+        while let Ok(cmd) = user_rx.recv() {
+            if relay_tx.send(Some(cmd)).is_err() {
+                break;
+            }
+        }
+        let _ = relay_tx.send(None);
+    }) {
+        eprintln!("cannot start a relay thread: {e}");
+    }
+    (user_tx, evt_tx, evt_rx)
 }
 
 pub fn process_path(pid: u32) -> Option<String> {
@@ -370,5 +403,25 @@ mod tests {
     #[test]
     fn sums() {
         assert_eq!(super::sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn relay_stops_worker_even_when_internal_sender_is_still_held() {
+        let (tx, evt_tx, evt_rx) = super::relay::<u32>("test");
+        let leaked_callback_clone = evt_tx.clone();
+        drop(evt_tx);
+        let worker = std::thread::spawn(move || {
+            let mut seen = vec![];
+            while let Ok(Some(v)) = evt_rx.recv() {
+                seen.push(v);
+            }
+            seen
+        });
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        drop(tx);
+        let got = worker.join().unwrap();
+        assert_eq!(got, vec![1, 2]);
+        assert!(leaked_callback_clone.send(Some(3)).is_err());
     }
 }

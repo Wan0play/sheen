@@ -51,12 +51,17 @@ fn wish_for(d: &IDataObject, e: DROPEFFECT) -> Result<()> {
         let g = GlobalAlloc(GMEM_MOVEABLE, 4)?;
         let p = GlobalLock(g) as *mut u32;
         if p.is_null() {
+            let _ = GlobalFree(Some(g));
             return Err(E_OUTOFMEMORY.into());
         }
         p.write_unaligned(e.0);
         let _ = GlobalUnlock(g);
         let m = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: g }, ..Default::default() };
-        d.SetData(&wish(), &m, true)
+        let r = d.SetData(&wish(), &m, true);
+        if r.is_err() {
+            let _ = GlobalFree(Some(g));
+        }
+        r
     }
 }
 
@@ -98,13 +103,15 @@ pub fn paste(h: isize, into: &str) -> Option<Op> {
         return None;
     }
     if cut {
-        // Moved once; there is nothing left to move again.
-        unsafe {
-            let _ = OleSetClipboard(None);
-        }
         return moved(from, into);
     }
     Some(Op::Copy { from, into: into.into() })
+}
+/// Clear the clipboard after a cut-paste has moved at least one item.
+pub fn clear_clip() {
+    unsafe {
+        let _ = OleSetClipboard(None);
+    }
 }
 /// Leave out what is there already, and folders that would end up inside themselves.
 fn moved(from: Vec<String>, into: &str) -> Option<Op> {

@@ -3,7 +3,7 @@
 use crate::util::{process_path, take};
 use crate::Post;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::time::Duration;
 use windows::core::*;
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
@@ -66,16 +66,16 @@ unsafe trait IPolicyConfig: IUnknown {
 const POLICY: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 
 #[implement(IAudioEndpointVolumeCallback, IMMNotificationClient)]
-struct Listener(Sender<Cmd>);
+struct Listener(Sender<Option<Cmd>>);
 impl IAudioEndpointVolumeCallback_Impl for Listener_Impl {
     fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
-        let _ = self.0.send(Cmd::Refresh);
+        let _ = self.0.send(Some(Cmd::Refresh));
         Ok(())
     }
 }
 impl IMMNotificationClient_Impl for Listener_Impl {
     fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
-        let _ = self.0.send(Cmd::Refresh);
+        let _ = self.0.send(Some(Cmd::Refresh));
         Ok(())
     }
     fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
@@ -85,7 +85,7 @@ impl IMMNotificationClient_Impl for Listener_Impl {
         Ok(())
     }
     fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
-        let _ = self.0.send(Cmd::Refresh);
+        let _ = self.0.send(Some(Cmd::Refresh));
         Ok(())
     }
     fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
@@ -149,12 +149,11 @@ fn sessions(d: &IMMDevice) -> Vec<Session> {
 
 /// Runs until the sender is dropped.
 pub fn start(post: Post<Sound>) -> Sender<Cmd> {
-    let (tx, rx) = channel();
-    let own = tx.clone();
+    let (tx, own, rx) = crate::util::relay::<Cmd>("sound");
     crate::util::thread("sound", move || unsafe {
         let Ok(e) = enumerator() else { return };
         let on_volume: IAudioEndpointVolumeCallback = Listener(own.clone()).into();
-        let on_device: IMMNotificationClient = Listener(own.clone()).into();
+        let on_device: IMMNotificationClient = Listener(own).into();
         let _ = e.RegisterEndpointNotificationCallback(&on_device);
         let mut open: Option<(IMMDevice, IAudioEndpointVolume, String)> = None;
         let mut last = Sound::default();
@@ -233,13 +232,18 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             next = match kept.take() {
                 Some(c) => c,
                 None => match if watch { rx.recv_timeout(Duration::from_millis(900)) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } {
-                    Ok(c) => c,
+                    Ok(Some(c)) => c,
+                    Ok(None) | Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => Cmd::Refresh,
-                    Err(_) => break,
                 },
             };
             // A dragged slider sends many values; only the latest matters.
-            while let Ok(c) = rx.try_recv() {
+            let mut stop = false;
+            while let Ok(item) = rx.try_recv() {
+                let Some(c) = item else {
+                    stop = true;
+                    break;
+                };
                 match (&next, &c) {
                     (_, Cmd::Refresh) => {}
                     (Cmd::Refresh, _) | (Cmd::Volume(_), Cmd::Volume(_)) => next = c,
@@ -251,6 +255,12 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     }
                 }
             }
+            if stop {
+                break;
+            }
+        }
+        if let Some(o) = open.take() {
+            let _ = o.1.UnregisterControlChangeNotify(&on_volume);
         }
         let _ = e.UnregisterEndpointNotificationCallback(&on_device);
     });

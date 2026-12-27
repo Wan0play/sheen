@@ -57,7 +57,8 @@ impl Carrier {
         go(&self.visual, h!("Offset.Y"), None, to.y, on, after)?;
         scale(&self.visual, None, to.scale, on, after)?;
         let seen = time.mul_f32(0.45);
-        fade(&self.visual, None, 0.0, time - seen, after + seen)
+        let fade_time = (time - seen).max(if after.is_zero() { Duration::ZERO } else { Duration::from_millis(1) });
+        fade(&self.visual, None, 0.0, fade_time, after + seen)
     }
 }
 
@@ -158,6 +159,7 @@ impl Held {
 #[allow(clippy::too_many_arguments)]
 pub fn fly(gfx: &Rc<Gfx>, b: &Bitmap, k: f32, from: Rect, to: Rect, radius: f32, fresh: bool, time: Duration) -> Result<ContainerVisual> {
     let c = &gfx.compositor;
+    let time = time.max(Duration::from_millis(1));
     // It lands with the corners of the place it lands on.
     let q = radius * from.w / to.w.max(1.0);
     let v = afloat(gfx, from.w, from.h, k, |p| {
@@ -168,7 +170,7 @@ pub fn fly(gfx: &Rc<Gfx>, b: &Bitmap, k: f32, from: Rect, to: Rect, radius: f32,
     // The way starts slowly and ends fast on one axis, the other way round on the other: a curve.
     let ease = |a: (f32, f32), b: (f32, f32)| c.CreateCubicBezierEasingFunction(Vector2 { X: a.0, Y: a.1 }, Vector2 { X: b.0, Y: b.1 });
     let (pop, side, down) = (ease((0.2, 0.9), (0.3, 1.0))?, ease((0.5, 0.0), (0.3, 1.0))?, ease((0.6, -0.12), (0.45, 1.0))?);
-    let small = to.w / from.w.max(1.0);
+    let (sx, sy) = (to.w / from.w.max(1.0), to.h / from.h.max(1.0));
     let keys = |name: &HSTRING, start: f32, there: f32, end: f32, on: &CubicBezierEasingFunction| -> Result<()> {
         let a = c.CreateScalarKeyFrameAnimation()?;
         if fresh {
@@ -184,8 +186,8 @@ pub fn fly(gfx: &Rc<Gfx>, b: &Bitmap, k: f32, from: Rect, to: Rect, radius: f32,
     let (x, y) = (from.cx() - from.w * 0.35, from.cy() - from.h * 0.35);
     keys(h!("Offset.X"), x, from.x, to.x, &side)?;
     keys(h!("Offset.Y"), y, from.y, to.y, &down)?;
-    keys(h!("Scale.X"), 0.7, 1.0, small, &side)?;
-    keys(h!("Scale.Y"), 0.7, 1.0, small, &side)?;
+    keys(h!("Scale.X"), 0.7, 1.0, sx, &side)?;
+    keys(h!("Scale.Y"), 0.7, 1.0, sy, &side)?;
     if fresh {
         let a = c.CreateScalarKeyFrameAnimation()?;
         [(0.0, 0.0), (0.12, 1.0), (1.0, 1.0)].iter().try_for_each(|(t, o)| a.InsertKeyFrame(*t, *o))?;
@@ -223,7 +225,7 @@ pub fn bloom(gfx: &Gfx, r: Rect, radius: f32, at: (f32, f32), col: Color, time: 
 fn shine(v: &SpriteVisual, keys: &[(f32, f32)], time: Duration) -> Result<()> {
     let a = v.Compositor()?.CreateScalarKeyFrameAnimation()?;
     keys.iter().try_for_each(|(t, k)| a.InsertKeyFrame(*t, *k))?;
-    a.SetDuration(span(time))?;
+    a.SetDuration(span(time.max(Duration::from_millis(1))))?;
     v.StartAnimation(h!("Opacity"), &a)
 }
 

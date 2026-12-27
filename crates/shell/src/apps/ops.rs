@@ -119,7 +119,13 @@ fn engine(owner: isize, flags: FILEOPERATION_FLAGS, tell: impl FnOnce(&IFileOper
 }
 /// Only what was asked for, not every file inside a folder that was.
 fn asked(done: Vec<(String, String)>, from: &[String]) -> Vec<(String, String)> {
-    done.into_iter().filter(|(a, b)| !b.is_empty() && from.iter().any(|f| f.eq_ignore_ascii_case(a))).collect()
+    let norm = |s: &str| {
+        let s = s.replace('/', "\\").to_lowercase();
+        let s = s.strip_prefix(r"\\?\unc\").map(|r| format!(r"\\{r}")).or_else(|| s.strip_prefix(r"\\?\").map(str::to_string)).unwrap_or(s);
+        s.trim_end_matches('\\').to_string()
+    };
+    let from: Vec<String> = from.iter().map(|f| norm(f)).collect();
+    done.into_iter().filter(|(a, b)| !b.is_empty() && from.iter().any(|f| *f == norm(a))).collect()
 }
 fn changed(path: &str) {
     if let Some(dir) = parent_of(path) {
@@ -127,11 +133,25 @@ fn changed(path: &str) {
     }
 }
 /// Move one thing to exactly there, never over something else.
-fn back(from: &str, to: &str) -> Result<()> {
-    if let Some(dir) = parent_of(to) {
-        let _ = std::fs::create_dir_all(dir);
+fn back(owner: isize, from: &str, to: &str) -> Result<()> {
+    if Path::new(to).exists() {
+        return Err(Error::from_hresult(HRESULT::from_win32(ERROR_ALREADY_EXISTS.0)));
     }
-    unsafe { MoveFileExW(&HSTRING::from(from), &HSTRING::from(to), MOVEFILE_COPY_ALLOWED)? };
+    if let Some(dir) = parent_of(to) {
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    let moved = unsafe { MoveFileExW(&HSTRING::from(from), &HSTRING::from(to), MOVEFILE_COPY_ALLOWED) };
+    if let Err(e) = moved {
+        if e.code() == HRESULT::from_win32(ERROR_NOT_SAME_DEVICE.0) {
+            let dir = parent_of(to).ok_or(e)?;
+            let done = engine(owner, Default::default(), |op| unsafe { op.MoveItem(&item(from)?, &item(&dir)?, &HSTRING::from(name_of(to)), None) })?;
+            if done.is_empty() {
+                return Err(Error::from_hresult(HRESULT::from_win32(ERROR_CANCELLED.0)));
+            }
+        } else {
+            return Err(e);
+        }
+    }
     // Out of the bin: the note next to it is of no use any more.
     if let (Some(dir), Some(rest)) = (parent_of(from), name_of(from).strip_prefix("$R")) {
         if dir.to_lowercase().contains("\\$recycle.bin\\") {
@@ -256,26 +276,30 @@ pub fn run(owner: isize, op: Op) -> Msg {
             match done {
                 Ok(()) => fine(vec![dir.clone()], Some(Op::Delete { paths: vec![dir], forever: false })),
                 Err(e) => {
-                    // Only if nothing came out of it.
-                    let _ = std::fs::remove_dir(&dir);
+                    let _ = std::fs::remove_dir_all(&dir);
                     bad(e)
                 }
             }
         }
         Op::Back { pairs } => {
             let mut made = vec![];
+            let mut error = None;
             for (from, to) in pairs {
-                match back(&from, &to) {
+                match back(owner, &from, &to) {
                     Ok(()) => made.push(to),
                     Err(e) if e.code() == HRESULT::from_win32(ERROR_ALREADY_EXISTS.0) || e.code() == HRESULT::from_win32(ERROR_FILE_EXISTS.0) => {
-                        return bad(format!("There already is something called {}", name_of(&to)))
+                        error = Some(format!("There already is something called {}", name_of(&to)));
+                        break;
                     }
-                    Err(e) => return bad(e.message()),
+                    Err(e) => {
+                        error = Some(e.message());
+                        break;
+                    }
                 }
             }
             // Those who are in the bin at that moment see nothing arrive there.
             let made = made.into_iter().filter(|m| Path::new(m).exists()).collect();
-            fine(made, None)
+            Msg::Done { made, undo: None, error }
         }
     }
 }

@@ -45,7 +45,7 @@ pub struct Process {
 pub struct Sampler {
     gpu: Option<crate::gpu::Gpu>,
     cpu: (u64, u64),
-    net: Option<(u64, u64, Instant)>,
+    net: Option<(u32, u64, u64, Instant)>,
     /// Idle time and clock of each drive, by its number.
     drives: HashMap<u32, (i64, i64)>,
     /// `(creation_time, kernel + user)` per PID for `top()`.
@@ -79,24 +79,18 @@ impl Sampler {
         let first = self.cpu.1 == 0;
         self.cpu = (idle, total);
         let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-        unsafe {
-            let _ = GlobalMemoryStatusEx(&mut m);
-        }
-        let (rx, tx) = traffic();
+        let (mem_used, mem_total) = if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() { (m.ullTotalPhys.saturating_sub(m.ullAvailPhys), m.ullTotalPhys) } else { (0, 0) };
         let now = Instant::now();
-        let (mut down, mut up) = (0.0, 0.0);
-        if let Some((r0, t0, at)) = self.net {
-            let s = (now - at).as_secs_f64().max(0.001);
-            (down, up) = (rx.saturating_sub(r0) as f64 / s, tx.saturating_sub(t0) as f64 / s);
-        }
-        self.net = Some((rx, tx, now));
+        let cur_net = traffic().map(|(idx, rx, tx)| (idx, rx, tx, now));
+        let (down, up) = net_rates(self.net, cur_net);
+        self.net = cur_net;
         let mut list = if disks { self::disks() } else { vec![] };
         if disk_activity && !list.is_empty() {
             self.activity(&mut list);
         } else {
             self.drives.clear();
         }
-        Stats { gpu, gpu_details, cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: list, down, up }
+        Stats { gpu, gpu_details, cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used, mem_total, disks: list, down, up }
     }
 
     /// Partitions of one drive share its activity, as in Task Manager.
@@ -138,19 +132,24 @@ impl Sampler {
                 let pid = e.th32ProcessID;
                 if let Some(p) = (pid > 4).then(|| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()).flatten() {
                     let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
-                    let _ = GetProcessMemoryInfo(p, &mut c as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32);
+                    let mem = if GetProcessMemoryInfo(p, &mut c as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32).is_ok() { c.PrivateUsage as u64 } else { 0 };
                     let (mut a, mut b, mut k, mut u) = Default::default();
-                    let _ = GetProcessTimes(p, &mut a, &mut b, &mut k, &mut u);
+                    let times_ok = GetProcessTimes(p, &mut a, &mut b, &mut k, &mut u).is_ok();
                     let mut len = buf.len() as u32;
                     let exe = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).map(|_| String::from_utf16_lossy(&buf[..len as usize])).unwrap_or_default();
                     let _ = CloseHandle(p);
-                    let (created, used) = (ft(a), ft(k) + ft(u));
-                    let cpu = process_cpu(self.per_process.get(&pid).copied(), created, used, dt);
-                    seen.insert(pid, (created, used));
+                    let cpu = if times_ok {
+                        let (created, used) = (ft(a), ft(k) + ft(u));
+                        let c = process_cpu(self.per_process.get(&pid).copied(), created, used, dt);
+                        seen.insert(pid, (created, used));
+                        c
+                    } else {
+                        0.0
+                    };
                     if !exe.is_empty() {
                         let entry = by_exe.entry(exe).or_insert((0.0, 0));
                         entry.0 += cpu;
-                        entry.1 += c.PrivateUsage as u64;
+                        entry.1 += mem;
                     }
                 }
                 more = Process32NextW(s, &mut e).is_ok();
@@ -179,18 +178,49 @@ fn process_cpu(old: Option<(u64, u64)>, created: u64, used: u64, dt: u64) -> f32
     }
 }
 
-fn traffic() -> (u64, u64) {
+fn net_rates(prev: Option<(u32, u64, u64, Instant)>, cur: Option<(u32, u64, u64, Instant)>) -> (f64, f64) {
+    match (prev, cur) {
+        (Some((i0, r0, t0, at0)), Some((i1, r1, t1, at1))) if i0 == i1 => {
+            let s = at1.saturating_duration_since(at0).as_secs_f64().max(0.001);
+            (r1.saturating_sub(r0) as f64 / s, t1.saturating_sub(t0) as f64 / s)
+        }
+        _ => (0.0, 0.0),
+    }
+}
+
+fn traffic() -> Option<(u32, u64, u64)> {
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetBestInterfaceEx(p_dest_addr: *const u8, pdw_best_if_index: *mut u32) -> u32;
+    }
+    #[repr(C)]
+    struct SockAddrIn6 {
+        family: u16,
+        port: u16,
+        flowinfo: u32,
+        addr: [u8; 16],
+        scope_id: u32,
+    }
     unsafe {
         // Only the interface that leads to the internet; virtual ones would count twice.
         let mut i = 0u32;
         if GetBestInterface(u32::from_le_bytes([1, 1, 1, 1]), &mut i) != 0 {
-            return (0, 0);
+            let v6 = SockAddrIn6 {
+                family: 23, // AF_INET6
+                port: 0,
+                flowinfo: 0,
+                addr: [0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11],
+                scope_id: 0,
+            };
+            if GetBestInterfaceEx(&v6 as *const _ as *const u8, &mut i) != 0 {
+                return None;
+            }
         }
         let mut row = MIB_IF_ROW2 { InterfaceIndex: i, ..Default::default() };
         if GetIfEntry2(&mut row).is_err() {
-            return (0, 0);
+            return None;
         }
-        (row.InOctets, row.OutOctets)
+        Some((i, row.InOctets, row.OutOctets))
     }
 }
 
@@ -277,5 +307,13 @@ mod tests {
         let out = s.sample(false, false, false, false);
         assert!(out.disks.is_empty() && out.gpu.is_empty());
         assert!(s.drives.is_empty());
+    }
+    #[test]
+    fn net_rates_reset_without_spike_when_interface_changes() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(net_rates(Some((5, 1_000, 500, t0)), Some((5, 3_000, 1_500, t1))), (1_000.0, 500.0));
+        assert_eq!(net_rates(Some((5, 1_000, 500, t0)), Some((9, 999_999, 888_888, t1))), (0.0, 0.0));
+        assert_eq!(net_rates(Some((5, 1_000, 500, t0)), None), (0.0, 0.0));
     }
 }

@@ -156,3 +156,68 @@ fn a_graph_moves_no_oftener_than_can_be_seen() {
     assert!((0.05..=0.2).contains(&small), "{small}");
     assert!((0.033..0.05).contains(&large), "{large}");
 }
+#[test]
+fn startup_app_toggle_can_be_clicked() {
+    let (mut t, mut i) = (some(), input());
+    t.turn(Page::Starts, i.now);
+    let item = Start { name: "Demo".into(), command: "C:\\demo.exe".into(), exe: "C:\\demo.exe".into(), key: "user|Run|Demo".into(), on: true, admin: false };
+    t.hear(Msg::Starts(vec![item.clone()]), i.now);
+    frame(&mut t, &mut i);
+    t.asks();
+    // Center of the first row's toggle switch (sw) at SIZE (1100, 700).
+    i.mouse = (1038.0, 139.0);
+    (i.press[0], i.down[0]) = (true, true);
+    frame(&mut t, &mut i);
+    (i.release[0], i.down[0]) = (true, false);
+    frame(&mut t, &mut i);
+    assert_eq!(t.asks(), [Ask::SetStart(item, false)]);
+    assert!(!t.starts.as_ref().unwrap()[0].on);
+}
+#[test]
+fn end_tree_refuses_vital_process_and_menu_recomputes_eco() {
+    let (mut t, mut i) = (some(), input());
+    t.chosen = Some(("System".into(), 0));
+    let p = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let (mut c, mut mem) = (Nothing, Memory::default());
+    let ui = Ui::new(&mut c, &i, &mut mem, &p, SIZE);
+    t.act(Do::EndTree(5), &ui);
+    assert!(!t.asks().iter().any(|a| matches!(a, Ask::EndTree(_))));
+    assert!(t.say.is_some());
+
+    // First select an eco process, then right-click a non-eco process without left-clicking it first.
+    let mut n = Now::clone(&t.now);
+    n.procs.iter_mut().find(|x| x.name == "edit").unwrap().eco = true;
+    t.hear(Msg::Now(Box::new(n)), 2.0);
+    frame(&mut t, &mut i);
+    t.chosen = Some((r"c:\edit.exe".into(), 0));
+    // Right-click on the third group row ("back", non-eco) after Apps head + 2 app groups + Background head.
+    // y: 56 (top) + 48 (bar) + 50 (head) + 4 (pad) + 34 (Apps head) + 38 (edit) + 38 (web) + 34 (Bg head) + 19 (mid of back) = 321.
+    i.mouse = (400.0, 321.0);
+    i.release[1] = true;
+    frame(&mut t, &mut i);
+    let menu = t.menu.as_ref().expect("context menu opened");
+    let eco_item = menu.items.iter().find(|it| matches!(it.act, Some(Do::Eco(_)))).unwrap();
+    assert_eq!(eco_item.act, Some(Do::Eco(true)));
+}
+#[test]
+fn duplicate_network_adapters_keep_separate_histories_and_scroll_uses_row_heights() {
+    let mut t = some();
+    let mut n = Now::clone(&t.now);
+    n.nets = vec![NetNow { name: "Ethernet".into(), down: 100.0, up: 10.0, speed: 1000 }, NetNow { name: "Ethernet".into(), down: 5000.0, up: 50.0, speed: 1000 }];
+    t.hear(Msg::Now(Box::new(n.clone())), 1.0);
+    t.hear(Msg::Now(Box::new(n)), 2.0);
+    assert_eq!(t.history["net Ethernet"].len(), 2);
+    assert_eq!(t.history["net Ethernet #2"].len(), 2);
+    assert_eq!(t.history["net Ethernet"][0], 100.0);
+    assert_eq!(t.history["net Ethernet #2"][0], 5000.0);
+
+    // Pressing Down on a small viewport scrolls using actual Row heights.
+    let mut i = input();
+    let p = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    i.keys = vec![Key::Down];
+    t.frame(&mut Nothing, &i, &p, (900.0, 240.0));
+    i.settle();
+    i.keys = vec![Key::Down];
+    t.frame(&mut Nothing, &i, &p, (900.0, 240.0));
+    assert!(t.scroll[0].to > 0.0);
+}

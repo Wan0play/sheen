@@ -9,7 +9,7 @@ use std::path::Path;
 /// replace with the next save, so a file that is busy is tried again, and one that is not proper
 /// text is copied to `.bad` first.
 pub fn read(path: &Path) -> Option<String> {
-    for wait in [0, 50, 150, 400, 900] {
+    for wait in [0, 25, 75, 150, 300] {
         std::thread::sleep(std::time::Duration::from_millis(wait));
         match std::fs::read(path) {
             Ok(b) => {
@@ -27,7 +27,6 @@ pub fn read(path: &Path) -> Option<String> {
             Err(_) => {}
         }
     }
-    let _ = std::fs::rename(path, path.with_extension("bad"));
     None
 }
 
@@ -45,16 +44,26 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
+    static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
+    let id = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{id}", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp_os);
     let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(bytes)?;
-    // Or a power cut could leave the new name with nothing behind it.
-    f.sync_all()?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     drop(f);
-    std::fs::rename(&tmp, path)
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// A timer that outlives a restart of the program.
@@ -156,5 +165,18 @@ mod tests {
         s.add(d, "Edge", 60);
         assert_eq!((s.total(d), s.top(d, 1)), (210, vec![("Edge".into(), 120)]));
         assert_eq!(s.days.len(), 1);
+    }
+    #[test]
+    fn write_atomic_handles_bare_relative_filename() {
+        let name = format!("sheen-rel-{}.tmpcheck", std::process::id());
+        let old = std::env::current_dir().unwrap();
+        let dir = std::env::temp_dir();
+        std::env::set_current_dir(&dir).unwrap();
+        let res = write_atomic(Path::new(&name), b"ok");
+        let content = std::fs::read(&name);
+        let _ = std::fs::remove_file(&name);
+        let _ = std::env::set_current_dir(old);
+        res.unwrap();
+        assert_eq!(content.unwrap(), b"ok");
     }
 }

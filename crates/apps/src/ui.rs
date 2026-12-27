@@ -132,8 +132,8 @@ impl Input {
     pub fn key(&self, k: Key) -> bool {
         self.keys.contains(&k)
     }
-    fn plain(&self) -> bool {
-        !self.ctrl && !self.alt
+    pub fn plain(&self) -> bool {
+        self.ctrl == self.alt
     }
 }
 
@@ -161,6 +161,7 @@ pub struct Memory {
     pub active: Option<u64>,
     pub focus: Option<u64>,
     pub boxes: HashMap<u64, TextBox>,
+    slides: HashMap<u64, f32>,
     /// Which thing the pointer rests on, and since when.
     rest: Option<(u64, f64)>,
     typed_at: f64,
@@ -476,11 +477,22 @@ impl<'a> Ui<'a> {
             }
         }
         let mine = self.m.focus == Some(i);
-        // Long texts slide so that the caret can be seen.
+        // Long texts slide so that the caret can be seen, without drifting during a mouse drag.
+        let text_w = self.width(&b.text, size, 400);
+        let max_slide = (text_w - r.w + 4.0).max(0.0);
         let caret_x = self.width(&b.before(b.caret), size, 400);
-        let slide = (caret_x - r.w + 4.0).max(0.0);
+        let mut slide = self.m.slides.get(&i).copied().unwrap_or_else(|| (caret_x - r.w + 4.0).max(0.0));
+        let mut dragging = false;
         if self.m.active == Some(i) {
             if self.i.down[0] {
+                dragging = true;
+                if !self.i.press[0] {
+                    if self.i.mouse.0 < r.x {
+                        slide = (slide - (r.x - self.i.mouse.0) * self.i.dt * 8.0).max(0.0);
+                    } else if self.i.mouse.0 > r.right() {
+                        slide = (slide + (self.i.mouse.0 - r.right()) * self.i.dt * 8.0).min(max_slide);
+                    }
+                }
                 let at = self.c.char_at(&b.text, size, 400, self.i.mouse.0 - r.x + slide);
                 b.place(at, !self.i.press[0] || self.i.shift);
             } else {
@@ -540,6 +552,17 @@ impl<'a> Ui<'a> {
                 self.m.typed_at = self.i.now;
             }
         }
+        if !dragging {
+            let caret_x = self.width(&b.before(b.caret), size, 400);
+            if caret_x - slide > r.w - 4.0 {
+                slide = caret_x - r.w + 4.0;
+            } else if caret_x < slide {
+                slide = caret_x;
+            }
+            let max_slide = (self.width(&b.text, size, 400) - r.w + 4.0).max(0.0);
+            slide = slide.clamp(0.0, max_slide);
+        }
+        self.m.slides.insert(i, slide);
         self.clip(rect(r.x - 1.0, r.y, r.w + 2.0, r.h));
         if b.is_empty() {
             self.say(hint, r, size, 400, self.p.faint);
@@ -797,5 +820,78 @@ impl<A: Clone> Menu<A> {
             out = Picked::Gone;
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::Nothing;
+
+    #[test]
+    fn altgr_text_is_inserted_while_plain_ctrl_is_ignored() {
+        let p = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2);
+        let mut mem = Memory::default();
+        let fid = id("test-field");
+        mem.focus = Some(fid);
+        let box_rect = rect(0.0, 0.0, 200.0, 32.0);
+        let mut c = Nothing;
+        let mut i = Input { now: 1.0, dt: 0.016, inside: true, focused: true, ctrl: true, alt: true, text: "ż@".into(), ..Default::default() };
+        {
+            let mut ui = Ui::new(&mut c, &i, &mut mem, &p, (400.0, 200.0));
+            let t = ui.field(fid, box_rect, "", 13.0);
+            assert!(t.changed);
+        }
+        assert_eq!(mem.boxes[&fid].text, "ż@");
+
+        i.ctrl = true;
+        i.alt = false;
+        i.text = "a".into();
+        i.now += 0.016;
+        {
+            let mut ui = Ui::new(&mut c, &i, &mut mem, &p, (400.0, 200.0));
+            let t = ui.field(fid, box_rect, "", 13.0);
+            assert!(!t.changed);
+        }
+        assert_eq!(mem.boxes[&fid].text, "ż@");
+    }
+
+    #[test]
+    fn dragging_left_in_overflowing_field_keeps_selection_stable() {
+        let p = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2);
+        let mut mem = Memory::default();
+        let fid = id("drag-field");
+        let text = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        mem.boxes.insert(fid, TextBox::new(text));
+        mem.focus = Some(fid);
+        let box_rect = rect(10.0, 10.0, 100.0, 32.0);
+
+        // First frame initializes slide near the end of the text.
+        let mut c = Nothing;
+        let mut i = Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() };
+        {
+            let mut ui = Ui::new(&mut c, &i, &mut mem, &p, (400.0, 200.0));
+            ui.field(fid, box_rect, "", 12.0);
+        }
+        // Press near the right edge of the box, then drag slightly left inside the box.
+        i.mouse = (90.0, 25.0);
+        (i.press[0], i.down[0]) = (true, true);
+        i.now += 0.016;
+        {
+            let mut ui = Ui::new(&mut c, &i, &mut mem, &p, (400.0, 200.0));
+            ui.field(fid, box_rect, "", 12.0);
+        }
+        let anchor = mem.boxes[&fid].anchor;
+        assert!(anchor > 40, "pressed near the end, got {anchor}");
+
+        i.press[0] = false;
+        i.mouse = (60.0, 25.0);
+        for _ in 0..10 {
+            i.now += 0.016;
+            let mut ui = Ui::new(&mut c, &i, &mut mem, &p, (400.0, 200.0));
+            ui.field(fid, box_rect, "", 12.0);
+        }
+        let b = &mem.boxes[&fid];
+        assert!(b.caret > 35 && b.caret < anchor, "selection should stay near drag target, got {}..{}", b.caret, b.anchor);
     }
 }

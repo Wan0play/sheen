@@ -235,13 +235,15 @@ static WINDOW: AtomicIsize = AtomicIsize::new(0);
 fn explorer() -> Option<HWND> {
     crate::taskbar::explorer_bars().into_iter().next()
 }
-fn forward(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    let Some(h) = explorer() else { return LRESULT(0) };
+fn forward(m: u32, w: WPARAM, l: LPARAM) -> (bool, bool, LRESULT) {
+    let Some(h) = explorer() else { return (false, false, LRESULT(0)) };
     let mut out = 0usize;
-    unsafe {
-        SendMessageTimeoutW(h, m, w, l, SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 1500, Some(&mut out));
-    }
-    LRESULT(out as isize)
+    let sent = unsafe { SendMessageTimeoutW(h, m, w, l, SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 1500, Some(&mut out)) };
+    (true, sent.0 != 0, LRESULT(out as isize))
+}
+
+fn can_forward_user(m: u32, w: usize, l: isize, is_win: impl Fn(isize) -> bool) -> bool {
+    (WM_USER..WM_APP).contains(&m) && (w < 0x10000 || is_win(w as isize)) && (l.unsigned_abs() < 0x10000 || is_win(l))
 }
 
 /// Programs look on the first taskbar for the window that keeps the list of tasks. Without it `ITaskbarList` refuses to
@@ -264,8 +266,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
     unsafe {
         match m {
             WM_COPYDATA => {
+                if l.0 == 0 {
+                    return LRESULT(0);
+                }
                 let c = &*(l.0 as *const COPYDATASTRUCT);
-                let through = forward(m, w, l);
+                let (has_explorer, sent, through) = forward(m, w, l);
                 if c.dwData != 1 || c.lpData.is_null() {
                     return through;
                 }
@@ -277,12 +282,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     let Some(host) = host else { return };
                     match apply(&mut host.icons, &r, |i| image::from_hicon(HICON(i as _)), |i| host.restart.remember(&i, window_pid)) {
                         Some(changed) => {
-                            ok = LRESULT(1);
+                            ok = if !has_explorer {
+                                LRESULT(1)
+                            } else if sent {
+                                through
+                            } else {
+                                LRESULT(0)
+                            };
                             if changed {
                                 events.push((host.post.clone(), Event::Icons(host.icons.clone())));
                             }
                         }
-                        None => ok = LRESULT(0),
+                        None => ok = through,
                     }
                     if r.what <= MODIFY && r.flags & NIF_INFO.0 != 0 && !r.info.is_empty() {
                         events.push((host.post.clone(), Event::Balloon { hwnd: r.hwnd, title: r.title.clone(), body: r.info.clone() }));
@@ -326,8 +337,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 PostQuitMessage(0);
                 LRESULT(0)
             }
-            // Everything else that programs ask of the taskbar goes to the real one.
-            _ if m >= WM_USER => forward(m, w, l),
+            // Forward safe scalar/HWND taskbar messages in WM_USER..WM_APP to Explorer.
+            _ if can_forward_user(m, w.0, l.0, |x| IsWindow(Some(hwnd(x))).as_bool()) => forward(m, w, l).2,
             _ => DefWindowProcW(h, m, w, l),
         }
     }
@@ -359,7 +370,7 @@ pub fn start(post: Post<Event>) {
         SetTimer(Some(h), RAISE, 2000, None);
         let _ = SendNotifyMessageW(HWND_BROADCAST, RegisterWindowMessageW(w!("TaskbarCreated")), WPARAM(0), LPARAM(0));
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+        while GetMessageW(&mut m, None, 0, 0).0 > 0 {
             DispatchMessageW(&m);
         }
         WINDOW.store(0, Relaxed);
@@ -390,6 +401,14 @@ pub enum Click {
     Middle,
 }
 
+fn pack_callback(i: &Icon, msg: u32, x: i32, y: i32) -> (usize, isize) {
+    if i.version >= 4 {
+        (((y as u16 as usize) << 16) | x as u16 as usize, (((i.uid as usize) << 16) | (msg as usize & 0xFFFF)) as isize)
+    } else {
+        (i.uid as usize, msg as isize)
+    }
+}
+
 /// Tell the icon's owner it was clicked at a point on screen.
 pub fn click(i: &Icon, c: Click, x: i32, y: i32) {
     unsafe {
@@ -399,9 +418,8 @@ pub fn click(i: &Icon, c: Click, x: i32, y: i32) {
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd(i.hwnd), Some(&mut pid));
         let _ = AllowSetForegroundWindow(pid);
-        let modern = i.version >= 4;
         let send = |msg: u32| {
-            let (w, l) = if modern { (((y as u16 as usize) << 16) | x as u16 as usize, ((i.uid << 16) | msg) as isize) } else { (i.uid as usize, msg as isize) };
+            let (w, l) = pack_callback(i, msg, x, y);
             let _ = SendNotifyMessageW(hwnd(i.hwnd), i.callback, WPARAM(w), LPARAM(l));
         };
         send(WM_MOUSEMOVE);
@@ -534,5 +552,19 @@ mod tests {
         assert_eq!(parse(&[]), None);
         assert_eq!(parse(&[1; 40]), None);
         assert!(parse(&wire(ADD, 1, 0, "a")[..40]).is_some_and(|r| r.tip.is_empty()));
+    }
+
+    #[test]
+    fn callback_packing_preserves_large_uid_and_user_forward_filters_pointers() {
+        let icon = Icon { uid: 0x0001_0007, version: 4, ..Default::default() };
+        let (w, l) = pack_callback(&icon, WM_LBUTTONDOWN, 10, 20);
+        assert_eq!(w, (20usize << 16) | 10usize);
+        assert_eq!(l, ((0x0001_0007usize << 16) | WM_LBUTTONDOWN as usize) as isize);
+
+        assert!(can_forward_user(WM_USER + 12, 1, 2, |_| false));
+        assert!(!can_forward_user(WM_APP, 0, 0, |_| false));
+        assert!(!can_forward_user(0xC001, 0, 0, |_| false));
+        assert!(!can_forward_user(WM_USER + 1, 0, 0x1234_5678, |_| false));
+        assert!(can_forward_user(WM_USER + 1, 0, 0x1234_5678, |h| h == 0x1234_5678));
     }
 }

@@ -1,6 +1,6 @@
 //! Connection, Wi-Fi networks, Bluetooth.
 use crate::Post;
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 use windows::core::*;
 use windows::Devices::Bluetooth::*;
@@ -240,23 +240,24 @@ fn paired() -> Vec<Bluetooth> {
 }
 
 pub fn start(post: Post<Net>) -> Sender<Cmd> {
-    let (tx, rx) = channel();
-    let own = tx.clone();
+    let (tx, own, rx) = crate::util::relay::<Cmd>("network");
     crate::util::thread("network", move || {
         let send = own.clone();
-        let _ = NetworkInformation::NetworkStatusChanged(&NetworkStatusChangedEventHandler::new(move |_| {
-            let _ = send.send(Cmd::Refresh);
+        let net_token = NetworkInformation::NetworkStatusChanged(&NetworkStatusChangedEventHandler::new(move |_| {
+            let _ = send.send(Some(Cmd::Refresh));
             Ok(())
         }));
+        let mut radios = Vec::new();
         for kind in [RadioKind::WiFi, RadioKind::Bluetooth] {
             if let Some(r) = radio(kind) {
                 let send = own.clone();
-                let _ = r.StateChanged(&windows::Foundation::TypedEventHandler::new(move |_, _| {
-                    let _ = send.send(Cmd::Refresh);
+                if let Ok(tok) = r.StateChanged(&windows::Foundation::TypedEventHandler::new(move |_, _| {
+                    let _ = send.send(Some(Cmd::Refresh));
                     Ok(())
-                }));
-                // Keep it: the event dies with the object.
-                std::mem::forget(r);
+                })) {
+                    // Keep the Radio object alive so events continue to fire, then unregister on exit.
+                    radios.push((r, tok));
+                }
             }
         }
         let mut net = Net::default();
@@ -314,18 +315,24 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                 post(net.clone());
             }
             cmd = match rx.recv() {
-                Ok(c) => c,
-                Err(_) => break,
+                Ok(Some(c)) => c,
+                Ok(None) | Err(_) => break,
             };
+        }
+        if let Ok(tok) = net_token {
+            let _ = NetworkInformation::RemoveNetworkStatusChanged(tok);
+        }
+        for (r, tok) in radios {
+            let _ = r.RemoveStateChanged(tok);
         }
     });
     tx
 }
-fn later(tx: &Sender<Cmd>, ms: u64, c: Cmd) {
+fn later(tx: &Sender<Option<Cmd>>, ms: u64, c: Cmd) {
     let tx = tx.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(ms));
-        let _ = tx.send(c);
+        let _ = tx.send(Some(c));
     });
 }
 

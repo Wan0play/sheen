@@ -1,7 +1,7 @@
 //! Fetching documents, and new versions of the program.
 use std::ffi::c_void;
 use windows::core::*;
-use windows::Win32::Foundation::E_INVALIDARG;
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
 use windows::Win32::Networking::WinHttp::*;
 
 struct Handle(*mut c_void);
@@ -35,23 +35,55 @@ fn status(code: u32) -> HRESULT {
     HRESULT(0x8019_0000u32 as i32 | code as i32)
 }
 
-/// Not more than about `limit` bytes. `so_far` hears how many there are.
-pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
+fn crack(url: &str) -> Result<(HSTRING, HSTRING, u16)> {
+    let clean = url.split('#').next().unwrap_or(url);
+    let wide: Vec<u16> = clean.encode_utf16().collect();
+    let mut u = URL_COMPONENTS { dwStructSize: size_of::<URL_COMPONENTS>() as u32, dwHostNameLength: u32::MAX, dwUrlPathLength: u32::MAX, dwExtraInfoLength: u32::MAX, ..Default::default() };
     unsafe {
-        let wide: Vec<u16> = url.encode_utf16().collect();
-        let mut u = URL_COMPONENTS { dwStructSize: size_of::<URL_COMPONENTS>() as u32, dwHostNameLength: u32::MAX, dwUrlPathLength: u32::MAX, ..Default::default() };
         WinHttpCrackUrl(&wide, 0, &mut u)?;
         // Nothing the shell fetches has a reason to travel unencrypted.
-        if u.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS {
+        if u.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS || u.lpszHostName.0.is_null() || u.dwHostNameLength == 0 {
             return Err(E_INVALIDARG.into());
         }
         let host = HSTRING::from_wide(std::slice::from_raw_parts(u.lpszHostName.0, u.dwHostNameLength as usize));
-        let path = HSTRING::from_wide(std::slice::from_raw_parts(u.lpszUrlPath.0, wide.as_ptr_range().end.offset_from(u.lpszUrlPath.0) as usize));
+        let path_part = (!u.lpszUrlPath.0.is_null() && u.dwUrlPathLength > 0).then(|| std::slice::from_raw_parts(u.lpszUrlPath.0, u.dwUrlPathLength as usize));
+        let extra_part = (!u.lpszExtraInfo.0.is_null() && u.dwExtraInfoLength > 0).then(|| std::slice::from_raw_parts(u.lpszExtraInfo.0, u.dwExtraInfoLength as usize));
+        let mut req_path: Vec<u16> = Vec::new();
+        if let Some(p) = path_part {
+            req_path.extend_from_slice(p);
+        } else {
+            req_path.push(b'/' as u16);
+        }
+        if let Some(e) = extra_part {
+            req_path.extend_from_slice(e);
+        }
+        if let Some(hash) = req_path.iter().position(|&c| c == b'#' as u16) {
+            req_path.truncate(hash);
+            if req_path.is_empty() {
+                req_path.push(b'/' as u16);
+            }
+        }
+        Ok((host, HSTRING::from_wide(&req_path), u.nPort))
+    }
+}
+
+fn append_within_limit(out: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<()> {
+    if out.len().checked_add(chunk.len()).is_none_or(|total| total > limit) {
+        return Err(Error::new(E_FAIL, "response exceeds limit"));
+    }
+    out.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// Not more than about `limit` bytes. `so_far` hears how many there are.
+pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
+    let (host, path, port) = crack(url)?;
+    unsafe {
         let agent = HSTRING::from(concat!("Sheen/", env!("CARGO_PKG_VERSION")));
         let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
         WinHttpSetTimeouts(s.0, 5000, 5000, 5000, 10000)?;
         // No compression: with it, reading fails on some machines, and the documents are small.
-        let c = Handle::new(WinHttpConnect(s.0, &host, u.nPort, 0))?;
+        let c = Handle::new(WinHttpConnect(s.0, &host, port, 0))?;
         let r = Handle::new(WinHttpOpenRequest(c.0, w!("GET"), &path, None, None, std::ptr::null(), WINHTTP_FLAG_SECURE))?;
         WinHttpSendRequest(r.0, None, None, 0, 0, 0)?;
         WinHttpReceiveResponse(r.0, std::ptr::null_mut())?;
@@ -65,12 +97,40 @@ pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<V
         loop {
             let mut n = 0;
             WinHttpReadData(r.0, b.as_mut_ptr() as _, b.len() as u32, &mut n)?;
-            if n == 0 || out.len() > limit {
+            if n == 0 {
                 break;
             }
-            out.extend_from_slice(&b[..n as usize]);
+            append_within_limit(&mut out, &b[..n as usize], limit)?;
             so_far(out.len());
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_cracking_handles_missing_path_and_strips_fragment() {
+        let (host, path, port) = crack("https://example.com").unwrap();
+        assert_eq!((host.to_string(), path.to_string(), port), ("example.com".into(), "/".into(), 443));
+
+        let (host, path, port) = crack("https://example.com:8443/v1/items?a=1&b=2#section").unwrap();
+        assert_eq!((host.to_string(), path.to_string(), port), ("example.com".into(), "/v1/items?a=1&b=2".into(), 8443));
+
+        let (host, path, _) = crack("https://example.com#only-frag").unwrap();
+        assert_eq!((host.to_string(), path.to_string()), ("example.com".into(), "/".into()));
+
+        assert!(crack("http://example.com/insecure").is_err());
+    }
+
+    #[test]
+    fn limit_rejects_oversized_chunks_without_truncating() {
+        let mut out = vec![1, 2, 3];
+        assert!(append_within_limit(&mut out, &[4, 5], 5).is_ok());
+        assert_eq!(out, [1, 2, 3, 4, 5]);
+        assert!(append_within_limit(&mut out, &[6], 5).is_err());
+        assert_eq!(out, [1, 2, 3, 4, 5]);
     }
 }

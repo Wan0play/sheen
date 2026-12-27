@@ -169,6 +169,9 @@ pub fn bad_name(n: &str) -> Option<&'static str> {
     if n.trim().is_empty() {
         return Some("A name cannot be empty");
     }
+    if n == "." || n == ".." || n.ends_with(['.', ' ']) {
+        return Some("A name cannot end with a dot or space");
+    }
     if n.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) || n.chars().any(char::is_control) {
         return Some("A name cannot contain \\ / : * ? \" < > |");
     }
@@ -212,7 +215,7 @@ mod tests {
     }
     #[test]
     fn names_windows_refuses() {
-        assert!(["", " ", "a/b", "con", "COM1.txt", "a?"].iter().all(|n| bad_name(n).is_some()));
+        assert!(["", " ", ".", "..", "foo.", "foo ", "a/b", "con", "COM1.txt", "a?"].iter().all(|n| bad_name(n).is_some()));
         assert!(["a.txt", "console", "com", "ąę", ".env"].iter().all(|n| bad_name(n).is_none()));
     }
 }

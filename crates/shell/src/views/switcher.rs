@@ -23,14 +23,33 @@ fn grid(n: usize, ctx: Ctx) -> (usize, f32, f32) {
     (cols, most, most / 1.6 + HEAD)
 }
 
+/// Layout for `n` windows on screen: paginates when tiles would shrink below a usable thumbnail.
+fn layout(n: usize, ctx: Ctx) -> (usize, usize, f32, f32) {
+    let n = n.max(1);
+    let room = (ctx.w * 0.86 - 2.0 * PAD, ctx.h * 0.74 - 2.0 * PAD);
+    let (cols, w, h) = grid(n, ctx);
+    if h >= HEAD + 24.0 && w > 40.0 {
+        return (cols, n, w, h);
+    }
+    let max_rows = ((room.1 / (HEAD + 24.0)).floor() as usize).max(1);
+    let max_cols = ((room.0 / 80.0).floor() as usize).clamp(1, 9);
+    let cap = (max_cols * max_rows).min(n);
+    let (cols, w, _) = grid(cap, ctx);
+    let rows = cap.div_ceil(cols).min(max_rows);
+    let th = (room.1 / rows as f32).max(HEAD + 24.0);
+    let tw = w.max(41.0).min(room.0 / cols as f32);
+    (cols, cap, tw, th)
+}
+
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
-    let n = st.switch.len();
+    let n = st.switch.iter().filter(|h| st.wins.iter().any(|w| w.hwnd == **h)).count();
     let filter = if st.draft(Field::Filter).is_empty() { 0.0 } else { 40.0 };
     if n == 0 {
         return (380.0, 130.0 + filter);
     }
-    let (cols, w, h) = grid(n, ctx);
-    ((cols as f32 * w + 2.0 * PAD).max(260.0), n.div_ceil(cols) as f32 * h + 2.0 * PAD + filter)
+    let (cols, cap, w, h) = layout(n, ctx);
+    let shown = n.min(cap);
+    ((cols as f32 * w + 2.0 * PAD).max(260.0), (shown.div_ceil(cols) as f32 * h + 2.0 * PAD + filter).min(ctx.h - 24.0))
 }
 
 pub fn draw(ui: &mut Ui) {
@@ -42,35 +61,41 @@ pub fn draw(ui: &mut Ui) {
         ui.p.icon(g::SEARCH, f.cut_left(28.0), 14.0, c.dim);
         ui.edit(f, Field::Filter, "", 14.0);
     }
-    if st.switch.is_empty() {
+    let visible: Vec<_> = st.switch.iter().enumerate().filter_map(|(i, hwnd)| st.wins.iter().find(|x| x.hwnd == *hwnd).map(|w| (i, *hwnd, w))).collect();
+    if visible.is_empty() {
         return ui.empty(a, g::WINDOW, tr("No windows"), if st.draft(Field::Filter).is_empty() { "" } else { tr("Nothing matches") });
     }
-    let (cols, w, h) = grid(st.switch.len(), ui.ctx);
+    let (cols, cap, w, h) = layout(visible.len(), ui.ctx);
+    let sel_pos = visible.iter().position(|(i, _, _)| *i == st.selected).unwrap_or(0);
+    let page = sel_pos / cap.max(1);
+    let start = page * cap;
+    let end = (start + cap).min(visible.len());
     let left = a.cx() - cols as f32 * w / 2.0;
-    for (i, hwnd) in st.switch.iter().enumerate() {
-        let Some(win) = st.wins.iter().find(|x| x.hwnd == *hwnd) else { continue };
-        let id = st.owner.get(hwnd).cloned().unwrap_or_default();
-        let r = rect(left + (i % cols) as f32 * w, a.y + (i / cols) as f32 * h, w, h).inset(4.0, 4.0);
-        let on = i == st.selected;
+    for (slot, &(orig_i, hwnd, win)) in visible[start..end].iter().enumerate() {
+        let id = st.owner.get(&hwnd).cloned().unwrap_or_default();
+        let r = rect(left + (slot % cols) as f32 * w, a.y + (slot / cols) as f32 * h, w, h).inset(4.0, 4.0);
+        let on = orig_i == st.selected;
         if on {
             ui.out.ring = Some((r, 16.0));
         }
-        let s = ui.spot(r, &win.title, 16.0, Act::Window(*hwnd));
+        let s = ui.spot(r, &win.title, 16.0, Act::Window(hwnd));
         s.role = Role::Radio(on);
         s.glow = None;
         let mut t = rect(r.x + 10.0, r.y + 5.0, r.w - 14.0, 22.0);
         ui.picture(&IconRef::App(id.clone()), t.cut_left(18.0).center(17.0, 17.0));
         t.cut_left(7.0);
-        if i < 9 {
-            ui.center(&(i + 1).to_string(), t.cut_right(18.0), 11.0, 600, c.faint);
+        if orig_i < 9 {
+            ui.center(&(orig_i + 1).to_string(), t.cut_right(18.0), 11.0, 600, c.faint);
         }
         ui.text(&win.title, t, 12.0, if on { 600 } else { 400 }, if on { c.text } else { c.dim });
         let shot = rect(r.x + 7.0, r.y + 30.0, r.w - 14.0, r.h - 37.0);
-        ui.p.fill(shot, 11.0, c.card);
-        if win.minimized {
-            ui.picture(&IconRef::App(id), shot.center(48.0, 48.0));
-        } else {
-            ui.out.thumbs.push((*hwnd, shot));
+        if shot.w > 0.0 && shot.h > 0.0 {
+            ui.p.fill(shot, 11.0, c.card);
+            if win.minimized {
+                ui.picture(&IconRef::App(id), shot.center(48.0, 48.0));
+            } else {
+                ui.out.thumbs.push((hwnd, shot));
+            }
         }
     }
 }

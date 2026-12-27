@@ -39,11 +39,27 @@ fn plausible(tok: &str) -> bool {
 }
 
 pub fn find(text: &str) -> Option<String> {
-    let low = text.to_lowercase();
-    if !HINTS.iter().any(|h| low.contains(h)) {
-        return None;
+    let mut low = String::with_capacity(text.len());
+    let mut char_at = Vec::with_capacity(text.len());
+    for (ci, c) in text.chars().enumerate() {
+        for lc in c.to_lowercase() {
+            low.push(lc);
+            char_at.resize(low.len(), ci);
+        }
     }
-    let hint_at = HINTS.iter().filter_map(|h| low.find(h)).min().unwrap_or(0);
+    let low = low.as_str();
+    let exact_end = |h: &str| matches!(h, "code" | "otp" | "2fa" | "kod");
+    let hint_at = HINTS
+        .iter()
+        .flat_map(|&h| {
+            low.match_indices(h).filter(move |&(pos, _)| {
+                let start_ok = pos == 0 || !low[..pos].chars().next_back().is_some_and(char::is_alphanumeric);
+                let end_ok = !exact_end(h) || low[pos + h.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric());
+                start_ok && end_ok
+            })
+        })
+        .map(|(pos, _)| char_at[pos])
+        .min()?;
     let bytes: Vec<char> = text.chars().collect();
     let mut toks: Vec<(usize, String, bool)> = Vec::new();
     let mut i = 0;
@@ -87,8 +103,22 @@ mod tests {
     }
     #[test]
     fn ignores() {
-        for t in ["Meeting at 14:30 in room 204512", "Your code review is ready, 2026", "Kod rabatowy na zakupy za 199,99 zł", "Login from 192.168.1.10", "Order #123456 login to view"] {
+        for t in [
+            "Meeting at 14:30 in room 204512",
+            "Your code review is ready, 2026",
+            "Kod rabatowy na zakupy za 199,99 zł",
+            "Login from 192.168.1.10",
+            "Order #123456 login to view",
+            "unicode 482913",
+            "barcode 482913",
+        ] {
             assert_eq!(find(t), None, "{t}");
         }
+    }
+    #[test]
+    fn hint_at_uses_char_index_with_non_ascii() {
+        // 'İ' expands in UTF-8 bytes & chars when lowercased; nearest code after "code" must win.
+        let s = format!("{} 111111 {} code 222222", "İ".repeat(20), "ż".repeat(20));
+        assert_eq!(find(&s).as_deref(), Some("222222"));
     }
 }

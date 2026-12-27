@@ -703,10 +703,7 @@ impl App {
         self.st.drafts[&f].text != before
     }
     pub fn typed(&mut self, c: char) {
-        if c.is_control() || win::held(VK_CONTROL) && !win::held(VK_MENU) {
-            return;
-        }
-        if self.shown.menu.is_some() {
+        if should_ignore_typed(c, win::held(VK_CONTROL), win::held(VK_MENU), self.shown.menu.is_some(), self.focus.is_some()) {
             return;
         }
         if self.st.field.is_none() {
@@ -1011,10 +1008,10 @@ impl App {
             Key::Switch(back) => {
                 if self.st.switch.is_empty() {
                     self.windows();
-                    self.switch_all = self.st.wins.iter().map(|w| w.hwnd).collect();
-                    self.st.switch = self.switch_all.clone();
-                    self.st.selected = 0;
-                    self.st.drafts.remove(&Field::Filter);
+                    let wins = self.st.wins.iter().map(|w| w.hwnd).collect();
+                    if !prepare_switch(&mut self.timers, &mut self.st, &mut self.switch_all, wins) {
+                        return;
+                    }
                     // A quick press switches at once, without showing anything.
                     self.after(Tick::Switcher, 90);
                 }
@@ -1043,10 +1040,7 @@ impl App {
         }
     }
     pub fn end_switch(&mut self) {
-        self.cancel(Tick::Switcher);
-        keys::SWITCHING.store(false, Relaxed);
-        self.st.switch.clear();
-        self.switch_all.clear();
+        clear_switcher_state(&mut self.timers, &mut self.st, &mut self.switch_all);
         if self.panel() == Some(&What::Switcher) {
             self.close(false);
         }
@@ -1202,9 +1196,65 @@ fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
     }
 }
 
+fn should_ignore_typed(c: char, ctrl: bool, alt: bool, has_menu: bool, has_focus: bool) -> bool {
+    c.is_control() || (ctrl && !alt) || has_menu || has_focus
+}
+
+pub(crate) fn clear_switcher_state(timers: &mut Vec<(Tick, Instant)>, st: &mut State, switch_all: &mut Vec<isize>) {
+    timers.retain(|x| x.0 != Tick::Switcher);
+    keys::SWITCHING.store(false, Relaxed);
+    st.switch.clear();
+    switch_all.clear();
+}
+
+fn prepare_switch(timers: &mut Vec<(Tick, Instant)>, st: &mut State, switch_all: &mut Vec<isize>, wins: Vec<isize>) -> bool {
+    if st.switch.is_empty() {
+        *switch_all = wins;
+        st.switch = switch_all.clone();
+        st.selected = 0;
+        st.drafts.remove(&Field::Filter);
+        if switch_all.is_empty() {
+            clear_switcher_state(timers, st, switch_all);
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+pub(crate) static SWITCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_suppressed_when_focus_is_some() {
+        assert!(should_ignore_typed(' ', false, false, false, true));
+        assert!(should_ignore_typed('a', false, false, false, true));
+        assert!(should_ignore_typed(' ', false, false, true, false));
+        assert!(should_ignore_typed('a', true, false, false, false));
+        assert!(!should_ignore_typed(' ', false, false, false, false));
+        // AltGr (ctrl + alt) stays allowed when neither menu nor button focus is active.
+        assert!(!should_ignore_typed('ż', true, true, false, false));
+    }
+
+    #[test]
+    fn empty_switch_all_clears_switching() {
+        let _guard = SWITCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let look = util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(sheen_core::config::Config::default(), look);
+        let mut switch_all = vec![];
+        let mut timers = vec![(Tick::Switcher, Instant::now())];
+        keys::SWITCHING.store(true, Relaxed);
+
+        assert!(!prepare_switch(&mut timers, &mut st, &mut switch_all, vec![]));
+        assert!(!keys::SWITCHING.load(Relaxed));
+        assert!(st.switch.is_empty());
+        assert!(switch_all.is_empty());
+        assert!(timers.is_empty());
+    }
 
     #[test]
     fn win_b_skips_controls_and_hidden_icons() {

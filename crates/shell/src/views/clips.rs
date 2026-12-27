@@ -44,12 +44,16 @@ pub fn draw(ui: &mut Ui) {
     let w = ui.p.measure(&n, 11.5, 400) + 4.0;
     ui.right(&n, foot.cut_right(w), 11.5, 400, c.faint);
     for (key, what) in [("Enter", tr("Paste")), ("Ctrl + Enter", tr("Only copy")), ("Ctrl + P", tr("Keep")), ("Del", tr("Delete")), ("Esc", tr("Close"))] {
-        let k = foot.cut_left(ui.p.measure(key, 11.0, 600) + 12.0);
+        let kw = ui.p.measure(key, 11.0, 600) + 12.0;
+        let lw = ui.p.measure(what, 11.5, 400) + 18.0;
+        if foot.w < kw + 7.0 + lw {
+            break;
+        }
+        let k = foot.cut_left(kw);
         ui.p.fill(k, 6.0, c.track);
         ui.center(key, k, 11.0, 600, c.dim);
         foot.cut_left(7.0);
-        let w = ui.p.measure(what, 11.5, 400) + 18.0;
-        ui.text(what, foot.cut_left(w), 11.5, 400, c.faint);
+        ui.text(what, foot.cut_left(lw), 11.5, 400, c.faint);
     }
 
     if st.clips.is_empty() {
@@ -300,7 +304,9 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
             None if t.trim().chars().count() <= 90 && t.trim().lines().count() <= 3 => {
                 let (t, w) = (t.trim(), a.w - 24.0);
                 let h = ui.p.height(t, 19.0, 400, w).min(a.h);
+                ui.p.clip(a);
                 ui.p.text(t, a.center(w, h + 2.0), TextStyle { size: 19.0, weight: 400, align: Align::Center, color: c.text, wrap: true });
+                ui.p.unclip();
             }
             None => {
                 let a = a.inset(3.0, 2.0);
@@ -311,6 +317,7 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
             }
         },
         StashKind::Files(f) if f.len() > 1 => {
+            ui.p.clip(a);
             for f in f {
                 if a.h < 30.0 {
                     break;
@@ -320,6 +327,7 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
                 r.cut_left(9.0);
                 ui.text(base(f), r, 12.5, 400, c.text);
             }
+            ui.p.unclip();
         }
         _ => tile(ui, i, a.center(96.0, 96.0), 22.0),
     }

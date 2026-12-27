@@ -5,7 +5,7 @@ use sheen_core::layout::land;
 use sheen_core::{rect, Rect};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -38,6 +38,7 @@ struct Owner {
     aumid: String,
     exe: String,
     pid: u32,
+    frame_pid: u32,
 }
 
 /// Remembers who owns which window, so listing them is cheap.
@@ -112,17 +113,21 @@ fn process_aumid(pid: u32) -> Option<String> {
         r.is_ok().then(|| text(&b))
     }
 }
+fn is_frame_host(exe: &str) -> bool {
+    file_stem(exe).eq_ignore_ascii_case("applicationframehost")
+}
 fn owner_of(h: HWND) -> Owner {
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(h, Some(&mut pid));
+        let mut frame_pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut frame_pid));
+        let mut pid = frame_pid;
         // Store apps live inside a frame that belongs to someone else.
         if class(h) == "ApplicationFrameWindow" {
             if let Ok(c) = FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None) {
                 GetWindowThreadProcessId(c, Some(&mut pid));
             }
         }
-        Owner { aumid: window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default(), exe: process_path(pid).unwrap_or_default(), pid }
+        Owner { aumid: window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default(), exe: process_path(pid).unwrap_or_default(), pid, frame_pid }
     }
 }
 
@@ -150,6 +155,7 @@ fn painted_over(desktop: HWND) -> bool {
 impl Lister {
     /// Front to back.
     pub fn list(&self) -> Vec<Win> {
+        sync_follow_hint();
         let mut owners = self.owners.borrow_mut();
         let out: Vec<Win> = all()
             .into_iter()
@@ -159,7 +165,16 @@ impl Lister {
                 if t.is_empty() {
                     return None;
                 }
-                let o = owners.entry(id(h)).or_insert_with(|| owner_of(h)).clone();
+                let win_pid = pid(h);
+                let cached = owners.get(&id(h)).filter(|o| o.frame_pid == win_pid && !is_frame_host(&o.exe)).cloned();
+                let o = match cached {
+                    Some(o) => o,
+                    None => {
+                        let o = owner_of(h);
+                        owners.insert(id(h), o.clone());
+                        o
+                    }
+                };
                 let monitor = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize };
                 Some(Win { hwnd: id(h), title: t, aumid: o.aumid, exe: o.exe, pid: o.pid, minimized: unsafe { IsIconic(h).as_bool() }, monitor })
             })
@@ -280,17 +295,29 @@ pub fn landing(h: isize, x: i32, y: i32) -> Option<Landing> {
         Some(Landing { monitor: id_of(to), seen: if maximized { from(new.rcWork) } else { seen }, place, maximized })
     }
 }
+fn to_workspace(r: Rect, monitor: RECT, work: RECT) -> RECT {
+    let dx = work.left - monitor.left;
+    let dy = work.top - monitor.top;
+    RECT { left: r.x as i32 - dx, top: r.y as i32 - dy, right: r.right() as i32 - dx, bottom: r.bottom() as i32 - dy }
+}
 /// Move it there. `false` when Windows does not allow it, because the program
 /// runs as administrator. A program that hangs moves when it is back.
 pub fn move_to(h: isize, l: &Landing) -> bool {
     unsafe {
         let (w, r) = (hwnd(h), l.place);
         if IsIconic(w).as_bool() || IsZoomed(w).as_bool() {
+            let m = if l.monitor != 0 { HMONITOR(l.monitor as _) } else { MonitorFromPoint(POINT { x: r.x as i32, y: r.y as i32 }, MONITOR_DEFAULTTONEAREST) };
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let rc_normal = if GetMonitorInfoW(m, &mut info).as_bool() {
+                to_workspace(r, info.rcMonitor, info.rcWork)
+            } else {
+                RECT { left: r.x as i32, top: r.y as i32, right: r.right() as i32, bottom: r.bottom() as i32 }
+            };
             let p = WINDOWPLACEMENT {
                 length: size_of::<WINDOWPLACEMENT>() as u32,
                 flags: WPF_ASYNCWINDOWPLACEMENT,
                 showCmd: SW_SHOWNOACTIVATE.0 as u32,
-                rcNormalPosition: RECT { left: r.x as i32, top: r.y as i32, right: r.right() as i32, bottom: r.bottom() as i32 },
+                rcNormalPosition: rc_normal,
                 ..Default::default()
             };
             if SetWindowPlacement(w, &p).is_err() {
@@ -378,6 +405,7 @@ fn is_fullscreen_window(class: &str, style: WINDOW_STYLE, zoomed: bool, r: RECT,
 
 /// The monitor a window covers completely, taskbar area included.
 pub fn fullscreen(h: isize) -> Option<isize> {
+    sync_follow_hint();
     unsafe {
         let w = hwnd(h);
         if h == 0 || !IsWindowVisible(w).as_bool() || cloaked(w) {
@@ -405,6 +433,7 @@ pub fn fullscreen(h: isize) -> Option<isize> {
 }
 /// Is anything but the desktop in this part of a monitor, or is the desktop not only a picture? Our own windows do not count.
 pub fn behind(monitor: isize, area: (i32, i32, i32, i32)) -> bool {
+    sync_follow_hint();
     let ours = std::process::id();
     all().into_iter().any(|h| unsafe {
         IsWindowVisible(h).as_bool()
@@ -487,6 +516,20 @@ thread_local! {
     static SHOWN: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
+static FOLLOW_ATTACHED: AtomicBool = AtomicBool::new(false);
+static WATCH_THREAD: AtomicU32 = AtomicU32::new(0);
+
+fn sync_follow_hint() {
+    if FOLLOW.load(Relaxed) != FOLLOW_ATTACHED.load(Relaxed) {
+        let t = WATCH_THREAD.load(Relaxed);
+        if t != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(t, WM_APP, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 /// Watch for what the shell hook does not report. Runs on its own thread; costs nothing while nothing happens.
 pub fn watch(post: Post<Change>) {
     unsafe extern "system" fn hook(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
@@ -499,7 +542,12 @@ pub fn watch(post: Post<Change>) {
                 Change::Foreground
             }
             // It may be on another screen now, which changes the list.
-            EVENT_SYSTEM_MOVESIZEEND => Change::List,
+            EVENT_SYSTEM_MOVESIZEEND => {
+                if FOLLOW.load(Relaxed) != FOLLOW_ATTACHED.load(Relaxed) {
+                    follow(unsafe { GetForegroundWindow() });
+                }
+                Change::List
+            }
             EVENT_OBJECT_LOCATIONCHANGE => {
                 let now = Instant::now();
                 if unsafe { GetAncestor(h, GA_ROOT) } != h || MOVED.get().is_some_and(|t| now - t < MOVES) {
@@ -509,6 +557,9 @@ pub fn watch(post: Post<Change>) {
                 Change::Moved
             }
             EVENT_OBJECT_SHOW => {
+                if FOLLOW.load(Relaxed) != FOLLOW_ATTACHED.load(Relaxed) {
+                    follow(unsafe { GetForegroundWindow() });
+                }
                 let name = class(h);
                 if name == "CabinetWClass" && CATCH.load(Relaxed) && crate::foldered::hold(id(h)) {
                     POST.with_borrow(|p| p.as_ref().inspect(|p| p(Change::Folder(id(h)))).is_some());
@@ -543,17 +594,24 @@ pub fn watch(post: Post<Change>) {
             if let Some(old) = FOLLOWED.take() {
                 let _ = UnhookWinEvent(old);
             }
-            if FOLLOW.load(Relaxed) {
+            let on = FOLLOW.load(Relaxed);
+            FOLLOW_ATTACHED.store(on, Relaxed);
+            if on {
                 let thread = GetWindowThreadProcessId(h, None);
                 if thread != 0 {
                     let e = EVENT_OBJECT_LOCATIONCHANGE;
-                    FOLLOWED.set(Some(SetWinEventHook(e, e, None, Some(hook), 0, thread, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)));
+                    let hk = SetWinEventHook(e, e, None, Some(hook), 0, thread, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                    if !hk.is_invalid() {
+                        FOLLOWED.set(Some(hk));
+                    }
                 }
             }
         }
     }
     crate::util::thread("windows", move || unsafe {
         POST.set(Some(post));
+        WATCH_THREAD.store(GetCurrentThreadId(), Relaxed);
+        let mut hooks = Vec::new();
         for (a, b) in [
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
@@ -561,13 +619,29 @@ pub fn watch(post: Post<Change>) {
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
         ] {
-            SetWinEventHook(a, b, None, Some(hook), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+            let hk = SetWinEventHook(a, b, None, Some(hook), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+            if !hk.is_invalid() {
+                hooks.push(hk);
+            }
         }
         follow(GetForegroundWindow());
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {
-            DispatchMessageW(&m);
+        while GetMessageW(&mut m, None, 0, 0).0 > 0 {
+            if m.message == WM_APP {
+                follow(GetForegroundWindow());
+            } else {
+                DispatchMessageW(&m);
+            }
         }
+        for hk in hooks {
+            let _ = UnhookWinEvent(hk);
+        }
+        if let Some(old) = FOLLOWED.take() {
+            let _ = UnhookWinEvent(old);
+        }
+        FOLLOW_ATTACHED.store(false, Relaxed);
+        WATCH_THREAD.store(0, Relaxed);
+        POST.set(None);
     });
 }
 
@@ -645,5 +719,15 @@ mod tests {
         assert!(overlay_style(WS_EX_NOACTIVATE));
         assert!(!overlay_style(WS_EX_TOOLWINDOW));
         assert!(!overlay_style(WS_EX_TOPMOST));
+    }
+    #[test]
+    fn workspace_conversion_and_frame_host_detection() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let work = RECT { left: 60, top: 48, right: 1920, bottom: 1080 };
+        let ws = to_workspace(rect(160.0, 148.0, 800.0, 600.0), mon, work);
+        assert_eq!((ws.left, ws.top, ws.right, ws.bottom), (100, 100, 900, 700));
+        assert!(is_frame_host(r"C:\Windows\System32\ApplicationFrameHost.exe"));
+        assert!(is_frame_host(r"C:\Windows\System32\applicationframehost.exe"));
+        assert!(!is_frame_host(r"C:\Windows\System32\notepad.exe"));
     }
 }

@@ -68,7 +68,7 @@ impl Color {
     }
     pub fn parse(s: &str) -> Option<Color> {
         let h = s.trim().trim_start_matches('#');
-        (h.len() == 6).then(|| u32::from_str_radix(h, 16).ok()).flatten().map(rgb)
+        (h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| u32::from_str_radix(h, 16).ok()).flatten().map(rgb)
     }
 }
 
@@ -93,8 +93,8 @@ pub fn accent(rgba: &[u8]) -> Option<Color> {
         sum[i].2 += c.b * k;
     }
     let smooth = |i: usize| w[i] + 0.6 * (w[(i + 1) % 36] + w[(i + 35) % 36]);
-    let i = (0..36).max_by(|&a, &b| smooth(a).total_cmp(&smooth(b)))?;
-    if w[i] < n * 0.004 || w[i] == 0.0 {
+    let i = (0..36).filter(|&i| w[i] > 0.0).max_by(|&a, &b| smooth(a).total_cmp(&smooth(b)))?;
+    if w[i] < n * 0.004 {
         return None;
     }
     let c = Color { r: sum[i].0 / w[i], g: sum[i].1 / w[i], b: sum[i].2 / w[i], a: 1.0 };
@@ -179,7 +179,7 @@ impl Palette {
     }
     pub fn new(dark: bool, accent: Color, strength: f32) -> Self {
         let (h, _, _) = accent.hsl();
-        let strength = strength.clamp(0.05, 0.95);
+        let strength = if strength.is_finite() { strength.clamp(0.05, 0.95) } else { 0.5 };
         let on_accent = if accent.contrast(rgb(0x101014)) >= accent.contrast(Color::WHITE) { rgb(0x101014) } else { Color::WHITE };
         if dark {
             let base = Color::from_hsl(h, 0.16, 0.075);
@@ -301,6 +301,25 @@ mod tests {
                 assert!(p.text.contrast(p.solid) > 7.0);
                 assert!(p.on_accent.contrast(p.accent) > 3.0, "hue {h} dark {dark}: {}", p.on_accent.contrast(p.accent));
             }
+        }
+    }
+    #[test]
+    fn split_hue_accent_and_input_validation() {
+        // Two peaks around 15 deg (bin 1) and 35 deg (bin 3) with empty bin 2 between them.
+        let c1 = Color::from_hsl(15.0, 0.9, 0.5);
+        let c2 = Color::from_hsl(35.0, 0.9, 0.5);
+        let px_of = |c: Color| [(c.r * 255.0).round() as u8, (c.g * 255.0).round() as u8, (c.b * 255.0).round() as u8, 255];
+        let mut px = Vec::new();
+        for _ in 0..50 {
+            px.extend_from_slice(&px_of(c1));
+            px.extend_from_slice(&px_of(c2));
+        }
+        assert!(accent(&px).is_some());
+        assert_eq!(Color::parse("#+000ff"), None);
+        assert!(Color::parse("#0000ff").is_some());
+        for dark in [true, false] {
+            let p = Palette::new(dark, rgb(0x2ee6d6), f32::NAN);
+            assert!(p.tint.0.a.is_finite() && p.tint.1.a.is_finite());
         }
     }
 }

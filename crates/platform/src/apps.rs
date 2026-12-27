@@ -44,11 +44,15 @@ const PACKAGE_NAME: PROPERTYKEY = package(21);
 /// not claim every window of that program. The flag says whether the shortcut has arguments.
 fn own_targets(v: Vec<(App, bool)>) -> Vec<App> {
     let windows = std::env::var("SystemRoot").unwrap_or_default().to_lowercase();
+    own_targets_with(v, &windows)
+}
+
+fn own_targets_with(v: Vec<(App, bool)>, windows: &str) -> Vec<App> {
     let plain: std::collections::HashSet<String> = v.iter().filter(|a| !a.1).map(|a| a.0.target.to_lowercase()).collect();
     v.into_iter()
         .map(|(mut a, args)| {
             let t = a.target.to_lowercase();
-            if args && (t.starts_with(&windows) || plain.contains(&t)) {
+            if args && ((!windows.is_empty() && t.starts_with(windows)) || plain.contains(&t)) {
                 a.target.clear();
             }
             a
@@ -91,10 +95,10 @@ pub fn installed() -> Vec<App> {
         !(t.starts_with("http") || a.id.starts_with("http") || [".url", ".chm", ".txt", ".pdf", ".html", ".htm", ".rtf"].iter().any(|e| t.ends_with(e)))
     });
     let entries = Entries::new(entries());
-    let windows = std::env::var("SystemRoot").unwrap_or_default().to_lowercase() + "\\";
+    let windows = std::env::var("SystemRoot").ok().filter(|s| !s.is_empty()).map(|s| s.to_lowercase() + "\\");
     for a in v.iter_mut().filter(|a| !a.id.contains('!')) {
         // What only starts a part of Windows can still have been installed.
-        let own = a.target.get(1..3) == Some(":\\") && !a.target.to_lowercase().starts_with(&windows);
+        let own = a.target.get(1..3) == Some(":\\") && windows.as_ref().is_none_or(|w| !a.target.to_lowercase().starts_with(w));
         a.remove = match (a.id.strip_prefix(STEAM), entries.find(&a.name, if own { &a.target } else { "" })) {
             (Some(n), _) => Remove::Steam(n.into()),
             (_, Some(e)) => Remove::Entry(e.clone()),
@@ -159,19 +163,36 @@ pub fn uninstall(r: &Remove) -> std::result::Result<bool, String> {
             use windows::Management::Deployment::PackageManager;
             let gone = PackageManager::new().and_then(|m| m.RemovePackageAsync(&HSTRING::from(full))).and_then(|o| o.join());
             let error = gone.and_then(|d| Ok((d.ExtendedErrorCode()?, d.ErrorText()?))).map_err(|e| e.message())?;
-            return if error.0.is_ok() { Ok(true) } else { Err(Error::from(error.0).message()) };
+            return if error.0.is_ok() {
+                Ok(true)
+            } else {
+                let text = error.1.to_string();
+                Err(if text.trim().is_empty() { Error::from(error.0).message() } else { text })
+            };
         }
         Remove::Steam(n) => (format!("steam://uninstall/{n}"), String::new()),
         Remove::Entry(e) => removal::split(&e.command, |p| Path::new(p).is_file()),
     };
-    if crate::util::run(&program, &args, false) {
-        return Ok(true);
-    }
-    let e = Error::from_thread();
-    if e.code() == ERROR_CANCELLED.to_hresult() {
-        Ok(false)
-    } else {
-        Err(e.message())
+    let dir = Path::new(&program).parent().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let prog_h = HSTRING::from(&program);
+    let args_h = (!args.is_empty()).then(|| HSTRING::from(&args));
+    let dir_h = (!dir.is_empty()).then(|| HSTRING::from(&dir));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(prog_h.as_ptr()),
+        lpParameters: args_h.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr())),
+        lpDirectory: dir_h.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr())),
+        nShow: windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+        match ShellExecuteExW(&mut info) {
+            Ok(()) => Ok(true),
+            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(false),
+            Err(e) => Err(e.message()),
+        }
     }
 }
 
@@ -319,37 +340,53 @@ pub fn launch(id: &str, admin: bool) -> bool {
 /// What is pinned to the Windows taskbar, in its order.
 pub fn taskbar_pins() -> Vec<Shortcut> {
     let blob = reg_bytes(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband", "Favorites").unwrap_or_default();
+    parse_taskbar_pins_blob(&blob, pin)
+}
+fn parse_taskbar_pins_blob(blob: &[u8], decode: impl Fn(&[u8]) -> Option<Shortcut>) -> Vec<Shortcut> {
     let mut out: Vec<Shortcut> = vec![];
-    let mut at = 0;
+    let mut at = 0usize;
     // Records of: one byte, a length, an item id list. 0xFF ends them.
-    while at + 5 <= blob.len() && blob[at] != 0xFF {
-        let n = u32::from_le_bytes(blob[at + 1..at + 5].try_into().unwrap()) as usize;
-        let Some(list) = blob.get(at + 5..at + 5 + n) else { break };
-        if let Some(p) = pin(list) {
+    while let Some(header) = at.checked_add(5).and_then(|end| blob.get(at..end)) {
+        if header[0] == 0xFF {
+            break;
+        }
+        let n = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+        let Some(end) = at.checked_add(5).and_then(|s| s.checked_add(n)) else { break };
+        let Some(list) = blob.get(at + 5..end) else { break };
+        if let Some(p) = decode(list) {
             if !out.iter().any(|o| o.id == p.id) {
                 out.push(p);
             }
         }
-        at += 5 + n;
+        at = end;
     }
     out
+}
+fn valid_idlist(list: &[u8]) -> bool {
+    let mut at = 0usize;
+    loop {
+        let Some(bytes) = list.get(at..at + 2) else { return false };
+        let n = u16::from_le_bytes(bytes.try_into().unwrap()) as usize;
+        if n == 0 {
+            return true;
+        }
+        if n < 2 {
+            return false;
+        }
+        let Some(next) = at.checked_add(n) else { return false };
+        at = next;
+    }
 }
 fn pin(list: &[u8]) -> Option<Shortcut> {
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     // Check the chain of lengths before letting the shell walk it.
-    let mut at = 0;
-    loop {
-        let n = u16::from_le_bytes(list.get(at..at + 2)?.try_into().ok()?) as usize;
-        if n == 0 {
-            break;
-        }
-        if n < 2 {
-            return None;
-        }
-        at += n;
+    if !valid_idlist(list) {
+        return None;
     }
+    let mut aligned = vec![0u64; list.len().div_ceil(8).max(1)];
     unsafe {
-        let i: IShellItem2 = SHCreateItemFromIDList(list.as_ptr() as *const ITEMIDLIST).ok()?;
+        std::ptr::copy_nonoverlapping(list.as_ptr(), aligned.as_mut_ptr() as *mut u8, list.len());
+        let i: IShellItem2 = SHCreateItemFromIDList(aligned.as_ptr() as *const ITEMIDLIST).ok()?;
         let target = prop(&i, &PKEY_Link_TargetParsingPath);
         let mut id = prop(&i, &PKEY_AppUserModel_ID);
         if id.is_empty() {
@@ -515,6 +552,24 @@ mod tests {
         let cmd = format!("{}\\system32\\cmd.exe", std::env::var("SystemRoot").unwrap());
         let v = own_targets(vec![(a("Build prompt", &cmd), true), (a("Mail", r"C:\B\brave.exe"), true), (a("Brave", r"C:\B\brave.exe"), false), (a("Discord", r"C:\D\Update.exe"), true)]);
         assert_eq!(v.iter().map(|a| a.target.is_empty()).collect::<Vec<_>>(), [true, true, false, false]);
+
+        // Empty SystemRoot must never clear unrelated argumented shortcuts.
+        let v = own_targets_with(vec![(a("Discord", r"C:\D\Update.exe"), true)], "");
+        assert_eq!(v[0].target, r"C:\D\Update.exe");
+    }
+
+    #[test]
+    fn taskbar_pins_blob_handles_overflow_sentinel_and_idlist_bounds() {
+        // Record 1: valid 6-byte IDList (item len 4 + terminator 0), then oversized record, then sentinel.
+        let mut blob = vec![0u8, 6, 0, 0, 0, 4, 0, 9, 9, 0, 0];
+        blob.push(0);
+        blob.extend_from_slice(&u32::MAX.to_le_bytes());
+        let pins = parse_taskbar_pins_blob(&blob, |list| valid_idlist(list).then(|| Shortcut { id: format!("len={}", list.len()), ..Default::default() }));
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].id, "len=6");
+        assert!(!valid_idlist(&[4, 0, 1, 2])); // missing terminator
+        assert!(!valid_idlist(&[1, 0, 0, 0])); // n < 2
+        assert!(valid_idlist(&[0, 0]));
     }
     #[test]
     fn dir_watcher_hears_added_and_removed_shortcuts() {

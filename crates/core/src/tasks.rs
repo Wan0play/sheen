@@ -149,14 +149,14 @@ pub struct Shortcut {
 pub fn mend(pins: &[String], shortcuts: &[Shortcut], apps: &[(&str, &str)]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for p in pins {
-        let known = apps.iter().any(|a| a.0 == p);
-        let shortcut = shortcuts.iter().find(|s| s.id == *p);
+        let known = apps.iter().any(|a| a.0.eq_ignore_ascii_case(p));
+        let shortcut = shortcuts.iter().find(|s| s.id.eq_ignore_ascii_case(p));
         let exe = if p.contains(":\\") { p } else { shortcut.map_or("", |s| &s.program) };
         let app = if known { None } else { match_app("", exe, apps) };
         let id = match app {
             Some(i) => apps[i].0,
             None if known || apps.is_empty() => p,
-            None if exe.is_empty() => shortcut.map_or(p, |s| &s.file),
+            None if exe.is_empty() => shortcut.filter(|s| !s.file.is_empty()).map_or(p, |s| &s.file),
             None => exe,
         };
         let id = id.to_string();
@@ -297,5 +297,11 @@ mod tests {
         let pins = ["Chrome", EXPLORER, r"C:\Windows\System32\Taskmgr.exe", MANAGER].map(String::from);
         assert_eq!(with_ours(&pins, true, true), ["Chrome", FILES, MANAGER]);
         assert_eq!(with_ours(&pins, false, false), pins);
+    }
+    #[test]
+    fn mend_ignores_case_and_empty_shortcut_file() {
+        let apps = [("Steam", r"C:\Steam\steam.exe")];
+        let shortcuts = [Shortcut { id: "steam".into(), program: String::new(), file: r"C:\Pins\Steam.lnk".into() }, Shortcut { id: "Unknown".into(), program: String::new(), file: String::new() }];
+        assert_eq!(mend(&s(&["steam", "Unknown"]), &shortcuts, &apps), s(&["steam", "Unknown"]));
     }
 }

@@ -145,37 +145,60 @@ pub fn dropped(d: HDROP) -> Vec<String> {
     }
 }
 
+fn dib_layout(b: &[u8]) -> Option<(BITMAPINFOHEADER, usize)> {
+    if b.len() < size_of::<BITMAPINFOHEADER>() {
+        return None;
+    }
+    let h = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const BITMAPINFOHEADER) };
+    let (w, rows) = (h.biWidth, h.biHeight.unsigned_abs());
+    if h.biSize < 40 || w <= 0 || rows == 0 || w > 20_000 || rows > 20_000 {
+        return None;
+    }
+    let is_rle = matches!(h.biCompression, 1 | 2);
+    let valid_bits = match h.biCompression {
+        1 => h.biBitCount == 8,
+        2 => h.biBitCount == 4,
+        _ => matches!(h.biBitCount, 8 | 16 | 24 | 32),
+    };
+    if !valid_bits {
+        return None;
+    }
+    let colors = if h.biBitCount <= 8 {
+        if h.biClrUsed > 0 {
+            h.biClrUsed.min(256)
+        } else {
+            1 << h.biBitCount
+        }
+    } else {
+        h.biClrUsed.min(256)
+    };
+    let masks = if h.biCompression == BI_BITFIELDS.0 && h.biSize == 40 { 12 } else { 0 };
+    let start = (h.biSize as usize).checked_add(masks)?.checked_add((colors as usize).checked_mul(4)?)?;
+    let need = if is_rle {
+        start.checked_add(h.biSizeImage as usize)?
+    } else {
+        let stride = (w as usize).checked_mul(h.biBitCount as usize)?.div_ceil(32).checked_mul(4)?;
+        start.checked_add(stride.checked_mul(rows as usize)?)?
+    };
+    if b.len() < need || (is_rle && b.len() == start) {
+        return None;
+    }
+    Some((h, start))
+}
+
 /// A device-independent bitmap. GDI converts every variant for us.
 fn dib(b: &[u8]) -> Option<Pixels> {
     unsafe {
-        if b.len() < size_of::<BITMAPINFOHEADER>() {
-            return None;
-        }
-        let h = std::ptr::read_unaligned(b.as_ptr() as *const BITMAPINFOHEADER);
-        let (w, rows) = (h.biWidth, h.biHeight.unsigned_abs());
-        if h.biSize < 40 || w <= 0 || rows == 0 || w > 20_000 || rows > 20_000 || !matches!(h.biBitCount, 8 | 16 | 24 | 32) {
-            return None;
-        }
-        let colors = if h.biBitCount <= 8 {
-            if h.biClrUsed > 0 {
-                h.biClrUsed.min(256)
-            } else {
-                1 << h.biBitCount
-            }
-        } else {
-            h.biClrUsed.min(256)
-        };
-        let masks = if h.biCompression == BI_BITFIELDS.0 && h.biSize == 40 { 12 } else { 0 };
-        let start = h.biSize as usize + masks + colors as usize * 4;
-        let stride = (w as usize * h.biBitCount as usize).div_ceil(32) * 4;
-        if b.len() < start + stride * rows as usize {
-            return None;
-        }
+        let (h, start) = dib_layout(b)?;
         let dc = GetDC(None);
         let bmp = CreateDIBitmap(dc, Some(&h), CBM_INIT as u32, Some(b.as_ptr().add(start) as _), Some(b.as_ptr() as *const BITMAPINFO), DIB_RGB_COLORS);
         ReleaseDC(None, dc);
-        let mut p = crate::image::from_hbitmap(bmp)?;
+        if bmp.is_invalid() {
+            return None;
+        }
+        let p = crate::image::from_hbitmap(bmp);
         let _ = DeleteObject(bmp.into());
+        let mut p = p?;
         p.bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|q| q[3] = 255);
         Some(p)
     }
@@ -199,11 +222,16 @@ fn put(format: u32, data: &[u8]) -> bool {
         let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return false };
         let p = GlobalLock(g) as *mut u8;
         if p.is_null() {
+            let _ = GlobalFree(Some(g));
             return false;
         }
         std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
         let _ = GlobalUnlock(g);
-        SetClipboardData(format, Some(HANDLE(g.0))).is_ok()
+        if SetClipboardData(format, Some(HANDLE(g.0))).is_err() {
+            let _ = GlobalFree(Some(g));
+            return false;
+        }
+        true
     }
 }
 pub fn write(owner: isize, c: &Clip) -> bool {
@@ -242,5 +270,33 @@ mod tests {
         let want = [[255, 255, 255, 255], [127, 127, 255, 255], [255, 0, 0, 255]];
         assert_eq!((back.w, back.h), (3, 2));
         assert_eq!(back.bgra, want.into_iter().chain([[0, 0, 0, 255]; 3]).flatten().collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn rle_dib_uses_bi_size_image_instead_of_uncompressed_stride() {
+        let mut h = BITMAPINFOHEADER {
+            biSize: 40,
+            biWidth: 100,
+            biHeight: 100,
+            biPlanes: 1,
+            biBitCount: 8,
+            biCompression: 1, // BI_RLE8
+            biSizeImage: 4,
+            biClrUsed: 2,
+            ..Default::default()
+        };
+        let mut buf = Vec::new();
+        buf.extend_from_slice(unsafe { std::slice::from_raw_parts(&h as *const _ as *const u8, 40) });
+        buf.extend_from_slice(&[0, 0, 0, 0, 255, 255, 255, 0]); // 2 palette entries
+        buf.extend_from_slice(&[100, 1, 0, 1]); // compressed RLE8 payload smaller than 100*100
+        assert!(dib_layout(&buf).is_some());
+
+        h.biBitCount = 4;
+        h.biCompression = 2; // BI_RLE4
+        buf[..40].copy_from_slice(unsafe { std::slice::from_raw_parts(&h as *const _ as *const u8, 40) });
+        assert!(dib_layout(&buf).is_some());
+
+        buf.pop();
+        assert!(dib_layout(&buf).is_none());
     }
 }

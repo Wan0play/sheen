@@ -24,6 +24,13 @@ pub fn tr(en: &'static str) -> &'static str {
         en
     }
 }
+pub fn tr_ctx(key: &'static str, en: &'static str) -> &'static str {
+    if polish() {
+        table().get(key).copied().unwrap_or(en)
+    } else {
+        en
+    }
+}
 pub fn known(en: &str) -> bool {
     table().contains_key(en)
 }
@@ -91,10 +98,15 @@ pub fn long_date(d: crate::date::Date) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn plurals_and_dates() {
+        let _g = TEST_LOCK.lock().unwrap();
         let p = ["plik", "pliki", "plików"];
         let f = |n| plural(n, "file", "files", p);
+        set_polish(false);
         assert_eq!((f(1), f(2)), ("1 file".into(), "2 files".into()));
         set_polish(true);
         assert_eq!((0..7).map(|d| capital(weekday(d))).collect::<String>(), "PoniedziałekWtorekŚrodaCzwartekPiątekSobotaNiedziela");
@@ -102,5 +114,22 @@ mod tests {
         assert_eq!(long_date(crate::date::Date::new(2026, 12, 24)), "czwartek, 24 grudnia");
         set_polish(false);
         assert_eq!(long_date(crate::date::Date::new(2026, 12, 24)), "Thursday, December 24");
+    }
+
+    #[test]
+    fn pl_has_unique_keys_and_ctx_works() {
+        let mut seen = std::collections::HashSet::new();
+        for (idx, line) in include_str!("pl.txt").lines().enumerate() {
+            if let Some((k, _)) = line.split_once(" = ") {
+                assert!(seen.insert(k), "duplicate key on line {}: {k}", idx + 1);
+            }
+        }
+        let _g = TEST_LOCK.lock().unwrap();
+        set_polish(true);
+        assert_eq!(tr("Light"), "Jasny");
+        assert_eq!(tr_ctx("Light|glass", "Light"), "Światło");
+        set_polish(false);
+        assert_eq!(tr("Light"), "Light");
+        assert_eq!(tr_ctx("Light|glass", "Light"), "Light");
     }
 }

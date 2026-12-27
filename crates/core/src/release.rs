@@ -105,10 +105,39 @@ fn plain(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(a) = rest.find('[') {
-        let Some((b, c)) = rest[a..].find("](").and_then(|b| Some((a + b, a + b + rest[a + b..].find(')')?))) else { break };
         out += &rest[..a];
-        out += &rest[a + 1..b];
-        rest = &rest[c + 1..];
+        let after = &rest[a + 1..];
+        let Some(close_br) = after.find(']') else {
+            out.push('[');
+            rest = after;
+            continue;
+        };
+        let label = &after[..close_br];
+        if label.contains('[') || !after[close_br + 1..].starts_with('(') {
+            out.push('[');
+            rest = after;
+            continue;
+        }
+        let url_start = &after[close_br + 2..];
+        let mut depth = 1usize;
+        let url_end = url_start.char_indices().find_map(|(i, c)| match c {
+            '(' => {
+                depth += 1;
+                None
+            }
+            ')' => {
+                depth -= 1;
+                (depth == 0).then_some(i)
+            }
+            _ => None,
+        });
+        let Some(c) = url_end else {
+            out.push('[');
+            rest = after;
+            continue;
+        };
+        out += label;
+        rest = &url_start[c + 1..];
     }
     out += rest;
     out.replace("**", "").replace('`', "").trim().chars().take(400).collect()
@@ -232,5 +261,10 @@ mod tests {
         assert!(!m.may_install(Version(1, 1, 0)));
         assert!(m.may_install(Version(1, 1, 1)));
         assert!(Memory::default().may_install(Version(1, 0, 1)));
+    }
+    #[test]
+    fn plain_preserves_brackets_and_balanced_urls() {
+        assert_eq!(plain("[tip] see [docs](https://x)"), "[tip] see docs");
+        assert_eq!(plain("[wiki](https://en.wikipedia.org/wiki/Foo_(bar))"), "wiki");
     }
 }

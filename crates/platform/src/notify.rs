@@ -57,6 +57,11 @@ fn stamp() -> Option<(Stamp, Option<Stamp>)> {
     Some((of(db.clone())?, of(db.with_extension("db-wal"))))
 }
 
+fn filetime_to_unix(s: &str) -> Option<i64> {
+    let ticks = s.trim().parse::<i64>().ok()?;
+    (ticks >= 11_644_473_600 * 10_000_000).then(|| ticks / 10_000_000 - 11_644_473_600)
+}
+
 /// Read them from the list that Windows itself keeps. The official way to the words of a notification brings
 /// some builds of Windows 11 down, along with whoever asked, as soon as there are three of them. It also leaves
 /// out the pictures. `None` when the list cannot be read or looks different than expected. `known` are those
@@ -75,7 +80,7 @@ fn read(ids: &[u32], known: &[Note]) -> Option<Vec<Note>> {
             aumid: sender,
             title,
             body: lines.join("\n"),
-            at: at.parse::<i64>().unwrap_or(0) / 10_000_000 - 11_644_473_600,
+            at: filetime_to_unix(&at).unwrap_or(0),
             face: face(&xml),
             link: link(&xml),
         });
@@ -183,4 +188,17 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
         }
     });
     tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_arrival_times_never_produce_year_1601() {
+        assert_eq!(filetime_to_unix("not-a-number"), None);
+        assert_eq!(filetime_to_unix("0"), None);
+        assert_eq!(filetime_to_unix("116444736000000000"), Some(0));
+        assert_eq!(filetime_to_unix(" 133000000000000000 "), Some(1_655_526_400));
+    }
 }

@@ -18,13 +18,14 @@ impl Spring {
     /// What Windows calls the period of a spring animation. Despite the name it is not the time of
     /// one oscillation but the inverse of the angular frequency (measured, not documented).
     pub fn period(&self) -> Duration {
-        Duration::from_secs_f32(1.0 / self.omega)
+        let omega = if self.omega.is_finite() { self.omega.max(1e-3) } else { 1.0 };
+        Duration::from_secs_f32(1.0 / omega)
     }
 
     /// Position and velocity `t` seconds after starting at `x0` with velocity `v0`.
     pub fn sample(&self, x0: f32, v0: f32, target: f32, t: f32) -> (f32, f32) {
         let (w, z, d) = (self.omega, self.zeta, x0 - target);
-        if t <= 0.0 {
+        if !w.is_finite() || w <= 0.0 || !t.is_finite() || t <= 0.0 {
             return (x0, v0);
         }
         if (z - 1.0).abs() < 1e-3 {
@@ -51,7 +52,11 @@ impl Spring {
 
     /// Time until the envelope is within `eps` of the travelled distance.
     pub fn settle(&self, eps: f32) -> f32 {
+        let eps = eps.clamp(1e-9, 0.9999);
         let decay = if self.zeta <= 1.0 { self.zeta * self.omega } else { self.omega * (self.zeta - (self.zeta * self.zeta - 1.0).sqrt()) };
+        if !decay.is_finite() || decay <= 1e-6 {
+            return 0.0;
+        }
         -eps.ln() / decay
     }
 
@@ -83,12 +88,17 @@ impl Animated {
     pub fn target(&self) -> f32 {
         self.target
     }
+    fn settle_time(&self) -> f32 {
+        let span = (self.from - self.target).abs().max((self.velocity / self.spring.omega.max(1e-3)).abs()).max(1.0);
+        let eps = (0.0005 / span).max(1e-7);
+        self.spring.settle(eps)
+    }
     pub fn at(&self, now: Instant) -> (f32, f32) {
         if self.instant {
             return (self.target, 0.0);
         }
         let t = now.saturating_duration_since(self.start).as_secs_f32();
-        if t > self.spring.settle(0.0005) {
+        if t > self.settle_time() {
             return (self.target, 0.0);
         }
         self.spring.sample(self.from, self.velocity, self.target, t)
@@ -103,12 +113,12 @@ impl Animated {
         }
         let gone = now.saturating_duration_since(self.start).as_secs_f32();
         const STEP: f32 = 0.004;
-        let steps = ((self.spring.settle(0.0005) - gone) / STEP).max(0.0) as u32;
+        let steps = ((self.settle_time() - gone) / STEP).clamp(0.0, 25_000.0) as u32;
         let far = |i: &u32| (self.spring.sample(self.from, self.velocity, self.target, gone + *i as f32 * STEP).0 - self.target).abs() > eps;
         (0..=steps).rev().find(far).map_or(Duration::ZERO, |i| Duration::from_secs_f32((i + 1) as f32 * STEP))
     }
     pub fn settled(&self, now: Instant) -> bool {
-        self.instant || now.saturating_duration_since(self.start).as_secs_f32() > self.spring.settle(0.0005)
+        self.instant || now.saturating_duration_since(self.start).as_secs_f32() > self.settle_time()
     }
     pub fn set(&mut self, value: f32) {
         *self = Self { target: value, from: value, velocity: 0.0, instant: true, ..*self };
@@ -203,6 +213,7 @@ impl Motion {
     /// Coming over the edge of the screen. `near` is 1 at the pointer and falls to 0 far from it:
     /// what is close swings the most, so the bar looks fullest where the pointer is.
     pub fn emerge(&self, near: f32) -> Option<Spring> {
+        let near = if near.is_finite() { near.clamp(0.0, 1.0) } else { 0.0 };
         self.spring(23.0 + 4.0 * near, 0.78 - 0.24 * near)
     }
     /// Going back over it, slowly enough to be followed.
@@ -215,6 +226,7 @@ impl Motion {
     }
     /// When the wave that starts at the pointer gets `far` away from it.
     pub fn wave(&self, far: f32) -> Duration {
+        let far = if far.is_finite() { far } else { 0.0 };
         self.time((far / 8.0).clamp(0.0, 120.0))
     }
     /// Something small that was let go, or has just appeared.
@@ -337,5 +349,23 @@ mod tests {
         assert_eq!(m.panel().unwrap().overshoot(), 0.0);
         assert_eq!(m.emerge(1.0).unwrap().overshoot(), 0.0);
         assert!(m.hop().is_zero());
+    }
+
+    #[test]
+    fn guards_nan_zero_and_large_displacement() {
+        let m = Motion::default();
+        assert_eq!(m.wave(f32::NAN), Duration::ZERO);
+        assert!(m.emerge(5.0).unwrap().zeta > 0.0);
+        assert!(Spring::new(0.0, 1.0).period() > Duration::ZERO);
+        assert!(Spring::new(f32::NAN, 1.0).period() > Duration::ZERO);
+
+        let t0 = Instant::now();
+        let spring = Spring::new(20.0, 1.0);
+        let mut a = Animated::new(0.0);
+        a.go(t0, 3000.0, Some(spring));
+        let unit_settle = Duration::from_secs_f32(spring.settle(0.0005));
+        assert!(!a.settled(t0 + unit_settle));
+        assert!((a.value(t0 + unit_settle) - 3000.0).abs() > 1.0);
+        assert!(a.left(t0, 1.0) > unit_settle);
     }
 }

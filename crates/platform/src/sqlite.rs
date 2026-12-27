@@ -6,6 +6,7 @@ use std::ptr::{null, null_mut};
 #[link(name = "winsqlite3", kind = "raw-dylib")]
 extern "system" {
     fn sqlite3_open_v2(path: *const c_char, db: *mut *mut c_void, flags: c_int, vfs: *const c_char) -> c_int;
+    fn sqlite3_busy_timeout(db: *mut c_void, ms: c_int) -> c_int;
     fn sqlite3_close(db: *mut c_void) -> c_int;
     fn sqlite3_prepare_v2(db: *mut c_void, sql: *const c_char, len: c_int, st: *mut *mut c_void, tail: *mut *const c_char) -> c_int;
     fn sqlite3_bind_int64(st: *mut c_void, i: c_int, v: i64) -> c_int;
@@ -16,6 +17,7 @@ extern "system" {
     fn sqlite3_finalize(st: *mut c_void) -> c_int;
 }
 const READONLY: c_int = 1;
+const BUSY: c_int = 5;
 const ROW: c_int = 100;
 const DONE: c_int = 101;
 
@@ -28,7 +30,14 @@ impl Db {
         // It has to be closed even when opening it failed.
         let mut db = Db(null_mut());
         let ok = unsafe { sqlite3_open_v2(path.as_ptr(), &mut db.0, READONLY, null()) } == 0;
-        ok.then_some(db)
+        if ok {
+            unsafe {
+                sqlite3_busy_timeout(db.0, 150);
+            }
+            Some(db)
+        } else {
+            None
+        }
     }
     /// Every value as text, nothing as an empty one. `arg` stands for `?1`. `None` when the
     /// question makes no sense there, for example after an update of that program.
@@ -36,7 +45,15 @@ impl Db {
         let mut st = null_mut();
         let mut out = vec![];
         unsafe {
-            if sqlite3_prepare_v2(self.0, sql.as_ptr(), -1, &mut st, null_mut()) != 0 {
+            let mut rc = sqlite3_prepare_v2(self.0, sql.as_ptr(), -1, &mut st, null_mut());
+            for _ in 0..3 {
+                if rc != BUSY {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                rc = sqlite3_prepare_v2(self.0, sql.as_ptr(), -1, &mut st, null_mut());
+            }
+            if rc != 0 {
                 return None;
             }
             // Refused when there is no `?1`, which is fine.

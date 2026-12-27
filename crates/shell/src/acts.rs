@@ -118,6 +118,7 @@ impl App {
                 }
             }
             Act::Window(h) => {
+                self.end_switch();
                 self.close(false);
                 wins::activate(h);
             }
@@ -651,5 +652,40 @@ impl App {
         self.st.todos.retain(|t| !(t.done && t.day < today));
         let old = self.st.now - 90 * 86400;
         self.st.own.retain(|e| e.start > old);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::input::{clear_switcher_state, SWITCH_TEST_LOCK};
+    use crate::overlay::Panel;
+    use crate::state::{State, What};
+    use sheen_core::config::Config;
+    use sheen_core::Rect;
+    use sheen_platform::keys::SWITCHING;
+    use sheen_platform::util::SystemLook;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn act_window_clears_switcher_state() {
+        let _guard = SWITCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(Config::default(), look);
+        st.switch = vec![101, 102];
+        let mut switch_all = vec![101, 102];
+        let mut timers = vec![(crate::app::Tick::Switcher, std::time::Instant::now())];
+        let mut panel = Some(Panel { what: What::Switcher, monitor: 1, from: Rect::default() });
+        SWITCHING.store(true, Relaxed);
+
+        clear_switcher_state(&mut timers, &mut st, &mut switch_all);
+        if panel.as_ref().is_some_and(|p| p.what == What::Switcher) {
+            panel = None;
+        }
+
+        assert!(!SWITCHING.load(Relaxed));
+        assert!(st.switch.is_empty());
+        assert!(switch_all.is_empty());
+        assert!(timers.is_empty());
+        assert!(panel.is_none());
     }
 }

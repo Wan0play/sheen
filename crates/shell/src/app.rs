@@ -169,7 +169,7 @@ pub struct App {
     pub screens: Vec<Overlay>,
     pub shown: Shown,
     pub dirty: u32,
-    timers: Vec<(Tick, Instant)>,
+    pub timers: Vec<(Tick, Instant)>,
     pub unsaved: Unsaved,
     lister: wins::Lister,
     walls: HashMap<isize, Rc<Bitmap>>,
@@ -395,12 +395,17 @@ impl App {
                 if !due {
                     let ms = next.map_or(60_000, |t| t.saturating_duration_since(Instant::now()).as_millis().min(60_000) as u32 + 1);
                     SetTimer(Some(util::hwnd(self.host)), 1, ms, None);
-                    if !GetMessageW(&mut m, None, 0, 0).as_bool() {
+                    let r = GetMessageW(&mut m, None, 0, 0).0;
+                    let _ = KillTimer(Some(util::hwnd(self.host)), 1);
+                    if r <= 0 {
                         self.quit = true;
+                    } else {
+                        // Without this the key that wakes us up types nothing.
+                        let _ = TranslateMessage(&m);
+                        DispatchMessageW(&m);
                     }
-                    // Without this the key that wakes us up types nothing.
-                    let _ = TranslateMessage(&m);
-                    DispatchMessageW(&m);
+                } else {
+                    let _ = KillTimer(Some(util::hwnd(self.host)), 1);
                 }
                 while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                     if m.message == WM_QUIT {
@@ -529,7 +534,9 @@ impl App {
         }
         // When does what the pill shows run out?
         let now = Instant::now();
-        let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until)];
+        let secs = Duration::from_secs(self.st.cfg.alerts.seconds as u64);
+        let code_at = self.st.code.as_ref().and_then(|c| code_pill_deadline(c, now, secs));
+        let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), code_at, self.st.shot.map(|s| s.until)];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
@@ -1262,10 +1269,15 @@ impl App {
         }
     }
     fn build(&mut self) -> Result<()> {
-        self.screens.clear();
-        for m in self.monitors() {
-            self.screens.push(Overlay::new(&self.gfx, &self.st, &m)?);
+        let monitors = self.monitors();
+        if monitors.is_empty() {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "no monitors"));
         }
+        let mut screens = Vec::with_capacity(monitors.len());
+        for m in monitors {
+            screens.push(Overlay::new(&self.gfx, &self.st, &m)?);
+        }
+        self.screens = screens;
         for s in &self.screens {
             crate::drop::accept(s.input);
         }
@@ -1299,6 +1311,12 @@ impl App {
     pub fn start_over(&mut self) {
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
         self.grab = crate::input::Grab::None;
+        self.clear_tray_menu();
+        self.taking = None;
+        self.cancel(Tick::Level);
+        self.pasting = None;
+        self.cancel(Tick::Paste);
+        win::capture(None);
         self.gfx.recover();
         if self.build().is_ok() {
             if self.failed >= GIVE_BACK {
@@ -1324,6 +1342,7 @@ impl App {
         self.take_keys();
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
+        crate::guard::claim_taskbar(on && g.replace_taskbar);
         if on && g.replace_taskbar {
             taskbar::hide();
             self.after(Tick::Cover, 500);
@@ -1538,7 +1557,7 @@ impl App {
         let called = !self.soft && self.panel().is_some_and(|w| !matches!(w, What::Welcome(_))) || self.shown.menu.is_some();
         let game = self.st.cfg.games.step_aside && !covered.is_empty() && !called && {
             let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
-            let known = exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
+            let known = exe.contains("\\steamapps\\common\\") || matches_game_exe(&exe, &self.st.cfg.games.exes) || wins::listed_game(&exe);
             wins::fullscreen(front).is_some() && known || wins::game_running()
         };
         if game != self.game {
@@ -1715,6 +1734,8 @@ impl App {
         self.clear_tray_menu();
         self.close_menu();
         self.cancel(Tick::Unhover);
+        self.pasting = None;
+        self.cancel(Tick::Paste);
         // A screen that has just lost its bar cannot show anything.
         let monitor = monitor.filter(|m| self.screen(*m).is_some()).unwrap_or_else(|| match &self.shown.panel {
             Some(p) => p.monitor,
@@ -2165,7 +2186,15 @@ impl App {
         if !self.installs(r.version) || self.st.update.busy() {
             return;
         }
-        let free = !self.game && self.covered.is_empty() && self.panel().is_none() && self.st.timer.is_none() && util::idle_seconds() >= 60;
+        let free = !self.game
+            && self.covered.is_empty()
+            && self.panel().is_none()
+            && self.shown.menu.is_none()
+            && self.tray_menu.is_none()
+            && self.taking.is_none()
+            && self.pasting.is_none()
+            && self.st.timer.is_none()
+            && util::idle_seconds() >= 60;
         if !free {
             return self.after(Tick::Install, 20_000);
         }
@@ -2315,6 +2344,7 @@ impl App {
         if !self.run.trial {
             taskbar::give_back(Duration::from_secs(2));
             wins::CATCH.store(false, Relaxed);
+            crate::guard::claim_taskbar(false);
         }
     }
 
@@ -2345,6 +2375,32 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
     (listening && playing).then_some(incoming)
 }
 
+fn code_pill_deadline(c: &Code, now: Instant, secs: Duration) -> Option<Instant> {
+    if c.until <= now {
+        return None;
+    }
+    if !c.copied && secs < CODE {
+        if let Some(retract) = c.until.checked_sub(CODE).and_then(|t| t.checked_add(secs)) {
+            if retract > now {
+                return Some(retract);
+            }
+        }
+    }
+    Some(c.until)
+}
+
+fn matches_game_exe(exe: &str, exes: &[String]) -> bool {
+    let exe_low = exe.to_lowercase();
+    if exe_low.is_empty() {
+        return false;
+    }
+    let exe_name = std::path::Path::new(&exe_low).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    exes.iter().any(|e| {
+        let e_low = e.trim().to_lowercase();
+        !e_low.is_empty() && (exe_low == e_low || exe_name == e_low || exe_low.ends_with(&format!("\\{e_low}")))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2356,5 +2412,30 @@ mod tests {
         assert_eq!(active_levels(false, false, live), None);
         assert_eq!(active_levels(true, false, live), None);
         assert_eq!(active_levels(false, true, live), None);
+    }
+
+    #[test]
+    fn two_fa_pill_retract_deadline() {
+        let now = Instant::now();
+        let secs = Duration::from_secs(6);
+        let c = Code { digits: "123456".into(), from: "Auth".into(), copied: false, until: now + CODE };
+        assert_eq!(code_pill_deadline(&c, now, secs), Some(now + secs));
+        // After the retract window passes, the next deadline is full code expiry.
+        assert_eq!(code_pill_deadline(&c, now + secs, secs), Some(c.until));
+        // Once copied, the short confirmation expires at `c.until`.
+        let copied = Code { copied: true, ..c.clone() };
+        assert_eq!(code_pill_deadline(&copied, now, secs), Some(copied.until));
+        // Expired codes return None.
+        assert_eq!(code_pill_deadline(&c, c.until, secs), None);
+    }
+
+    #[test]
+    fn games_exes_boundary_matching() {
+        let exes = vec!["".to_string(), "a.exe".to_string(), "Game.exe".to_string(), r"Binaries\Win64\Client.exe".to_string()];
+        assert!(!matches_game_exe(r"C:\Program Files\Opera\opera.exe", &exes));
+        assert!(!matches_game_exe("", &exes));
+        assert!(matches_game_exe(r"D:\Games\game.exe", &exes));
+        assert!(matches_game_exe(r"D:\Epic\Foo\Binaries\Win64\client.exe", &exes));
+        assert!(!matches_game_exe(r"D:\Epic\Foo\other_client.exe", &exes));
     }
 }

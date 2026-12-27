@@ -13,12 +13,30 @@ pub struct InUse {
 }
 const STORE: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
 
+struct KeyGuard(HKEY);
+impl Drop for KeyGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+struct HandleGuard(HANDLE);
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 fn children(path: &str) -> Vec<String> {
     unsafe {
         let mut k = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), None, KEY_READ, &mut k).is_err() {
             return vec![];
         }
+        let _guard = KeyGuard(k);
         let mut out = vec![];
         for i in 0.. {
             let (mut b, mut n) = ([0u16; 256], 256u32);
@@ -27,7 +45,6 @@ fn children(path: &str) -> Vec<String> {
             }
             out.push(String::from_utf16_lossy(&b[..n as usize]));
         }
-        let _ = RegCloseKey(k);
         out
     }
 }
@@ -52,7 +69,9 @@ pub fn watch(post: Post<InUse>) {
         if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(STORE), None, KEY_NOTIFY | KEY_READ, &mut k).is_err() {
             return;
         }
+        let _key_guard = KeyGuard(k);
         let Ok(e) = CreateEventW(None, false, false, None) else { return };
+        let _event_guard = HandleGuard(e);
         let mut last = InUse::default();
         loop {
             if RegNotifyChangeKeyValue(k, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, Some(e), true).is_err() {

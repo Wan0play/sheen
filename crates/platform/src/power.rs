@@ -1,6 +1,5 @@
 //! Battery, power modes and plans, screen brightness.
 use crate::Post;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use windows::core::*;
 use windows::Win32::Devices::Display::*;
@@ -43,7 +42,9 @@ const BETTER: GUID = GUID::from_u128(0x3af9b8d9_7c97_431d_ad78_34a8bfea439f);
 const BEST: GUID = GUID::from_u128(0xded574b5_45a0_4f42_8737_46345c09c238);
 
 fn powrprof(name: PCSTR) -> Option<unsafe extern "system" fn() -> isize> {
-    unsafe { GetProcAddress(LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?, name) }
+    static MOD: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let h = (*MOD.get_or_init(|| unsafe { LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok().map(|m| m.0 as usize) }))?;
+    unsafe { GetProcAddress(HMODULE(h as _), name) }
 }
 /// The slider in Windows' power settings. `None` when the current plan has no modes.
 pub fn mode() -> Option<Mode> {
@@ -60,13 +61,13 @@ pub fn mode() -> Option<Mode> {
 fn set_mode(m: Mode) {
     unsafe {
         let Some(f) = powrprof(s!("PowerSetActiveOverlayScheme")) else { return };
-        // The id is passed by value; on 64-bit Windows that means a pointer to a copy.
-        let f: unsafe extern "system" fn(GUID) -> u32 = std::mem::transmute(f);
-        f(match m {
+        let f: unsafe extern "system" fn(*const GUID) -> u32 = std::mem::transmute(f);
+        let guid = match m {
             Mode::Efficiency => EFFICIENCY,
             Mode::Balanced => GUID::zeroed(),
             Mode::Performance => BEST,
-        });
+        };
+        f(&guid);
     }
 }
 
@@ -178,10 +179,13 @@ fn external(m: isize, set: Option<f32>) -> Option<f32> {
             let h = p.hPhysicalMonitor;
             let (mut lo, mut now, mut hi) = (0, 0, 0);
             if GetMonitorBrightness(h, &mut lo, &mut now, &mut hi) != 0 && hi > lo {
-                out = Some((now.saturating_sub(lo)) as f32 / (hi - lo) as f32);
                 if let Some(x) = set {
-                    SetMonitorBrightness(h, lo + ((hi - lo) as f32 * x).round() as u32);
-                    out = set;
+                    let target = lo + ((hi - lo) as f32 * x.clamp(0.0, 1.0)).round() as u32;
+                    if SetMonitorBrightness(h, target) != 0 {
+                        out = Some(x);
+                    }
+                } else {
+                    out = Some((now.saturating_sub(lo)) as f32 / (hi - lo) as f32);
                 }
             }
         }
@@ -254,7 +258,6 @@ const COLOR_INFO: i32 = 15;
 const HDR: u32 = 2;
 /// Not documented, though Twinkle Tray uses it too. So the answer is always checked.
 const SET_WHITE: i32 = 0xFFFF_FFEE_u32 as i32;
-static REFUSED: AtomicBool = AtomicBool::new(false);
 
 fn header<T>(kind: i32, t: &DISPLAYCONFIG_PATH_TARGET_INFO) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
     DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(kind), size: size_of::<T>() as u32, adapterId: t.adapterId, id: t.id }
@@ -301,16 +304,12 @@ fn hdr_targets(m: isize) -> Vec<DISPLAYCONFIG_PATH_TARGET_INFO> {
 /// A screen that shows HDR. Some of them take a brightness over the cable and then do nothing with it, so
 /// this is the one Windows has for ordinary content, as in Settings → Display → HDR.
 fn hdr(m: isize, set: Option<f32>) -> Option<f32> {
-    if REFUSED.load(Ordering::Relaxed) {
-        return None;
-    }
     let mut out = None;
     for t in hdr_targets(m) {
         unsafe {
             if let Some(v) = set {
                 let s = SetWhite { header: header::<SetWhite>(SET_WHITE, &t), white: white_of(v), last: 1 };
                 if DisplayConfigSetDeviceInfo(&s.header) != 0 {
-                    REFUSED.store(true, Ordering::Relaxed);
                     return None;
                 }
                 out = set;

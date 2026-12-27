@@ -51,6 +51,7 @@ fn calendars() {
             "BEGIN:VEVENT\nUID:a\nSUMMARY:Stand\\, up\nDTSTART;TZID=Europe/Warsaw:20261130T093000\nDTEND:20261130T100000Z\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,-1FR;UNTIL=20270101\nEXDATE:20261225T093000\nEND:VEVENT",
             "BEGIN:VEVENT\nSUMMARY:x\nDTSTART;VALUE=DATE:19900315\nDURATION:P1DT2H\nRRULE:FREQ=MONTHLY;COUNT=400;BYDAY=2TU\nRECURRENCE-ID:20261223T093000\nEND:VEVENT",
             "BEGIN:VEVENT\nDTSTART:20260101\nRRULE:FREQ=DAILY\nEND:VEVENT\nBEGIN:VEVENT\nDTSTART:20240229\nRRULE:FREQ=YEARLY\nEND:VEVENT",
+            "BEGIN:VEVENT\nEND:VALARM\nSUMMARY:x\nDTSTART:20261201T090000\nRRULE:FREQ=MONTHLY;INTERVAL=99999999999999999\nEND:VEVENT",
             "BEGIN:VCALENDAR\nBEGIN:VTIMEZONE\nTZID:A\nBEGIN:STANDARD\nDTSTART:16010101T020000\nTZOFFSETFROM:-0400\nTZOFFSETTO:-0500\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\nEND:STANDARD\nBEGIN:DAYLIGHT\nDTSTART:19700308T020000\nTZOFFSETFROM:-0500\nTZOFFSETTO:-0400\nRDATE:20260308T020000\nEND:DAYLIGHT\nEND:VTIMEZONE\nBEGIN:VEVENT\nDTSTART;TZID=\"A\":20261130T093000\nRRULE:FREQ=WEEKLY;UNTIL=20270101T000000Z\nEND:VEVENT",
         ],
         |t| drop(ics::events(t, from, to, &|x| x + 3600)),
@@ -106,6 +107,15 @@ fn plan_limits() {
         ],
         |t| drop(usage::codex(t, 0)),
     );
+    feed(&[r#"{"command":{"data":{"groups":[{"name":"Gemini","buckets":[{"window":"5h","remaining_fraction":0.5,"reset_time":"2026-12-24T10:00:00Z"}]}]}}}"#], |t| {
+        usage::antigravity(t, 0).into_iter().for_each(look)
+    });
+    feed(
+        &[
+            r#"{"displayName":"Work","driver":"cursor","instanceId":"c","enabled":true,"usageLimits":{"checkedAt":"2026-12-24T21:05:33.309Z","windows":[{"label":"Overall","usedPercent":66.6,"resetsAt":"2027-01-16T12:10:54.000Z","windowDurationMins":44640}],"resetCredits":{"availableCount":1}}}"#,
+        ],
+        |t| usage::t3(t).into_iter().for_each(look),
+    );
 }
 
 #[test]
@@ -151,5 +161,26 @@ fn text_fields() {
         let (a, b) = t.selection();
         assert!(a <= b && b <= t.len());
         let _ = (t.selected(), t.before(b));
+    }
+}
+
+#[test]
+fn removal_tasks_and_layout_survive_damage() {
+    feed(&[r#"İK MsiExec.exe /I{12345678-1234-1234-1234-1234567890AB}"#], |t| {
+        let _ = removal::msi(t);
+    });
+    let apps = [("Steam", r"C:\Steam\steam.exe"), ("Edge", r"C:\Edge\msedge.exe")];
+    feed(&[r"C:\Steam\steam.exe", "Edge"], |t| {
+        let pins = vec![t.to_string()];
+        let shortcuts = vec![tasks::Shortcut { id: t.to_string(), program: t.to_string(), file: String::new() }];
+        let _ = tasks::mend(&pins, &shortcuts, &apps);
+    });
+    let mut d = Dice(0x1234_5678_9ABC_DEF0);
+    for _ in 0..2000 {
+        let count = d.roll(50);
+        let slot = (d.roll(200) as f32) - 50.0;
+        let pad = (d.roll(100) as f32) - 20.0;
+        let room = (d.roll(500) as f32) - 50.0;
+        assert!(layout::fit_apps(count, slot, pad, room) <= count);
     }
 }

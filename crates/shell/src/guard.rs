@@ -42,7 +42,7 @@ pub fn watch(pid: u32) {
         (code, util::now() - started)
     };
     // The next copy may be there already. It looks after the taskbar itself.
-    if !running() {
+    if !taskbar_running() {
         taskbar::restore();
     }
     let second = Duration::from_secs(1);
@@ -52,14 +52,18 @@ pub fn watch(pid: u32) {
     let (code, lived) = code;
     if (code == PANIC || code >= 0xC000_0000) && lived > 60 {
         if let Ok(exe) = std::env::current_exe() {
-            let _ = Command::new(exe).spawn();
+            if let Ok(mut child) = Command::new(exe).spawn() {
+                std::thread::sleep(Duration::from_millis(500));
+                if matches!(child.try_wait(), Ok(None)) {
+                    return;
+                }
+            }
         }
-        return;
     }
     // Explorer itself may be down, or just starting. Wait until there is a taskbar to give back,
     // unless another copy has taken over.
     for _ in 0..600 {
-        if !taskbar::hidden() || running() {
+        if !taskbar::hidden() || taskbar_running() {
             break;
         }
         std::thread::sleep(second);
@@ -72,12 +76,37 @@ pub fn watch(pid: u32) {
 }
 
 /// Each data folder has its own instance.
-fn name() -> HSTRING {
-    let id = util::data_dir().to_string_lossy().to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
-    HSTRING::from(format!("Local\\SheenShell-{id:016x}"))
+fn mutex_name(prefix: &str, dir: &std::path::Path) -> String {
+    let id = dir.to_string_lossy().to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    format!("Local\\{prefix}-{id:016x}")
 }
-fn running() -> bool {
-    unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &name()).map(|m| CloseHandle(m)).is_ok() }
+fn name() -> HSTRING {
+    HSTRING::from(mutex_name("SheenShell", &util::data_dir()))
+}
+fn taskbar_name() -> HSTRING {
+    HSTRING::from(mutex_name("SheenTaskbar", &util::data_dir()))
+}
+fn taskbar_running() -> bool {
+    unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &taskbar_name()).map(|m| CloseHandle(m)).is_ok() }
+}
+static TASKBAR_MUTEX: std::sync::Mutex<Option<isize>> = std::sync::Mutex::new(None);
+/// Hold a separate mutex while this instance owns the taskbar, so `--try` or `replace_taskbar = false`
+/// does not stop a crashed copy's guard from restoring the taskbar.
+pub fn claim_taskbar(on: bool) {
+    let mut held = TASKBAR_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    if on {
+        if held.is_none() {
+            unsafe {
+                if let Ok(m) = CreateMutexW(None, false, &taskbar_name()) {
+                    *held = Some(m.0 as isize);
+                }
+            }
+        }
+    } else if let Some(h) = held.take() {
+        unsafe {
+            let _ = CloseHandle(HANDLE(h as _));
+        }
+    }
 }
 /// `true` when this is the only instance using this data folder.
 pub fn alone() -> bool {
@@ -95,8 +124,23 @@ pub fn alone() -> bool {
 pub fn ended(pid: u32, time: Duration) -> bool {
     unsafe {
         let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return true };
-        let gone = WaitForSingleObject(p, time.as_millis() as u32) == WAIT_OBJECT_0;
+        let gone = WaitForSingleObject(p, u32::try_from(time.as_millis()).unwrap_or(u32::MAX - 1)) == WAIT_OBJECT_0;
         let _ = CloseHandle(p);
         gone
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn taskbar_and_instance_mutex_names_are_distinct_and_case_insensitive() {
+        let a = Path::new(r"E:\apps\Sheen\data");
+        let b = Path::new(r"e:\APPS\sheen\DATA");
+        assert_eq!(mutex_name("SheenShell", a), mutex_name("SheenShell", b));
+        assert_eq!(mutex_name("SheenTaskbar", a), mutex_name("SheenTaskbar", b));
+        assert_ne!(mutex_name("SheenShell", a), mutex_name("SheenTaskbar", a));
     }
 }

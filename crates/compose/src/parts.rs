@@ -162,10 +162,12 @@ impl Wave {
     /// Loudness of each bar, 0–1; it is reached in `time`.
     pub fn set(&self, levels: &[f32; 5], time: Duration) -> Result<()> {
         let c = self.props.Compositor()?;
+        let dur = span(time.max(Duration::from_millis(1)));
         for (n, v) in BAR.iter().zip(levels) {
             let a = c.CreateScalarKeyFrameAnimation()?;
-            a.InsertKeyFrameWithEasingFunction(1.0, v.clamp(0.0, 1.0), &c.CreateLinearEasingFunction()?)?;
-            a.SetDuration(span(time))?;
+            let clamped = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+            a.InsertKeyFrameWithEasingFunction(1.0, clamped, &c.CreateLinearEasingFunction()?)?;
+            a.SetDuration(dur)?;
             self.props.StartAnimation(n, &a)?;
         }
         Ok(())
@@ -194,7 +196,8 @@ impl Marquee {
         let mask = gfx.layer()?;
         mask.paint(w, h, scale, |p| {
             let white = Color::WHITE;
-            p.fill_gradient(p.area(), 0.0, &[(0.0, white.alpha(0.0)), (SOFT / w, white), (0.9, white), (1.0, white.alpha(0.0))], true)
+            let stops = marquee_stops(w, SOFT, white);
+            p.fill_gradient(p.area(), 0.0, &stops, true)
         })?;
         let b = c.CreateMaskBrush()?;
         b.SetSource(line.brush())?;
@@ -220,6 +223,9 @@ impl Marquee {
 /// Let a strip of scrolled content fade out at the edges of its view instead of being cut off.
 /// `scroller` moves the strips, `y` is the strip's place on it, `view` and `total` are heights.
 pub fn soft_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, y: f32, view: f32, total: f32, soft: f32) -> Result<()> {
+    if view <= 0.0 {
+        return Ok(());
+    }
     let c = &gfx.compositor;
     let g = c.CreateLinearGradientBrush()?;
     g.SetMappingMode(CompositionMappingMode::Absolute)?;
@@ -230,6 +236,7 @@ pub fn soft_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, y: f32, view: f32
         e.SetReferenceParameter(h!("s"), scroller)?;
         Ok(e)
     };
+    let soft = clamped_soft(view, soft);
     // Nothing fades at an end that has been reached.
     let top = format!("Clamp(-s.Offset.Y, 0, {soft}) / {view}");
     let bottom = format!("1 - Clamp({total} - {view} + s.Offset.Y, 0, {soft}) / {view}");
@@ -246,6 +253,18 @@ pub fn soft_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, y: f32, view: f32
     b.SetSource(strip.brush())?;
     b.SetMask(&g)?;
     strip.visual.SetBrush(&b)
+}
+
+pub(crate) fn marquee_stops(w: f32, soft: f32, white: Color) -> [(f32, Color); 4] {
+    let lead = (soft / w.max(1.0)).min(0.89);
+    [(0.0, white.alpha(0.0)), (lead, white), (0.9, white), (1.0, white.alpha(0.0))]
+}
+
+pub(crate) fn clamped_soft(view: f32, soft: f32) -> f32 {
+    if view <= 0.0 || !view.is_finite() || !soft.is_finite() {
+        return 0.0;
+    }
+    soft.clamp(0.0, view * 0.49)
 }
 
 /// The blinking line in a text field.

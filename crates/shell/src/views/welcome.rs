@@ -8,6 +8,10 @@ use std::rc::Rc;
 
 pub const SIZE: (f32, f32) = (520.0, 400.0);
 
+pub fn size(ctx: Ctx) -> (f32, f32) {
+    (SIZE.0.min(ctx.w - 24.0), SIZE.1.min(ctx.h - 24.0))
+}
+
 pub fn draw(ui: &mut Ui, step: u8) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(34.0, 30.0);
@@ -24,13 +28,16 @@ pub fn draw(ui: &mut Ui, step: u8) {
             ui.text(&format!("{} {}", tr("This is"), sheen_core::APP), a.cut_top(36.0), 26.0, 600, c.text);
             a.cut_top(6.0);
             let h = ui.para(tr("A floating bar instead of the taskbar, and one pill in the middle that turns into whatever you need: music, search, notes, a timer."), a, 14.0, c.dim);
-            a.cut_top(h + 20.0);
+            a.cut_top(h + 14.0);
             for (gl, t) in [
                 (g::KEYBOARD, tr("The Windows key opens Start and search")),
                 (g::SHIELD, tr("No account, no tracking, everything stays on this PC")),
                 (g::RESTART, tr("Quit at any time and your taskbar comes back")),
             ] {
-                let mut r = a.cut_top(30.0);
+                if a.h < 28.0 {
+                    break;
+                }
+                let mut r = a.cut_top(30.0f32.min(a.h));
                 ui.p.icon(gl, r.cut_left(20.0), 15.0, c.accent);
                 r.cut_left(12.0);
                 ui.text(t, r, 13.5, 400, c.text);
@@ -81,9 +88,10 @@ pub fn draw(ui: &mut Ui, step: u8) {
     }
 }
 fn head(ui: &mut Ui, a: &mut Rect, title: &str, sub: &str) {
-    ui.text(title, a.cut_top(36.0), 24.0, 600, ui.c.text);
-    ui.text(sub, a.cut_top(24.0), 13.5, 400, ui.c.dim);
-    a.cut_top(18.0);
+    let th = ui.p.height(title, 24.0, 600, a.w).ceil().max(32.0);
+    ui.para(title, a.cut_top(th), 24.0, ui.c.text);
+    let sh = ui.para(sub, *a, 13.5, ui.c.dim);
+    a.cut_top(sh + 14.0);
 }
 /// The mark of the app: four drops around a point.
 pub fn mark(ui: &Ui, r: Rect) {

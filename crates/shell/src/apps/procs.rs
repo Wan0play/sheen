@@ -248,10 +248,13 @@ impl Sampler {
                 };
                 seen.insert(n, w);
                 if let Some(o) = self.drives.get(&n) {
-                    let time = (w.time - o.time).max(1) as f64;
-                    now.busy = (1.0 - (w.idle - o.idle) as f64 / time).clamp(0.0, 1.0) as f32;
-                    now.read = (w.read - o.read).max(0) as f64 / (time / 1e7);
-                    now.write = (w.written - o.written).max(0) as f64 / (time / 1e7);
+                    let time = w.time - o.time;
+                    if time > 0 {
+                        let dt = time as f64;
+                        now.busy = (1.0 - (w.idle - o.idle) as f64 / dt).clamp(0.0, 1.0) as f32;
+                        now.read = (w.read - o.read).max(0) as f64 / (dt / 1e7);
+                        now.write = (w.written - o.written).max(0) as f64 / (dt / 1e7);
+                    }
                 }
                 now
             })
@@ -268,6 +271,7 @@ impl Sampler {
                 return out;
             }
             let rows = std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize);
+            let mut aliases: HashMap<String, usize> = HashMap::new();
             for r in rows {
                 // Real hardware that is connected; everything else only passes on what goes through it.
                 let real = r.InterfaceAndOperStatusFlags._bitfield & 0b11 == 0b01;
@@ -280,7 +284,10 @@ impl Sampler {
                     _ => (0.0, 0.0),
                 };
                 seen.insert(id, (r.InOctets, r.OutOctets));
-                out.push(NetNow { name: util::text(&r.Alias), down, up, speed: r.ReceiveLinkSpeed });
+                let alias = util::text(&r.Alias);
+                let occ = aliases.entry(alias.to_lowercase()).and_modify(|c| *c += 1).or_insert(1);
+                let name = if *occ > 1 { format!("{alias} ({occ})") } else { alias };
+                out.push(NetNow { name, down, up, speed: r.ReceiveLinkSpeed });
             }
             FreeMibTable(t as _);
         }
@@ -317,8 +324,12 @@ pub fn set_eco(pid: u32, on: bool) -> Result<()> {
         ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         StateMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
     };
-    open(pid, PROCESS_SET_INFORMATION, |p| unsafe {
-        SetPriorityClass(p, if on { IDLE_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS })?;
+    open(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, |p| unsafe {
+        if on {
+            SetPriorityClass(p, IDLE_PRIORITY_CLASS)?;
+        } else if GetPriorityClass(p) == IDLE_PRIORITY_CLASS.0 {
+            SetPriorityClass(p, NORMAL_PRIORITY_CLASS)?;
+        }
         SetProcessInformation(p, ProcessPowerThrottling, &s as *const _ as _, size_of_val(&s) as u32)
     })
 }
@@ -340,6 +351,9 @@ pub fn end(pid: u32) -> Result<()> {
 /// which has started nobody that is older than itself.
 pub fn tree(root: u32) -> Vec<u32> {
     let all = processes();
+    if root <= 4 || all.iter().any(|r| r.pid == root && VITAL.contains(&r.name.to_lowercase().as_str())) {
+        return vec![];
+    }
     let born: HashMap<u32, u64> = all.iter().map(|r| (r.pid, r.created)).collect();
     let mut out = vec![root];
     let mut i = 0;

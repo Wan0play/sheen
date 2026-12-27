@@ -62,7 +62,7 @@ impl Window {
         let left = self.resets_at - now;
         let gone = self.length - left;
         // The first moments of a window say little about the rest.
-        if left <= 0 || gone <= self.length / 20 || self.used <= 1.0 {
+        if !self.used.is_finite() || left <= 0 || gone <= self.length / 20 || self.used <= 1.0 {
             return None;
         }
         let empty = ((100.0 - self.used) * gone as f32 / self.used) as i64;
@@ -79,7 +79,7 @@ impl Plan {
         let from = from.into_iter().map(|w| w.current(now));
         match which {
             Number::Fullest => from.max_by(|a, b| a.used.total_cmp(&b.used)),
-            Number::Session => from.min_by_key(|w| w.length),
+            Number::Session => from.min_by_key(|w| (w.length <= 0, w.length)),
             Number::Week => from.min_by_key(|w| (w.length - 7 * DAY).abs()),
         }
     }
@@ -115,7 +115,7 @@ pub fn merge(all: Vec<Plan>) -> Vec<Plan> {
 }
 
 fn num(v: &Value, keys: &[&str]) -> Option<f64> {
-    keys.iter().find_map(|k| v.get(k)).and_then(|x| x.as_f64().or_else(|| x.as_str()?.parse().ok()))
+    keys.iter().find_map(|k| v.get(k)).and_then(|x| x.as_f64().or_else(|| x.as_str()?.trim().parse().ok())).filter(|n| n.is_finite())
 }
 /// Whole seconds, within reason: what is read may be anything.
 fn secs(n: f64) -> i64 {
@@ -126,21 +126,30 @@ fn length(minutes: Option<f64>) -> i64 {
 }
 /// A moment as Unix seconds, or written out: `2026-12-26T17:50:51.000Z`.
 fn moment(v: &Value) -> Option<i64> {
-    if let Some(n) = v.as_f64() {
+    if let Some(n) = v.as_f64().filter(|n| n.is_finite()) {
         // Some count in thousandths.
         return Some(secs(if n > 1e11 { n / 1000.0 } else { n }));
     }
-    let s = v.as_str()?;
+    let s = v.as_str()?.trim();
     let day = Date::parse(s.get(..10)?)?;
     let part = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<i64>().ok());
     let mut t = day.days() * DAY;
     if s.len() > 10 {
-        t += part(11..13)? * 3600 + part(14..16)? * 60 + part(17..19).unwrap_or(0);
+        let (h, m) = (part(11..13)?, part(14..16)?);
+        let sec = if s.len() >= 19 && s.as_bytes()[16] == b':' { part(17..19)? } else { 0 };
+        if !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&sec) {
+            return None;
+        }
+        t += h * 3600 + m * 60 + sec;
     }
     // `+02:00` at the end.
     let zone = s.len().checked_sub(6).and_then(|i| s.get(i..)).filter(|z| s.len() > 19 && z.starts_with(['+', '-']) && z.as_bytes()[3] == b':');
     if let Some(z) = zone {
-        let away = z.get(1..3)?.parse::<i64>().ok()? * 3600 + z.get(4..6)?.parse::<i64>().ok()? * 60;
+        let (zh, zm) = (z.get(1..3)?.parse::<i64>().ok()?, z.get(4..6)?.parse::<i64>().ok()?);
+        if !(0..24).contains(&zh) || !(0..60).contains(&zm) {
+            return None;
+        }
+        let away = zh * 3600 + zm * 60;
         t -= if z.starts_with('-') { -away } else { away };
     }
     Some(t)
@@ -152,7 +161,7 @@ pub fn claude(json: &str, seen: i64) -> Option<Plan> {
     let limits = v.get("rate_limits")?;
     let win = |k: &str, length: i64| {
         let w = limits.get(k)?;
-        Some(Window { label: String::new(), used: num(w, &["used_percentage"])? as f32, resets_at: secs(num(w, &["resets_at"])?), length })
+        Some(Window { label: String::new(), used: num(w, &["used_percentage"])?.clamp(0.0, 100.0) as f32, resets_at: secs(num(w, &["resets_at"])?), length })
     };
     let windows: Vec<_> = [win("five_hour", 5 * 3600), win("seven_day", 7 * DAY)].into_iter().flatten().collect();
     (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, seen, spare: 0 })
@@ -168,7 +177,7 @@ pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
             let Some(w) = limits.get(k).filter(|w| w.is_object()) else { continue };
             let long = num(w, &["window_minutes"]).map(|m| length(Some(m))).unwrap_or(if k == "primary" { 5 * 3600 } else { 7 * DAY });
             let resets_at = num(w, &["resets_at", "resetsAt", "reset_at"]).map(secs).or_else(|| num(w, &["resets_in_seconds"]).map(|t| seen + secs(t)))?;
-            windows.push(Window { label: String::new(), used: num(w, &["used_percent", "usedPercent"])? as f32, resets_at, length: long });
+            windows.push(Window { label: String::new(), used: num(w, &["used_percent", "usedPercent"])?.clamp(0.0, 100.0) as f32, resets_at, length: long });
         }
         (!windows.is_empty()).then(|| Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows, seen, spare: 0 })
     })
@@ -190,7 +199,7 @@ pub fn t3(json: &str) -> Option<Plan> {
             let label = w.get("label").and_then(Value::as_str).unwrap_or_default();
             Some(Window {
                 label: if ["", "Session", "Weekly", "Monthly", "Overall"].contains(&label) { String::new() } else { label.into() },
-                used: num(w, &["usedPercent"])? as f32,
+                used: num(w, &["usedPercent"])?.clamp(0.0, 100.0) as f32,
                 resets_at: w.get("resetsAt").and_then(moment).unwrap_or(0),
                 length: length(num(w, &["windowDurationMins"])),
             })
@@ -216,7 +225,7 @@ pub fn t3(json: &str) -> Option<Plan> {
         maker,
         windows,
         seen: limits.get("checkedAt").and_then(moment).unwrap_or(0),
-        spare: limits.pointer("/resetCredits/availableCount").and_then(Value::as_u64).unwrap_or(0) as u32,
+        spare: limits.pointer("/resetCredits/availableCount").and_then(Value::as_u64).map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
     })
 }
 
@@ -368,5 +377,25 @@ mod tests {
     #[test]
     fn says_it_once() {
         assert_eq!([turn(89.0, 91.0), turn(91.0, 95.0), turn(95.0, 89.0), turn(95.0, 0.0), turn(0.0, 10.0)], [Some(Turn::NearlyOut), None, None, Some(Turn::Fresh), None]);
+    }
+    #[test]
+    fn guards_nan_inf_clamping_session_and_moments() {
+        assert_eq!(claude(r#"{"rate_limits":{"five_hour":{"used_percentage":"NaN","resets_at":1000}}}"#, 0), None);
+        assert_eq!(claude(r#"{"rate_limits":{"five_hour":{"used_percentage":"Infinity","resets_at":1000}}}"#, 0), None);
+        let clamped = claude(r#"{"rate_limits":{"five_hour":{"used_percentage":"150","resets_at":1000}}}"#, 0).unwrap();
+        assert_eq!(clamped.windows[0].used, 100.0);
+        assert_eq!(win(f32::NAN, 18000, 18000).runs_out(9000), None);
+
+        let plan = Plan { windows: vec![win(10.0, 1000, 0), win(40.0, 1000, 18000), win(20.0, 1000, 7 * DAY)], ..Default::default() };
+        assert_eq!(plan.main(Number::Session, 0).unwrap().length, 18000);
+        let zero_only = Plan { windows: vec![win(10.0, 1000, 0)], ..Default::default() };
+        assert_eq!(zero_only.main(Number::Session, 0).unwrap().length, 0);
+
+        let big_t3 = r#"{"driver":"cursor","instanceId":"c","usageLimits":{"windows":[{"label":"Overall","usedPercent":"125"}],"resetCredits":{"availableCount":4294967296}}}"#;
+        let parsed = t3(big_t3).unwrap();
+        assert_eq!((parsed.windows[0].used, parsed.spare), (100.0, u32::MAX));
+
+        assert_eq!(moment(&Value::String("2026-12-26T25:99:00Z".into())), None);
+        assert_eq!(moment(&Value::String("1970-01-02 ".into())), Some(DAY));
     }
 }

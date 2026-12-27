@@ -9,6 +9,7 @@ pub struct Gpu {
     memory: PDH_HCOUNTER,
     adapter: Option<Adapter>,
     misses: u8,
+    recheck: u8,
     /// The busiest engine of each process, 0–1.
     pub by_process: HashMap<u32, f32>,
 }
@@ -28,6 +29,18 @@ impl Gpu {
         let mut samples = self.read().unwrap_or_default();
         if self.adapter.is_none() && !samples.is_empty() {
             self.adapter = choose(adapters(), &samples);
+            self.recheck = 0;
+        } else if self.adapter.is_some() && !samples.is_empty() {
+            self.recheck = self.recheck.saturating_add(1);
+            if self.recheck >= 15 {
+                self.recheck = 0;
+                if let (Some(cur), Some(better)) = (self.adapter.as_ref(), choose(adapters(), &samples)) {
+                    if better.total > cur.total && !better.id.eq_ignore_ascii_case(&cur.id) {
+                        self.adapter = Some(better);
+                        self.misses = 0;
+                    }
+                }
+            }
         }
         let Some(adapter) = self.adapter.as_ref() else { return Default::default() };
         samples.retain(|(name, _)| adapter.matches(name));
@@ -71,13 +84,18 @@ fn values(counter: PDH_HCOUNTER) -> Option<Vec<(String, f64)>> {
         return None;
     }
     unsafe {
-        let (mut bytes, mut count) = (0, 0);
-        if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, None) != PDH_MORE_DATA {
-            return None;
+        let (mut bytes, mut count) = (0u32, 0u32);
+        let mut items = Vec::new();
+        let mut status = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, None);
+        for _ in 0..3 {
+            if status != PDH_MORE_DATA || bytes == 0 {
+                break;
+            }
+            // PDH stores the names after the aligned array in this same buffer.
+            items.resize((bytes as usize).div_ceil(size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>()), PDH_FMT_COUNTERVALUE_ITEM_W::default());
+            status = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, Some(items.as_mut_ptr()));
         }
-        // PDH stores the names after the aligned array in this same buffer.
-        let mut items = vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); (bytes as usize).div_ceil(size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>())];
-        if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, Some(items.as_mut_ptr())) != 0 {
+        if status != 0 {
             return None;
         }
         Some(

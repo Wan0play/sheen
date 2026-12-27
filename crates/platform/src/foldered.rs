@@ -1,7 +1,8 @@
 //! Which folder a window of Explorer shows. Some programs have Explorer show a folder without asking which program is to
 //! open folders ("Show in folder" in browsers), and this is how such a window is recognised.
 use crate::util::hwnd;
-use std::sync::Mutex;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -32,19 +33,39 @@ pub fn hold(h: isize) -> bool {
     met.push(h);
     see_through(h, true)
 }
+static LAYERED: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+
 /// It stays where it is and does all its work, it only cannot be seen. Explorer remembers where its windows were and
 /// how big, so moving or hiding one would show the next time.
 pub(crate) fn see_through(h: isize, on: bool) -> bool {
+    let layered = || LAYERED.get_or_init(|| Mutex::new(HashSet::new()));
     unsafe {
         let w = hwnd(h);
         let ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
         let layer = WS_EX_LAYERED.0 as isize;
         if on {
-            SetWindowLongPtrW(w, GWL_EXSTYLE, ex | layer);
-            SetLayeredWindowAttributes(w, COLORREF(0), 0, LWA_ALPHA).is_ok()
+            let had = (ex & layer) != 0;
+            if !had {
+                SetWindowLongPtrW(w, GWL_EXSTYLE, ex | layer);
+            }
+            if SetLayeredWindowAttributes(w, COLORREF(0), 0, LWA_ALPHA).is_ok() {
+                if !had {
+                    let mut set = layered().lock().unwrap_or_else(|e| e.into_inner());
+                    set.retain(|&x| IsWindow(Some(hwnd(x))).as_bool());
+                    set.insert(h);
+                }
+                true
+            } else {
+                if !had {
+                    SetWindowLongPtrW(w, GWL_EXSTYLE, ex);
+                }
+                false
+            }
         } else {
             let _ = SetLayeredWindowAttributes(w, COLORREF(0), 255, LWA_ALPHA);
-            SetWindowLongPtrW(w, GWL_EXSTYLE, ex & !layer);
+            if layered().lock().unwrap_or_else(|e| e.into_inner()).remove(&h) {
+                SetWindowLongPtrW(w, GWL_EXSTYLE, ex & !layer);
+            }
             true
         }
     }

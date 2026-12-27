@@ -33,6 +33,7 @@ pub struct Thumbs {
 
 struct Pic {
     source: isize,
+    src: (i32, i32),
     /// The place it was given, and the part of it that it fills.
     at: Rect,
     fills: Rect,
@@ -40,6 +41,11 @@ struct Pic {
     id: isize,
     /// Only with rounded corners.
     page: Option<IDCompositionVisual2>,
+}
+
+fn src_size(id: isize) -> Option<(i32, i32)> {
+    let size = unsafe { DwmQueryThumbnailSourceSize(id) }.ok()?;
+    (size.cx > 0 && size.cy > 0).then_some((size.cx, size.cy))
 }
 
 impl Thumbs {
@@ -63,7 +69,7 @@ impl Thumbs {
     }
     /// Show exactly these windows at these places, in pixels of our window. Each is fitted inside its place.
     pub fn show(&mut self, list: &[(isize, Rect)], radius: f32) {
-        if self.shown.len() == list.len() && self.shown.iter().zip(list).all(|(a, b)| a.source == b.0 && a.at == b.1) {
+        if self.shown.len() == list.len() && self.shown.iter().zip(list).all(|(a, b)| a.source == b.0 && a.at == b.1 && src_size(a.id) == Some(a.src)) {
             return;
         }
         let mut old = std::mem::take(&mut self.shown);
@@ -72,7 +78,15 @@ impl Thumbs {
             // pixels may have changed its size by one.
             let same = |p: &Pic| p.source == *source && (p.at.w - at.w).abs() < 1.5 && (p.at.h - at.h).abs() < 1.5;
             let pic = match old.iter().position(same) {
-                Some(i) => Some(old.remove(i).moved(*at)),
+                Some(i) => {
+                    let p = old.remove(i);
+                    if src_size(p.id) == Some(p.src) {
+                        Some(p.moved(*at))
+                    } else {
+                        self.drop_pic(p);
+                        self.add(*source, *at, radius)
+                    }
+                }
                 None => self.add(*source, *at, radius),
             };
             self.shown.extend(pic);
@@ -81,8 +95,14 @@ impl Thumbs {
             self.drop_pic(p);
         }
         if let Some(t) = &self.tree {
-            unsafe {
-                let _ = t.dev.Commit();
+            let ok = unsafe { t.dev.Commit().is_ok() };
+            if !ok {
+                self.tree = None;
+                for p in std::mem::take(&mut self.shown) {
+                    unsafe {
+                        let _ = DwmUnregisterThumbnail(p.id);
+                    }
+                }
             }
         }
     }
@@ -98,8 +118,8 @@ impl Thumbs {
             self.drop_pic(p);
         }
         if let Some(t) = &self.tree {
-            unsafe {
-                let _ = t.dev.Commit();
+            if unsafe { t.dev.Commit().is_err() } {
+                self.tree = None;
             }
         }
     }
@@ -112,6 +132,9 @@ impl Thumbs {
         }
     }
     fn add(&mut self, src: isize, at: Rect, radius: f32) -> Option<Pic> {
+        if at.w <= 0.0 || at.h <= 0.0 {
+            return None;
+        }
         let win = self.win;
         let source = HWND(src as _);
         unsafe {
@@ -123,6 +146,10 @@ impl Thumbs {
             }
             let (w, h) = (size.cx as f32, size.cy as f32);
             let k = (at.w / w).min(at.h / h).min(1.0);
+            if k <= 0.0 {
+                let _ = DwmUnregisterThumbnail(plain);
+                return None;
+            }
             let q = at.center((w * k).round(), (h * k).round());
             let q = rect(q.x.round(), q.y.round(), q.w, q.h);
             let whole = RECT { left: 0, top: 0, right: size.cx, bottom: size.cy };
@@ -141,12 +168,12 @@ impl Thumbs {
                     let v = IUnknown::from_raw(v);
                     if let Ok(page) = place(t, &v, q, k, (w, h), radius) {
                         let _ = DwmUnregisterThumbnail(plain);
-                        return Some(Pic { source: src, at, fills: q, k, id, page: Some(page) });
+                        return Some(Pic { source: src, src: (size.cx, size.cy), at, fills: q, k, id, page: Some(page) });
                     }
                     let _ = DwmUnregisterThumbnail(id);
                 }
             }
-            let p = Pic { source: src, at, fills: q, k, id: plain, page: None };
+            let p = Pic { source: src, src: (size.cx, size.cy), at, fills: q, k, id: plain, page: None };
             p.put();
             Some(p)
         }
@@ -166,7 +193,7 @@ impl Pic {
             let _ = match &self.page {
                 Some(v) => v.SetTransform2(&Matrix3x2 { M11: self.k, M12: 0.0, M21: 0.0, M22: self.k, M31: q.x, M32: q.y }),
                 None => {
-                    let to = RECT { left: q.x as i32, top: q.y as i32, right: q.right() as i32, bottom: q.bottom() as i32 };
+                    let to = RECT { left: q.x.round() as i32, top: q.y.round() as i32, right: q.right().round() as i32, bottom: q.bottom().round() as i32 };
                     let p = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION, rcDestination: to, fVisible: true.into(), ..Default::default() };
                     DwmUpdateThumbnailProperties(self.id, &p)
                 }
@@ -183,7 +210,7 @@ fn place(t: &Tree, v: &IUnknown, at: Rect, k: f32, size: (f32, f32), radius: f32
         clip.SetTop2(0.0)?;
         clip.SetRight2(size.0)?;
         clip.SetBottom2(size.1)?;
-        let q = radius / k;
+        let q = if k > 0.0 { radius / k } else { 0.0 };
         clip.SetTopLeftRadiusX2(q)?;
         clip.SetTopLeftRadiusY2(q)?;
         clip.SetTopRightRadiusX2(q)?;

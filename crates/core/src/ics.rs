@@ -178,13 +178,19 @@ pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -
     let local = |params: &str, val: &str| read(params, val).map(|(t, _, zone)| here(t, zone));
     let mut raws: Vec<Raw> = Vec::new();
     let mut cur: Option<Raw> = None;
-    let mut nested = 0;
+    let mut nested = 0usize;
     for (name, params, val) in unfolded.lines().filter_map(property) {
         match (name.as_str(), val) {
-            ("BEGIN", "VEVENT") => cur = Some(Raw::default()),
-            ("END", "VEVENT") => raws.extend(cur.take()),
+            ("BEGIN", "VEVENT") => {
+                cur = Some(Raw::default());
+                nested = 0;
+            }
+            ("END", "VEVENT") => {
+                raws.extend(cur.take());
+                nested = 0;
+            }
             ("BEGIN", _) if cur.is_some() => nested += 1,
-            ("END", _) if cur.is_some() => nested -= 1,
+            ("END", _) if cur.is_some() => nested = nested.saturating_sub(1),
             _ => {}
         }
         let Some(r) = cur.as_mut().filter(|_| nested == 0) else { continue };
@@ -249,6 +255,7 @@ fn repeat(rule: &str, start: i64, lo: i64, hi: i64, to_local: &dyn Fn(i64) -> i6
         .unwrap_or_default();
     let numbers = |k: &str| -> Vec<i64> { get(k).map(|v| v.split(',').filter_map(|n| n.parse().ok()).collect()).unwrap_or_default() };
     let (places, mut dates, mut months) = (numbers("BYSETPOS"), numbers("BYMONTHDAY"), numbers("BYMONTH"));
+    let explicit_dates = !dates.is_empty();
     if by.is_empty() && dates.is_empty() {
         dates.push(d0.d as i64);
     }
@@ -270,8 +277,11 @@ fn repeat(rule: &str, start: i64, lo: i64, hi: i64, to_local: &dyn Fn(i64) -> i6
         let n = days.len() as i64;
         days.into_iter().zip(1..).filter(|(_, i)| places.is_empty() || places.contains(i) || places.contains(&(i - n - 1))).map(|d| d.0).collect()
     };
+    let before_hi = |d: Date| d.days().checked_mul(DAY).is_some_and(|s| s < hi);
     let mut emit = |d: Date| -> bool {
-        let t = d.days() * DAY + tod;
+        let Some(t) = d.days().checked_mul(DAY).and_then(|s| s.checked_add(tod)) else {
+            return false;
+        };
         if t < start {
             return true;
         }
@@ -286,39 +296,75 @@ fn repeat(rule: &str, start: i64, lo: i64, hi: i64, to_local: &dyn Fn(i64) -> i6
     };
     // Bounded: 200 years of daily events.
     for i in 0..73_000i64 {
-        let k = i * step;
+        let Some(k) = i.checked_mul(step) else { break };
         let go = match freq {
             // A daily rule with weekdays keeps to them: "every weekday" is `FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR` in some programs.
             "DAILY" => {
-                let d = d0.add(k);
+                let Some(days) = d0.days().checked_add(k) else { break };
+                if days > i64::MAX / DAY - 1_000_000 {
+                    break;
+                }
+                let d = Date::from_days(days);
                 if by.is_empty() || by.iter().any(|b| b.1 == d.weekday()) {
                     emit(d)
                 } else {
-                    d.days() * DAY < hi
+                    before_hi(d)
                 }
             }
-            "WEEKLY" if by.is_empty() => emit(d0.add(7 * k)),
+            "WEEKLY" if by.is_empty() => {
+                let Some(days) = k.checked_mul(7).and_then(|x| d0.days().checked_add(x)) else { break };
+                if days > i64::MAX / DAY - 1_000_000 {
+                    break;
+                }
+                emit(Date::from_days(days))
+            }
             "WEEKLY" => {
-                let mon = d0.week_start(true).add(7 * k);
+                let Some(days) = k.checked_mul(7).and_then(|x| d0.week_start(true).days().checked_add(x)) else { break };
+                if days > i64::MAX / DAY - 1_000_000 {
+                    break;
+                }
+                let mon = Date::from_days(days);
                 let mut days: Vec<usize> = by.iter().map(|b| b.1).collect();
                 days.sort();
+                days.dedup();
                 days.into_iter().all(|w| emit(mon.add(w as i64)))
             }
             "MONTHLY" => {
-                let first = Date { d: 1, ..d0 }.add_months(k as i32);
-                first.days() * DAY < hi && fitting(&[first]).into_iter().all(&mut emit)
+                let Ok(k_i32) = i32::try_from(k) else { break };
+                let Some(total_m) = (d0.y as i64 * 12 + d0.m as i64 - 1).checked_add(k) else { break };
+                if total_m < i32::MIN as i64 || total_m > i32::MAX as i64 {
+                    break;
+                }
+                let first = Date { d: 1, ..d0 }.add_months(k_i32);
+                if !before_hi(first) {
+                    false
+                } else if !months.is_empty() && !months.contains(&(first.m as i64)) {
+                    true
+                } else {
+                    fitting(&[first]).into_iter().all(&mut emit)
+                }
             }
             // "The fourth Thursday of November". Time zones say in the same way when their clocks change.
-            "YEARLY" if !months.is_empty() => {
-                let firsts: Vec<Date> = months.iter().map(|&m| Date { y: d0.y + k as i32, m: m as u8, d: 1 }).collect();
-                firsts[0].days() * DAY < hi && fitting(&firsts).into_iter().all(&mut emit)
-            }
             "YEARLY" => {
-                let d = Date { y: d0.y + k as i32, ..d0 };
-                if d.d <= d.month_len() {
-                    emit(d)
+                let Some(y) = i32::try_from(k).ok().and_then(|k| d0.y.checked_add(k)) else { break };
+                if !months.is_empty() {
+                    let firsts: Vec<Date> = months.iter().map(|&m| Date { y, m: m as u8, d: 1 }).collect();
+                    before_hi(firsts[0]) && fitting(&firsts).into_iter().all(&mut emit)
+                } else if !by.is_empty() || explicit_dates || !places.is_empty() {
+                    let firsts: Vec<Date> = (1..=12).map(|m| Date { y, m, d: 1 }).collect();
+                    before_hi(firsts[0]) && fitting(&firsts).into_iter().all(&mut emit)
                 } else {
-                    true
+                    let first = Date { y, m: d0.m, d: 1 };
+                    if !before_hi(first) {
+                        false
+                    } else {
+                        let d = Date { y, ..d0 };
+                        if d.d <= d.month_len() {
+                            emit(d)
+                        } else {
+                            true
+                        }
+                    }
                 }
             }
             _ => {
@@ -479,5 +525,28 @@ mod tests {
     fn garbage_is_harmless() {
         assert!(events("BEGIN:VEVENT\nDTSTART:2026\nDTSTART:ąąąąąąąąąąąą\nRRULE:FREQ=WEEKLY;BYDAY=X\nRRULE:FREQ=WEEKLY;BYDAY=€\nEND:VEVENT", Date::new(2026, 1, 1), Date::new(2026, 2, 1), &|x| x)
             .is_empty());
+    }
+    #[test]
+    fn recurrence_edge_cases_and_stray_end() {
+        // Huge INTERVAL without overflow/panic across all frequencies.
+        for freq in ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"] {
+            let r = list(&format!("BEGIN:VEVENT\nSUMMARY:x\nDTSTART:20261201T090000\nRRULE:FREQ={freq};INTERVAL=99999999999999999\nEND:VEVENT"), Date::new(2026, 12, 1), 30);
+            assert_eq!(r.len(), 1, "{freq}");
+        }
+        // Duplicate WEEKLY BYDAY should not emit twice or double-consume COUNT.
+        let dup = list("BEGIN:VEVENT\nSUMMARY:x\nDTSTART:20261207T090000\nRRULE:FREQ=WEEKLY;BYDAY=MO,MO;COUNT=3\nEND:VEVENT", Date::new(2026, 12, 1), 30);
+        assert_eq!(dup.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["2026-12-07 9:00", "2026-12-14 9:00", "2026-12-21 9:00"]);
+        // MONTHLY with BYMONTH.
+        let mbm = list("BEGIN:VEVENT\nSUMMARY:x\nDTSTART:20260115T090000\nRRULE:FREQ=MONTHLY;BYMONTH=1,6\nEND:VEVENT", Date::new(2026, 1, 1), 365);
+        assert_eq!(mbm.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["2026-01-15 9:00", "2026-06-15 9:00"]);
+        // YEARLY with BYDAY and no BYMONTH.
+        let ybd = list("BEGIN:VEVENT\nSUMMARY:x\nDTSTART:20261101T090000\nRRULE:FREQ=YEARLY;BYDAY=1MO\nEND:VEVENT", Date::new(2026, 11, 1), 61);
+        assert_eq!(ybd.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["2026-11-02 9:00", "2026-12-07 9:00"]);
+        // Feb 29 YEARLY hits leap years and terminates cleanly at hi.
+        let feb29 = list("BEGIN:VEVENT\nSUMMARY:x\nDTSTART:20240229T090000\nRRULE:FREQ=YEARLY\nEND:VEVENT", Date::new(2024, 1, 1), 2000);
+        assert_eq!(feb29.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["2024-02-29 9:00", "2028-02-29 9:00"]);
+        // Stray END:VALARM before DTSTART/SUMMARY must not underflow nested.
+        let stray = list("BEGIN:VEVENT\nEND:VALARM\nSUMMARY:Kept\nDTSTART:20261224T090000\nEND:VEVENT", Date::new(2026, 12, 24), 1);
+        assert_eq!(stray, [("Kept".to_string(), "2026-12-24 9:00".to_string())]);
     }
 }

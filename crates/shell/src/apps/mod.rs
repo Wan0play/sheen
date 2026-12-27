@@ -119,7 +119,14 @@ pub fn main(args: &[String]) -> Option<windows::core::Result<()>> {
     match arg(0) {
         "--files" if arg(1) == "--ask" => Some(ready(|| files::ask(arg(2).parse().unwrap_or(0)))),
         "--files" => {
-            let (what, choose) = if arg(1) == "--select" { (sheen_apps::text::parent_of(arg(2)).unwrap_or_default(), Some(arg(2).to_string())) } else { (arg(1).to_string(), None) };
+            let (what, choose) = if arg(1) == "--select" {
+                match sheen_apps::text::parent_of(arg(2)) {
+                    Some(p) => (p, Some(arg(2).to_string())),
+                    None => (arg(2).to_string(), None),
+                }
+            } else {
+                (arg(1).to_string(), None)
+            };
             Some(ready(|| files::run(&what, choose)))
         }
         "--tasks" => Some(ready(tasks::run)),

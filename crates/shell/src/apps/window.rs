@@ -203,6 +203,8 @@ impl Host {
         let accent = std::fs::read_to_string(crate::app::file(ACCENT)).ok().and_then(|s| Color::parse(&s)).unwrap_or(sheen_core::color::rgb(0x7aa2f7));
         let (tell, news) = channel();
         let scale = unsafe { GetDpiForWindow(hwnd(win)) } as f32 / 96.0;
+        let scale = if scale > 0.0 { scale } else { 1.0 };
+        HITS.with_borrow_mut(|x| x.scale = scale);
         let mut h = Host {
             app,
             kind,
@@ -222,7 +224,7 @@ impl Host {
             accent,
             cfg,
             cfg_at: cfg_time(),
-            scale: if scale > 0.0 { scale } else { 1.0 },
+            scale,
             size: (0, 0),
             start: Instant::now(),
             last: 0.0,
@@ -337,6 +339,7 @@ impl Host {
             GetClientRect(hwnd(self.win), &mut r)?;
             self.scale = GetDpiForWindow(hwnd(self.win)).max(48) as f32 / 96.0;
         }
+        HITS.with_borrow_mut(|h| h.scale = self.scale);
         let size = (r.right.max(1) as u32, r.bottom.max(1) as u32);
         if size != self.size {
             self.size = size;
@@ -643,6 +646,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 }
             }
             WM_DPICHANGED => {
+                let dpi = (w.0 & 0xffff) as u32;
+                if dpi > 0 {
+                    let s = dpi.max(48) as f32 / 96.0;
+                    HITS.with_borrow_mut(|h| h.scale = s);
+                    with(|x| x.scale = s);
+                }
                 let r = &*(l.0 as *const RECT);
                 let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
             }

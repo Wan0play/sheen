@@ -67,13 +67,17 @@ pub fn exact(p: &Picture, w: u32, h: u32) -> Option<Pixels> {
 fn read(p: &Picture, w: u32, h: u32) -> Option<Pixels> {
     match p {
         Picture::Colour(r, g, b) => Some(plain((*r, *g, *b), w, h)),
-        Picture::File(f) => image::load(f, w.max(h) * 2).ok().map(|i| crop(&i, w, h)),
+        Picture::File(f) => image::load(f, w.max(h) * 2).ok().and_then(|i| crop(&i, w, h)),
     }
 }
 fn plain((r, g, b): (u8, u8, u8), w: u32, h: u32) -> Pixels {
     Pixels { w, h, bgra: [b, g, r, 255].repeat((w * h) as usize) }
 }
-fn crop(i: &Pixels, w: u32, h: u32) -> Pixels {
+fn crop(i: &Pixels, w: u32, h: u32) -> Option<Pixels> {
+    let expected = (i.w as usize).saturating_mul(i.h as usize).saturating_mul(4);
+    if i.w == 0 || i.h == 0 || w == 0 || h == 0 || i.bgra.len() < expected {
+        return None;
+    }
     let k = (w as f32 / i.w as f32).max(h as f32 / i.h as f32);
     let (sw, sh) = ((w as f32 / k) as u32, (h as f32 / k) as u32);
     let (x, y) = ((i.w - sw.min(i.w)) / 2, (i.h - sh.min(i.h)) / 2);
@@ -86,7 +90,7 @@ fn crop(i: &Pixels, w: u32, h: u32) -> Pixels {
             out.extend_from_slice(&i.bgra[at..at + 4]);
         }
     }
-    Pixels { w, h, bgra: out }
+    Some(Pixels { w, h, bgra: out })
 }
 
 pub fn set(path: &str) -> bool {
@@ -137,5 +141,13 @@ mod tests {
         assert_eq!(exact(&gone, 4, 2), None);
         assert_eq!(pixels(&gone, 4, 2).bgra.len(), 32, "but there is something to show");
         assert_eq!(exact(&Picture::Colour(1, 2, 3), 1, 1).unwrap().bgra, [3, 2, 1, 255]);
+    }
+
+    #[test]
+    fn crop_rejects_zero_dimensions() {
+        assert_eq!(crop(&Pixels { w: 0, h: 10, bgra: vec![] }, 4, 4), None);
+        assert_eq!(crop(&Pixels { w: 10, h: 0, bgra: vec![] }, 4, 4), None);
+        assert_eq!(crop(&Pixels { w: 2, h: 2, bgra: vec![0; 16] }, 0, 4), None);
+        assert_eq!(crop(&Pixels { w: 2, h: 2, bgra: vec![0; 16] }, 4, 0), None);
     }
 }

@@ -25,7 +25,11 @@ impl Pixels {
     }
     /// Shrink by averaging; used for colour extraction and blurring.
     pub fn shrink(&self, w: u32, h: u32) -> Pixels {
-        let (w, h) = (w.clamp(1, self.w.max(1)), h.clamp(1, self.h.max(1)));
+        let expected = (self.w as usize).saturating_mul(self.h as usize).saturating_mul(4);
+        if self.w == 0 || self.h == 0 || w == 0 || h == 0 || self.bgra.len() < expected {
+            return Pixels { w: 0, h: 0, bgra: vec![] };
+        }
+        let (w, h) = (w.clamp(1, self.w), h.clamp(1, self.h));
         let mut out = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
             let (y0, y1) = (y * self.h / h, ((y + 1) * self.h / h).max(y * self.h / h + 1));
@@ -175,14 +179,39 @@ fn premultiply(p: &mut Pixels) {
         }
     }
 }
+fn from_mono_mask(m: &Pixels) -> Option<Pixels> {
+    if m.w == 0 || m.h < 2 || m.h % 2 != 0 {
+        return None;
+    }
+    let h = m.h / 2;
+    let half = (m.w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if m.bgra.len() < half.checked_mul(2)? {
+        return None;
+    }
+    let (and_plane, xor_plane) = (&m.bgra[..half], &m.bgra[half..half * 2]);
+    let mut bgra = Vec::with_capacity(half);
+    for (and_px, xor_px) in and_plane.as_chunks::<4>().0.iter().zip(xor_plane.as_chunks::<4>().0) {
+        if and_px[0] == 0 {
+            bgra.extend_from_slice(&[xor_px[0], xor_px[1], xor_px[2], 255]);
+        } else if xor_px[0] != 0 {
+            bgra.extend_from_slice(&[255, 255, 255, 255]);
+        } else {
+            bgra.extend_from_slice(&[0, 0, 0, 0]);
+        }
+    }
+    Some(Pixels { w: m.w, h, bgra })
+}
 pub fn from_hicon(icon: HICON) -> Option<Pixels> {
     unsafe {
         let mut i = ICONINFO::default();
         GetIconInfo(icon, &mut i).ok()?;
         let color = (!i.hbmColor.is_invalid()).then(|| from_hbitmap(i.hbmColor)).flatten();
-        let mask = from_hbitmap(i.hbmMask);
+        let mask = (!i.hbmMask.is_invalid()).then(|| from_hbitmap(i.hbmMask)).flatten();
         let _ = DeleteObject(i.hbmColor.into());
         let _ = DeleteObject(i.hbmMask.into());
+        if i.hbmColor.is_invalid() {
+            return from_mono_mask(&mask?);
+        }
         let mut p = color?;
         if p.bgra.as_chunks::<4>().0.iter().all(|q| q[3] == 0) {
             // An old icon without alpha: the mask says what is transparent.
@@ -208,6 +237,9 @@ pub fn resource(n: u16, px: i32) -> Option<Pixels> {
 /// Trim transparent margins, so icons from different sources end up the same size.
 pub fn trim(p: Pixels) -> Pixels {
     let (w, h) = (p.w as usize, p.h as usize);
+    if w == 0 || h == 0 || p.bgra.len() < w.saturating_mul(h).saturating_mul(4) {
+        return p;
+    }
     let on = |x: usize, y: usize| p.bgra[(y * w + x) * 4 + 3] > 12;
     let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
     for y in 0..h {
@@ -230,7 +262,7 @@ pub fn trim(p: Pixels) -> Pixels {
     for y in 0..s {
         for x in 0..s {
             let (sx, sy) = ((cx + 2 * x) as isize - s as isize, (cy + 2 * y) as isize - s as isize);
-            let (sx, sy) = (sx / 2, sy / 2);
+            let (sx, sy) = (sx.div_euclid(2), sy.div_euclid(2));
             if sx >= 0 && sy >= 0 && (sx as usize) < w && (sy as usize) < h {
                 let i = (sy as usize * w + sx as usize) * 4;
                 out[(y * s + x) * 4..][..4].copy_from_slice(&p.bgra[i..i + 4]);
@@ -261,5 +293,37 @@ mod tests {
         p.blur(6);
         assert!(p.bgra.iter().all(|v| *v == 100));
         assert_eq!(p.shrink(4, 4).bgra, vec![100; 64]);
+    }
+
+    #[test]
+    fn zero_dim_shrink_mono_mask_and_trim_edge() {
+        let empty = Pixels { w: 0, h: 0, bgra: vec![] };
+        assert_eq!(empty.shrink(4, 4), empty);
+        let one = Pixels { w: 2, h: 2, bgra: vec![255; 16] };
+        assert_eq!(one.shrink(0, 2), empty);
+        assert_eq!(one.shrink(2, 0), empty);
+
+        // 2x1 monochrome icon mask (height = 2 rows: top AND, bottom XOR).
+        let mask = Pixels {
+            w: 2,
+            h: 2,
+            bgra: vec![
+                0, 0, 0, 0, 255, 255, 255, 0, // AND: (0=opaque, 255=transparent)
+                255, 255, 255, 0, 0, 0, 0, 0, // XOR: (255=white, 0=transparent)
+            ],
+        };
+        let mono = from_mono_mask(&mask).unwrap();
+        assert_eq!((mono.w, mono.h), (2, 1));
+        assert_eq!(mono.bgra, [255, 255, 255, 255, 0, 0, 0, 0]);
+
+        // Odd-width content (1x3) at x=0..1 inside 8x8 -> s=3, sx=-1 on x=0 must stay transparent (not duplicate col 0).
+        let mut p = Pixels { w: 8, h: 8, bgra: vec![0; 8 * 8 * 4] };
+        for y in 2..5 {
+            p.bgra[(y * 8) * 4..][..4].copy_from_slice(&[10, 20, 30, 255]);
+        }
+        let t = trim(p);
+        assert_eq!((t.w, t.h), (3, 3));
+        assert_eq!(t.bgra[3], 0, "left padding outside source must remain transparent");
+        assert_eq!(&t.bgra[4..8], &[10, 20, 30, 255]);
     }
 }

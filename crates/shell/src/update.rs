@@ -43,10 +43,34 @@ pub fn clean() {
     }
 }
 
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) {
+        return ca == cb;
+    }
+    let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    norm(a) == norm(b)
+}
+fn gh_exe() -> Option<PathBuf> {
+    let exe_dir = exe().parent().map(Path::to_path_buf);
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if !dir.is_absolute() || exe_dir.as_deref().is_some_and(|e| same_dir(&dir, e)) {
+                continue;
+            }
+            let cand = dir.join("gh.exe");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from)?.join(r"GitHub CLI\gh.exe");
+    pf.is_file().then_some(pf)
+}
+
 /// GitHub shows a private repository only to those who have signed in, and `gh` has, if it is there.
 /// Sheen itself never sees a password or a token.
 fn gh(args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("gh").arg("api").args(args).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).output().ok()?;
+    let out = Command::new(gh_exe()?).arg("api").args(args).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).output().ok()?;
     out.status.success().then_some(out.stdout)
 }
 
@@ -109,7 +133,7 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
         let _ = std::fs::remove_file(&new);
         return Err(tr("The new version does not start on this computer").into());
     }
-    make_room(&old, Duration::from_secs(30));
+    make_room(&old, Duration::from_secs(30)).inspect_err(|_| drop(std::fs::remove_file(&new)))?;
     // Windows lets a program that is running be renamed, but not overwritten.
     let swapped = std::fs::rename(exe, &old).and_then(|_| std::fs::rename(&new, exe).inspect_err(|_| drop(std::fs::rename(&old, exe))));
     swapped.map_err(|e| format!("{} {e}", tr("Sheen cannot change its own file:")))?;
@@ -122,10 +146,15 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
     })
 }
 /// Right after an update the program before it still watches over this one, and Windows keeps the file of whatever is running.
-fn make_room(old: &Path, time: Duration) {
+fn make_room(old: &Path, time: Duration) -> Result<(), String> {
     let since = Instant::now();
     while std::fs::remove_file(old).is_err() && old.exists() && since.elapsed() < time {
         std::thread::sleep(Duration::from_millis(200));
+    }
+    if old.exists() {
+        Err(format!("{} {}", tr("Sheen cannot change its own file:"), old.display()))
+    } else {
+        Ok(())
     }
 }
 /// What a program answers to `--version`, if it does so within a moment.
@@ -153,6 +182,12 @@ fn wait(p: &mut Child, time: Duration) -> Option<bool> {
     }
 }
 
+fn target_from_old(me: &Path) -> Option<PathBuf> {
+    let name = me.file_name()?.to_str()?;
+    let stem = (name.len() > 8 && name[name.len() - 8..].eq_ignore_ascii_case(".old.exe")).then(|| &name[..name.len() - 8])?;
+    Some(me.with_file_name(format!("{stem}.exe")))
+}
+
 /// The old program, started under its new name: wait for the running copy to end, start the new one,
 /// and take its place again if it ends badly or never gets anywhere.
 pub fn hand_over(pid: u32, version: &str, args: &[String]) {
@@ -161,18 +196,30 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
     }
     let me = exe();
     // sheen.old.exe → sheen.exe
-    let exe = me.with_extension("").with_extension("exe");
+    let Some(exe) = target_from_old(&me) else { return };
     if exe == me {
         return;
     }
     let start = || Command::new(&exe).args(args).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
-    let ok = start().is_ok_and(|mut p| match wait(&mut p, Duration::from_secs(20)) {
-        // Somebody may have closed it already.
-        Some(ok) => ok,
-        None if win::there() => true,
-        None => {
-            let _ = p.kill();
-            false
+    let ok = start().is_ok_and(|mut p| {
+        let child_pid = p.id();
+        let since = Instant::now();
+        loop {
+            if let Ok(Some(s)) = p.try_wait() {
+                return s.success();
+            }
+            if since.elapsed() > Duration::from_millis(200) && win::host_pid() == Some(child_pid) {
+                return true;
+            }
+            if since.elapsed() > Duration::from_secs(20) {
+                if win::host_pid() == Some(child_pid) {
+                    return true;
+                }
+                let _ = p.kill();
+                let _ = p.wait();
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     });
     if ok {
@@ -195,7 +242,9 @@ mod tests {
     fn names_of_the_files() {
         let exe = Path::new(r"C:\Some.folder\sheen.exe");
         assert_eq!(new(exe), Path::new(r"C:\Some.folder\sheen.new.exe"));
-        assert_eq!(old(exe).with_extension("").with_extension("exe"), exe);
+        assert_eq!(target_from_old(&old(exe)).as_deref(), Some(exe));
+        assert_eq!(target_from_old(exe), None);
+        assert_eq!(target_from_old(Path::new(r"C:\a\sheen-1.0.4.OLD.EXE")), Some(PathBuf::from(r"C:\a\sheen-1.0.4.exe")));
     }
     /// Two updates in a row: the second one waits for the watch of the first to end.
     #[test]
@@ -204,13 +253,13 @@ mod tests {
         let old = std::env::temp_dir().join(format!("sheen-room-{}.exe", std::process::id()));
         std::fs::write(&old, "the one before").unwrap();
         let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&old).unwrap();
-        make_room(&old, Duration::from_millis(100));
+        assert!(make_room(&old, Duration::from_millis(100)).is_err());
         assert!(old.exists());
         let t = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             drop(held);
         });
-        make_room(&old, Duration::from_secs(20));
+        assert!(make_room(&old, Duration::from_secs(20)).is_ok());
         assert!(!old.exists());
         t.join().unwrap();
     }

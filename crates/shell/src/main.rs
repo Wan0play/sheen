@@ -112,6 +112,7 @@ fn run(trial: bool) {
     if !trial {
         // A copy that did not end properly may have left the taskbar hidden.
         taskbar::give_back(PATIENCE);
+        guard::claim_taskbar(true);
         guard::start();
     }
     let before = std::panic::take_hook();
@@ -124,11 +125,13 @@ fn run(trial: bool) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             taskbar::give_back(PATIENCE);
+            guard::claim_taskbar(false);
             install::failed(&e);
             std::process::exit(1);
         }
         Err(_) => {
             taskbar::give_back(PATIENCE);
+            guard::claim_taskbar(false);
             std::process::exit(guard::PANIC as i32);
         }
     }

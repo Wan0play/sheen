@@ -89,7 +89,9 @@ impl Link {
         // One wake-up is enough for any number of messages.
         if !self.woken.swap(true, SeqCst) {
             unsafe {
-                let _ = PostMessageW(Some(hwnd(self.host)), crate::win::WAKE, WPARAM(0), LPARAM(0));
+                if PostMessageW(Some(hwnd(self.host)), crate::win::WAKE, WPARAM(0), LPARAM(0)).is_err() {
+                    self.woken.store(false, SeqCst);
+                }
             }
         }
     }
@@ -163,13 +165,24 @@ pub fn clips(link: &Link) -> Sender<()> {
 }
 /// The longer side of a picture that is looked at closely.
 pub const BIG: u32 = 720;
+fn picture_hash(p: &Pixels) -> u64 {
+    let (chunks, rem) = p.bgra.as_chunks::<8>();
+    let mut h = chunks.iter().fold(p.w as u64 * 31 + p.h as u64, |h, c| (h.rotate_left(5) ^ u64::from_le_bytes(*c)).wrapping_mul(0x517c_c1b7_2722_0a95));
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(tail)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h
+}
+
 /// Save a picture that was copied. It gets a name that says something wherever it is dragged to, in a
 /// folder of its own.
 fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
     let shot = is_shot(from, os::keys::since_snip());
     let dir = data_dir().join("stash");
     // The same picture gets the same name, so copying it twice keeps it once.
-    let sum = p.bgra.as_chunks::<8>().0.iter().fold(p.w as u64 * 31 + p.h as u64, |h, c| (h.rotate_left(5) ^ u64::from_le_bytes(*c)).wrapping_mul(0x517c_c1b7_2722_0a95));
+    let sum = picture_hash(p);
     let own = dir.join(format!("{sum:016x}"));
     // Versions before 0.4 had no folders.
     let old = own.with_extension("png");
@@ -555,4 +568,22 @@ pub fn choose_icon(link: &Link, id: String) {
             link.send(Msg::ChosenIcon(id, p));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_picture_odd_pixel_hash_differentiates() {
+        let a = Pixels { w: 1, h: 1, bgra: vec![0, 0, 255, 255] };
+        let b = Pixels { w: 1, h: 1, bgra: vec![255, 0, 0, 255] };
+        assert_ne!(picture_hash(&a), picture_hash(&b));
+
+        let mut c_bytes = vec![10u8; 3 * 3 * 4];
+        let mut d_bytes = c_bytes.clone();
+        c_bytes[32..36].copy_from_slice(&[1, 2, 3, 255]);
+        d_bytes[32..36].copy_from_slice(&[9, 8, 7, 255]);
+        assert_ne!(picture_hash(&Pixels { w: 3, h: 3, bgra: c_bytes }), picture_hash(&Pixels { w: 3, h: 3, bgra: d_bytes }));
+    }
 }

@@ -143,11 +143,15 @@ pub fn split(line: &str, exists: impl Fn(&str) -> bool) -> (String, String) {
 }
 /// Windows Installer writes down how to change a program. This is how to remove it.
 pub fn msi(line: &str) -> String {
-    let low = line.to_lowercase();
-    match low.find("msiexec").and(low.find("/i{")) {
-        Some(i) => format!("{}/X{}", &line[..i], &line[i + 2..]),
-        None => line.to_string(),
-    }
+    let b = line.as_bytes();
+    let Some(msi) = b.windows(7).position(|w| w.eq_ignore_ascii_case(b"msiexec")) else {
+        return line.to_string();
+    };
+    let Some(rel) = b[msi + 7..].windows(3).position(|w| w.eq_ignore_ascii_case(b"/i{")) else {
+        return line.to_string();
+    };
+    let i = msi + 7 + rel;
+    format!("{}/X{}", &line[..i], &line[i + 2..])
 }
 
 #[cfg(test)]
@@ -223,6 +227,9 @@ mod tests {
         assert_eq!(msi("MsiExec.exe /I{AB}"), "MsiExec.exe /X{AB}");
         assert_eq!(msi("MsiExec.exe /X{AB}"), "MsiExec.exe /X{AB}");
         assert_eq!(msi(r"C:\a.exe /i{AB}"), r"C:\a.exe /i{AB}");
+        assert_eq!(msi(r"İK msiexec /i{GUID}"), r"İK msiexec /X{GUID}");
+        assert_eq!(msi(r"İK /I{BEFORE} msiexec /I{AFTER}"), r"İK /I{BEFORE} msiexec /X{AFTER}");
+        assert_eq!(msi(r"İK /i{GUID} msiexec"), r"İK /i{GUID} msiexec");
     }
     #[test]
     fn the_question_names_what_goes() {

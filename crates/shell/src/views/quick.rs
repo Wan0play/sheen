@@ -50,17 +50,33 @@ fn brightness_never_controls_a_different_screen() {
     assert_eq!(brightness(&st, ctx).unwrap().level, 0.3);
 }
 
+fn main_full_height(st: &State, ctx: Ctx) -> f32 {
+    let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
+    let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
+    PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
+}
+
+fn main_overflows(st: &State, ctx: Ctx) -> bool {
+    main_full_height(st, ctx) > ctx.h - 24.0
+}
+
+fn main_scroll_height(st: &State) -> f32 {
+    let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
+    let mid = if st.mixer { 28.0 + session_height(st) + 12.0 } else { 2.0 * 66.0 + 8.0 + 12.0 };
+    mid + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 }
+}
+
+fn power_body_height(st: &State) -> f32 {
+    (if st.battery.is_some() { 76.0 } else { 0.0 }) + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0
+}
+
 pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
     let h = match q {
-        Quick::Main => {
-            let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
-            let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
-            PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
-        }
+        Quick::Main => main_full_height(st, ctx),
         Quick::Wifi | Quick::Bluetooth => 440.0,
         Quick::Tray => (PAD * 2.0 + 48.0 + tray(st).len().max(1) as f32 * 46.0).min(500.0),
         Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
-        Quick::Power => PAD * 2.0 + 48.0 + if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0 + 44.0,
+        Quick::Power => PAD * 2.0 + 48.0 + power_body_height(st) + 44.0,
     };
     (W, h.min(ctx.h - 24.0))
 }
@@ -186,7 +202,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
     );
     let plan = st.mode.map(mode_name).or(st.plans.iter().find(|p| p.active).map(|p| p.name.as_str())).unwrap_or("");
     let saver = st.battery.is_some_and(|b| b.saver) || st.mode == Some(Mode::Efficiency);
-    wide(ui, row[1], if saver { g::LEAF } else { g::SPEED }, tr("Power"), plan, saver, Act::Open(What::Quick(Quick::Power)), Some(Act::Open(What::Quick(Quick::Power))));
+    wide(ui, row[1], if saver { g::LEAF } else { g::SPEED }, tr("Power"), plan, saver, Act::Open(What::Quick(Quick::Power)), None);
     a.cut_top(12.0);
     if let Some(s) = brightness(st, ui.ctx) {
         ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
@@ -204,6 +220,13 @@ fn main(ui: &mut Ui, mut a: Rect) {
     toggle.tip = Some(label.into());
 
     // Use the tile area so the volume control and the tray stay under the pointer.
+    if main_overflows(st, ui.ctx) {
+        let mut foot = a.cut_bottom(36.0);
+        a.cut_bottom(8.0);
+        draw_foot(ui, &mut foot);
+        ui.out.body = Some((a, main_scroll_height(st)));
+        return;
+    }
     let mut tiles = a.cut_top(152.0);
     if st.mixer {
         ui.text(label, tiles.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
@@ -212,21 +235,32 @@ fn main(ui: &mut Ui, mut a: Rect) {
     } else {
         shortcuts(ui, tiles);
     }
-    let icons = tray(st);
-    if !icons.is_empty() {
-        let mut heading = a.cut_top(28.0).inset(4.0, 0.0);
-        let label = tr("Pin icons");
-        let width = ui.p.measure(label, 13.0, 600) + 40.0;
-        ui.button(heading.cut_right(width), Some(g::PIN), label, Kind::Normal, Act::Open(What::Quick(Quick::Tray)));
-        ui.text(tr("In the background"), heading, 12.5, 600, c.dim);
-        for row in icons.chunks(TRAY_COLS) {
-            for (i, r) in row.iter().zip(a.cut_top(42.0).columns(TRAY_COLS, 0.0)) {
-                tray_icon(ui, *i, r.center(38.0, 38.0));
-            }
-        }
-        a.cut_top(8.0);
-    }
+    draw_tray(ui, &mut a);
     let mut foot = a.cut_top(36.0);
+    draw_foot(ui, &mut foot);
+}
+
+fn draw_tray(ui: &mut Ui, a: &mut Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let icons = tray(st);
+    if icons.is_empty() {
+        return;
+    }
+    let mut heading = a.cut_top(28.0).inset(4.0, 0.0);
+    let label = tr("Pin icons");
+    let width = ui.p.measure(label, 13.0, 600) + 40.0;
+    ui.button(heading.cut_right(width), Some(g::PIN), label, Kind::Normal, Act::Open(What::Quick(Quick::Tray)));
+    ui.text(tr("In the background"), heading, 12.5, 600, c.dim);
+    for row in icons.chunks(TRAY_COLS) {
+        for (i, r) in row.iter().zip(a.cut_top(42.0).columns(TRAY_COLS, 0.0)) {
+            tray_icon(ui, *i, r.center(38.0, 38.0));
+        }
+    }
+    a.cut_top(8.0);
+}
+
+fn draw_foot(ui: &mut Ui, foot: &mut Rect) {
+    let (st, c) = (ui.st, ui.c);
     ui.icon_button(foot.cut_right(36.0), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
     ui.icon_button(foot.cut_right(36.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
     ui.icon_button(foot.cut_right(36.0), g::LOCK, tr("Lock"), Act::Session(Session::Lock));
@@ -234,11 +268,11 @@ fn main(ui: &mut Ui, mut a: Rect) {
         ui.p.icon(battery_glyph(b), foot.cut_left(24.0), 18.0, c.text);
         foot.cut_left(6.0);
         let left = b.minutes.map(|m| format!(" · {}", sheen_core::date::span(m as i64 * 60))).unwrap_or_default();
-        ui.text(&format!("{}%{left}", b.percent), foot, 12.5, 400, c.dim);
+        ui.text(&format!("{}%{left}", b.percent), *foot, 12.5, 400, c.dim);
     } else if let Some(m) = st.in_use.microphone.first() {
         ui.p.icon(g::MIC, foot.cut_left(20.0), 14.0, c.warn);
         foot.cut_left(6.0);
-        ui.text(&format!("{} {}", st.app_name(m), tr("is listening")), foot, 12.5, 400, c.dim);
+        ui.text(&format!("{} {}", st.app_name(m), tr("is listening")), *foot, 12.5, 400, c.dim);
     }
 }
 
@@ -306,8 +340,15 @@ fn bluetooth(ui: &mut Ui, mut a: Rect) {
 }
 
 fn power(ui: &mut Ui, mut a: Rect) {
-    let (st, c) = (ui.st, ui.c);
     head(ui, &mut a, tr("Power"), None);
+    let foot = a.cut_bottom(36.0);
+    a.cut_bottom(8.0);
+    ui.button(foot, None, tr("Power settings"), Kind::Normal, Act::Url("ms-settings:powersleep".into()));
+    ui.out.body = Some((a, power_body_height(ui.st)));
+}
+
+fn power_body(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
     if let Some(b) = &st.battery {
         let mut r = a.cut_top(64.0);
         a.cut_top(12.0);
@@ -338,8 +379,6 @@ fn power(ui: &mut Ui, mut a: Rect) {
         let r = a.cut_top(42.0).inset(0.0, 2.0);
         choice(ui, r, &p.name, p.active, Act::Plan(p.id));
     }
-    a.cut_top(8.0);
-    ui.button(a.cut_top(36.0), None, tr("Power settings"), Kind::Normal, Act::Url("ms-settings:powersleep".into()));
 }
 
 fn choice(ui: &mut Ui, r: Rect, label: &str, on: bool, act: Act) {
@@ -423,6 +462,17 @@ pub fn body(ui: &mut Ui, q: Quick) {
             a.cut_top(4.0);
             sessions(ui, a);
         }
+        Quick::Power => power_body(ui, a),
+        Quick::Main if main_overflows(st, ui.ctx) => {
+            if st.mixer {
+                ui.text(tr("Volume mixer"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+                sessions(ui, a.cut_top(session_height(st)));
+                a.cut_top(12.0);
+            } else {
+                shortcuts(ui, a.cut_top(2.0 * 66.0 + 8.0 + 12.0));
+            }
+            draw_tray(ui, &mut a);
+        }
         Quick::Main if st.mixer => sessions(ui, a),
         _ => {}
     }
@@ -455,7 +505,9 @@ fn sessions(ui: &mut Ui, mut a: Rect) {
         let v = if s.muted { 0.0 } else { s.volume };
         let b = rect(line.x, line.cy() - 3.0, line.w, 6.0);
         ui.p.fill(b, 3.0, c.track);
-        ui.p.fill(rect(b.x, b.y, (b.w * v).max(6.0), 6.0), 3.0, c.accent);
+        if v > 0.0 {
+            ui.p.fill(rect(b.x, b.y, (b.w * v).max(6.0), 6.0), 3.0, c.accent);
+        }
         ui.p.circle(b.x + 6.0 + (b.w - 12.0) * v, b.cy(), 7.0, c.accent.mix(c.text, 0.35));
         let s = ui.spot(line, &name, 0.0, Act::Slide(Slide::App(s.exe.clone())));
         s.role = Role::Slider;

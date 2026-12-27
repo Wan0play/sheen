@@ -15,8 +15,14 @@ pub fn eval(src: &str) -> Option<f64> {
 }
 
 pub fn show(v: f64) -> String {
+    if !v.is_finite() {
+        return String::new();
+    }
     if v == v.trunc() && v.abs() < 1e15 {
         return format!("{}", v as i64);
+    }
+    if v.abs() >= 1e15 {
+        return format!("{v:.6e}");
     }
     let s = format!("{v:.10}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
@@ -63,7 +69,7 @@ impl P {
                 v *= self.unary()?
             } else if self.eat('/') {
                 v /= self.unary()?
-            } else if self.peek() == Some('(') {
+            } else if self.peek().is_some_and(|c| c == '(' || c.is_ascii_alphabetic()) {
                 v *= self.unary()?
             } else {
                 return Some(v);
@@ -104,6 +110,16 @@ impl P {
             self.i += 1;
         }
         if self.i > s {
+            if matches!(self.peek(), Some('e' | 'E')) {
+                let exp = self.i + 1;
+                let after_sign = if matches!(self.c.get(exp), Some('+' | '-')) { exp + 1 } else { exp };
+                if self.c.get(after_sign).is_some_and(|c| c.is_ascii_digit()) {
+                    self.i = after_sign;
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        self.i += 1;
+                    }
+                }
+            }
             return self.c[s..self.i].iter().collect::<String>().parse().ok();
         }
         while self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
@@ -158,5 +174,8 @@ mod tests {
         ok("2^3^2", "512");
         ok("1-0.9-0.1", "0");
         ok("-sin(pi)", "0");
+        ok("1e5+1", "100001");
+        ok("2^1000", "1.071509e301");
+        assert!((eval("2pi").unwrap() - 2.0 * std::f64::consts::PI).abs() < 1e-12);
     }
 }

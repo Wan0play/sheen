@@ -104,16 +104,41 @@ pub fn encode(s: &str) -> String {
 /// `example.com/x` typed into search is an address, `file.txt` is not.
 pub fn as_url(q: &str) -> Option<String> {
     let q = q.trim();
-    if q.contains(char::is_whitespace) {
+    if q.is_empty() || q.contains(char::is_whitespace) {
         return None;
     }
-    if q.starts_with("https://") || q.starts_with("http://") {
-        return (q.len() > 10).then(|| q.to_string());
+    let scheme_len = if q.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        Some(8)
+    } else if q.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        Some(7)
+    } else {
+        None
+    };
+    if let Some(n) = scheme_len {
+        let rest = &q[n..];
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = match authority.rsplit_once(':') {
+            Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+            Some(_) => return None,
+            None => authority,
+        };
+        if q.len() <= 7 || host.is_empty() || host.split('.').any(|l| l.is_empty()) {
+            return None;
+        }
+        return Some(format!("{}{}", q[..n].to_ascii_lowercase(), rest));
     }
-    let host = q.split('/').next()?;
-    let tld = host.rsplit('.').next()?;
+    let authority = q.split(['/', '?', '#']).next()?;
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some(_) => return None,
+        None => authority,
+    };
+    if host.is_empty() || !host.contains('.') || host.split('.').any(|l| l.is_empty()) {
+        return None;
+    }
+    let tld = host.rsplit('.').next()?.to_ascii_lowercase();
     let known = ["com", "org", "net", "io", "dev", "pl", "eu", "de", "uk", "app", "ai", "gg", "tv", "me", "co", "gov", "edu", "xyz", "rs"];
-    (host.contains('.') && !host.starts_with('.') && known.contains(&tld)).then(|| format!("https://{q}"))
+    known.contains(&tld.as_str()).then(|| format!("https://{q}"))
 }
 
 #[cfg(test)]
@@ -138,8 +163,13 @@ mod tests {
     #[test]
     fn urls_and_shortcuts() {
         assert_eq!(as_url("github.com/x").as_deref(), Some("https://github.com/x"));
+        assert_eq!(as_url("example.com:8080/api").as_deref(), Some("https://example.com:8080/api"));
+        assert_eq!(as_url("HTTP://a.co").as_deref(), Some("http://a.co"));
         assert_eq!(as_url("notes.txt"), None);
         assert_eq!(as_url("hello world.com"), None);
+        assert_eq!(as_url("a..com"), None);
+        assert_eq!(as_url("example.com."), None);
+        assert_eq!(as_url("https://"), None);
         assert_eq!(shortcut("yt lo fi").unwrap().1, "https://www.youtube.com/results?search_query=lo%20fi");
         assert_eq!(encode("zażółć"), "za%C5%BC%C3%B3%C5%82%C4%87");
     }

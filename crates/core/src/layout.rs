@@ -55,7 +55,10 @@ pub fn grow<K: Copy + PartialEq>(row: &[Placed<K>], who: K, w: f32, hold: f32, w
 
 /// How many apps fit. With overflow one slot goes to the "more" button.
 pub fn fit_apps(count: usize, slot: f32, pad: f32, room: f32) -> usize {
-    let slots = ((room - pad) / slot).floor().max(1.0) as usize;
+    if !slot.is_finite() || !pad.is_finite() || !room.is_finite() || slot <= 0.0 || room < slot {
+        return 0;
+    }
+    let slots = ((room - pad) / slot).floor().max(0.0) as usize;
     if count <= slots {
         count
     } else {
@@ -140,6 +143,8 @@ mod tests {
         assert_eq!(fit_apps(5, 40.0, 10.0, 210.0), 5);
         assert_eq!(fit_apps(6, 40.0, 10.0, 210.0), 4);
         assert_eq!(fit_apps(3, 40.0, 10.0, 0.0), 0);
+        assert_eq!(fit_apps(1, 40.0, 10.0, 0.0), 0);
+        assert_eq!(fit_apps(1, 0.0, 10.0, 200.0), 0);
     }
     #[test]
     fn neighbours_wait_for_the_pointer() {

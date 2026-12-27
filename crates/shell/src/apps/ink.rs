@@ -21,6 +21,11 @@ const KEEP: u64 = 240;
 
 type Line = (String, u32, u16, u8, bool, u32, u32);
 
+enum Scope {
+    Clip,
+    Layer(bool),
+}
+
 pub struct Ink {
     gfx: Rc<Gfx>,
     dc: ID2D1DeviceContext,
@@ -32,7 +37,7 @@ pub struct Ink {
     scale: f32,
     /// What can be seen, for each clip that is open.
     seen: Vec<Rect>,
-    layers: Vec<bool>,
+    stack: Vec<Scope>,
     frame: u64,
     lines: HashMap<Line, (IDWriteTextLayout, u64)>,
     lights: HashMap<[u8; 3], ID2D1RadialGradientBrush>,
@@ -84,7 +89,7 @@ impl Ink {
                 solid,
                 scale: 1.0,
                 seen: vec![],
-                layers: vec![],
+                stack: vec![],
                 frame: 0,
                 lines: HashMap::new(),
                 lights: HashMap::new(),
@@ -147,6 +152,7 @@ impl Ink {
         self.scale = scale;
         self.frame += 1;
         self.seen = vec![rect(0.0, 0.0, w as f32 / scale, h as f32 / scale)];
+        self.stack.clear();
         unsafe {
             let target = self.target.clone().ok_or(Error::empty())?;
             self.dc.SetTarget(&target);
@@ -154,12 +160,7 @@ impl Ink {
             self.dc.SetTransform(&Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: 0.0, M32: 0.0 });
             self.dc.Clear(None);
             f(self);
-            while !self.layers.is_empty() {
-                self.unlayer();
-            }
-            while self.seen.len() > 1 {
-                self.unclip();
-            }
+            self.unwind();
             self.dc.EndDraw(None, None)?;
             self.dc.SetTarget(None);
             if let Some(s) = &self.swap {
@@ -180,6 +181,7 @@ impl Ink {
         self.scale = scale;
         self.frame += 1;
         self.seen = vec![rect(0.0, 0.0, w as f32 / scale, h as f32 / scale)];
+        self.stack.clear();
         unsafe {
             let mut props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: FORMAT, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..Default::default() };
             let size = D2D_SIZE_U { width: w, height: h };
@@ -189,6 +191,7 @@ impl Ink {
             self.dc.SetTransform(&Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: 0.0, M32: 0.0 });
             self.dc.Clear(None);
             f(self);
+            self.unwind();
             self.dc.EndDraw(None, None)?;
             let mut out = sheen_platform::image::Pixels { w, h, bgra: vec![] };
             if read {
@@ -283,13 +286,35 @@ impl Ink {
             b.1 = frame;
             return Some(b.0.clone());
         }
-        if p.w == 0 || p.h == 0 || p.bgra.len() < (p.w * p.h * 4) as usize {
+        if p.w == 0 || p.h == 0 {
+            return None;
+        }
+        let stride = u32::try_from((p.w as usize).checked_mul(4)?).ok()?;
+        let need = (p.w as usize).checked_mul(p.h as usize)?.checked_mul(4)?;
+        if p.bgra.len() < need {
             return None;
         }
         let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: FORMAT, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
-        let b = unsafe { self.dc.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.bgra.as_ptr() as _), p.w * 4, &props).ok()? };
+        let b = unsafe { self.dc.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.bgra.as_ptr() as _), stride, &props).ok()? };
         self.pics.insert(p.id, (b.clone(), frame));
         Some(b)
+    }
+    fn unwind(&mut self) {
+        while let Some(s) = self.stack.pop() {
+            match s {
+                Scope::Clip => {
+                    if self.seen.len() > 1 {
+                        self.seen.pop();
+                        unsafe { self.dc.PopAxisAlignedClip() }
+                    }
+                }
+                Scope::Layer(real) => {
+                    if real {
+                        unsafe { self.dc.PopLayer() }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -465,10 +490,12 @@ impl Canvas for Ink {
         let s = self.seen.last().copied().unwrap_or(a);
         let (x, y) = (s.x.max(a.x), s.y.max(a.y));
         self.seen.push(rect(x, y, (s.right().min(a.right()) - x).max(0.0), (s.bottom().min(a.bottom()) - y).max(0.0)));
+        self.stack.push(Scope::Clip);
         unsafe { self.dc.PushAxisAlignedClip(&r(a), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) }
     }
     fn unclip(&mut self) {
-        if self.seen.len() > 1 {
+        if matches!(self.stack.last(), Some(Scope::Clip)) && self.seen.len() > 1 {
+            self.stack.pop();
             self.seen.pop();
             unsafe { self.dc.PopAxisAlignedClip() }
         }
@@ -489,11 +516,15 @@ impl Canvas for Ink {
             };
             unsafe { self.dc.PushLayer(&p, None) }
         }
-        self.layers.push(real);
+        self.stack.push(Scope::Layer(real));
     }
     fn unlayer(&mut self) {
-        if self.layers.pop() == Some(true) {
-            unsafe { self.dc.PopLayer() }
+        if matches!(self.stack.last(), Some(Scope::Layer(_))) {
+            if let Some(Scope::Layer(real)) = self.stack.pop() {
+                if real {
+                    unsafe { self.dc.PopLayer() }
+                }
+            }
         }
     }
 }

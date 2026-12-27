@@ -1,7 +1,7 @@
 //! What is playing, from whichever app plays it.
 use crate::image::{self, Pixels};
 use crate::Post;
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Instant;
 use windows::core::*;
@@ -96,11 +96,11 @@ struct Transport {
     token: i64,
 }
 impl Transport {
-    fn new(key: u64, session: Session, tx: &Sender<Cmd>) -> Result<Self> {
+    fn new(key: u64, session: Session, tx: &Sender<Option<Cmd>>) -> Result<Self> {
         let app = session.SourceAppUserModelId()?.to_string();
         let tx = tx.clone();
         let token = session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = tx.send(Cmd::Players);
+            let _ = tx.send(Some(Cmd::Players));
             Ok(())
         }))?;
         Ok(Self { key, app, session, token })
@@ -172,11 +172,11 @@ struct Watch {
     tokens: [i64; 3],
 }
 impl Watch {
-    fn new(session: Session, tx: &Sender<Cmd>) -> Result<Watch> {
+    fn new(session: Session, tx: &Sender<Option<Cmd>>) -> Result<Watch> {
         let send = |c: Cmd| {
             let tx = tx.clone();
             move || {
-                let _ = tx.send(c);
+                let _ = tx.send(Some(c));
                 Ok(())
             }
         };
@@ -224,18 +224,17 @@ fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usiz
 }
 
 pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Sender<Cmd> {
-    let (tx, rx) = channel();
-    let own = tx.clone();
+    let (tx, own, rx) = crate::util::relay::<Cmd>("media");
     crate::util::thread("media", move || {
         let Ok(m) = Manager::RequestAsync().and_then(|a| a.join()) else { return };
         let send = own.clone();
-        let _ = m.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = send.send(Cmd::Sessions);
+        let cur_token = m.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = send.send(Some(Cmd::Sessions));
             Ok(())
         }));
         let send = own.clone();
-        let _ = m.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = send.send(Cmd::Sessions);
+        let ses_token = m.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = send.send(Some(Cmd::Sessions));
             Ok(())
         }));
         let mut watch: Option<Watch> = None;
@@ -314,16 +313,32 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 post(now);
             }
             cmd = match rx.recv() {
-                Ok(c) => c,
-                Err(_) => break,
+                Ok(Some(c)) => c,
+                Ok(None) | Err(_) => break,
             };
             // Players announce every change several times over.
+            let mut stop = false;
             while cmd == Cmd::Changed {
                 match rx.try_recv() {
-                    Ok(c) => cmd = c,
+                    Ok(Some(c)) => cmd = c,
+                    Ok(None) => {
+                        stop = true;
+                        break;
+                    }
                     Err(_) => break,
                 }
             }
+            if stop {
+                break;
+            }
+        }
+        transports.clear();
+        drop(watch);
+        if let Ok(t) = cur_token {
+            let _ = m.RemoveCurrentSessionChanged(t);
+        }
+        if let Ok(t) = ses_token {
+            let _ = m.RemoveSessionsChanged(t);
         }
     });
     tx
