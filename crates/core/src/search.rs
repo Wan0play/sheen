@@ -17,65 +17,179 @@ pub fn fold(c: char) -> char {
     }
 }
 
-/// Higher is better; `None` when `query` does not match. Every query word must match somewhere.
-pub fn score(query: &str, name: &str) -> Option<i32> {
-    let name: Vec<char> = name.chars().collect();
-    let low: Vec<char> = name.iter().map(|&c| fold(c)).collect();
-    let start = |i: usize| i == 0 || !low[i - 1].is_alphanumeric() || (name[i].is_uppercase() && name[i - 1].is_lowercase()) || (low[i].is_ascii_digit() && !low[i - 1].is_ascii_digit());
-    let mut total = 0;
-    let mut any = false;
-    for word in query.split_whitespace() {
-        any = true;
-        let q: Vec<char> = word.chars().map(fold).collect();
-        total += word_score(&q, &low, &start)?;
-    }
-    any.then_some(total - (low.len() as i32) / 4)
+pub fn fold_str(s: &str) -> String {
+    s.chars().map(fold).collect()
 }
 
-fn word_score(q: &[char], low: &[char], start: &dyn Fn(usize) -> bool) -> Option<i32> {
-    let n = q.len();
-    if n > low.len() {
-        return None;
-    }
-    let mut best: Option<i32> = None;
-    for i in 0..=low.len() - n {
-        if low[i..i + n] == *q {
-            let s = if i == 0 && n == low.len() {
-                1000
-            } else if i == 0 {
-                800
-            } else if start(i) {
-                600
+/// Folds diacritics (e.g. `'Ś' -> 'S'`, `'ś' -> 's'`, `'Ł' -> 'L'`) while preserving case
+/// so CamelCase word boundaries stay intact when pre-folding item names for `score_folded`.
+pub fn fold_name(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii() {
+                c
             } else {
-                300 - i.min(40) as i32
-            };
-            best = best.max(Some(s + n as i32 * 4));
+                let folded = fold(c);
+                if c.is_uppercase() && c.to_lowercase().next() != Some(folded) {
+                    folded.to_ascii_uppercase()
+                } else {
+                    folded
+                }
+            }
+        })
+        .collect()
+}
+
+/// Higher is better; `None` when `query` does not match. Every query word must match somewhere.
+pub fn score(query: &str, name: &str) -> Option<i32> {
+    score_impl(query, name, true)
+}
+
+/// Zero-allocation variant of `score` when `folded_query` was produced by `fold_str`
+/// and `folded_name` was produced by `fold_name` (preserving CamelCase) or `fold_str`.
+pub fn score_folded(folded_query: &str, folded_name: &str) -> Option<i32> {
+    score_impl(folded_query, folded_name, false)
+}
+
+#[inline]
+fn fold_char(c: char, fold_inputs: bool) -> char {
+    if fold_inputs {
+        fold(c)
+    } else if c.is_ascii() {
+        c.to_ascii_lowercase()
+    } else {
+        fold(c)
+    }
+}
+
+fn score_impl(query: &str, name: &str, fold_inputs: bool) -> Option<i32> {
+    let mut total = 0;
+    let mut any = false;
+    let mut name_len = 0usize;
+    let mut q_stack = ['\0'; 256];
+    let mut q_heap: Vec<char> = Vec::new();
+    let mut dp_stack = [-1i32; 256];
+    let mut dp_heap: Vec<i32> = Vec::new();
+
+    for word in query.split_whitespace() {
+        any = true;
+        let mut len = 0usize;
+        for c in word.chars() {
+            let fc = fold_char(c, fold_inputs);
+            if len < 256 {
+                q_stack[len] = fc;
+                len += 1;
+            } else {
+                if q_heap.is_empty() {
+                    q_heap.extend_from_slice(&q_stack);
+                }
+                q_heap.push(fc);
+                len += 1;
+            }
+        }
+        let q: &[char] = if len <= 256 { &q_stack[..len] } else { &q_heap[..] };
+        let dp: &mut [i32] = if len <= 256 {
+            dp_stack[..len].fill(-1);
+            &mut dp_stack[..len]
+        } else {
+            dp_heap.clear();
+            dp_heap.resize(len, -1);
+            &mut dp_heap[..]
+        };
+        let (ws, nlen) = word_score(q, name, fold_inputs, dp);
+        name_len = nlen;
+        total += ws?;
+        q_heap.clear();
+    }
+    any.then_some(total - (name_len as i32) / 4)
+}
+
+fn word_score(q: &[char], name: &str, fold_name_chars: bool, dp: &mut [i32]) -> (Option<i32>, usize) {
+    let n = q.len();
+    if n == 0 {
+        return (None, 0);
+    }
+    let mut best_sub: Option<i32> = None;
+    let mut init_idx = 0usize;
+    let mut init_ok = true;
+    let mut min_gaps: Option<i32> = None;
+    let mut prev_raw = '\0';
+    let mut prev_fc = '\0';
+    let mut i = 0usize;
+
+    for (byte_idx, raw_c) in name.char_indices() {
+        let fc = fold_char(raw_c, fold_name_chars);
+        let is_start = i == 0 || !prev_fc.is_alphanumeric() || (raw_c.is_uppercase() && prev_raw.is_lowercase()) || (fc.is_ascii_digit() && !prev_fc.is_ascii_digit());
+
+        if fc == q[0] {
+            let mut it = name[byte_idx..].chars();
+            let mut matched = true;
+            for &qc in q {
+                let Some(nc) = it.next() else {
+                    matched = false;
+                    break;
+                };
+                if fold_char(nc, fold_name_chars) != qc {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                let s = if i == 0 && it.next().is_none() {
+                    1000
+                } else if i == 0 {
+                    800
+                } else if is_start {
+                    600
+                } else {
+                    300 - i.min(40) as i32
+                };
+                best_sub = best_sub.max(Some(s + n as i32 * 4));
+            }
+        }
+
+        if init_ok && fc.is_alphanumeric() && is_start && init_idx < n {
+            if fc == q[init_idx] {
+                init_idx += 1;
+            } else {
+                init_ok = false;
+            }
+        }
+
+        if n >= 3 {
+            for j in (1..n).rev() {
+                if fc == q[j] && dp[j - 1] >= 0 {
+                    if j == n - 1 {
+                        let gaps = i as i32 - dp[j - 1] - (n as i32 - 1);
+                        min_gaps = Some(min_gaps.map_or(gaps, |m: i32| m.min(gaps)));
+                    }
+                    dp[j] = dp[j].max(dp[j - 1]);
+                }
+            }
+            if fc == q[0] && is_start {
+                dp[0] = dp[0].max(i as i32);
+            }
+        }
+
+        prev_raw = raw_c;
+        prev_fc = fc;
+        i += 1;
+    }
+
+    if best_sub.is_some() {
+        return (best_sub, i);
+    }
+    if n >= 2 && init_ok && init_idx == n {
+        return (Some(500 + n as i32 * 4), i);
+    }
+    if n >= 3 {
+        if let Some(gaps) = min_gaps {
+            if gaps <= n as i32 {
+                return (Some(200 - gaps * 15), i);
+            }
         }
     }
-    if best.is_some() {
-        return best;
-    }
-    // Initials: "vsc" finds Visual Studio Code.
-    let initials: Vec<char> = (0..low.len()).filter(|&i| low[i].is_alphanumeric() && start(i)).map(|i| low[i]).collect();
-    if n >= 2 && initials.starts_with(q) {
-        return Some(500 + n as i32 * 4);
-    }
-    // Letters in order, starting at a word, without big holes.
-    if n < 3 {
-        return None;
-    }
-    (0..low.len())
-        .filter(|&i| low[i] == q[0] && start(i))
-        .filter_map(|s| {
-            let (mut at, mut gaps) = (s, 0i32);
-            for &c in &q[1..] {
-                let next = low[at + 1..].iter().position(|&x| x == c)?;
-                gaps += next as i32;
-                at += next + 1;
-            }
-            (gaps <= n as i32).then_some(200 - gaps * 15)
-        })
-        .max()
+    (None, i)
 }
 
 /// `yt lofi` and friends. Returns the label and the address.
@@ -159,6 +273,17 @@ mod tests {
         assert_eq!(best("qqq", &apps), None);
         assert_eq!(best("", &apps), None);
         assert!(score("steam", "Steam") > score("steam", "Steam Support Center"));
+        assert_eq!(score_folded(&fold_str("zrodlo"), &fold_str("Źródło")), score("zrodlo", "Źródło"));
+        assert_eq!(score_folded(&fold_str("vsc"), &fold_str("Visual Studio Code")), score("vsc", "Visual Studio Code"));
+        assert_eq!(score_folded(&fold_str("ps"), &fold_name("PowerShell")), score("ps", "PowerShell"));
+        assert_eq!(score_folded(&fold_str("msa"), &fold_name("MySpecialApp")), score("msa", "MySpecialApp"));
+        assert_eq!(score("msa", "MySpecialApp"), Some(509));
+        assert_eq!(score_folded(&fold_str("zazolc"), &fold_name("ZażółćGęślą")), score("zazolc", "ZażółćGęślą"));
+        assert_eq!(score_folded(&fold_str("zg"), &fold_name("ZażółćGęślą")), score("zg", "ZażółćGęślą"));
+        let long_name = format!("{} needle {}", "a".repeat(300), "b".repeat(50));
+        assert!(score("needle", &long_name).is_some());
+        let long_q = "x".repeat(300);
+        assert!(score(&long_q, &long_q).is_some());
     }
     #[test]
     fn urls_and_shortcuts() {

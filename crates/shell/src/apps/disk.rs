@@ -4,7 +4,7 @@ use sheen_apps::raw::{self, Binned};
 use sheen_apps::text::{ext_of, join, name_of};
 use sheen_apps::ui::g;
 use sheen_platform::util::{self, take};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Mutex;
@@ -21,26 +21,79 @@ const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
 const DRIVE_REMOTE: u32 = 4;
 const DRIVE_CDROM: u32 = 5;
+const MAX_KNOWN: usize = 8192;
 
 fn when(t: std::io::Result<std::time::SystemTime>) -> i64 {
     t.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| util::to_local(d.as_secs() as i64))
 }
+fn filetime_to_local(ft: FILETIME) -> i64 {
+    let raw = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    if raw == 0 {
+        return 0;
+    }
+    let unix = raw::unix(raw);
+    if unix <= 0 {
+        0
+    } else {
+        util::to_local(unix)
+    }
+}
+
+#[derive(Default)]
+struct KnownLru {
+    map: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+impl KnownLru {
+    fn get(&mut self, key: &str) -> Option<String> {
+        let val = self.map.get(key)?.clone();
+        if self.order.back().is_none_or(|b| b != key) {
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+                self.order.push_back(key.to_string());
+            }
+        }
+        Some(val)
+    }
+    fn insert(&mut self, key: String, val: String) {
+        if self.map.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        } else {
+            while self.map.len() >= MAX_KNOWN {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+}
+
 /// What Windows calls files that end like this.
 fn kind(ext: &str, dir: bool) -> String {
-    static KNOWN: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
-    let key = if dir { "\\".to_string() } else { ext.to_string() };
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let known = known.get_or_insert_default();
-    if let Some(k) = known.get(&key) {
-        return k.clone();
+    static KNOWN: Mutex<Option<KnownLru>> = Mutex::new(None);
+    let key = if dir { "\\".to_string() } else { ext.to_lowercase() };
+    {
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let known = known.get_or_insert_default();
+        if let Some(k) = known.get(&key) {
+            return k;
+        }
     }
     let mut i = SHFILEINFOW::default();
     let name = HSTRING::from(if dir { "folder".to_string() } else { format!("a.{ext}") });
     unsafe { SHGetFileInfoW(&name, if dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL }, Some(&mut i), size_of::<SHFILEINFOW>() as u32, SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) };
     let t = util::text(&i.szTypeName);
-    known.insert(key, t.clone());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    known.get_or_insert_default().insert(key, t.clone());
     t
 }
+
 fn entry(name: String, path: String, m: &std::fs::Metadata) -> Entry {
     let a = m.file_attributes();
     let dir = a & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
@@ -57,40 +110,127 @@ fn entry(name: String, path: String, m: &std::fs::Metadata) -> Entry {
         from: String::new(),
     }
 }
-pub fn one(path: &str) -> Option<Entry> {
-    Some(entry(name_of(path).into(), path.into(), &std::fs::metadata(path).ok()?))
-}
-fn why(e: &std::io::Error) -> String {
-    use std::io::ErrorKind::*;
-    match e.kind() {
-        PermissionDenied => "You need permission to open this folder".into(),
-        NotFound => "It is not there any more".into(),
-        _ => e.to_string(),
+
+fn entry_from_find(name: String, path: String, d: &WIN32_FIND_DATAW) -> Entry {
+    let a = d.dwFileAttributes;
+    let mut dir = a & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+    let mut size = if dir { 0 } else { ((d.nFileSizeHigh as u64) << 32) | (d.nFileSizeLow as u64) };
+    let mut modified = filetime_to_local(d.ftLastWriteTime);
+    let mut created = filetime_to_local(d.ftCreationTime);
+    if a & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        if let Ok(m) = std::fs::metadata(raw::long_path(&path)) {
+            dir = m.is_dir();
+            size = if dir { 0 } else { m.file_size() };
+            modified = when(m.modified());
+            created = when(m.created());
+        }
     }
+    let kind = kind(&if dir { String::new() } else { ext_of(&name) }, dir);
+    Entry { name, path, dir, size, modified, created, hidden: a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM).0 != 0, kind, from: String::new() }
+}
+
+struct FindGuard(HANDLE);
+impl Drop for FindGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = FindClose(self.0);
+            }
+        }
+    }
+}
+
+struct FileHandle(HANDLE);
+impl Drop for FileHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn dir_file_id(dir: &str) -> Option<(u64, [u8; 16])> {
+    let lp = raw::long_path(dir);
+    unsafe {
+        let h = CreateFileW(&HSTRING::from(&lp), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, None).ok()?;
+        let _guard = FileHandle(h);
+        let mut info = FILE_ID_INFO::default();
+        GetFileInformationByHandleEx(h, FileIdInfo, &mut info as *mut _ as _, size_of::<FILE_ID_INFO>() as u32).ok()?;
+        Some((info.VolumeSerialNumber, info.FileId.Identifier))
+    }
+}
+
+fn find_pattern(dir: &str) -> String {
+    let lp = raw::long_path(dir);
+    if lp.ends_with('\\') {
+        format!("{lp}*")
+    } else {
+        format!("{lp}\\*")
+    }
+}
+
+fn why_win32(err: WIN32_ERROR) -> String {
+    match err {
+        ERROR_ACCESS_DENIED => "You need permission to open this folder".into(),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => "It is not there any more".into(),
+        _ => Error::from_hresult(HRESULT::from_win32(err.0)).message(),
+    }
+}
+
+fn find_entries(dir: &str, mut on_item: impl FnMut(String, &WIN32_FIND_DATAW) -> bool) -> std::result::Result<(), String> {
+    let pattern = find_pattern(dir);
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = unsafe { FindFirstFileExW(&HSTRING::from(&pattern), FindExInfoBasic, &mut data as *mut _ as _, FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) };
+    let handle = match handle {
+        Ok(h) => h,
+        Err(e) => {
+            let code = WIN32_ERROR(e.code().0 as u32 & 0xFFFF);
+            if code == ERROR_NO_MORE_FILES {
+                return Ok(());
+            }
+            return Err(why_win32(code));
+        }
+    };
+    let _guard = FindGuard(handle);
+    loop {
+        let name = util::text(&data.cFileName);
+        if name != "." && name != ".." && !on_item(name, &data) {
+            break;
+        }
+        if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub fn one(path: &str) -> Option<Entry> {
+    let disp = raw::display_path(path);
+    let lp = raw::long_path(path);
+    Some(entry(name_of(&disp).into(), disp, &std::fs::metadata(&lp).ok()?))
 }
 
 pub fn list(p: &Place) -> std::result::Result<Vec<Entry>, String> {
     match p {
         Place::Bin => Ok(bin().into_iter().map(|b| b.entry()).collect()),
         Place::Folder(dir) => {
+            let clean = raw::display_path(dir);
             // `\\computer` has no files of its own, only what it shares. The shell knows how to ask.
-            let server = dir.strip_prefix("\\\\").is_some_and(|r| !r.trim_end_matches('\\').contains('\\'));
+            let server = clean.strip_prefix("\\\\").is_some_and(|r| !r.trim_end_matches('\\').contains('\\'));
             if server {
-                return shell_list(dir)
+                return shell_list(&clean)
                     .map(|v| v.into_iter().map(|(name, path, dir)| Entry { name, path, dir, kind: "Shared folder".into(), ..Default::default() }).collect())
                     .map_err(|e| e.message());
             }
-            let read = std::fs::read_dir(dir).map_err(|e| why(&e))?;
-            Ok(read
-                .flatten()
-                .filter_map(|f| {
-                    let name = f.file_name().to_string_lossy().into_owned();
-                    let path = join(dir, &name);
-                    // Fall back to symlink metadata so dangling links remain visible and deletable.
-                    let m = f.metadata().or_else(|_| std::fs::symlink_metadata(&path)).ok()?;
-                    Some(entry(name, path, &m))
-                })
-                .collect())
+            let mut out = Vec::new();
+            find_entries(&clean, |name, data| {
+                let path = join(&clean, &name);
+                out.push(entry_from_find(name, path, data));
+                true
+            })?;
+            Ok(out)
         }
         _ => Ok(vec![]),
     }
@@ -126,7 +266,7 @@ pub struct Thrown {
 impl Thrown {
     fn entry(self) -> Entry {
         let name = name_of(&self.is.was).to_string();
-        let m = std::fs::metadata(&self.path).ok();
+        let m = std::fs::metadata(raw::long_path(&self.path)).ok();
         let dir = m.as_ref().is_some_and(|m| m.is_dir());
         let from = sheen_apps::text::parent_of(&self.is.was).unwrap_or_default();
         Entry {
@@ -174,15 +314,17 @@ pub fn bin() -> Vec<Thrown> {
             continue;
         }
         let dir = format!("{l}:\\$Recycle.Bin\\{sid}");
-        for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let n = f.file_name().to_string_lossy().into_owned();
-            let Some(rest) = n.strip_prefix("$I") else { continue };
-            let path = format!("{dir}\\$R{rest}");
-            // Some notes outlive the thing itself.
-            if let (true, Some(is)) = (Path::new(&path).exists(), std::fs::read(f.path()).ok().and_then(|b| raw::binned(&b))) {
-                out.push(Thrown { path, is });
+        let _ = find_entries(&dir, |n, _| {
+            if let Some(rest) = n.strip_prefix("$I") {
+                let path = format!("{dir}\\$R{rest}");
+                let info_path = raw::long_path(&format!("{dir}\\{n}"));
+                let item_path = raw::long_path(&path);
+                if let (true, Some(is)) = (Path::new(&item_path).exists(), std::fs::read(&info_path).ok().and_then(|b| raw::binned(&b))) {
+                    out.push(Thrown { path, is });
+                }
             }
-        }
+            true
+        });
     }
     out
 }
@@ -251,8 +393,9 @@ pub fn recent() -> Vec<Entry> {
 /// Everything below a folder that has these words in its name. `go` says whether anybody still wants to know.
 pub fn search(root: &str, query: &str, go: impl Fn() -> bool, mut found: impl FnMut(Vec<Entry>)) {
     let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut roots = vec![root.to_string()];
+    let mut seen = HashSet::new();
+    let mut visited_dirs: HashSet<(u64, [u8; 16])> = HashSet::new();
+    let mut roots = vec![raw::display_path(root)];
     if root.is_empty() {
         // Everywhere: first what Windows has an index of, then the user's own folder.
         let v: Vec<Entry> = sheen_platform::files::search(query, 200).unwrap_or_default().into_iter().chain(sheen_platform::files::elsewhere(query, 200)).filter_map(|h| one(&h.path)).collect();
@@ -260,33 +403,45 @@ pub fn search(root: &str, query: &str, go: impl Fn() -> bool, mut found: impl Fn
         found(v);
         roots = std::env::var("USERPROFILE").into_iter().collect();
     }
-    let mut left: std::collections::VecDeque<String> = roots.into();
+    let mut left: VecDeque<String> = VecDeque::new();
+    for r in roots {
+        if let Some(fid) = dir_file_id(&r) {
+            if visited_dirs.insert(fid) {
+                left.push_back(r);
+            }
+        } else if !r.is_empty() {
+            left.push_back(r);
+        }
+    }
     let (mut batch, mut told) = (vec![], std::time::Instant::now());
     let mut n = 0;
     // The nearest folders first.
     while let Some(dir) = left.pop_front() {
-        if !go() {
-            return;
-        }
-        if n > 20_000 {
+        if !go() || n > 20_000 {
             break;
         }
-        for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let name = f.file_name().to_string_lossy().into_owned();
+        let _ = find_entries(&dir, |name, data| {
+            if !go() || n > 20_000 {
+                return false;
+            }
             let path = join(&dir, &name);
-            let Ok(m) = std::fs::symlink_metadata(&path) else { continue };
-            // A folder that is only a link would lead around in circles.
-            if m.is_dir() && !m.file_type().is_symlink() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
-                left.push_back(path.clone());
+            let is_dir = data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            if is_dir {
+                // Track visited (volume_serial, file_id) to terminate safely on symlink/junction cycles.
+                let enter = if let Some(fid) = dir_file_id(&path) { visited_dirs.insert(fid) } else { data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 };
+                if enter {
+                    left.push_back(path.clone());
+                }
             }
             if raw::matches(&name, &words) && (seen.is_empty() || !seen.contains(&path.to_lowercase())) {
                 n += 1;
-                batch.push(entry(name, path, &m));
+                batch.push(entry_from_find(name, path, data));
                 if n > 20_000 {
-                    break;
+                    return false;
                 }
             }
-        }
+            true
+        });
         if !batch.is_empty() && told.elapsed().as_millis() > 120 {
             found(std::mem::take(&mut batch));
             told = std::time::Instant::now();
@@ -301,7 +456,7 @@ pub fn search(root: &str, query: &str, go: impl Fn() -> bool, mut found: impl Fn
 pub fn glance(path: &str) -> Glance {
     use std::io::Read;
     let mut b = vec![];
-    std::fs::File::open(path).ok()?.take(48 << 10).read_to_end(&mut b).ok()?;
+    std::fs::File::open(raw::long_path(path)).ok()?.take(48 << 10).read_to_end(&mut b).ok()?;
     let wide = |b: &[u8], f: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| f(*c)).collect::<Vec<_>>());
     let s = match b.as_slice() {
         [0xFF, 0xFE, r @ ..] => wide(r, u16::from_le_bytes),
@@ -324,7 +479,7 @@ impl Watch {
             let mut own = HANDLE::default();
             // The thread has a handle of its own, so it does not matter who is done first.
             DuplicateHandle(GetCurrentProcess(), stop, GetCurrentProcess(), &mut own, 0, false, DUPLICATE_SAME_ACCESS).ok()?;
-            let (dir, own) = (dir.to_string(), own.0 as usize);
+            let (dir, own) = (raw::long_path(dir), own.0 as usize);
             util::thread("watch", move || {
                 let own = HANDLE(own as _);
                 let mut pause = 120;

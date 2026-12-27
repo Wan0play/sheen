@@ -50,8 +50,43 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+      - name: Derive release Ed25519 public key (if signing key configured)
+        env:
+          ED25519_SIGNING_KEY: ${{ secrets.ED25519_SIGNING_KEY }}
+        run: |
+          if [ -n "${ED25519_SIGNING_KEY:-}" ]; then
+            PUBKEY="$(cargo run --release --locked --example sign_release -- --pubkey | tr -d '\r\n')"
+            test "${#PUBKEY}" -eq 64
+            echo "SHEEN_RELEASE_PUBKEY=$PUBKEY" >> "$GITHUB_ENV"
+          fi
       - run: cargo build --release --locked -p sheen-shell
+      - name: Sign binary with Authenticode (if certificate configured)
+        env:
+          CERT_PFX_B64: ${{ secrets.CERT_PFX_B64 }}
+          CERT_PFX_PASS: ${{ secrets.CERT_PFX_PASS }}
+        run: |
+          if [ -n "${CERT_PFX_B64:-}" ]; then
+            printf '%s' "$CERT_PFX_B64" | base64 -d > cert.pfx
+            SIGNTOOL="$(find "/c/Program Files (x86)/Windows Kits/10/bin" -name signtool.exe -path '*/x64/*' | sort -V | tail -1)"
+            test -n "$SIGNTOOL"
+            "$SIGNTOOL" sign /f cert.pfx /p "$CERT_PFX_PASS" /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 target/release/sheen.exe
+            rm -f cert.pfx
+          fi
+      - name: Sign binary with Ed25519 (if signing key configured)
+        env:
+          ED25519_SIGNING_KEY: ${{ secrets.ED25519_SIGNING_KEY }}
+        run: |
+          if [ -n "${ED25519_SIGNING_KEY:-}" ]; then
+            cargo run --release --locked --example sign_release -- target/release/sheen.exe
+            test -f target/release/sheen.exe.sig
+          fi
       - name: It says what it should
         run: test "$(target/release/sheen.exe --version | tr -d '\r')" = "Sheen $V"
-      # Running copies look for a file of this name, and compare it with the sum GitHub keeps.
-      - run: gh release create "v$V" target/release/sheen.exe --target "$GITHUB_SHA" --title "Sheen $V" --notes-file notes.md
+      # Running copies look for a file of this name, and compare it with the sum and signature GitHub keeps.
+      - name: Publish GitHub Release
+        run: |
+          ASSETS=(target/release/sheen.exe)
+          if [ -f target/release/sheen.exe.sig ]; then
+            ASSETS+=(target/release/sheen.exe.sig)
+          fi
+          gh release create "v$V" "${ASSETS[@]}" --target "$GITHUB_SHA" --title "Sheen $V" --notes-file notes.md

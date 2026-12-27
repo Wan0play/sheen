@@ -1,8 +1,9 @@
 //! Alt+Tab: live pictures of every window, numbered, filtered by typing.
+use super::topic;
 use crate::state::*;
 use crate::ui::*;
 use sheen_core::i18n::tr;
-use sheen_core::rect;
+use sheen_core::{rect, Rect};
 
 const PAD: f32 = 16.0;
 const HEAD: f32 = 32.0;
@@ -45,14 +46,15 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     let n = st.switch.iter().filter(|h| st.wins.iter().any(|w| w.hwnd == **h)).count();
     let filter = if st.draft(Field::Filter).is_empty() { 0.0 } else { 40.0 };
     if n == 0 {
-        return (380.0, 130.0 + filter);
+        return (380.0f32.min((ctx.w - 24.0).max(240.0)), (130.0f32 + filter).min((ctx.h - 24.0).max(110.0)));
     }
     let (cols, cap, w, h) = layout(n, ctx);
     let shown = n.min(cap);
-    ((cols as f32 * w + 2.0 * PAD).max(260.0), (shown.div_ceil(cols) as f32 * h + 2.0 * PAD + filter).min(ctx.h - 24.0))
+    ((cols as f32 * w + 2.0 * PAD).max(260.0).min((ctx.w - 24.0).max(240.0)), (shown.div_ceil(cols) as f32 * h + 2.0 * PAD + filter).min((ctx.h - 24.0).max(120.0)))
 }
 
 pub fn draw(ui: &mut Ui) {
+    ui.read(topic::VIEW | topic::ICONS | topic::EDIT | topic::APPS);
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
     if !st.draft(Field::Filter).is_empty() {
@@ -61,7 +63,7 @@ pub fn draw(ui: &mut Ui) {
         ui.p.icon(g::SEARCH, f.cut_left(28.0), 14.0, c.dim);
         ui.edit(f, Field::Filter, "", 14.0);
     }
-    let visible: Vec<_> = st.switch.iter().enumerate().filter_map(|(i, hwnd)| st.wins.iter().find(|x| x.hwnd == *hwnd).map(|w| (i, *hwnd, w))).collect();
+    let visible = visible_wins(st);
     if visible.is_empty() {
         return ui.empty(a, g::WINDOW, tr("No windows"), if st.draft(Field::Filter).is_empty() { "" } else { tr("Nothing matches") });
     }
@@ -70,8 +72,39 @@ pub fn draw(ui: &mut Ui) {
     let page = sel_pos / cap.max(1);
     let start = page * cap;
     let end = (start + cap).min(visible.len());
+    let rows = (end - start).div_ceil(cols).max(1) as f32;
+    let total_h = rows * h;
+    if total_h > a.h + 0.5 {
+        ui.out.body = Some((a, total_h));
+        return;
+    }
+    draw_tiles(ui, a, &visible[start..end], cols, w, h);
+}
+
+pub fn body(ui: &mut Ui) {
+    ui.read(topic::VIEW | topic::ICONS | topic::EDIT | topic::APPS);
+    let st = ui.st;
+    let visible = visible_wins(st);
+    if visible.is_empty() {
+        return;
+    }
+    let (cols, cap, w, h) = layout(visible.len(), ui.ctx);
+    let sel_pos = visible.iter().position(|(i, _, _)| *i == st.selected).unwrap_or(0);
+    let page = sel_pos / cap.max(1);
+    let start = page * cap;
+    let end = (start + cap).min(visible.len());
+    draw_tiles(ui, ui.p.area(), &visible[start..end], cols, w, h);
+}
+
+fn visible_wins(st: &State) -> Vec<(usize, isize, &sheen_platform::wins::Win)> {
+    st.switch.iter().enumerate().filter_map(|(i, hwnd)| st.wins.iter().find(|x| x.hwnd == *hwnd).map(|w| (i, *hwnd, w))).collect()
+}
+
+fn draw_tiles(ui: &mut Ui, a: Rect, slice: &[(usize, isize, &sheen_platform::wins::Win)], cols: usize, w: f32, h: f32) {
+    let (st, c) = (ui.st, ui.c);
+    let w = w.min(a.w / cols as f32);
     let left = a.cx() - cols as f32 * w / 2.0;
-    for (slot, &(orig_i, hwnd, win)) in visible[start..end].iter().enumerate() {
+    for (slot, &(orig_i, hwnd, win)) in slice.iter().enumerate() {
         let id = st.owner.get(&hwnd).cloned().unwrap_or_default();
         let r = rect(left + (slot % cols) as f32 * w, a.y + (slot / cols) as f32 * h, w, h).inset(4.0, 4.0);
         let on = orig_i == st.selected;

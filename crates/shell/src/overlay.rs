@@ -265,6 +265,9 @@ impl Overlay {
     /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour. `mixed`: of the picture
     /// only while nothing else is behind the islands. `clear`: Windows does not blur, so see through it.
     pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>, mixed: bool, clear: bool) -> Result<()> {
+        if self.gfx.needs_recover() {
+            let _ = self.gfx.recover();
+        }
         let backdrop = match wall {
             _ if solid => Backdrop::Solid,
             Some(b) => {
@@ -285,6 +288,13 @@ impl Overlay {
             None => Backdrop::Live,
         };
         self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
+        self.style.recover()?;
+        for (s, c) in self.leaving.drain(..) {
+            let _ = match c {
+                Some(c) => self.bars.Children().and_then(|k| k.Remove(&c.visual)),
+                None => self.panels.Children().and_then(|k| k.Remove(&s.glass.root)),
+            };
+        }
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
             s.redo(&cx, &self.style)?;
@@ -296,6 +306,18 @@ impl Overlay {
             }
         }
         self.settle(Duration::ZERO)
+    }
+
+    /// Recover glass/shadow surfaces after a graphics device reset without replacing the whole overlay.
+    pub fn recover(&mut self, st: &State, motion: Motion) -> Result<()> {
+        self.style.recover()?;
+        let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+            s.glass.recover(&self.style, &st.pal)?;
+            s.redo(&cx, &self.style)?;
+        }
+        self.sync_thumbs();
+        Ok(())
     }
     /// Whether anything but the wallpaper is behind the islands.
     pub fn calm(&mut self, on: bool, motion: Motion) {
@@ -590,7 +612,15 @@ impl Overlay {
     }
     fn wanted_pictures(&self) -> Vec<(isize, Rect)> {
         let k = self.scale;
-        [&self.sheet, &self.pop, &self.cargo].into_iter().flatten().flat_map(|s| s.page.out.thumbs.iter().map(move |(h, r)| (*h, px(r.offset(s.rect.x, s.rect.y), k)))).collect()
+        [&self.sheet, &self.pop, &self.cargo].into_iter().flatten().flat_map(|s| s.page.thumbs().into_iter().map(move |(h, r)| (h, px(r.offset(s.rect.x, s.rect.y), k)))).collect()
+    }
+    pub fn sync_thumbs(&mut self) {
+        let list = self.wanted_pictures();
+        if list.is_empty() {
+            self.thumbs.clear();
+        } else if self.thumbs_at.is_none() {
+            self.thumbs.show(&list, 9.0 * self.scale);
+        }
     }
 
     /// Take clicks exactly where there is glass.
@@ -939,6 +969,7 @@ impl Drop for Overlay {
     fn drop(&mut self) {
         self.thumbs.clear();
         self.strip = None;
+        crate::input::detach_ime(self.input);
         crate::uia::forget(self.input);
         crate::drop::refuse(self.input);
         win::destroy(self.input);

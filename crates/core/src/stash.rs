@@ -1,8 +1,9 @@
 //! What was copied, newest first: texts, files, pictures, codes from messages.
 use crate::color::Color;
 use crate::i18n::tr;
-use crate::search::fold;
+use crate::search::{fold, fold_str};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 /// The clipboard can report the same capture more than once. Use the stash's
@@ -47,7 +48,7 @@ pub struct Picture {
     pub shot: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StashItem {
     pub id: u64,
     pub at: i64,
@@ -55,6 +56,14 @@ pub struct StashItem {
     pub kind: StashKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<Picture>,
+    #[serde(skip)]
+    pub(crate) folded: String,
+}
+
+impl PartialEq for StashItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.at == other.at && self.pinned == other.pinned && self.kind == other.kind && self.picture == other.picture
+    }
 }
 
 /// A part of the list.
@@ -113,25 +122,55 @@ impl StashItem {
             Sort::Files => matches!(self.kind, StashKind::Files(_)),
         }
     }
+    /// Pre-folds the searchable text blob once so `Stash::find` does zero per-item allocation.
+    pub fn hydrate(&mut self) {
+        self.folded = self.compute_words();
+    }
     /// What a search looks through.
-    fn words(&self) -> String {
+    fn compute_words(&self) -> String {
         const FAR: usize = 20_000;
-        let mut t = match &self.kind {
-            StashKind::Text(t) => t.chars().take(FAR).collect(),
-            StashKind::Files(f) => f.iter().flat_map(|f| [f.as_str(), "\n"]).collect(),
-            StashKind::Code { code, from } => format!("{code}\n{from}\ncode\n{}", tr("Code")),
-            StashKind::Image(_) => String::new(),
+        let mut out = String::new();
+        let push_folded = |out: &mut String, s: &str| {
+            out.extend(s.chars().map(fold));
         };
+        match &self.kind {
+            StashKind::Text(t) => {
+                out.extend(t.chars().take(FAR).map(fold));
+            }
+            StashKind::Files(f) => {
+                for p in f {
+                    push_folded(&mut out, p);
+                    out.push('\n');
+                }
+            }
+            StashKind::Code { code, from } => {
+                push_folded(&mut out, code);
+                out.push('\n');
+                push_folded(&mut out, from);
+                out.push_str("\ncode\n");
+                push_folded(&mut out, tr("Code"));
+            }
+            StashKind::Image(_) => {}
+        }
         if self.face().is_some() {
-            t += &format!("\npicture\n{}", tr("Picture"));
+            out.push_str("\npicture\n");
+            push_folded(&mut out, tr("Picture"));
         }
         if self.shot() {
-            t += &format!("\nscreenshot\n{}", tr("Screenshot"));
+            out.push_str("\nscreenshot\n");
+            push_folded(&mut out, tr("Screenshot"));
         }
         if self.link().is_some() {
-            t += "\nlink";
+            out.push_str("\nlink");
         }
-        t.chars().map(fold).collect()
+        out
+    }
+    fn words(&self) -> Cow<'_, str> {
+        if !self.folded.is_empty() {
+            Cow::Borrowed(&self.folded)
+        } else {
+            Cow::Owned(self.compute_words())
+        }
     }
     fn weight(&self) -> u64 {
         match &self.kind {
@@ -192,8 +231,12 @@ impl<'de> Deserialize<'de> for Stash {
             items: Vec<StashItem>,
             next: u64,
         }
-        let raw = Raw::deserialize(deserializer)?;
-        let max_id = raw.items.iter().map(|i| i.id).max().unwrap_or(0);
+        let mut raw = Raw::deserialize(deserializer)?;
+        let mut max_id = 0u64;
+        for item in &mut raw.items {
+            max_id = max_id.max(item.id);
+            item.hydrate();
+        }
         Ok(Self { items: raw.items, next: raw.next.max(max_id) })
     }
 }
@@ -206,6 +249,26 @@ impl Stash {
     const PICTURE_BYTES: u64 = 400_000_000;
     const TEXT_BYTES: u64 = 1_500_000;
 
+    /// Re-hydrates all cached search blobs (e.g. after a UI language switch).
+    pub fn hydrate_all(&mut self) {
+        for item in &mut self.items {
+            item.hydrate();
+        }
+    }
+
+    pub fn add(&mut self, kind: StashKind, at: i64, picture: Option<Picture>) -> Vec<String> {
+        self.push(kind, at, picture)
+    }
+
+    pub fn pin(&mut self, id: u64, pinned: bool) -> bool {
+        let Some(item) = self.items.iter_mut().find(|i| i.id == id) else {
+            return false;
+        };
+        item.pinned = pinned;
+        item.hydrate();
+        true
+    }
+
     /// The same thing copied again moves up. Returns image files that fell out.
     pub fn push(&mut self, kind: StashKind, at: i64, picture: Option<Picture>) -> Vec<String> {
         let max_id = self.items.iter().map(|i| i.id).max().unwrap_or(0);
@@ -216,13 +279,14 @@ impl Stash {
             Some(i) => self.items.remove(i),
             None => {
                 self.next += 1;
-                StashItem { id: self.next, at, pinned: false, kind, picture: None }
+                StashItem { id: self.next, at, pinned: false, kind, picture: None, folded: String::new() }
             }
         };
         new.at = at;
         if let Some(p) = picture {
             new.picture = Some(Picture { shot: p.shot || new.shot(), ..p });
         }
+        new.hydrate();
         let image = new.is_image();
         self.items.insert(0, new);
         self.trim(image)
@@ -230,15 +294,30 @@ impl Stash {
     /// Let go of the oldest ones of a kind while there are too many. The newest always stays.
     fn trim(&mut self, image: bool) -> Vec<String> {
         let (most, bytes) = if image { (Self::PICTURES, Self::PICTURE_BYTES) } else { (Self::OTHERS, Self::TEXT_BYTES) };
-        let mut gone = vec![];
-        loop {
-            let of: Vec<usize> = (0..self.items.len()).filter(|&i| !self.items[i].pinned && self.items[i].is_image() == image).collect();
-            let sum: u64 = of.iter().map(|&i| self.items[i].weight()).sum();
-            match of.last() {
-                Some(&last) if of.len() > 1 && (of.len() > most || sum > bytes) => gone.push(self.items.remove(last)),
-                _ => return images(&gone),
+        let mut count = 0usize;
+        let mut sum = 0u64;
+        let mut capped = false;
+        let mut kept = Vec::with_capacity(self.items.len());
+        let mut gone = Vec::new();
+        for item in self.items.drain(..) {
+            if item.pinned || item.is_image() != image {
+                kept.push(item);
+                continue;
+            }
+            let w = item.weight();
+            if count == 0 || (!capped && count < most && sum.saturating_add(w) <= bytes) {
+                count += 1;
+                sum = sum.saturating_add(w);
+                kept.push(item);
+            } else {
+                capped = true;
+                gone.push(item);
             }
         }
+        self.items = kept;
+        // Preserve oldest-first order for dropped image filenames.
+        gone.reverse();
+        images(&gone)
     }
     pub fn get(&self, id: u64) -> Option<&StashItem> {
         self.items.iter().find(|i| i.id == id)
@@ -256,16 +335,28 @@ impl Stash {
     }
     /// What fits a query, pinned ones first, then the newest. Every word has to be in there somewhere.
     pub fn find(&self, query: &str, sort: Sort) -> Vec<u64> {
-        let words: Vec<String> = query.split_whitespace().map(|w| w.chars().map(fold).collect()).collect();
-        let mut v: Vec<&StashItem> = self.items.iter().filter(|i| i.is(sort)).collect();
-        if !words.is_empty() {
-            v.retain(|i| {
-                let t = i.words();
-                words.iter().all(|w| t.contains(w.as_str()))
-            });
+        let folded_query = fold_str(query);
+        let words: Vec<&str> = folded_query.split_whitespace().collect();
+        let mut pinned_ids = Vec::new();
+        let mut other_ids = Vec::new();
+        for item in &self.items {
+            if !item.is(sort) {
+                continue;
+            }
+            if !words.is_empty() {
+                let hay = item.words();
+                if !words.iter().all(|w| hay.contains(w)) {
+                    continue;
+                }
+            }
+            if item.pinned {
+                pinned_ids.push(item.id);
+            } else {
+                other_ids.push(item.id);
+            }
         }
-        v.sort_by_key(|i| !i.pinned);
-        v.iter().map(|i| i.id).collect()
+        pinned_ids.extend(other_ids);
+        pinned_ids
     }
 }
 
@@ -371,7 +462,7 @@ mod tests {
     }
     #[test]
     fn knows_what_it_is() {
-        let of = |k| StashItem { id: 1, at: 0, pinned: false, kind: k, picture: None };
+        let of = |k| StashItem { id: 1, at: 0, pinned: false, kind: k, picture: None, folded: String::new() };
         assert_eq!(of(text(" https://a.example/x \n")).link(), Some("https://a.example/x"));
         assert_eq!(of(text("see https://a.example/x")).link(), None);
         assert!(of(text("#7aa2f7")).color().is_some() && of(text("#7aa2f")).color().is_none() && of(text("#general")).color().is_none());
@@ -402,5 +493,20 @@ mod tests {
         s.push(text("new"), 6, None);
         assert_ne!(s.items[0].id, s.items[1].id);
         assert!(s.items[0].id >= 8);
+        assert!(!s.items[0].folded.is_empty());
+        assert!(!s.items[1].folded.is_empty());
+    }
+
+    #[test]
+    fn hydrates_pins_and_trims_linearly() {
+        let mut s = Stash::default();
+        for i in 0..1000 {
+            s.add(text(&format!("item {i} żółć")), i as i64, None);
+        }
+        assert_eq!(s.items.len(), Stash::OTHERS);
+        let top_id = s.items[0].id;
+        assert!(s.pin(top_id, true));
+        assert!(s.items[0].pinned);
+        assert_eq!(s.find("zolc 999", Sort::All), [top_id]);
     }
 }

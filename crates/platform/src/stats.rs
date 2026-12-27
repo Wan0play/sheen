@@ -50,6 +50,8 @@ pub struct Sampler {
     drives: HashMap<u32, (i64, i64)>,
     /// `(creation_time, kernel + user)` per PID for `top()`.
     per_process: HashMap<u32, (u64, u64)>,
+    /// Bounded `(pid, created_ft) -> exe` cache avoiding per-tick `QueryFullProcessImageNameW`.
+    exe_cache: HashMap<(u32, u64), String>,
     process_total: u64,
     top_at: Option<Instant>,
 }
@@ -108,6 +110,7 @@ impl Sampler {
     /// Drop cached per-process timings so reopening the widget starts fresh.
     pub fn clear_top(&mut self) {
         self.per_process.clear();
+        self.exe_cache.clear();
         self.process_total = 0;
         self.top_at = None;
     }
@@ -135,17 +138,21 @@ impl Sampler {
                     let mem = if GetProcessMemoryInfo(p, &mut c as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32).is_ok() { c.PrivateUsage as u64 } else { 0 };
                     let (mut a, mut b, mut k, mut u) = Default::default();
                     let times_ok = GetProcessTimes(p, &mut a, &mut b, &mut k, &mut u).is_ok();
-                    let mut len = buf.len() as u32;
-                    let exe = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).map(|_| String::from_utf16_lossy(&buf[..len as usize])).unwrap_or_default();
-                    let _ = CloseHandle(p);
-                    let cpu = if times_ok {
+                    let (cpu, exe) = if times_ok {
                         let (created, used) = (ft(a), ft(k) + ft(u));
                         let c = process_cpu(self.per_process.get(&pid).copied(), created, used, dt);
                         seen.insert(pid, (created, used));
-                        c
+                        let exe = cached_exe(&mut self.exe_cache, pid, created, || {
+                            let mut len = buf.len() as u32;
+                            QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).map(|_| String::from_utf16_lossy(&buf[..len as usize])).unwrap_or_default()
+                        });
+                        (c, exe)
                     } else {
-                        0.0
+                        let mut len = buf.len() as u32;
+                        let exe = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).map(|_| String::from_utf16_lossy(&buf[..len as usize])).unwrap_or_default();
+                        (0.0, exe)
                     };
+                    let _ = CloseHandle(p);
                     if !exe.is_empty() {
                         let entry = by_exe.entry(exe).or_insert((0.0, 0));
                         entry.0 += cpu;
@@ -156,6 +163,7 @@ impl Sampler {
             }
             let _ = CloseHandle(s);
         }
+        self.exe_cache.retain(|&(pid, created), _| seen.get(&pid).is_some_and(|&(c, _)| c == created));
         self.per_process = seen;
         self.process_total = total;
         self.top_at = Some(now);
@@ -168,6 +176,21 @@ impl Sampler {
         out.truncate(n);
         out
     }
+}
+
+const EXE_CACHE_CAP: usize = 2048;
+fn cached_exe(cache: &mut HashMap<(u32, u64), String>, pid: u32, created: u64, resolve: impl FnOnce() -> String) -> String {
+    if let Some(hit) = cache.get(&(pid, created)) {
+        return hit.clone();
+    }
+    let exe = resolve();
+    if !exe.is_empty() {
+        if cache.len() >= EXE_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert((pid, created), exe.clone());
+    }
+    exe
 }
 
 fn process_cpu(old: Option<(u64, u64)>, created: u64, used: u64, dt: u64) -> f32 {
@@ -315,5 +338,26 @@ mod tests {
         assert_eq!(net_rates(Some((5, 1_000, 500, t0)), Some((5, 3_000, 1_500, t1))), (1_000.0, 500.0));
         assert_eq!(net_rates(Some((5, 1_000, 500, t0)), Some((9, 999_999, 888_888, t1))), (0.0, 0.0));
         assert_eq!(net_rates(Some((5, 1_000, 500, t0)), None), (0.0, 0.0));
+    }
+    #[test]
+    fn exe_cache_hits_and_distinguishes_reused_pids() {
+        let mut cache = HashMap::new();
+        let mut calls = 0usize;
+        let first = cached_exe(&mut cache, 42, 1000, || {
+            calls += 1;
+            "C:\\app1.exe".into()
+        });
+        let second = cached_exe(&mut cache, 42, 1000, || {
+            calls += 1;
+            "C:\\wrong.exe".into()
+        });
+        let reused = cached_exe(&mut cache, 42, 2000, || {
+            calls += 1;
+            "C:\\app2.exe".into()
+        });
+        assert_eq!(first, "C:\\app1.exe");
+        assert_eq!(second, "C:\\app1.exe");
+        assert_eq!(reused, "C:\\app2.exe");
+        assert_eq!(calls, 2);
     }
 }

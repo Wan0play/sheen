@@ -1,17 +1,23 @@
 //! Measuring: processes, processor, memory, disks, network, graphics; what starts with Windows; services.
 use sheen_apps::raw::{self, Raw};
-use sheen_apps::tasks::{DiskNow, NetNow, Now, Priority, Proc, Service, Start};
+use sheen_apps::tasks::{DiskNow, NetNow, Now, Priority, Proc, Service, ServiceMode, Start};
 use sheen_platform::stats;
 use sheen_platform::util::{self, reg_bytes, reg_keys, reg_text, reg_u32};
 use sheen_platform::wins;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use windows::core::*;
+use windows::Wdk::Graphics::Direct3D::*;
 use windows::Wdk::System::SystemInformation::*;
+use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::System::Diagnostics::Debug::*;
 use windows::Win32::System::Performance::*;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::Registry::*;
@@ -21,25 +27,262 @@ use windows::Win32::System::Threading::*;
 
 /// Without these there is no Windows.
 const VITAL: &[&str] = &["system", "registry", "secure system", "memory compression", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "lsaiso.exe"];
+const MAX_NAMES: usize = 2048;
 
-/// What stays the same for as long as a process lives.
+static ECO_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// What stays the same for as long as a process lives (plus incrementally refreshed `eco`).
 #[derive(Clone)]
 struct Known {
     created: u64,
     exe: String,
     name: String,
+    cmd: String,
+    eco: bool,
+    eco_tick: u64,
 }
+
+#[derive(Default)]
+struct NameLru {
+    map: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+impl NameLru {
+    fn get_or_insert(&mut self, key: String, f: impl FnOnce(&str) -> String) -> String {
+        if let Some(v) = self.map.get(&key).cloned() {
+            if self.order.back().is_none_or(|b| b != &key) {
+                if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                    self.order.remove(pos);
+                    self.order.push_back(key);
+                }
+            }
+            return v;
+        }
+        let val = f(&key);
+        while self.map.len() >= MAX_NAMES {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val.clone());
+        val
+    }
+}
+
+#[derive(Default)]
+pub struct MultiGpu {
+    query: PDH_HQUERY,
+    counter: PDH_HCOUNTER,
+    memory: PDH_HCOUNTER,
+    d3d_handles: HashMap<u64, u32>,
+    pub selected: usize,
+    pub by_process: HashMap<u32, f32>,
+}
+impl Drop for MultiGpu {
+    fn drop(&mut self) {
+        if !self.query.0.is_null() {
+            unsafe {
+                PdhCloseQuery(self.query);
+            }
+        }
+        for (_, h) in self.d3d_handles.drain() {
+            unsafe {
+                let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: h });
+            }
+        }
+    }
+}
+
+struct AdapterInfo {
+    id: String,
+    name: String,
+    total: u64,
+    luid: LUID,
+    software: bool,
+}
+
+#[derive(Default)]
+struct GpuSample {
+    engines: Vec<(String, f32)>,
+    name: String,
+    memory: u64,
+    total: u64,
+    heat: Option<u32>,
+    adapters: Vec<String>,
+    index: usize,
+}
+
+impl MultiGpu {
+    fn adapters() -> Vec<AdapterInfo> {
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return out };
+            while let Ok(a) = factory.EnumAdapters1(out.len() as u32) {
+                let Ok(d) = a.GetDesc1() else { break };
+                let luid = d.AdapterLuid;
+                let software = d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (d.VendorId == 0x1414 && d.DeviceId == 0x8c);
+                out.push(AdapterInfo { id: format!("0x{:08X}_0x{:08X}", luid.HighPart as u32, luid.LowPart), name: util::text(&d.Description), total: d.DedicatedVideoMemory as u64, luid, software });
+            }
+        }
+        let hw: Vec<_> = out.into_iter().filter(|a| !a.software).collect();
+        hw
+    }
+    fn read_pdh(&mut self) -> Option<Vec<(String, f64)>> {
+        unsafe {
+            if self.query.0.is_null() {
+                if PdhOpenQueryW(PCWSTR::null(), 0, &mut self.query) != 0 {
+                    return None;
+                }
+                if PdhAddEnglishCounterW(self.query, w!(r"\GPU Engine(*)\Utilization Percentage"), 0, &mut self.counter) != 0 {
+                    PdhCloseQuery(self.query);
+                    self.query = PDH_HQUERY::default();
+                    return None;
+                }
+                PdhAddEnglishCounterW(self.query, w!(r"\GPU Adapter Memory(*)\Dedicated Usage"), 0, &mut self.memory);
+            }
+            if PdhCollectQueryData(self.query) != 0 {
+                return None;
+            }
+            pdh_values(self.counter)
+        }
+    }
+    fn sample(&mut self, index: usize) -> GpuSample {
+        let mut adapters = Self::adapters();
+        if adapters.is_empty() {
+            self.by_process.clear();
+            return Default::default();
+        }
+        adapters.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
+        let names: Vec<String> = adapters.iter().map(|a| a.name.clone()).collect();
+        let idx = index.min(adapters.len().saturating_sub(1));
+        self.selected = idx;
+        let dev = &adapters[idx];
+        let samples = self.read_pdh().unwrap_or_default();
+        let mut phys_index = 0u32;
+        let filtered: Vec<(String, f64)> = samples
+            .into_iter()
+            .filter(|(name, _)| {
+                name.split_once("_luid_").and_then(|(_, k)| k.split_once("_phys_")).is_some_and(|(id, rest)| {
+                    if id.eq_ignore_ascii_case(&dev.id) {
+                        if let Some(p) = rest.split_once("_eng_").and_then(|(p, _)| p.parse::<u32>().ok()) {
+                            phys_index = phys_index.min(p);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                })
+            })
+            .collect();
+        self.by_process.clear();
+        let mut totals: HashMap<&str, f64> = HashMap::new();
+        for (name, val) in &filtered {
+            if let Some(pid) = name.strip_prefix("pid_").and_then(|r| r.split('_').next()?.parse::<u32>().ok()) {
+                let v = (*val as f32 / 100.0).clamp(0.0, 1.0);
+                let e = self.by_process.entry(pid).or_default();
+                *e = e.max(v);
+            }
+            if val.is_finite() && *val >= 0.0 {
+                if let Some((_, eng)) = name.split_once("_luid_") {
+                    *totals.entry(eng).or_insert(0.0) += *val;
+                }
+            }
+        }
+        let mut types: HashMap<String, f32> = HashMap::new();
+        for (eng, val) in totals {
+            if let Some((_, kind)) = eng.split_once("_engtype_") {
+                let peak = types.entry(kind.replace('_', " ")).or_insert(0.0f32);
+                *peak = peak.max((val as f32 / 100.0).min(1.0));
+            }
+        }
+        let mut engines: Vec<_> = types.into_iter().collect();
+        engines.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+
+        let mem_prefix = format!("luid_{}_phys_", dev.id);
+        let used = pdh_values(self.memory).and_then(|rows| rows.into_iter().find(|(k, _)| k.to_ascii_lowercase().starts_with(&mem_prefix.to_ascii_lowercase())).map(|(_, v)| v as u64)).unwrap_or(0);
+        let heat = self.query_temp(dev.luid, phys_index);
+        GpuSample { engines, name: dev.name.clone(), memory: used, total: dev.total, heat, adapters: names, index: idx }
+    }
+    fn query_temp(&mut self, luid: LUID, phys: u32) -> Option<u32> {
+        let key = ((luid.HighPart as u32 as u64) << 32) | (luid.LowPart as u64);
+        let h = *self.d3d_handles.entry(key).or_insert_with(|| unsafe {
+            let mut open = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: luid, ..Default::default() };
+            if D3DKMTOpenAdapterFromLuid(&mut open).is_ok() {
+                open.hAdapter
+            } else {
+                0
+            }
+        });
+        if h == 0 {
+            self.d3d_handles.remove(&key);
+            return None;
+        }
+        let mut data = D3DKMT_ADAPTER_PERFDATA { PhysicalAdapterIndex: phys, ..Default::default() };
+        let mut req = D3DKMT_QUERYADAPTERINFO { hAdapter: h, Type: KMTQAITYPE_ADAPTERPERFDATA, pPrivateDriverData: (&raw mut data).cast(), PrivateDriverDataSize: size_of_val(&data) as u32 };
+        if unsafe { D3DKMTQueryAdapterInfo(&mut req) }.is_ok() {
+            if (1..=1500).contains(&data.Temperature) {
+                return Some((data.Temperature + 5) / 10);
+            }
+            return None;
+        }
+        if let Some(old) = self.d3d_handles.remove(&key) {
+            unsafe {
+                let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: old });
+            }
+        }
+        None
+    }
+}
+
+fn pdh_values(counter: PDH_HCOUNTER) -> Option<Vec<(String, f64)>> {
+    if counter.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let (mut bytes, mut count) = (0u32, 0u32);
+        let mut items = Vec::new();
+        let mut status = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, None);
+        for _ in 0..3 {
+            if status != PDH_MORE_DATA || bytes == 0 {
+                break;
+            }
+            items.resize((bytes as usize).div_ceil(size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>()), PDH_FMT_COUNTERVALUE_ITEM_W::default());
+            status = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, Some(items.as_mut_ptr()));
+        }
+        if status != 0 {
+            return None;
+        }
+        Some(
+            items
+                .get(..count as usize)?
+                .iter()
+                .filter_map(|item| {
+                    if item.FmtValue.CStatus > 1 || item.szName.is_null() {
+                        return None;
+                    }
+                    Some((item.szName.to_string().ok()?, item.FmtValue.Anonymous.doubleValue))
+                })
+                .collect(),
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct Sampler {
     known: HashMap<u32, Known>,
-    names: HashMap<String, String>,
+    names: NameLru,
     /// Processor time, bytes read and written.
     was: HashMap<u32, (u64, u64)>,
     at: Option<Instant>,
+    tick: u64,
     cores: Vec<(u64, u64)>,
     drives: HashMap<u32, stats_at::Work>,
     nets: HashMap<u64, (u64, u64)>,
-    gpu: sheen_platform::gpu::Gpu,
+    gpu: MultiGpu,
+    pub gpu_index: usize,
     windows: wins::Lister,
     clock: Clock,
     cpu_name: Option<String>,
@@ -131,7 +374,9 @@ impl Sampler {
         let cpu = if cores.is_empty() { 0.0 } else { cores.iter().sum::<f32>() / cores.len() as f32 };
         self.cores = cores_now;
 
-        let (engines, gpu) = self.gpu.sample(true);
+        self.tick = self.tick.saturating_add(1);
+        let eco_dirty = ECO_DIRTY.swap(false, Ordering::AcqRel);
+        let gpu = self.gpu.sample(self.gpu_index);
         let mut titles: HashMap<u32, (Vec<String>, bool)> = HashMap::new();
         for w in self.windows.list() {
             let e = titles.entry(w.pid).or_default();
@@ -151,7 +396,7 @@ impl Sampler {
             }
             threads += r.threads;
             handles += r.handles;
-            let k = self.known(&r);
+            let k = self.known(&r, eco_dirty);
             let old = self.was.get(&r.pid).filter(|_| k.1);
             let k = k.0;
             let io = r.read.wrapping_add(r.written);
@@ -164,6 +409,7 @@ impl Sampler {
                 parent: r.parent,
                 vital: r.pid <= 4 || VITAL.contains(&r.name.to_lowercase().as_str()),
                 exe: k.exe,
+                cmd: k.cmd,
                 name: k.name,
                 windows,
                 hung,
@@ -173,7 +419,7 @@ impl Sampler {
                 gpu: self.gpu.by_process.get(&r.pid).copied().unwrap_or(0.0),
                 threads: r.threads,
                 handles: r.handles,
-                eco: eco(r.pid),
+                eco: k.eco,
             });
         }
         self.was = was;
@@ -197,23 +443,32 @@ impl Sampler {
             cached: p.SystemCache as u64 * page,
             disks: self.disks(),
             nets: self.nets(secs),
-            gpu: engines,
+            gpu: gpu.engines,
             gpu_name: gpu.name,
-            gpu_memory: gpu.used.unwrap_or(0),
+            gpu_memory: gpu.memory,
             gpu_total: gpu.total,
-            gpu_heat: gpu.temperature,
+            gpu_heat: gpu.heat,
+            gpu_adapters: gpu.adapters,
+            gpu_index: gpu.index,
             threads,
             handles,
             uptime: unsafe { GetTickCount64() } / 1000,
             admin: *self.admin.get_or_insert_with(|| wins::elevated(std::process::id())),
         }
     }
-    /// Its file and name, and whether it was there the last time: numbers of processes are used again.
-    fn known(&mut self, r: &Raw) -> (Known, bool) {
-        if let Some(k) = self.known.get(&r.pid).filter(|k| k.created == r.created) {
+    /// Its file, command line, name, and incrementally cached `eco` state by `(pid, created_ft)`.
+    fn known(&mut self, r: &Raw, eco_dirty: bool) -> (Known, bool) {
+        let tick = self.tick;
+        if let Some(k) = self.known.get_mut(&r.pid).filter(|k| k.created == r.created) {
+            // Query eco incrementally (on dirty signal or staggered 1/16th slice) instead of OpenProcess on all ~300 PIDs every second.
+            if r.pid > 4 && (eco_dirty || (tick.saturating_sub(k.eco_tick) >= 16 && (r.pid % 16) as u64 == (tick % 16))) {
+                k.eco = eco(r.pid);
+                k.eco_tick = tick;
+            }
             return (k.clone(), true);
         }
         let exe = util::process_path(r.pid).unwrap_or_default();
+        let cmd = if r.pid > 4 { process_command_line(r.pid) } else { String::new() };
         let name = if exe.is_empty() {
             match r.name.strip_suffix(".exe") {
                 Some("svchost") => "Service Host".into(),
@@ -230,9 +485,10 @@ impl Sampler {
                 None => r.name.clone(),
             }
         } else {
-            self.names.entry(exe.to_lowercase()).or_insert_with(|| wins::describe(&exe)).clone()
+            self.names.get_or_insert(exe.to_lowercase(), |_| wins::describe(&exe))
         };
-        let k = Known { created: r.created, exe, name };
+        let eco_now = if r.pid > 4 { eco(r.pid) } else { false };
+        let k = Known { created: r.created, exe, name, cmd, eco: eco_now, eco_tick: tick };
         self.known.insert(r.pid, k.clone());
         (k, false)
     }
@@ -305,6 +561,58 @@ impl Drop for Clock {
     }
 }
 
+fn process_command_line(pid: u32) -> String {
+    open(pid, PROCESS_QUERY_LIMITED_INFORMATION, |p| unsafe {
+        let mut need = 0u32;
+        let mut buf = vec![0u64; 256];
+        let mut st = NtQueryInformationProcess(p, ProcessCommandLineInformation, buf.as_mut_ptr() as _, (buf.len() * 8) as u32, &mut need);
+        if st.is_err() && need as usize > buf.len() * 8 && need <= 256 * 1024 {
+            buf.resize((need as usize).div_ceil(8) + 8, 0);
+            st = NtQueryInformationProcess(p, ProcessCommandLineInformation, buf.as_mut_ptr() as _, (buf.len() * 8) as u32, &mut need);
+        }
+        st.ok()?;
+        let base = buf.as_ptr() as usize;
+        let end = base + buf.len() * 8;
+        let us = &*(buf.as_ptr() as *const UNICODE_STRING);
+        let ptr = us.Buffer.0 as usize;
+        let len_bytes = us.Length as usize;
+        if us.Buffer.is_null() || len_bytes == 0 || ptr < base || ptr.saturating_add(len_bytes) > end {
+            return Ok(String::new());
+        }
+        let words = std::slice::from_raw_parts(us.Buffer.0, len_bytes / 2);
+        Ok(String::from_utf16_lossy(words))
+    })
+    .unwrap_or_default()
+}
+pub fn get_affinity(pid: u32) -> Result<(usize, usize)> {
+    open(pid, PROCESS_QUERY_LIMITED_INFORMATION, |p| unsafe {
+        let (mut proc_mask, mut sys_mask) = (0usize, 0usize);
+        GetProcessAffinityMask(p, &mut proc_mask, &mut sys_mask)?;
+        Ok((proc_mask, sys_mask))
+    })
+}
+pub fn set_affinity(pid: u32, mask: usize) -> Result<()> {
+    open(pid, PROCESS_SET_INFORMATION, |p| unsafe { SetProcessAffinityMask(p, mask) })
+}
+pub fn dump(pid: u32) -> std::result::Result<String, String> {
+    let exe_name = util::process_path(pid).map(|p| util::file_stem(&p)).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("pid-{pid}"));
+    let dumps_dir = util::data_dir().join("dumps");
+    std::fs::create_dir_all(&dumps_dir).map_err(|e| e.to_string())?;
+    let out_path = dumps_dir.join(format!("{exe_name}-{pid}-{}.dmp", util::now()));
+    let file = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
+    let res = open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, |p| unsafe {
+        let kind = MiniDumpWithFullMemoryInfo | MiniDumpWithHandleData | MiniDumpWithUnloadedModules | MiniDumpNormal;
+        MiniDumpWriteDump(p, pid, HANDLE(file.as_raw_handle() as _), kind, None, None, None)
+    });
+    drop(file);
+    match res {
+        Ok(()) => Ok(out_path.to_string_lossy().into_owned()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_path);
+            Err(if e.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) { "Creating this dump needs administrator rights".into() } else { e.message() })
+        }
+    }
+}
 fn open<T>(pid: u32, rights: PROCESS_ACCESS_RIGHTS, f: impl FnOnce(HANDLE) -> Result<T>) -> Result<T> {
     unsafe {
         let p = OpenProcess(rights, false, pid)?;
@@ -324,14 +632,18 @@ pub fn set_eco(pid: u32, on: bool) -> Result<()> {
         ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         StateMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
     };
-    open(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, |p| unsafe {
+    let r = open(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, |p| unsafe {
         if on {
             SetPriorityClass(p, IDLE_PRIORITY_CLASS)?;
         } else if GetPriorityClass(p) == IDLE_PRIORITY_CLASS.0 {
             SetPriorityClass(p, NORMAL_PRIORITY_CLASS)?;
         }
         SetProcessInformation(p, ProcessPowerThrottling, &s as *const _ as _, size_of_val(&s) as u32)
-    })
+    });
+    if r.is_ok() {
+        ECO_DIRTY.store(true, Ordering::Release);
+    }
+    r
 }
 pub fn set_priority(pid: u32, to: Priority) -> Result<()> {
     let c = match to {
@@ -495,17 +807,67 @@ fn mode(m: SC_HANDLE, name: PWSTR) -> String {
         let mut b = vec![0u64; 1024];
         let mut need = 0;
         let ok = QueryServiceConfigW(s, Some(b.as_mut_ptr() as _), 8192, &mut need).is_ok();
+        let start_type = if ok { (*(b.as_ptr() as *const QUERY_SERVICE_CONFIGW)).dwStartType } else { SERVICE_START_TYPE(u32::MAX) };
+        let mut delayed = SERVICE_DELAYED_AUTO_START_INFO::default();
+        let is_delayed = ok
+            && start_type == SERVICE_AUTO_START
+            && QueryServiceConfig2W(
+                s,
+                SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                Some(std::slice::from_raw_parts_mut((&raw mut delayed).cast(), size_of::<SERVICE_DELAYED_AUTO_START_INFO>())),
+                &mut need,
+            )
+            .is_ok()
+            && delayed.fDelayedAutostart.as_bool();
         let _ = CloseServiceHandle(s);
         if !ok {
             return String::new();
         }
-        match (*(b.as_ptr() as *const QUERY_SERVICE_CONFIGW)).dwStartType {
+        match start_type {
+            SERVICE_AUTO_START if is_delayed => "Automatic (Delayed)",
             SERVICE_AUTO_START => "Automatic",
             SERVICE_DEMAND_START => "Manual",
             SERVICE_DISABLED => "Disabled",
             _ => "",
         }
         .into()
+    }
+}
+pub fn set_service_mode(name: &str, mode: ServiceMode) -> bool {
+    let start_type = match mode {
+        ServiceMode::Automatic | ServiceMode::Delayed => SERVICE_AUTO_START,
+        ServiceMode::Manual => SERVICE_DEMAND_START,
+        ServiceMode::Disabled => SERVICE_DISABLED,
+    };
+    let direct = || -> Result<()> {
+        unsafe {
+            let m = OpenSCManagerW(None, None, SC_MANAGER_CONNECT)?;
+            let r = (|| {
+                let s = OpenServiceW(m, &HSTRING::from(name), SERVICE_CHANGE_CONFIG)?;
+                let r = ChangeServiceConfigW(s, ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE), start_type, SERVICE_ERROR(SERVICE_NO_CHANGE), None, None, None, None, None, None, None);
+                if r.is_ok() && matches!(mode, ServiceMode::Automatic | ServiceMode::Delayed) {
+                    let delayed = SERVICE_DELAYED_AUTO_START_INFO { fDelayedAutostart: BOOL::from(mode == ServiceMode::Delayed) };
+                    let _ = ChangeServiceConfig2W(s, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, Some((&raw const delayed).cast()));
+                }
+                let _ = CloseServiceHandle(s);
+                r
+            })();
+            let _ = CloseServiceHandle(m);
+            r
+        }
+    };
+    match direct() {
+        Ok(()) => true,
+        Err(e) if e.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) => {
+            let arg = match mode {
+                ServiceMode::Automatic => "auto",
+                ServiceMode::Delayed => "delayed-auto",
+                ServiceMode::Manual => "demand",
+                ServiceMode::Disabled => "disabled",
+            };
+            util::run("sc.exe", &format!("config \"{name}\" start= {arg}"), true)
+        }
+        Err(_) => false,
     }
 }
 /// Start or stop one. Most of them need the shield, which Windows then shows.

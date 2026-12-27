@@ -1,4 +1,5 @@
 //! A new version: what is new in it, and the button that brings it.
+use super::topic;
 use super::welcome::mark;
 use crate::state::*;
 use crate::ui::*;
@@ -47,6 +48,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx) -> (f32, f32) {
 }
 
 pub fn draw(ui: &mut Ui) {
+    ui.read(topic::UPDATE | topic::VIEW);
     let (st, c) = (ui.st, ui.c);
     let u = &st.update;
     let mut a = ui.p.area().inset(PAD, PAD);
@@ -120,6 +122,7 @@ pub fn draw(ui: &mut Ui) {
 }
 
 pub fn body(ui: &mut Ui) {
+    ui.read(topic::UPDATE | topic::VIEW);
     let (st, c) = (ui.st, ui.c);
     let Some(r) = &st.update.release else { return };
     let w = ui.p.area().w;

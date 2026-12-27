@@ -22,6 +22,8 @@ pub struct App {
     /// The name Windows knows it by, valid under `shell:AppsFolder`; a `steam:` link for games.
     pub id: String,
     pub name: String,
+    /// Pre-folded CamelCase-preserving search string (`sheen_core::search::fold_name(&name)`).
+    pub folded: String,
     /// The program behind the shortcut, if there is one.
     pub target: String,
     /// The folder of a package or a game.
@@ -78,7 +80,9 @@ pub fn installed() -> Vec<App> {
                 let Ok(name) = i.GetDisplayName(SIGDN_NORMALDISPLAY) else { continue };
                 let i = i.cast::<IShellItem2>().ok();
                 let get = |k| i.as_ref().map(|i| prop(i, k)).unwrap_or_default();
-                let mut a = App { id: take(id), name: take(name), target: get(&PKEY_Link_TargetParsingPath), ..Default::default() };
+                let name = take(name);
+                let folded = sheen_core::search::fold_name(&name);
+                let mut a = App { id: take(id), name, folded, target: get(&PKEY_Link_TargetParsingPath), ..Default::default() };
                 if a.id.contains('!') {
                     a.place = get(&PACKAGE_PLACE);
                     a.remove = removable(get(&PACKAGE_NAME));
@@ -224,7 +228,7 @@ pub fn steam() -> Vec<App> {
                 let remove = Remove::Steam(id.to_string());
                 let id = format!("{STEAM}{id}");
                 if !name.starts_with("Steamworks") && !out.iter().any(|a| a.id == id) {
-                    out.push(App { id, name: name.to_string(), place, remove, ..Default::default() });
+                    out.push(App { id, name: name.to_string(), folded: sheen_core::search::fold_name(name), place, remove, ..Default::default() });
                 }
             }
         }
@@ -505,7 +509,13 @@ fn steam_dirs() -> Vec<PathBuf> {
     steam_libs().into_iter().map(|l| l.join("steamapps")).filter(|d| d.is_dir()).take(8).collect()
 }
 
+static WATCH_GUARD: std::sync::Mutex<Option<crate::util::WatchGuard>> = std::sync::Mutex::new(None);
+
 fn wait_loop(mut sources: Vec<Source>, stop: Option<HANDLE>, post: Post<()>) {
+    const MAX_WAIT: usize = 64;
+    if stop.is_some() && sources.len() >= MAX_WAIT {
+        sources.truncate(MAX_WAIT - 1);
+    }
     while !sources.is_empty() {
         let mut handles: Vec<HANDLE> = sources.iter().map(Source::handle).collect();
         if let Some(s) = stop {
@@ -523,9 +533,15 @@ fn wait_loop(mut sources: Vec<Source>, stop: Option<HANDLE>, post: Post<()>) {
     }
 }
 
-/// Reports whenever apps are installed or removed; sleeps in between.
-pub fn watch(post: Post<()>) {
-    crate::util::thread("apps-watch", move || {
+/// Watch for app installations/removals and return an RAII guard that stops and joins on drop.
+pub fn watch_guarded(post: Post<()>) -> crate::util::WatchGuard {
+    let Ok(stop_evt) = crate::util::Event::new_manual(None) else {
+        return crate::util::WatchGuard::empty();
+    };
+    let stop_evt = std::sync::Arc::new(stop_evt);
+    let stop_w = stop_evt.clone();
+    let Ok(handle) = std::thread::Builder::new().name("apps-watch".into()).stack_size(512 * 1024).spawn(move || {
+        let _com = crate::util::CoInitGuard::mta();
         let mut sources = vec![];
         for id in [&FOLDERID_StartMenu, &FOLDERID_CommonStartMenu] {
             if let Some(dir) = known_dir(id) {
@@ -539,8 +555,27 @@ pub fn watch(post: Post<()>) {
         for (root, path) in [(HKEY_CURRENT_USER, PACKAGES)].into_iter().chain(LISTS) {
             sources.extend(Source::reg(root, path));
         }
-        wait_loop(sources, None, post);
-    });
+        wait_loop(sources, Some(stop_w.handle()), post);
+    }) else {
+        return crate::util::WatchGuard::empty();
+    };
+    crate::util::WatchGuard::new(handle, move || {
+        let _ = stop_evt.set();
+    })
+}
+
+/// Reports whenever apps are installed or removed; sleeps in between.
+pub fn watch(post: Post<()>) {
+    stop();
+    let guard = watch_guarded(post);
+    *WATCH_GUARD.lock().unwrap_or_else(|e| e.into_inner()) = Some(guard);
+}
+
+/// Stop the active app watcher and join its thread.
+pub fn stop() {
+    if let Some(g) = WATCH_GUARD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        g.stop();
+    }
 }
 
 #[cfg(test)]

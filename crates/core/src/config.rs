@@ -426,39 +426,82 @@ impl Ai {
     }
 }
 impl Config {
-    /// One bad value must not throw away the whole file, so each section is read on its own.
+    /// One bad value must not throw away the whole file, so each section (and map entry) is read on its own.
     pub fn parse(text: &str) -> Config {
-        let Ok(t) = text.parse::<toml::Table>() else { return Config::default() };
-        fn section<T: for<'a> Deserialize<'a> + Default + Serialize>(t: &toml::Table, k: &str) -> T {
+        Self::parse_with_warnings(text).0
+    }
+
+    pub fn parse_with_warnings(text: &str) -> (Config, Vec<String>) {
+        let mut warnings = Vec::new();
+        let t = match text.parse::<toml::Table>() {
+            Ok(t) => t,
+            Err(e) => {
+                if !text.trim().is_empty() {
+                    warnings.push(format!("TOML syntax error: {e}"));
+                }
+                return (Config::default(), warnings);
+            }
+        };
+        fn section<T: for<'a> Deserialize<'a> + Default + Serialize>(t: &toml::Table, k: &str, warnings: &mut Vec<String>) -> T {
             let Some(v) = t.get(k) else { return T::default() };
             if let Ok(x) = v.clone().try_into() {
                 return x;
             }
-            // Drop the keys that do not parse, keep the rest.
+            let Some(tbl) = v.as_table() else {
+                warnings.push(format!("[{k}] is not a table; using defaults"));
+                return T::default();
+            };
+            // Drop the keys (and nested map entries like [bar.icons] / [ai.accounts]) that do not parse, keep the rest.
             let mut good = toml::Table::new();
-            for (key, val) in v.as_table().into_iter().flatten() {
+            for (key, val) in tbl {
                 let mut one = toml::Table::new();
                 one.insert(key.clone(), val.clone());
-                if toml::Value::Table(one).try_into::<T>().is_ok() {
-                    good.insert(key.clone(), val.clone());
+                match toml::Value::Table(one).try_into::<T>() {
+                    Ok(_) => {
+                        good.insert(key.clone(), val.clone());
+                    }
+                    Err(e) => {
+                        if let Some(sub_tbl) = val.as_table() {
+                            let mut good_sub = toml::Table::new();
+                            for (sub_k, sub_v) in sub_tbl {
+                                let mut sub_one = toml::Table::new();
+                                sub_one.insert(sub_k.clone(), sub_v.clone());
+                                let mut wrap = toml::Table::new();
+                                wrap.insert(key.clone(), toml::Value::Table(sub_one));
+                                match toml::Value::Table(wrap).try_into::<T>() {
+                                    Ok(_) => {
+                                        good_sub.insert(sub_k.clone(), sub_v.clone());
+                                    }
+                                    Err(sub_e) => {
+                                        warnings.push(format!("[{k}.{key}.{sub_k}] ignored: {sub_e}"));
+                                    }
+                                }
+                            }
+                            if !good_sub.is_empty() {
+                                good.insert(key.clone(), toml::Value::Table(good_sub));
+                            }
+                        } else {
+                            warnings.push(format!("[{k}.{key}] ignored: {e}"));
+                        }
+                    }
                 }
             }
             toml::Value::Table(good).try_into().unwrap_or_default()
         }
         let mut c = Config {
-            general: section(&t, "general"),
-            look: section(&t, "look"),
-            bar: section(&t, "bar"),
-            home: section(&t, "home"),
-            weather: section(&t, "weather"),
-            search: section(&t, "search"),
-            alerts: section(&t, "alerts"),
-            games: section(&t, "games"),
-            feeds: section(&t, "feeds"),
-            ai: section(&t, "ai"),
+            general: section(&t, "general", &mut warnings),
+            look: section(&t, "look", &mut warnings),
+            bar: section(&t, "bar", &mut warnings),
+            home: section(&t, "home", &mut warnings),
+            weather: section(&t, "weather", &mut warnings),
+            search: section(&t, "search", &mut warnings),
+            alerts: section(&t, "alerts", &mut warnings),
+            games: section(&t, "games", &mut warnings),
+            feeds: section(&t, "feeds", &mut warnings),
+            ai: section(&t, "ai", &mut warnings),
         };
         c.repair();
-        c
+        (c, warnings)
     }
     pub fn repair(&mut self) {
         let mut seen = std::collections::HashSet::new();
@@ -560,5 +603,38 @@ mod tests {
         let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
         assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds), (0.95, "", 2));
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
+    }
+
+    #[test]
+    fn recovers_bar_icons_and_ai_accounts_per_key_with_warnings() {
+        let toml = r#"
+[bar]
+magnify = false
+[bar.icons]
+good_app = "C:\\Icons\\app.png"
+broken_app = 12345
+other_app = "C:\\Icons\\other.png"
+
+[ai]
+codex = true
+[ai.accounts]
+claude = "bar"
+bad_acct = "nowhere"
+codex = "hidden"
+"#;
+        let (c, warnings) = Config::parse_with_warnings(toml);
+        assert!(!c.bar.magnify);
+        assert_eq!(c.bar.icons.get("good_app").map(String::as_str), Some("C:\\Icons\\app.png"));
+        assert_eq!(c.bar.icons.get("other_app").map(String::as_str), Some("C:\\Icons\\other.png"));
+        assert!(!c.bar.icons.contains_key("broken_app"));
+
+        assert!(c.ai.codex);
+        assert_eq!(c.ai.accounts.get("claude").copied(), Some(Seat::Bar));
+        assert_eq!(c.ai.accounts.get("codex").copied(), Some(Seat::Hidden));
+        assert!(!c.ai.accounts.contains_key("bad_acct"));
+
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().any(|w| w.contains("bar.icons.broken_app")));
+        assert!(warnings.iter().any(|w| w.contains("ai.accounts.bad_acct")));
     }
 }

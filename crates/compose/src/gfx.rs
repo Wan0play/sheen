@@ -1,5 +1,5 @@
 //! Devices shared by the whole process, and surfaces to paint on.
-use crate::painter::{Painter, Shared};
+use crate::painter::{Bitmap, Lru, Painter, Shared};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,13 +18,27 @@ use windows::UI::Composition::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+const BITMAP_CACHE_CAP: usize = 128;
+
+pub(crate) struct BitmapEntry {
+    pub(crate) bitmap: ID2D1Bitmap1,
+    pub(crate) brush: Option<ID2D1BitmapBrush1>,
+}
+
+fn is_device_lost(e: &Error) -> bool {
+    let code = e.code();
+    code == D2DERR_RECREATE_TARGET || code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET || code == DXGI_ERROR_DEVICE_HUNG || code == DXGI_ERROR_DRIVER_INTERNAL_ERROR
+}
 
 pub struct Gfx {
     pub compositor: Compositor,
     pub factory: ID2D1Factory1,
     device: RefCell<ID2D1Device>,
     d3d: RefCell<ID3D11Device>,
-    surfaces: CompositionGraphicsDevice,
+    surfaces: RefCell<CompositionGraphicsDevice>,
+    surfaces_gen: Cell<u64>,
+    solid_brush: RefCell<Option<(u64, ID2D1SolidColorBrush)>>,
+    bitmap_cache: RefCell<Lru<u64, BitmapEntry>>,
     pub shared: Rc<Shared>,
     /// On the graphics card instead of the processor.
     fast: bool,
@@ -81,7 +95,10 @@ impl Gfx {
                 factory,
                 device: RefCell::new(device),
                 d3d: RefCell::new(d3d),
-                surfaces,
+                surfaces: RefCell::new(surfaces),
+                surfaces_gen: Cell::new(1),
+                solid_brush: RefCell::new(None),
+                bitmap_cache: RefCell::new(Lru::new(BITMAP_CACHE_CAP)),
                 fast,
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 generation: Cell::new(1),
@@ -99,29 +116,112 @@ impl Gfx {
     pub fn generation(&self) -> u64 {
         self.generation.get()
     }
+    pub fn bitmap_cache_len(&self) -> usize {
+        self.bitmap_cache.borrow().len()
+    }
+    pub fn bitmap_cache_cap(&self) -> usize {
+        self.bitmap_cache.borrow().cap()
+    }
+    /// Mark the device as requiring recovery on the next `recover()` / `try_recover()`.
+    pub fn invalidate(&self) {
+        self.recreate.set(true);
+    }
+    pub fn needs_recover(&self) -> bool {
+        self.recreate.get() || unsafe { self.d3d.borrow().GetDeviceRemovedReason().is_err() }
+    }
+    fn clear_caches(&self) {
+        *self.solid_brush.borrow_mut() = None;
+        self.bitmap_cache.borrow_mut().clear();
+    }
+    pub(crate) fn solid_brush(&self, dc: &ID2D1DeviceContext) -> Option<ID2D1SolidColorBrush> {
+        let gen = self.generation.get();
+        if let Some((g, b)) = self.solid_brush.borrow().as_ref() {
+            if *g == gen {
+                return Some(b.clone());
+            }
+        }
+        let made = unsafe { dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None).ok()? };
+        *self.solid_brush.borrow_mut() = Some((gen, made.clone()));
+        Some(made)
+    }
+    pub(crate) fn cached_bitmap(&self, dc: &ID2D1DeviceContext, b: &Bitmap, with_brush: bool) -> Option<(ID2D1Bitmap1, Option<ID2D1BitmapBrush1>)> {
+        if b.w == 0 || b.h == 0 {
+            return None;
+        }
+        let need = (b.w as usize).checked_mul(b.h as usize)?.checked_mul(4)?;
+        if b.bgra.len() < need {
+            return None;
+        }
+        let pitch = b.w.checked_mul(4)?;
+        let mut cache = self.bitmap_cache.borrow_mut();
+        if let Some(entry) = cache.get_with(&b.id, |k, q| *k == *q) {
+            if with_brush && entry.brush.is_none() {
+                let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
+                entry.brush = unsafe { dc.CreateBitmapBrush(&entry.bitmap, Some(&props), None).ok() };
+            }
+            return Some((entry.bitmap.clone(), entry.brush.clone()));
+        }
+        let bitmap = unsafe {
+            dc.CreateBitmap(
+                D2D_SIZE_U { width: b.w, height: b.h },
+                Some(b.bgra.as_ptr() as _),
+                pitch,
+                &D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                },
+            )
+            .ok()?
+        };
+        let brush = if with_brush {
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
+            unsafe { dc.CreateBitmapBrush(&bitmap, Some(&props), None).ok() }
+        } else {
+            None
+        };
+        let h = cache.hash_key(&b.id);
+        let entry = cache.insert(b.id, BitmapEntry { bitmap, brush }, h);
+        Some((entry.bitmap.clone(), entry.brush.clone()))
+    }
+    /// Full D3D11 / DXGI / D2D1 / CompositionGraphicsDevice recovery when device loss is detected.
+    /// Returns `Ok(true)` when devices were replaced and all surfaces must be repainted, `Ok(false)` when healthy.
+    pub fn try_recover(&self) -> Result<bool> {
+        unsafe {
+            if !self.needs_recover() {
+                return Ok(false);
+            }
+            self.clear_caches();
+            let d3d = d3d_device(self.fast)?;
+            let dxgi: IDXGIDevice = d3d.cast()?;
+            let device = self.factory.CreateDevice(&dxgi)?;
+            let set_ok = self.surfaces.borrow().cast::<ICompositionGraphicsDeviceInterop>()?.SetRenderingDevice(&device).is_ok();
+            if !set_ok {
+                let fresh_surfaces = self.compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&device)?;
+                *self.surfaces.borrow_mut() = fresh_surfaces;
+                self.surfaces_gen.set(self.surfaces_gen.get() + 1);
+            }
+            *self.d3d.borrow_mut() = d3d;
+            *self.device.borrow_mut() = device;
+            self.recreate.set(false);
+            self.generation.set(self.generation.get() + 1);
+            Ok(true)
+        }
+    }
+    /// Force a full device rebuild and return the new monotonic generation.
+    pub fn force_recover(&self) -> Result<u64> {
+        self.recreate.set(true);
+        let _ = self.try_recover()?;
+        Ok(self.generation.get())
+    }
     /// Call when the display changes or painting fails. Returns true when everything must be repainted.
     pub fn recover(&self) -> bool {
-        unsafe {
-            if !self.recreate.get() && self.d3d.borrow().GetDeviceRemovedReason().is_ok() {
-                return false;
-            }
-            let made = (|| -> Result<()> {
-                let d3d = d3d_device(self.fast)?;
-                let device = self.factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
-                self.surfaces.cast::<ICompositionGraphicsDeviceInterop>()?.SetRenderingDevice(&device)?;
-                *self.d3d.borrow_mut() = d3d;
-                *self.device.borrow_mut() = device;
-                Ok(())
-            })();
-            if made.is_ok() {
-                self.recreate.set(false);
-                self.generation.set(self.generation.get() + 1);
-            }
-            made.is_ok()
-        }
+        self.try_recover().unwrap_or(false)
     }
     /// Give back memory kept for speed; called when nothing is open.
     pub fn trim(&self) {
+        self.clear_caches();
         unsafe {
             self.device.borrow().ClearResources(0);
             if let Ok(d) = self.d3d.borrow().cast::<IDXGIDevice3>() {
@@ -135,6 +235,7 @@ impl Gfx {
             brush: self.compositor.CreateSurfaceBrush()?,
             gfx: self.clone(),
             surface: RefCell::new(None),
+            surfaces_gen: Cell::new(self.surfaces_gen.get()),
             size: Cell::new((0, 0)),
             painted: Cell::new(0),
         })
@@ -172,7 +273,7 @@ impl Gfx {
             })()
         };
         if let Err(ref e) = res {
-            if e.code() == D2DERR_RECREATE_TARGET {
+            if is_device_lost(e) {
                 self.recreate.set(true);
             }
         }
@@ -186,6 +287,7 @@ pub struct Layer {
     brush: CompositionSurfaceBrush,
     gfx: Rc<Gfx>,
     surface: RefCell<Option<CompositionDrawingSurface>>,
+    surfaces_gen: Cell<u64>,
     size: Cell<(i32, i32)>,
     painted: Cell<u64>,
 }
@@ -197,8 +299,17 @@ impl Layer {
         let res = unsafe {
             (|| -> Result<()> {
                 let mut slot = self.surface.borrow_mut();
+                let current_surfaces = self.gfx.surfaces_gen.get();
+                if self.surfaces_gen.get() != current_surfaces {
+                    *slot = None;
+                    self.surfaces_gen.set(current_surfaces);
+                }
                 if slot.is_none() {
-                    let s = self.gfx.surfaces.CreateDrawingSurface(Size { Width: px.0 as f32, Height: px.1 as f32 }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)?;
+                    let s = self.gfx.surfaces.borrow().CreateDrawingSurface(
+                        Size { Width: px.0 as f32, Height: px.1 as f32 },
+                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        DirectXAlphaMode::Premultiplied,
+                    )?;
                     self.brush.SetSurface(&s)?;
                     self.brush.SetStretch(CompositionStretch::None)?;
                     self.brush.SetHorizontalAlignmentRatio(0.0)?;
@@ -226,7 +337,7 @@ impl Layer {
             })()
         };
         if let Err(ref e) = res {
-            if e.code() == D2DERR_RECREATE_TARGET {
+            if is_device_lost(e) {
                 self.gfx.recreate.set(true);
             }
         }

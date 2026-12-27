@@ -67,6 +67,8 @@ pub trait Canvas {
     /// Everything until `unlayer` is drawn together and then laid over the rest.
     fn layer(&mut self, opacity: f32);
     fn unlayer(&mut self);
+    /// Soft drop shadow behind a rounded rectangle (cached 9-slice bitmap on GPU backends).
+    fn shadow(&mut self, _r: Rect, _radius: f32, _dark: bool) {}
 }
 
 /// Draws nothing, and thinks every letter is as wide as half its size.

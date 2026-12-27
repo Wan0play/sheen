@@ -23,7 +23,7 @@ impl Report {
 }
 fn done(m: Msg) -> (Vec<String>, Option<Op>, Option<String>) {
     match m {
-        Msg::Done { made, undo, error } => (made, undo, error),
+        Msg::Done { made, undo, error, .. } => (made, undo, error),
         _ => (vec![], None, Some("no answer".into())),
     }
 }
@@ -66,7 +66,7 @@ fn engine(r: &mut Report, root: &Path) {
     let (a, b) = (dir.join("a"), dir.join("b"));
     let one = s(a.join("one ż.txt"));
     let mut step = |what: &str, op: Op, want: &dyn Fn(&[String]) -> bool| {
-        let (made, undo, error) = done(ops::run(0, op));
+        let (made, undo, error) = done(ops::run_with(0, sheen_apps::files::OpId(0), op, None, None));
         let ok = error.is_none() && want(&made);
         r.say(what, ok, format!("made {made:?}, error {error:?}, a {:?}, b {:?}", names(&a), names(&b)));
         undo
@@ -95,7 +95,7 @@ fn engine(r: &mut Report, root: &Path) {
         None => r.say("undo delete", false, "nothing to undo with"),
     }
     let mut step = |what: &str, op: Op, want: &dyn Fn(&[String]) -> bool| {
-        let (made, _, error) = done(ops::run(0, op));
+        let (made, _, error) = done(ops::run_with(0, sheen_apps::files::OpId(0), op, None, None));
         r.say(what, error.is_none() && want(&made), format!("made {made:?}, error {error:?}, b {:?}", names(&b)));
         made
     };

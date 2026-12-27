@@ -1,4 +1,5 @@
 //! The bar: the islands and the pill at rest.
+use super::topic;
 use crate::state::*;
 use crate::ui::*;
 use sheen_compose::painter::Shared;
@@ -67,6 +68,17 @@ pub fn pill_height(st: &State) -> f32 {
     }
 }
 pub fn draw(ui: &mut Ui, i: Island) {
+    ui.read(match i {
+        Island::Pill => topic::PILL | topic::MEDIA | topic::TIMER | topic::NOTES | topic::ICONS | topic::AGENDA | topic::CLOCK | topic::SOUND | topic::LISTS | topic::VIEW,
+        Island::Status => topic::CLOCK | topic::NET | topic::SOUND | topic::POWER | topic::WEATHER | topic::PRIVACY | topic::VIEW,
+        Island::Tray => topic::TRAY | topic::ICONS | topic::VIEW,
+        Island::Apps => topic::APPS | topic::ICONS | topic::VIEW,
+        Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network => topic::STATS | topic::VIEW,
+        Island::Ai => topic::LIMITS | topic::CLOCK | topic::VIEW,
+        Island::Github => topic::GITHUB | topic::CLOCK | topic::VIEW,
+        Island::ScreenTime => topic::SCREEN | topic::ICONS | topic::VIEW | topic::CLOCK | topic::APPS,
+        Island::Wallpaper => topic::WALL | topic::ICONS | topic::VIEW,
+    });
     let (st, ctx, c, h) = (ui.st, ui.ctx, ui.c, ui.p.area().h);
     let sh = ui.p.shared();
     if let Some(whole) = whole(st, i) {
@@ -750,6 +762,7 @@ pub fn spaced(d: &str) -> String {
 
 /// A one-time code from a notification.
 pub fn code(ui: &mut Ui) {
+    ui.read(topic::PILL | topic::VIEW);
     let Some(k) = &ui.st.code else { return };
     let c = ui.c;
     let mut a = ui.p.area().inset(22.0, 20.0);

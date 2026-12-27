@@ -120,6 +120,12 @@ pub struct Input {
     pub maximized: bool,
     /// Something is dragged over the window from anywhere.
     pub dragged: bool,
+    /// Active IME composition preedit string, caret (chars inside preedit), and committed text.
+    pub ime_preedit: Option<String>,
+    pub ime_caret: usize,
+    pub ime_commit: Option<String>,
+    pub ctrl_z: bool,
+    pub ctrl_y: bool,
 }
 impl Input {
     /// What happened once must not happen again in the next frame.
@@ -128,6 +134,9 @@ impl Input {
         self.keys.clear();
         self.text.clear();
         self.pasted = None;
+        self.ime_commit = None;
+        self.ctrl_z = false;
+        self.ctrl_y = false;
     }
     pub fn key(&self, k: Key) -> bool {
         self.keys.contains(&k)
@@ -180,6 +189,7 @@ pub struct Out {
     pub solid: Vec<Rect>,
     pub maximize: Option<Rect>,
     pub cmds: Vec<Cmd>,
+    pub ime_rect: Option<Rect>,
     tip: Option<(Rect, String)>,
 }
 
@@ -368,10 +378,7 @@ impl<'a> Ui<'a> {
     }
     /// Something that lies above the rest: a shadow, a body, an edge.
     pub fn float(&mut self, r: Rect, radius: f32) {
-        for i in (1..=12).rev() {
-            let g = i as f32 * 1.7;
-            self.c.fill(rect(r.x - g, r.y - g + 7.0, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, Color::BLACK.alpha(if self.p.dark { 0.030 } else { 0.012 }));
-        }
+        self.c.shadow(r, radius, self.p.dark);
         let s = self.p.solid;
         self.c.fill(r, radius, s.alpha(0.985));
         let up = if self.p.dark { 0.055 } else { 0.5 };
@@ -480,8 +487,8 @@ impl<'a> Ui<'a> {
         // Long texts slide so that the caret can be seen, without drifting during a mouse drag.
         let text_w = self.width(&b.text, size, 400);
         let max_slide = (text_w - r.w + 4.0).max(0.0);
-        let caret_x = self.width(&b.before(b.caret), size, 400);
-        let mut slide = self.m.slides.get(&i).copied().unwrap_or_else(|| (caret_x - r.w + 4.0).max(0.0));
+        let caret_x = self.width(b.before_str(b.caret), size, 400);
+        let mut slide = self.m.slides.get(&i).copied().unwrap_or_else(|| (caret_x - r.w + 4.0).max(0.0)).clamp(0.0, max_slide);
         let mut dragging = false;
         if self.m.active == Some(i) {
             if self.i.down[0] {
@@ -499,12 +506,13 @@ impl<'a> Ui<'a> {
                 self.m.active = None;
             }
             if self.i.double {
-                b.select_all();
+                b.select_word();
             }
         }
         if mine {
             let was = b.text.clone();
             let (word, sel) = (self.i.ctrl, self.i.shift);
+            let (mut did_undo, mut did_redo) = (false, false);
             for k in &self.i.keys {
                 match k {
                     Key::Left => b.go(if word { Move::WordLeft } else { Move::Left }, sel),
@@ -512,7 +520,7 @@ impl<'a> Ui<'a> {
                     Key::Home => b.go(Move::Start, sel),
                     Key::End => b.go(Move::End, sel),
                     Key::Back | Key::Delete => {
-                        if b.selected().is_empty() {
+                        if b.selected_str().is_empty() {
                             b.go(
                                 match (k, word) {
                                     (Key::Back, false) => Move::Left,
@@ -526,6 +534,18 @@ impl<'a> Ui<'a> {
                         b.insert("");
                     }
                     Key::Char('A') if word => b.select_all(),
+                    Key::Char('Z') if word && !sel && !did_undo => {
+                        b.undo();
+                        did_undo = true;
+                    }
+                    Key::Char('Z') if word && sel && !did_redo => {
+                        b.redo();
+                        did_redo = true;
+                    }
+                    Key::Char('Y') if word && !did_redo => {
+                        b.redo();
+                        did_redo = true;
+                    }
                     Key::Char(c @ ('C' | 'X')) if word => {
                         let s = b.selected();
                         if !s.is_empty() {
@@ -541,48 +561,80 @@ impl<'a> Ui<'a> {
                     _ => {}
                 }
             }
+            if self.i.ctrl_z && !did_undo {
+                b.undo();
+            }
+            if self.i.ctrl_y && !did_redo {
+                b.redo();
+            }
             if let Some(s) = &self.i.pasted {
                 b.insert(s);
+            }
+            if let Some(commit) = self.i.ime_commit.as_deref().filter(|s| !s.is_empty()) {
+                b.insert(commit);
             }
             if self.i.plain() && !self.i.text.is_empty() {
                 b.insert(&self.i.text);
             }
             out.changed = b.text != was;
-            if out.changed || !self.i.keys.is_empty() || self.i.press[0] {
+            if out.changed || !self.i.keys.is_empty() || self.i.press[0] || self.i.ime_commit.is_some() {
                 self.m.typed_at = self.i.now;
             }
         }
+        let preedit = if mine { self.i.ime_preedit.as_deref().filter(|s| !s.is_empty()) } else { None };
+        let (display_text, pre_start_x, pre_w, caret_x) = if let Some(pre) = preedit {
+            let (sa, sb) = b.selection();
+            let head = b.before_str(sa);
+            let tail = &b.text[b.byte_of(sb)..];
+            let pre_caret_byte = pre.char_indices().nth(self.i.ime_caret).map_or(pre.len(), |(idx, _)| idx);
+            let mut full = String::with_capacity(head.len() + pre.len() + tail.len());
+            full.push_str(head);
+            full.push_str(pre);
+            full.push_str(tail);
+            let sx = self.width(head, size, 400);
+            let pw = self.width(pre, size, 400);
+            let cx = sx + self.width(&pre[..pre_caret_byte], size, 400);
+            (Some(full), sx, pw, cx)
+        } else {
+            (None, 0.0, 0.0, self.width(b.before_str(b.caret), size, 400))
+        };
+        let shown_text = display_text.as_deref().unwrap_or(&b.text);
+        let full_w = self.width(shown_text, size, 400);
         if !dragging {
-            let caret_x = self.width(&b.before(b.caret), size, 400);
             if caret_x - slide > r.w - 4.0 {
                 slide = caret_x - r.w + 4.0;
             } else if caret_x < slide {
                 slide = caret_x;
             }
-            let max_slide = (self.width(&b.text, size, 400) - r.w + 4.0).max(0.0);
+            let max_slide = (full_w - r.w + 4.0).max(0.0);
             slide = slide.clamp(0.0, max_slide);
         }
         self.m.slides.insert(i, slide);
         self.clip(rect(r.x - 1.0, r.y, r.w + 2.0, r.h));
-        if b.is_empty() {
+        if shown_text.is_empty() {
             self.say(hint, r, size, 400, self.p.faint);
         }
-        if mine {
+        if mine && preedit.is_none() {
             let (s, e) = b.selection();
             if s != e {
-                let (x, y) = (self.width(&b.before(s), size, 400), self.width(&b.before(e), size, 400));
+                let (x, y) = (self.width(b.before_str(s), size, 400), self.width(b.before_str(e), size, 400));
                 self.c.fill(rect(r.x + x - slide, r.cy() - size * 0.8, y - x, size * 1.6), 3.0, self.p.accent.alpha(0.40));
             }
         }
-        let wide = self.width(&b.text, size, 400) + 8.0;
-        self.say(&b.text, rect(r.x - slide, r.y, wide.max(r.w), r.h), size, 400, self.p.text);
-        if mine && self.i.focused {
-            let t = (self.i.now - self.m.typed_at) % 1.06;
-            if t < 0.53 {
-                let x = self.width(&b.before(b.caret), size, 400);
-                self.c.fill(rect((r.x + x - slide).round(), r.cy() - size * 0.62, 1.5, size * 1.24), 0.0, self.p.text);
+        if preedit.is_some() && pre_w > 0.0 {
+            self.c.fill(rect(r.x + pre_start_x - slide, r.cy() + size * 0.65, pre_w, 1.5), 0.75, self.p.accent);
+        }
+        let wide = full_w + 8.0;
+        self.say(shown_text, rect(r.x - slide, r.y, wide.max(r.w), r.h), size, 400, self.p.text);
+        if mine {
+            self.out.ime_rect = Some(rect((r.x + caret_x - slide).round(), r.y, 1.5, r.h));
+            if self.i.focused {
+                let t = (self.i.now - self.m.typed_at) % 1.06;
+                if t < 0.53 {
+                    self.c.fill(rect((r.x + caret_x - slide).round(), r.cy() - size * 0.62, 1.5, size * 1.24), 0.0, self.p.text);
+                }
+                self.again(self.i.now + if t < 0.53 { 0.531 - t } else { 1.061 - t });
             }
-            self.again(self.i.now + if t < 0.53 { 0.531 - t } else { 1.061 - t });
         }
         self.unclip();
         self.m.boxes.insert(i, b);
@@ -741,6 +793,8 @@ pub struct Menu<A> {
     pub items: Vec<Item<A>>,
     pub born: f64,
     pick: Option<usize>,
+    scroll: Scroll,
+    last_mouse: (f32, f32),
 }
 pub enum Picked<A> {
     Nothing,
@@ -749,22 +803,41 @@ pub enum Picked<A> {
 }
 impl<A: Clone> Menu<A> {
     pub fn new(at: (f32, f32), items: Vec<Item<A>>, now: f64) -> Self {
-        Menu { at, items, born: now, pick: None }
+        Menu { at, items, born: now, pick: None, scroll: Scroll::default(), last_mouse: (0.0, 0.0) }
     }
     pub fn run(&mut self, ui: &mut Ui) -> Picked<A> {
         const H: f32 = 33.0;
         let gaps = self.items.iter().filter(|i| i.gap).count() as f32 * 9.0;
-        let w = self.items.iter().map(|i| ui.width(&i.label, 13.0, 400) + if i.keys.is_empty() { 0.0 } else { ui.width(i.keys, 11.5, 400) + 26.0 }).fold(150.0, f32::max) + 62.0;
-        let h = self.items.len() as f32 * H + gaps + 12.0;
-        let x = if self.at.0 + w > ui.size.0 - 8.0 { (self.at.0 - w).max(8.0) } else { self.at.0 };
-        let y = if self.at.1 + h > ui.size.1 - 8.0 { (ui.size.1 - h - 8.0).max(8.0) } else { self.at.1 };
+        let content_h = self.items.len() as f32 * H + gaps;
+        let max_h = (ui.size.1 - 16.0).max(60.0);
+        let h = (content_h + 12.0).min(max_h);
+        let overflow = content_h + 12.0 > h;
+        let w = (self.items.iter().map(|i| ui.width(&i.label, 13.0, 400) + if i.keys.is_empty() { 0.0 } else { ui.width(i.keys, 11.5, 400) + 26.0 }).fold(150.0, f32::max)
+            + 62.0
+            + if overflow { 12.0 } else { 0.0 })
+        .min((ui.size.0 - 16.0).max(120.0));
+        let x = if self.at.0 + w > ui.size.0 - 8.0 { (self.at.0 - w).max(8.0) } else { self.at.0.max(8.0) };
+        let y = if self.at.1 + h > ui.size.1 - 8.0 { (ui.size.1 - h - 8.0).max(8.0) } else { self.at.1.max(8.0) };
         let t = ui.since(self.born, 0.16);
         let r = rect(x, y - (1.0 - t) * 8.0, w, h);
         ui.c.layer(t);
         ui.float(r, 16.0);
         let mut out = Picked::Nothing;
-        let mut a = r.inset(6.0, 6.0);
+        let view = r.inset(6.0, 6.0);
         let n = self.items.len();
+        let row_y = |idx: usize| -> f32 {
+            let mut off = 0.0;
+            for it in self.items.iter().take(idx) {
+                if it.gap {
+                    off += 9.0;
+                }
+                off += H;
+            }
+            if self.items.get(idx).is_some_and(|it| it.gap) {
+                off += 9.0;
+            }
+            off
+        };
         for k in &ui.i.keys {
             let step = |from: Option<usize>, by: isize| {
                 let mut i = from.map_or(if by > 0 { -1 } else { n as isize }, |i| i as isize);
@@ -774,8 +847,18 @@ impl<A: Clone> Menu<A> {
                 })
             };
             match k {
-                Key::Down => self.pick = step(self.pick, 1),
-                Key::Up => self.pick = step(self.pick, -1),
+                Key::Down => {
+                    self.pick = step(self.pick, 1);
+                    if let Some(p) = self.pick {
+                        self.scroll.show(row_y(p), H, view.h);
+                    }
+                }
+                Key::Up => {
+                    self.pick = step(self.pick, -1);
+                    if let Some(p) = self.pick {
+                        self.scroll.show(row_y(p), H, view.h);
+                    }
+                }
                 Key::Escape => out = Picked::Gone,
                 Key::Enter | Key::Space => {
                     if let Some(a) = self.pick.and_then(|p| self.items[p].act.clone()) {
@@ -785,15 +868,22 @@ impl<A: Clone> Menu<A> {
                 _ => {}
             }
         }
+        ui.clip(view);
+        let mut a = rect(view.x, view.y - self.scroll.at, view.w - if overflow { 10.0 } else { 0.0 }, content_h);
         for (n, it) in self.items.iter().enumerate() {
             if it.gap {
                 let l = a.cut_top(9.0);
-                ui.c.fill(rect(l.x + 8.0, l.cy(), l.w - 16.0, 1.0), 0.0, ui.p.line);
+                if l.bottom() >= view.y && l.y <= view.bottom() {
+                    ui.c.fill(rect(l.x + 8.0, l.cy(), l.w - 16.0, 1.0), 0.0, ui.p.line);
+                }
             }
             let row = a.cut_top(H);
+            if row.bottom() < view.y || row.y > view.bottom() {
+                continue;
+            }
             let i = nth(id("menu"), n);
             let hit = if it.on { ui.hit(i, row) } else { Hit::default() };
-            if hit.over && ui.i.mouse != (0.0, 0.0) {
+            if hit.over && ui.i.mouse != self.last_mouse && ui.i.mouse != (0.0, 0.0) {
                 self.pick = None;
             }
             ui.glow(i, row, 10.0, hit, self.pick == Some(n));
@@ -815,7 +905,14 @@ impl<A: Clone> Menu<A> {
                 }
             }
         }
+        if overflow {
+            let mut s = self.scroll;
+            s.run(ui, "menu_scroll", view, content_h);
+            self.scroll = s;
+        }
+        ui.unclip();
         ui.c.unlayer();
+        self.last_mouse = ui.i.mouse;
         if ui.i.press.iter().any(|p| *p) && !r.contains(ui.i.mouse.0, ui.i.mouse.1) && ui.i.now > self.born {
             out = Picked::Gone;
         }
@@ -893,5 +990,93 @@ mod tests {
         }
         let b = &mem.boxes[&fid];
         assert!(b.caret > 35 && b.caret < anchor, "selection should stay near drag target, got {}..{}", b.caret, b.anchor);
+    }
+
+    #[test]
+    fn field_double_click_word_undo_redo_and_ime() {
+        let p = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2);
+        let mut mem = Memory::default();
+        let fid = id("word-undo-ime");
+        mem.boxes.insert(fid, TextBox::new(r"C:\alpha\beta.txt"));
+        mem.focus = Some(fid);
+        let box_rect = rect(0.0, 0.0, 300.0, 32.0);
+        let mut c = Nothing;
+        // Double-click over "beta" (chars 9..13 -> x ~ 11 * 6 = 66)
+        let mut i = Input { now: 1.0, dt: 0.016, inside: true, focused: true, mouse: (66.0, 16.0), press: [true, false, false], down: [true, false, false], double: true, ..Default::default() };
+        {
+            let mut ui = Ui::new(&mut c, &i, &mut mem, &p, (400.0, 200.0));
+            ui.field(fid, box_rect, "", 12.0);
+        }
+        assert_eq!(mem.boxes[&fid].selected_str(), "beta");
+
+        i.settle();
+        i.down[0] = false;
+        i.text = "gamma".into();
+        i.now += 0.016;
+        {
+            let mut ui = Ui::new(&mut c, &i, &mut mem, &p, (400.0, 200.0));
+            assert!(ui.field(fid, box_rect, "", 12.0).changed);
+        }
+        assert_eq!(mem.boxes[&fid].text, r"C:\alpha\gamma.txt");
+
+        i.settle();
+        i.ctrl = true;
+        i.keys.push(Key::Char('Z'));
+        i.now += 0.016;
+        {
+            let mut ui = Ui::new(&mut c, &i, &mut mem, &p, (400.0, 200.0));
+            assert!(ui.field(fid, box_rect, "", 12.0).changed);
+        }
+        assert_eq!(mem.boxes[&fid].text, r"C:\alpha\beta.txt");
+
+        i.settle();
+        i.keys.push(Key::Char('Y'));
+        i.now += 0.016;
+        {
+            let mut ui = Ui::new(&mut c, &i, &mut mem, &p, (400.0, 200.0));
+            assert!(ui.field(fid, box_rect, "", 12.0).changed);
+        }
+        assert_eq!(mem.boxes[&fid].text, r"C:\alpha\gamma.txt");
+
+        // IME preedit emits ime_rect without modifying text, then ime_commit inserts it.
+        i.settle();
+        i.ctrl = false;
+        i.ime_preedit = Some("にほ".into());
+        i.ime_caret = 2;
+        i.now += 0.016;
+        {
+            let mut ui = Ui::new(&mut c, &i, &mut mem, &p, (400.0, 200.0));
+            let t = ui.field(fid, box_rect, "", 12.0);
+            assert!(!t.changed);
+            assert!(ui.out.ime_rect.is_some());
+        }
+        i.settle();
+        i.ime_preedit = None;
+        i.ime_commit = Some("日本".into());
+        i.now += 0.016;
+        {
+            let mut ui = Ui::new(&mut c, &i, &mut mem, &p, (400.0, 200.0));
+            assert!(ui.field(fid, box_rect, "", 12.0).changed);
+        }
+        assert!(mem.boxes[&fid].text.contains("日本"));
+    }
+
+    #[test]
+    fn menu_clamps_and_scrolls_on_overflow() {
+        let p = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2);
+        let mut mem = Memory::default();
+        let items: Vec<Item<usize>> = (0..25).map(|n| Item::new(g::FILE, &format!("Item {n}"), n)).collect();
+        let mut menu = Menu::new((100.0, 50.0), items, 1.0);
+        let mut c = Nothing;
+        let mut i = Input { now: 1.5, dt: 0.016, inside: true, focused: true, mouse: (150.0, 100.0), ..Default::default() };
+        for _ in 0..20 {
+            i.keys.push(Key::Down);
+            let mut ui = Ui::new(&mut c, &i, &mut mem, &p, (400.0, 240.0));
+            let res = menu.run(&mut ui);
+            assert!(matches!(res, Picked::Nothing));
+            i.settle();
+            i.now += 0.016;
+        }
+        assert!(menu.scroll.to > 0.0, "keyboard navigation down must scroll overflowing menu");
     }
 }

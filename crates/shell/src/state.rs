@@ -14,11 +14,13 @@ use sheen_core::tasks::Task;
 use sheen_core::usage::Plan;
 use sheen_platform as os;
 use sheen_platform::image::Pixels;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const MAX_NAMES: usize = 512;
 
 /// Something that can be shown in a piece of glass.
 #[derive(Clone, Debug, PartialEq)]
@@ -352,6 +354,7 @@ pub struct State {
     /// Window → app id.
     pub owner: HashMap<isize, String>,
     pub names: HashMap<String, String>,
+    names_order: VecDeque<String>,
     pub active: isize,
     pub attention: HashSet<isize>,
     pub tasks: Vec<Task>,
@@ -417,6 +420,7 @@ pub struct State {
     pub month: bool,
     pub drafts: BTreeMap<Field, TextBox>,
     pub field: Option<Field>,
+    pub ime: Option<(Field, String, usize)>,
     pub results: Vec<Hit>,
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
@@ -433,6 +437,10 @@ pub struct State {
     pub autostart: bool,
     /// Our Task Manager opens wherever that of Windows would.
     pub tasks_everywhere: bool,
+    /// Topic bits read during the current surface paint pass.
+    pub read_topics: Cell<u32>,
+    /// Preserved scroll offset for the Settings navigation sidebar when overflowing.
+    pub nav_scroll: Cell<f32>,
 }
 
 impl State {
@@ -450,6 +458,7 @@ impl State {
             wins: vec![],
             owner: Default::default(),
             names: Default::default(),
+            names_order: Default::default(),
             active: 0,
             attention: Default::default(),
             agents: None,
@@ -505,6 +514,7 @@ impl State {
             month: false,
             drafts: Default::default(),
             field: None,
+            ime: None,
             results: vec![],
             clips: vec![],
             sort: Sort::All,
@@ -517,12 +527,45 @@ impl State {
             claude_ready: false,
             autostart: false,
             tasks_everywhere: false,
+            read_topics: Cell::new(0),
+            nav_scroll: Cell::new(0.0),
         }
     }
+
+    #[inline]
+    pub fn track(&self, mask: u32) {
+        self.read_topics.set(self.read_topics.get() | mask);
+    }
+    #[inline]
+    pub fn begin_track(&self) {
+        self.read_topics.set(0);
+    }
+    #[inline]
+    pub fn take_track(&self) -> u32 {
+        self.read_topics.replace(0)
+    }
+
+    pub fn insert_name(&mut self, key: String, val: String) {
+        if let Some(pos) = self.names_order.iter().position(|k| k == &key) {
+            self.names_order.remove(pos);
+        }
+        self.names_order.push_back(key.clone());
+        self.names.insert(key, val);
+        while self.names.len() > MAX_NAMES {
+            if let Some(old) = self.names_order.pop_front() {
+                self.names.remove(&old);
+            } else {
+                break;
+            }
+        }
+    }
+
     pub fn today(&self) -> Date {
+        self.track(crate::views::topic::CLOCK);
         Date::of(self.now)
     }
     pub fn h24(&self) -> bool {
+        self.track(crate::views::topic::CLOCK);
         use sheen_core::config::Clock;
         match self.cfg.general.clock {
             Clock::Auto => self.look.h24,
@@ -534,16 +577,19 @@ impl State {
         sheen_core::date::clock(minutes, self.h24())
     }
     pub fn draft(&self, f: Field) -> &str {
+        self.track(crate::views::topic::EDIT);
         self.drafts.get(&f).map_or("", |t| t.text.as_str())
     }
     /// Which of the listed clips to begin with: the one copied last. Those kept for good stand above
     /// it. In a search the best is always the first.
     pub fn newest(&self) -> usize {
+        self.track(crate::views::topic::LISTS);
         let kept = |id: &u64| self.stash.get(*id).is_some_and(|i| i.pinned);
         self.clips.iter().position(|id| !kept(id)).filter(|_| self.draft(Field::Clips).trim().is_empty()).unwrap_or(0)
     }
     /// The picture for an app or file, or nothing yet; a missing one is asked for.
     pub fn icon(&self, key: &str) -> Option<Rc<Bitmap>> {
+        self.track(crate::views::topic::ICONS);
         let icons = self.icons.borrow();
         let there = icons.get(key);
         if there.is_none() {
@@ -557,21 +603,25 @@ impl State {
     }
     /// The app behind a notification. Some programs send theirs under a name of their own.
     pub fn sender(&self, n: &os::notify::Note) -> String {
+        self.track(crate::views::topic::APPS);
         let (id, name) = (&n.aumid, &n.app);
         let under = |a: &str| id.strip_prefix(a).is_some_and(|r| r.starts_with('.'));
         let app = self.apps.iter().find(|a| a.id == *id).or_else(|| self.apps.iter().filter(|a| under(&a.id)).max_by_key(|a| a.id.len()));
         app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(id, |a| &a.id).clone()
     }
     pub fn app_name(&self, id: &str) -> String {
+        self.track(crate::views::topic::APPS);
         if let Some(a) = self.app(id) {
             return a.name.clone();
         }
         self.names.get(id).cloned().unwrap_or_else(|| os::util::file_stem(id))
     }
     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
+        self.track(crate::views::topic::APPS);
         self.apps.iter().find(|a| a.id == id)
     }
     pub fn pins(&self) -> &[String] {
+        self.track(crate::views::topic::APPS);
         self.cfg.bar.pins.as_deref().unwrap_or(&self.taskbar_pins)
     }
     /// Whether the bar of a screen leaves out what is on the others.
@@ -581,6 +631,7 @@ impl State {
     }
     /// The app buttons of one screen.
     pub fn tasks_on(&self, monitor: isize) -> Vec<Task> {
+        self.track(crate::views::topic::APPS);
         if !self.own_only(monitor) {
             return self.tasks.clone();
         }
@@ -588,6 +639,7 @@ impl State {
     }
     /// The windows an app button of that screen stands for, front to back. If they are all elsewhere, those.
     pub fn windows_on(&self, id: &str, monitor: isize) -> Vec<&os::wins::Win> {
+        self.track(crate::views::topic::APPS);
         let all: Vec<_> = self.wins.iter().filter(|w| self.owner.get(&w.hwnd).is_some_and(|o| o == id)).collect();
         let own: Vec<_> = all.iter().copied().filter(|w| w.monitor == monitor).collect();
         if own.is_empty() || !self.own_only(monitor) {
@@ -597,6 +649,8 @@ impl State {
         }
     }
     pub fn pill(&self) -> Pill {
+        use crate::views::topic::*;
+        self.track(PILL | NOTES | TIMER | MEDIA | AGENDA | SOUND | APPS | CLOCK);
         let now = Instant::now();
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
@@ -625,10 +679,12 @@ impl State {
     }
     /// T3 Code, if it is installed.
     pub fn t3(&self) -> Option<&os::apps::App> {
+        self.track(crate::views::topic::APPS);
         self.apps.iter().find(|a| a.name.starts_with("T3 Code"))
     }
     /// The agents that wait for the user, or else those at work, if that is of interest.
     pub fn busy_agents(&self) -> Vec<&Agent> {
+        self.track(crate::views::topic::APPS | crate::views::topic::PILL);
         let all = || self.agents.iter().flatten();
         let waiting: Vec<_> = all().filter(|a| a.phase.waits()).collect();
         if waiting.is_empty() && self.cfg.alerts.agents == Agents::All {
@@ -639,14 +695,17 @@ impl State {
     }
     /// Does a program want the user?
     pub fn alert(&self, t: &Task) -> bool {
+        self.track(crate::views::topic::APPS);
         t.windows.iter().any(|w| self.attention.contains(w)) || !t.windows.is_empty() && self.t3().is_some_and(|a| a.id == t.id) && self.agents.iter().flatten().any(|a| a.phase.waits())
     }
     /// An event starting within the hour.
     fn next_event(&self) -> Option<usize> {
+        self.track(crate::views::topic::AGENDA | crate::views::topic::CLOCK);
         self.events.iter().position(|e| !e.all_day && e.start >= self.now - 300 && e.start <= self.now + 3600)
     }
     /// Events of one day, own ones included, in order: start, end, title, place, index of an own event.
     pub fn agenda(&self, day: Date) -> Vec<(i64, i64, String, String, Option<usize>)> {
+        self.track(crate::views::topic::AGENDA);
         let (a, b) = (day.at(0), day.add(1).at(0));
         let mut v: Vec<_> = self
             .events
@@ -659,6 +718,7 @@ impl State {
         v
     }
     pub fn unread(&self) -> usize {
+        self.track(crate::views::topic::NOTES);
         self.notes.len()
     }
 }
@@ -666,6 +726,16 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn names_cache_evicts_lru_at_cap() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None });
+        for i in 0..=MAX_NAMES {
+            st.insert_name(format!("k{i}"), format!("v{i}"));
+        }
+        assert_eq!(st.names.len(), MAX_NAMES);
+        assert!(!st.names.contains_key("k0"));
+        assert!(st.names.contains_key(&format!("k{MAX_NAMES}")));
+    }
     #[test]
     fn a_second_screen_shows_what_is_on_it() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None });

@@ -20,6 +20,7 @@ pub mod store;
 pub mod tasks;
 pub mod toast;
 pub mod tray_menu;
+pub mod tz;
 pub mod usage;
 
 pub use sheen_shapes::{color, geom, rect, Rect};

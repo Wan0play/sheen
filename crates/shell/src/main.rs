@@ -64,7 +64,13 @@ fn main() {
         return apps::check::run();
     }
     match first {
-        "" | "--try" => run(first == "--try"),
+        "" | "--try" | "--ready-event" => match parse_launch_flags(&args) {
+            Some((trial, ready_event)) => run(trial, ready_event),
+            None => {
+                eprintln!("invalid launch options\n{HELP}");
+                std::process::exit(2);
+            }
+        },
         "--files" | "--tasks" => end(apps::main(&args).unwrap_or(Ok(()))),
         "--render" => {
             if let Err(e) = render::run(&args[1..]) {
@@ -96,7 +102,26 @@ fn main() {
     }
 }
 
-fn run(trial: bool) {
+fn parse_launch_flags(args: &[String]) -> Option<(bool, Option<String>)> {
+    let mut trial = false;
+    let mut ready_event = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--try" => trial = true,
+            "--ready-event" => {
+                let name = args.get(i + 1).filter(|s| !s.is_empty() && !s.starts_with("--"))?;
+                ready_event = Some(name.clone());
+                i += 1;
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    Some((trial, ready_event))
+}
+
+fn run(trial: bool, ready_event: Option<String>) {
     let since = Instant::now();
     while !guard::alone() {
         // The other copy may be about to end. Then this one takes its place.
@@ -108,7 +133,7 @@ fn run(trial: bool) {
     }
     let var = |k: &str| std::env::var(k).ok();
     let screens = var("SHEEN_SCREEN").map_or(0, |s| s.split(',').filter_map(|n| n.trim().parse::<u32>().ok()).filter(|n| *n < 32).fold(0, |bits, n| bits | 1 << n));
-    let how = app::Run { trial, hands_off: var("SHEEN_TEST").is_some(), screens };
+    let how = app::Run { trial, hands_off: var("SHEEN_TEST").is_some(), screens, ready_event };
     if !trial {
         // A copy that did not end properly may have left the taskbar hidden.
         taskbar::give_back(PATIENCE);
@@ -134,5 +159,24 @@ fn run(trial: bool) {
             guard::claim_taskbar(false);
             std::process::exit(guard::PANIC as i32);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_launch_flags;
+
+    #[test]
+    fn parses_launch_flags_for_normal_try_and_ready_event() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_launch_flags(&s(&[])), Some((false, None)));
+        assert_eq!(parse_launch_flags(&s(&["--try"])), Some((true, None)));
+        assert_eq!(parse_launch_flags(&s(&["--ready-event", "Local\\SheenReady_1"])), Some((false, Some("Local\\SheenReady_1".into()))));
+        assert_eq!(parse_launch_flags(&s(&["--try", "--ready-event", "Local\\SheenReady_2"])), Some((true, Some("Local\\SheenReady_2".into()))));
+        assert_eq!(parse_launch_flags(&s(&["--ready-event", "Local\\SheenReady_3", "--try"])), Some((true, Some("Local\\SheenReady_3".into()))));
+        assert_eq!(parse_launch_flags(&s(&["--ready-event"])), None);
+        assert_eq!(parse_launch_flags(&s(&["--ready-event", ""])), None);
+        assert_eq!(parse_launch_flags(&s(&["--ready-event", "--try"])), None);
+        assert_eq!(parse_launch_flags(&s(&["--unknown"])), None);
     }
 }

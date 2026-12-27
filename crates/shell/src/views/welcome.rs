@@ -1,4 +1,5 @@
 //! The first run: three short questions and nothing else.
+use super::topic;
 use crate::state::*;
 use crate::ui::*;
 use sheen_core::config::{Edge, Theme};
@@ -13,6 +14,7 @@ pub fn size(ctx: Ctx) -> (f32, f32) {
 }
 
 pub fn draw(ui: &mut Ui, step: u8) {
+    ui.read(topic::VIEW);
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(34.0, 30.0);
     let mut foot = a.cut_bottom(40.0);

@@ -47,6 +47,7 @@ struct Node {
     text: Option<String>,
     secret: bool,
     hidden: bool,
+    scrollable: bool,
 }
 
 #[derive(Default)]
@@ -100,8 +101,11 @@ pub fn decode(id: usize) -> Option<(Slot, Place)> {
     Some((slot, if id >> 19 & 1 == 1 { Place::Body(n) } else { Place::Chrome(n) }))
 }
 
-/// Copy what is shown now.
+/// Copy what is shown now. Skips all tree allocation when no UIA client is listening.
 pub fn publish(a: &App) {
+    if !listening() {
+        return;
+    }
     let all = a.screens.iter().map(|s| {
         let mut out = Snap::default();
         let slots = [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().chain(s.bar.iter().map(|b| Slot::Bar(b.0)));
@@ -109,7 +113,7 @@ pub fn publish(a: &App) {
             let Some(f) = s.surface(slot).filter(|_| !matches!(slot, Slot::Bar(i) if !s.side.shows(i))) else { continue };
             let group = surface_no(slot) << 20 | GROUP;
             let px = |r: Rect| crate::surface::px(r, s.scale);
-            let node = Node { id: group, parent: 0, name: crate::views::title(&a.st, &f.what), role: None, r: px(f.rect), value: 0.0, text: None, secret: false, hidden: false };
+            let node = Node { id: group, parent: 0, name: crate::views::title(&a.st, &f.what), role: None, r: px(f.rect), value: 0.0, text: None, secret: false, hidden: false, scrollable: false };
             out.nodes.push(node.clone());
             for p in f.page.order() {
                 let (Some(spot), Some(r)) = (f.page.spot(p), f.page.place(p)) else { continue };
@@ -121,7 +125,8 @@ pub fn publish(a: &App) {
                 if field.is_some() && field == a.st.field {
                     out.focus = id;
                 }
-                let hidden = matches!(p, Place::Body(_)) && !f.page.in_view(r);
+                let in_body = matches!(p, Place::Body(_));
+                let hidden = in_body && !f.page.in_view(r);
                 out.nodes.push(Node {
                     id,
                     parent: group,
@@ -132,6 +137,7 @@ pub fn publish(a: &App) {
                     text: field.map(|x| if x == Field::WifiPassword { String::new() } else { a.st.draft(x).to_string() }),
                     secret: field == Some(Field::WifiPassword),
                     hidden,
+                    scrollable: in_body,
                 });
             }
         }
@@ -286,7 +292,7 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
     }
 }
 
-#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IInvokeProvider, IToggleProvider, ISelectionItemProvider, IRangeValueProvider, IValueProvider)]
+#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IInvokeProvider, IToggleProvider, ISelectionItemProvider, IRangeValueProvider, IValueProvider, IScrollItemProvider)]
 struct Item {
     win: isize,
     id: usize,
@@ -309,13 +315,14 @@ impl IRawElementProviderSimple_Impl for Item_Impl {
         Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
     }
     fn GetPatternProvider(&self, p: UIA_PATTERN_ID) -> Result<IUnknown> {
-        let role = self.get(|n| n.role)?;
+        let (role, scrollable) = self.get(|n| (n.role, n.scrollable))?;
         match (p, role) {
             (UIA_InvokePatternId, Some(Role::Button | Role::Radio(_))) => IInvokeProvider::from(self.again()).cast(),
             (UIA_TogglePatternId, Some(Role::Toggle(_))) => IToggleProvider::from(self.again()).cast(),
             (UIA_SelectionItemPatternId, Some(Role::Radio(_))) => ISelectionItemProvider::from(self.again()).cast(),
             (UIA_RangeValuePatternId, Some(Role::Slider)) => IRangeValueProvider::from(self.again()).cast(),
             (UIA_ValuePatternId, Some(Role::Field)) => IValueProvider::from(self.again()).cast(),
+            (UIA_ScrollItemPatternId, _) if scrollable => IScrollItemProvider::from(self.again()).cast(),
             _ => nothing(),
         }
     }
@@ -460,6 +467,13 @@ impl IValueProvider_Impl for Item_Impl {
     }
     fn IsReadOnly(&self) -> Result<BOOL> {
         Ok(false.into())
+    }
+}
+impl IScrollItemProvider_Impl for Item_Impl {
+    fn ScrollIntoView(&self) -> Result<()> {
+        self.get(|_| ())?;
+        ask(self.win, self.id, Ask::Focus);
+        Ok(())
     }
 }
 

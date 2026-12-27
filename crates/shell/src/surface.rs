@@ -112,7 +112,7 @@ impl Body {
             self.missing.clear();
         }
         for i in from..=to {
-            if self.strips.contains_key(&i) && !again {
+            if self.strips.get(&i).is_some_and(|l| !l.stale()) && !again {
                 continue;
             }
             let (y, h) = strip(i, self.total, k);
@@ -264,6 +264,7 @@ pub struct Page {
     pub held: Option<String>,
     /// The pictures it still waits for.
     missing: HashSet<String>,
+    pub topics: u32,
     pub out: Out,
 }
 
@@ -292,6 +293,7 @@ impl Page {
             turned: false,
             held: None,
             missing: HashSet::new(),
+            topics: 0,
             out: Out::default(),
         })
     }
@@ -328,11 +330,13 @@ impl Page {
         }
         let mut out = Out::default();
         cx.st.missing.borrow_mut().clear();
+        cx.st.begin_track();
         self.chrome.paint(at.w, at.h, k, |p| {
             let mut ui = Ui::new(p, cx.st, cx.ctx);
             views::draw(&mut ui, w);
             out = ui.out;
         })?;
+        let mut tracked = cx.st.take_track();
         self.out = out;
         self.parts(cx, glass)?;
         self.sprites(cx)?;
@@ -360,7 +364,9 @@ impl Page {
                     b.mark(k, None)?;
                     self.body = Some(b);
                 }
+                cx.st.begin_track();
                 self.body.as_mut().unwrap().paint(cx, w, true)?;
+                tracked |= cx.st.take_track();
             }
             None => {
                 if let Some(b) = self.body.take() {
@@ -372,6 +378,7 @@ impl Page {
                 }
             }
         }
+        self.topics = tracked;
         if swap {
             // Places have new numbers: no frame may stay on the place it had.
             self.hover(cx, None)?;
@@ -777,9 +784,30 @@ impl Page {
     pub fn scroll(&mut self, cx: &Cx, w: &What, by: f32) -> Result<bool> {
         let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
         match self.body.as_mut().filter(|b| b.limit() > 0.0) {
-            Some(b) => b.go(cx, w, b.scroll + by, spring).map(|_| true),
+            Some(b) => {
+                cx.st.begin_track();
+                let res = b.go(cx, w, b.scroll + by, spring).map(|_| true);
+                self.topics |= cx.st.take_track();
+                res
+            }
             None => Ok(false),
         }
+    }
+    /// Live window thumbnails declared in chrome or visible inside a scrolled body.
+    pub fn thumbs(&self) -> Vec<(isize, Rect)> {
+        let mut out = self.out.thumbs.clone();
+        if let Some(b) = &self.body {
+            for &(h, r) in &b.out.thumbs {
+                let shifted = r.offset(b.area.x, b.area.y - b.scroll);
+                if shifted.bottom() > b.area.y + 2.0 && shifted.y < b.area.bottom() - 2.0 {
+                    out.push((h, shifted));
+                }
+            }
+        }
+        out
+    }
+    pub fn any_stale(&self) -> bool {
+        self.chrome.stale() || self.body.as_ref().is_some_and(|b| b.strips.values().any(|l| l.stale())) || self.sprites.values().any(|l| l.pic.as_ref().is_some_and(|(_, p)| p.stale()))
     }
 
     fn leave(&self, time: Duration) -> Result<()> {
@@ -805,6 +833,8 @@ impl Page {
 pub struct Surface {
     pub what: What,
     key: views::Key,
+    /// State topics read during the last paint of this surface.
+    pub topics: u32,
     /// The list under the chrome changed since anyone asked: places have new numbers.
     pub swapped: bool,
     pub glass: Glass,
@@ -823,9 +853,10 @@ impl Surface {
         }
         glass.style(style, &cx.st.pal)?;
         glass.set_anchor(anchor.0, anchor.1)?;
-        let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
+        let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), topics: 0, swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
         s.glass.move_to(s.shape(cx, r), None)?;
         s.page.paint(cx, &s.glass, what, r, false)?;
+        s.topics = s.page.topics;
         Ok(s)
     }
     fn shape(&self, cx: &Cx, r: Rect) -> Shape {
@@ -846,6 +877,7 @@ impl Surface {
             self.key = key;
             self.swapped = true;
             self.page.paint(cx, &self.glass, what, r, true)?;
+            self.topics = self.page.topics;
         } else if change == views::Change::Page {
             self.key = key;
             let ring = self.page.ring.as_ref().and_then(|f| f.at());
@@ -874,8 +906,10 @@ impl Surface {
             let was = std::mem::replace(&mut self.page, next);
             was.leave(out)?;
             self.old.push((was, Instant::now() + out));
-        } else if sized || other || dirty & views::topics(what) != 0 || dirty & views::topic::ARRIVED != 0 && self.page.waited(cx.st) {
+            self.topics = self.page.topics;
+        } else if sized || other || self.page.any_stale() || dirty & self.topics != 0 || dirty & views::topic::ARRIVED != 0 && self.page.waited(cx.st) {
             self.page.paint(cx, &self.glass, what, r, false)?;
+            self.topics = self.page.topics;
         }
         // A panel that grows out of the bar, not one that changes a little.
         let opens = r.h > self.rect.h * 1.8 && r.h > 120.0;
@@ -888,7 +922,7 @@ impl Surface {
     }
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
-        self.glass.style(style, &cx.st.pal)?;
+        self.glass.recover(style, &cx.st.pal)?;
         for (p, _) in self.old.drain(..) {
             p.remove(&self.glass);
         }
@@ -897,6 +931,7 @@ impl Surface {
         if let (Some(b), Some(old)) = (&mut next.body, &self.page.body) {
             b.resume(cx, &self.what, old.scroll)?;
         }
+        self.topics = next.topics;
         std::mem::replace(&mut self.page, next).remove(&self.glass);
         Ok(())
     }

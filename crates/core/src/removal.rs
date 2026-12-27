@@ -88,8 +88,17 @@ impl Entries {
             Known { name: plain(&entry.name), place: path(&entry.place), icon: icon(&entry.icon), home, vague: false, entry }
         };
         let mut v: Vec<Known> = list.into_iter().map(known).collect();
-        for i in 0..v.len() {
-            v[i].vague = shared(&v[i].place) || v.iter().any(|o| inside(&o.place, &v[i].place));
+        let mut places: Vec<String> = v.iter().map(|k| k.place.clone()).filter(|p| !p.is_empty()).collect();
+        places.sort_unstable();
+        places.dedup();
+        for k in &mut v {
+            if shared(&k.place) {
+                k.vague = true;
+            } else {
+                let pb = k.place.as_bytes();
+                let pos = places.partition_point(|s| s.as_bytes().iter().copied().cmp(pb.iter().copied().chain(std::iter::once(b'\\'))) == std::cmp::Ordering::Less);
+                k.vague = places.get(pos).is_some_and(|s| inside(s, &k.place));
+            }
         }
         Entries(v)
     }
@@ -235,5 +244,18 @@ mod tests {
     fn the_question_names_what_goes() {
         assert_eq!(title("Dock", &e("Dock version 3.1", "", "", "")), "Dock");
         assert_eq!(title("7-Zip Help", &e("7-Zip 24.08", "", "", "")), "7-Zip 24.08");
+    }
+
+    #[test]
+    fn entries_prefix_check_handles_dash_neighbors_and_scales() {
+        let entries = Entries::new(vec![
+            e("Alpha", r"D:\Stuff", "", r"D:\Stuff\un.exe"),
+            e("AlphaOther", r"D:\Stuff-Other", "", r"D:\Stuff-Other\un.exe"),
+            e("Beta", r"D:\Stuff\Beta", "", r"D:\Stuff\Beta\un.exe"),
+        ]);
+        // D:\Stuff has a child (D:\Stuff\Beta), so Alpha is vague and won't match unrelated file in D:\Stuff.
+        assert!(entries.find("Unknown", r"D:\Stuff\foo.exe").is_none());
+        // D:\Stuff-Other has NO child, so AlphaOther is NOT vague despite sitting between D:\Stuff and D:\Stuff\Beta in ASCII.
+        assert_eq!(entries.find("OtherTool", r"D:\Stuff-Other\tool.exe").map(|x| x.name.as_str()), Some("AlphaOther"));
     }
 }

@@ -1,4 +1,5 @@
 //! Which app buttons the bar shows, and matching windows to apps.
+use std::collections::{HashMap, HashSet};
 
 /// The app that is also the desktop.
 pub const EXPLORER: &str = "Microsoft.Windows.Explorer";
@@ -40,23 +41,67 @@ pub struct Task {
 /// `order` is the user's arrangement and survives between calls; new apps go to its end.
 /// `windows` are `(window, app id)`, front to back.
 pub fn arrange(order: &mut Vec<String>, pins: &[String], windows: &[(isize, String)], hidden: &[String]) -> Vec<Task> {
-    let mut seen = std::collections::HashSet::new();
-    order.retain(|id| (pins.contains(id) || windows.iter().any(|w| w.1 == *id)) && seen.insert(id.clone()));
-    for p in pins {
-        if !order.contains(p) {
-            // After the pin before it, so that pins keep their order when nothing was moved.
-            let i = pins.iter().position(|x| x == p).unwrap_or(0);
-            let at = pins[..i].iter().rev().find_map(|q| order.iter().position(|o| o == q)).map_or(0, |x| x + 1);
-            order.insert(at, p.clone());
+    let pin_set: HashSet<&str> = pins.iter().map(String::as_str).collect();
+    let hidden_set: HashSet<&str> = hidden.iter().map(String::as_str).collect();
+    let mut win_map: HashMap<&str, Vec<isize>> = HashMap::new();
+    for (hwnd, id) in windows {
+        win_map.entry(id.as_str()).or_default().push(*hwnd);
+    }
+
+    let mut seen: HashSet<String> = HashSet::with_capacity(order.len());
+    order.retain(|id| (pin_set.contains(id.as_str()) || win_map.contains_key(id.as_str())) && seen.insert(id.clone()));
+
+    if !pins.is_empty() {
+        let mut front: Vec<&str> = Vec::new();
+        let mut after: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut queued: HashSet<&str> = HashSet::new();
+        let mut last_present: Option<&str> = None;
+
+        for p in pins {
+            let ps = p.as_str();
+            if seen.contains(ps) {
+                last_present = Some(ps);
+            } else if queued.insert(ps) {
+                match last_present {
+                    Some(prev) => after.entry(prev).or_default().push(ps),
+                    None => front.push(ps),
+                }
+            }
+        }
+
+        if !front.is_empty() || !after.is_empty() {
+            let old = std::mem::take(order);
+            order.reserve(old.len() + queued.len());
+            for p in front {
+                order.push(p.to_string());
+                seen.insert(p.to_string());
+            }
+            for id in old {
+                if let Some(followers) = after.remove(id.as_str()) {
+                    order.push(id);
+                    for f in followers {
+                        order.push(f.to_string());
+                        seen.insert(f.to_string());
+                    }
+                } else {
+                    order.push(id);
+                }
+            }
         }
     }
+
     // Older windows are at the back.
     for (_, id) in windows.iter().rev() {
-        if !order.contains(id) {
+        if seen.insert(id.clone()) {
             order.push(id.clone());
         }
     }
-    order.iter().filter(|id| !hidden.contains(id)).map(|id| Task { id: id.clone(), windows: windows.iter().filter(|w| w.1 == *id).map(|w| w.0).collect(), pinned: pins.contains(id) }).collect()
+
+    order
+        .iter()
+        .filter(|id| !hidden_set.contains(id.as_str()))
+        .map(|id| Task { id: id.clone(), windows: win_map.get(id.as_str()).cloned().unwrap_or_default(), pinned: pin_set.contains(id.as_str()) })
+        .collect()
 }
 
 /// The window of an app to bring forward when one of its messages is clicked: the one in use, or else the
@@ -303,5 +348,16 @@ mod tests {
         let apps = [("Steam", r"C:\Steam\steam.exe")];
         let shortcuts = [Shortcut { id: "steam".into(), program: String::new(), file: r"C:\Pins\Steam.lnk".into() }, Shortcut { id: "Unknown".into(), program: String::new(), file: String::new() }];
         assert_eq!(mend(&s(&["steam", "Unknown"]), &shortcuts, &apps), s(&["steam", "Unknown"]));
+    }
+    #[test]
+    fn arrange_preserves_reordered_pins_and_scales_linearly() {
+        let mut o = s(&["b", "a"]);
+        let t = arrange(&mut o, &s(&["a", "b", "c"]), &[], &[]);
+        assert_eq!(ids(&t), "bca");
+        let big_pins: Vec<String> = (0..1000).map(|i| format!("p{i}")).collect();
+        let big_wins: Vec<(isize, String)> = (0..1000).map(|i| (i as isize, format!("w{i}"))).collect();
+        let mut big_order = Vec::new();
+        let res = arrange(&mut big_order, &big_pins, &big_wins, &[]);
+        assert_eq!(res.len(), 2000);
     }
 }

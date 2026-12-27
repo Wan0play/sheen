@@ -1,5 +1,6 @@
 //! The pill's main panel: music, timer, things kept, the day.
 use super::bar::{greeting, music_color};
+use super::topic;
 use crate::state::*;
 use crate::ui::*;
 use sheen_compose::Align;
@@ -38,6 +39,60 @@ fn agenda_height(st: &State) -> f32 {
     }
 }
 
+fn calendar_height(st: &State) -> f32 {
+    34.0 + 22.0 + weeks(st) as f32 * 40.0 + 8.0 + agenda_height(st) + 8.0 + 40.0 + PAD - 4.0
+}
+
+fn min_total_height(st: &State) -> f32 {
+    let h = &st.cfg.home;
+    let mut y = PAD + 50.0 + 12.0;
+    if h.media && st.track.is_some() {
+        y += 116.0 + 10.0;
+    }
+    if h.timer {
+        y += 52.0 + 10.0;
+    }
+    if tab(st).is_some() {
+        y += 36.0 + 10.0 + 68.0 + 10.0;
+    }
+    if h.calendar {
+        y += calendar_height(st);
+    }
+    y
+}
+
+fn overflows(st: &State, ctx: Ctx) -> bool {
+    min_total_height(st) > (ctx.h - 24.0)
+}
+
+fn list_natural_height(st: &State, on: Tab) -> f32 {
+    let rows = rows(st, on);
+    let extra = if on == Tab::Todo { 42.0 } else { 34.0 };
+    if rows == 0 {
+        110.0 + if on == Tab::Todo { 42.0 } else { 0.0 }
+    } else {
+        (rows as f32 * row_height(on) + extra).max(110.0)
+    }
+}
+
+fn below_head_height(st: &State) -> f32 {
+    let h = &st.cfg.home;
+    let mut y = 0.0;
+    if h.media && st.track.is_some() {
+        y += 116.0 + 10.0;
+    }
+    if h.timer {
+        y += 52.0 + 10.0;
+    }
+    if let Some(on) = tab(st) {
+        y += 36.0 + 10.0 + list_natural_height(st, on) + 10.0;
+    }
+    if h.calendar {
+        y += calendar_height(st) - (PAD - 4.0);
+    }
+    y + 8.0
+}
+
 fn list_height(st: &State, ctx: Ctx) -> f32 {
     if tab(st).is_none() {
         return 0.0;
@@ -51,7 +106,7 @@ fn list_height(st: &State, ctx: Ctx) -> f32 {
         y += 52.0 + 10.0;
     }
     if h.calendar {
-        y += 34.0 + 22.0 + weeks(st) as f32 * 40.0 + 8.0 + agenda_height(st) + 8.0 + 40.0 + PAD - 4.0;
+        y += calendar_height(st);
     }
     let overflow = (y - (ctx.h - 24.0)).max(0.0);
     (LIST - overflow).max(68.0)
@@ -70,12 +125,17 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
         y += 36.0 + 10.0 + list_height(st, ctx) + 10.0;
     }
     if h.calendar {
-        y += 34.0 + 22.0 + weeks(st) as f32 * 40.0 + 8.0 + agenda_height(st) + 8.0 + 40.0 + PAD - 4.0;
+        y += calendar_height(st);
     }
-    (W, y.min(ctx.h - 24.0))
+    (W.min((ctx.w - 24.0).max(260.0)), y.min((ctx.h - 24.0).max(160.0)))
+}
+
+fn track_home(ui: &mut Ui) {
+    ui.read(topic::MEDIA | topic::TIMER | topic::NOTES | topic::ICONS | topic::AGENDA | topic::CLOCK | topic::LISTS | topic::EDIT | topic::VIEW | topic::UPDATE);
 }
 
 pub fn draw(ui: &mut Ui) {
+    track_home(ui);
     let (st, c) = (ui.st, ui.c);
     let h = &st.cfg.home;
     let mut a = ui.p.area().inset(PAD, PAD);
@@ -97,6 +157,11 @@ pub fn draw(ui: &mut Ui) {
     ui.text(&greeting(st), rect(head.x, head.y + 2.0, head.w, 26.0), 19.0, 600, c.text);
     ui.text(&capital(&long_date(st.today())), rect(head.x, head.y + 28.0, head.w, 18.0), 12.5, 400, c.dim);
 
+    if overflows(st, ui.ctx) {
+        ui.out.body = Some((a, below_head_height(st)));
+        return;
+    }
+
     if h.media && st.track.is_some() {
         media(ui, a.cut_top(116.0));
         a.cut_top(10.0);
@@ -106,17 +171,7 @@ pub fn draw(ui: &mut Ui) {
         a.cut_top(10.0);
     }
     if let Some(on) = tab(st) {
-        let items: Vec<_> = tabs(st)
-            .into_iter()
-            .map(|t| {
-                let (name, n) = match t {
-                    Tab::Stash => (tr("Stash"), 0),
-                    Tab::Todo => (tr("To do"), st.todos.iter().filter(|t| !t.done).count()),
-                    Tab::Notes => (tr("Notifications"), st.unread()),
-                };
-                (if n > 0 { format!("{name}  {n}") } else { name.to_string() }, t == on, Act::Tab(t))
-            })
-            .collect();
+        let items = tab_items(st, on);
         ui.segments(a.cut_top(36.0), &items);
         a.cut_top(10.0);
         let mut list = a.cut_top(list_height(st, ui.ctx));
@@ -127,16 +182,7 @@ pub fn draw(ui: &mut Ui) {
         }
         let rows = rows(st, on);
         if rows == 0 {
-            match on {
-                Tab::Stash => ui.empty(list, g::STASH, tr("Nothing here yet"), tr("What you copy waits here for you")),
-                Tab::Todo => ui.empty(list, g::TODO, tr("All done"), tr("Write down what you must not forget")),
-                Tab::Notes if st.notes_denied => {
-                    ui.empty(rect(list.x, list.y, list.w, list.h - 40.0), g::BELL, tr("Windows is not sharing notifications"), tr("Allow access in Windows settings"));
-                    let b = rect(list.cx() - 80.0, list.bottom() - 44.0, 160.0, 32.0);
-                    ui.button(b, None, tr("Open settings"), Kind::Normal, Act::Url("ms-settings:privacy-notifications".into()));
-                }
-                Tab::Notes => ui.empty(list, g::BELL, tr("No notifications"), tr("Enjoy the quiet")),
-            }
+            draw_empty_tab(ui, list, on);
         } else {
             let extra = if on == Tab::Todo { 0.0 } else { 34.0 };
             ui.out.body = Some((list, rows as f32 * row_height(on) + extra));
@@ -144,6 +190,33 @@ pub fn draw(ui: &mut Ui) {
     }
     if h.calendar {
         calendar(ui, a);
+    }
+}
+
+fn tab_items(st: &State, on: Tab) -> Vec<(String, bool, Act)> {
+    tabs(st)
+        .into_iter()
+        .map(|t| {
+            let (name, n) = match t {
+                Tab::Stash => (tr("Stash"), 0),
+                Tab::Todo => (tr("To do"), st.todos.iter().filter(|t| !t.done).count()),
+                Tab::Notes => (tr("Notifications"), st.unread()),
+            };
+            (if n > 0 { format!("{name}  {n}") } else { name.to_string() }, t == on, Act::Tab(t))
+        })
+        .collect()
+}
+
+fn draw_empty_tab(ui: &mut Ui, list: Rect, on: Tab) {
+    match on {
+        Tab::Stash => ui.empty(list, g::STASH, tr("Nothing here yet"), tr("What you copy waits here for you")),
+        Tab::Todo => ui.empty(list, g::TODO, tr("All done"), tr("Write down what you must not forget")),
+        Tab::Notes if ui.st.notes_denied => {
+            ui.empty(rect(list.x, list.y, list.w, list.h - 40.0), g::BELL, tr("Windows is not sharing notifications"), tr("Allow access in Windows settings"));
+            let b = rect(list.cx() - 80.0, list.bottom() - 44.0, 160.0, 32.0);
+            ui.button(b, None, tr("Open settings"), Kind::Normal, Act::Url("ms-settings:privacy-notifications".into()));
+        }
+        Tab::Notes => ui.empty(list, g::BELL, tr("No notifications"), tr("Enjoy the quiet")),
     }
 }
 
@@ -267,9 +340,46 @@ pub fn ago(st: &State, utc: i64) -> String {
 }
 
 pub fn body(ui: &mut Ui) {
-    let (st, c) = (ui.st, ui.c);
-    let Some(t) = tab(st) else { return };
+    track_home(ui);
+    let st = ui.st;
     let mut a = ui.p.area();
+    if overflows(st, ui.ctx) {
+        let h = &st.cfg.home;
+        if h.media && st.track.is_some() {
+            media(ui, a.cut_top(116.0));
+            a.cut_top(10.0);
+        }
+        if h.timer {
+            timer(ui, a.cut_top(52.0));
+            a.cut_top(10.0);
+        }
+        if let Some(on) = tab(st) {
+            let items = tab_items(st, on);
+            ui.segments(a.cut_top(36.0), &items);
+            a.cut_top(10.0);
+            let mut list = a.cut_top(list_natural_height(st, on));
+            a.cut_top(10.0);
+            if on == Tab::Todo {
+                ui.field(list.cut_bottom(36.0), Field::Todo, tr("Add a to-do"), Some(g::ADD), 13.0);
+                list.cut_bottom(6.0);
+            }
+            if rows(st, on) == 0 {
+                draw_empty_tab(ui, list, on);
+            } else {
+                draw_list_rows(ui, list, on);
+            }
+        }
+        if h.calendar {
+            calendar(ui, a);
+        }
+        return;
+    }
+    let Some(t) = tab(st) else { return };
+    draw_list_rows(ui, a, t);
+}
+
+fn draw_list_rows(ui: &mut Ui, mut a: Rect, t: Tab) {
+    let (st, c) = (ui.st, ui.c);
     let h = row_height(t);
     match t {
         Tab::Stash => {

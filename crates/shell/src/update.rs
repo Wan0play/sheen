@@ -6,13 +6,15 @@ use crate::{guard, win};
 use sheen_core::i18n::tr;
 use sheen_core::release::{self, Memory, Release, LARGEST, REPO};
 use sheen_core::store;
-use sheen_platform::util::{sha256, thread};
+use sheen_platform::util::{self, sha256, thread, Event};
 use sheen_platform::web;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS};
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS};
 
 /// What came of looking for a new version.
 pub enum Answer {
@@ -43,47 +45,12 @@ pub fn clean() {
     }
 }
 
-fn same_dir(a: &Path, b: &Path) -> bool {
-    if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) {
-        return ca == cb;
-    }
-    let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
-    norm(a) == norm(b)
-}
-fn gh_exe() -> Option<PathBuf> {
-    let exe_dir = exe().parent().map(Path::to_path_buf);
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            if !dir.is_absolute() || exe_dir.as_deref().is_some_and(|e| same_dir(&dir, e)) {
-                continue;
-            }
-            let cand = dir.join("gh.exe");
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from)?.join(r"GitHub CLI\gh.exe");
-    pf.is_file().then_some(pf)
-}
-
-/// GitHub shows a private repository only to those who have signed in, and `gh` has, if it is there.
-/// Sheen itself never sees a password or a token.
-fn gh(args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new(gh_exe()?).arg("api").args(args).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).output().ok()?;
-    out.status.success().then_some(out.stdout)
-}
-
 pub fn look(link: &Link) {
     let link = link.clone();
     thread("update", move || {
-        let path = format!("repos/{REPO}/releases/latest");
-        let text = match web::get(&format!("https://api.github.com/{path}")) {
-            Err(e) if web::missing(&e) => Ok(gh(&[&path]).map(|b| String::from_utf8_lossy(&b).into_owned())),
-            r => r.map(Some),
-        };
-        link.send(Msg::Release(match text {
-            Ok(t) => t.and_then(|t| release::read(&t)).map_or(Answer::Nothing, Answer::Newest),
+        let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+        link.send(Msg::Release(match web::get(&url) {
+            Ok(t) => release::read(&t).map_or(Answer::Nothing, Answer::Newest),
             Err(_) => Answer::Silence,
         }));
     });
@@ -97,6 +64,29 @@ pub fn fetch(link: &Link, r: Release, trial: bool) {
         link.send(Msg::Updated(done));
     });
 }
+
+fn verify_ed25519_release(r: &Release, bytes: &[u8], pubkey_hex: Option<&str>, fetch_sig: impl FnOnce(&str) -> Result<Vec<u8>, String>) -> Result<(), String> {
+    let Some(hex) = pubkey_hex.filter(|s| !s.trim().is_empty()) else {
+        return Ok(());
+    };
+    let pk = release::parse_ed25519_pubkey(hex).ok_or_else(|| tr("What arrived is not what was published").to_string())?;
+    let sig_url = r.sig_url.as_deref().ok_or_else(|| tr("Release signature is missing").to_string())?;
+    let sig_bytes = fetch_sig(sig_url)?;
+    let sig: [u8; 64] = sig_bytes.try_into().map_err(|_| tr("What arrived is not what was published").to_string())?;
+    if !release::verify_ed25519(&pk, bytes, &sig) {
+        return Err(tr("What arrived is not what was published").into());
+    }
+    Ok(())
+}
+
+fn check_authenticode(res: Result<(), String>, _has_pubkey: bool) -> Result<(), String> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if e.starts_with("unsigned:") => Ok(()),
+        Err(_) => Err(tr("What arrived is not what was published").into()),
+    }
+}
+
 fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
     let mut told = 0;
     let part = |n: usize| {
@@ -106,16 +96,11 @@ fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
             link.send(Msg::Fetched(p as f32 / 100.0));
         }
     };
-    let b = match web::fetch(&r.url, LARGEST as usize, part) {
-        Err(e) if web::missing(&e) => {
-            let path = r.api.strip_prefix("https://api.github.com/").unwrap_or(&r.api);
-            gh(&["-H", "Accept: application/octet-stream", path]).ok_or(e.message())?
-        }
-        b => b.map_err(|e| e.message())?,
-    };
+    let b = web::fetch(&r.url, LARGEST as usize, part).map_err(|e| e.message())?;
     if b.len() as u64 != r.size || sha256(&b) != r.sum {
         return Err(tr("What arrived is not what was published").into());
     }
+    verify_ed25519_release(r, &b, release::RELEASE_PUBKEY_HEX, |url| web::fetch(url, 256, |_| {}).map_err(|e| e.message()))?;
     Ok(b)
 }
 
@@ -129,6 +114,10 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
     };
     // A folder that belongs to administrators, for example.
     write().map_err(|e| format!("{} {e}", tr("Sheen cannot change its own file:")))?;
+    if let Err(e) = check_authenticode(util::verify_authenticode(&new), release::RELEASE_PUBKEY_HEX.is_some()) {
+        let _ = std::fs::remove_file(&new);
+        return Err(e);
+    }
     if says(&new).as_deref() != Some(&format!("{} {}", sheen_core::APP, r.version)) {
         let _ = std::fs::remove_file(&new);
         return Err(tr("The new version does not start on this computer").into());
@@ -137,8 +126,13 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
     // Windows lets a program that is running be renamed, but not overwritten.
     let swapped = std::fs::rename(exe, &old).and_then(|_| std::fs::rename(&new, exe).inspect_err(|_| drop(std::fs::rename(&old, exe))));
     swapped.map_err(|e| format!("{} {e}", tr("Sheen cannot change its own file:")))?;
+    let ready_name = format!("Local\\SheenReady_{}", std::process::id());
     let mut c = Command::new(&old);
-    c.args(["--handover", &std::process::id().to_string(), &r.version.to_string()]).args(trial.then_some("--try"));
+    c.args(["--handover", &std::process::id().to_string(), &r.version.to_string()]);
+    if trial {
+        c.arg("--try");
+    }
+    c.args(["--ready-event", &ready_name]);
     c.creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn().map(drop).map_err(|e| {
         let _ = std::fs::rename(exe, &new);
         let _ = std::fs::rename(&old, exe);
@@ -170,15 +164,13 @@ fn says(exe: &Path) -> Option<String> {
 }
 /// `Some(true)`: it has ended well. `None`: it is still running after that time.
 fn wait(p: &mut Child, time: Duration) -> Option<bool> {
-    let since = Instant::now();
-    loop {
-        if let Ok(Some(s)) = p.try_wait() {
-            return Some(s.success());
-        }
-        if since.elapsed() > time {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    let handle = HANDLE(p.as_raw_handle() as _);
+    let ms = u32::try_from(time.as_millis()).unwrap_or(u32::MAX - 1);
+    let r = unsafe { WaitForSingleObject(handle, ms) };
+    if r == WAIT_OBJECT_0 {
+        p.try_wait().ok().flatten().map(|s| s.success())
+    } else {
+        None
     }
 }
 
@@ -186,6 +178,26 @@ fn target_from_old(me: &Path) -> Option<PathBuf> {
     let name = me.file_name()?.to_str()?;
     let stem = (name.len() > 8 && name[name.len() - 8..].eq_ignore_ascii_case(".old.exe")).then(|| &name[..name.len() - 8])?;
     Some(me.with_file_name(format!("{stem}.exe")))
+}
+
+fn parse_handover_args(args: &[String]) -> (bool, Option<String>) {
+    let mut trial = false;
+    let mut ready_event = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--try" => trial = true,
+            "--ready-event" => {
+                if let Some(name) = args.get(i + 1) {
+                    ready_event = Some(name.clone());
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (trial, ready_event)
 }
 
 /// The old program, started under its new name: wait for the running copy to end, start the new one,
@@ -200,26 +212,44 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
     if exe == me {
         return;
     }
-    let start = || Command::new(&exe).args(args).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
-    let ok = start().is_ok_and(|mut p| {
+    let (trial, ready_opt) = parse_handover_args(args);
+    let ready_name = ready_opt.unwrap_or_else(|| format!("Local\\SheenReady_{}", std::process::id()));
+    let ready = Event::new_manual(Some(&ready_name)).ok();
+    let mut child_args = Vec::new();
+    if trial {
+        child_args.push("--try".to_string());
+    }
+    if ready.is_some() {
+        child_args.push("--ready-event".to_string());
+        child_args.push(ready_name);
+    }
+    let start = |a: &[String]| Command::new(&exe).args(a).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
+    let ok = start(&child_args).is_ok_and(|mut p| {
         let child_pid = p.id();
-        let since = Instant::now();
-        loop {
-            if let Ok(Some(s)) = p.try_wait() {
-                return s.success();
-            }
-            if since.elapsed() > Duration::from_millis(200) && win::host_pid() == Some(child_pid) {
+        let child_handle = HANDLE(p.as_raw_handle() as _);
+        if let Some(ref ev) = ready {
+            let handles = [ev.handle(), child_handle];
+            let r = unsafe { WaitForMultipleObjects(&handles, false, 20_000) };
+            if r == WAIT_OBJECT_0 || ev.wait(0) || win::host_pid() == Some(child_pid) {
                 return true;
             }
-            if since.elapsed() > Duration::from_secs(20) {
-                if win::host_pid() == Some(child_pid) {
-                    return true;
-                }
-                let _ = p.kill();
-                let _ = p.wait();
+            if r.0 == WAIT_OBJECT_0.0 + 1 {
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            let _ = p.kill();
+            let _ = p.wait();
+            false
+        } else {
+            let r = unsafe { WaitForSingleObject(child_handle, 20_000) };
+            if r == WAIT_OBJECT_0 {
+                return false;
+            }
+            if win::host_pid() == Some(child_pid) {
+                return true;
+            }
+            let _ = p.kill();
+            let _ = p.wait();
+            false
         }
     });
     if ok {
@@ -232,7 +262,8 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
         m.failed = version.into();
         let _ = store::save(&memory_file(), &m);
     }
-    let _ = start();
+    let rollback_args: Vec<String> = trial.then(|| "--try".to_string()).into_iter().collect();
+    let _ = start(&rollback_args);
 }
 
 #[cfg(test)]
@@ -270,10 +301,61 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("sheen.exe");
         std::fs::write(&exe, "the old one").unwrap();
-        let r = Release { version: release::Version(9, 9, 9), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new() };
+        let r = Release { version: release::Version(9, 9, 9), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new(), sig_url: None };
         assert!(replace(&exe, b"not a program", &r, false).is_err());
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "the old one");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ed25519_verification_enforces_pubkey_when_configured() {
+        let seed = [0x42u8; 32];
+        let payload = b"signed binary payload";
+        let (pk, sig) = release::sign_ed25519(&seed, payload);
+        let pk_hex: String = pk.iter().map(|b| format!("{b:02x}")).collect();
+        let rel = Release {
+            version: release::Version(1, 0, 5),
+            notes: vec![],
+            url: String::new(),
+            api: String::new(),
+            size: payload.len() as u64,
+            sum: sha256(payload),
+            page: String::new(),
+            sig_url: Some("https://github.com/Wan0play/sheen/releases/download/v1.0.5/sheen.exe.sig".into()),
+        };
+
+        // Configured pubkey + valid signature -> Ok.
+        assert!(verify_ed25519_release(&rel, payload, Some(&pk_hex), |_| Ok(sig.to_vec())).is_ok());
+        // Configured pubkey + tampered payload -> Err.
+        assert!(verify_ed25519_release(&rel, b"tampered", Some(&pk_hex), |_| Ok(sig.to_vec())).is_err());
+        // Configured pubkey + bad sig length -> Err.
+        assert!(verify_ed25519_release(&rel, payload, Some(&pk_hex), |_| Ok(vec![0u8; 10])).is_err());
+        // Configured pubkey + missing sig_url -> Err.
+        let mut no_sig = rel.clone();
+        no_sig.sig_url = None;
+        assert!(verify_ed25519_release(&no_sig, payload, Some(&pk_hex), |_| Ok(sig.to_vec())).is_err());
+        // Unconfigured pubkey (dev build) -> Ok.
+        assert!(verify_ed25519_release(&no_sig, payload, None, |_| unreachable!()).is_ok());
+    }
+
+    #[test]
+    fn authenticode_policy_rejects_tampered_and_untrusted() {
+        assert!(check_authenticode(Ok(()), true).is_ok());
+        assert!(check_authenticode(Ok(()), false).is_ok());
+        assert!(check_authenticode(Err("unsigned: TRUST_E_NOSIGNATURE".into()), true).is_ok());
+        assert!(check_authenticode(Err("unsigned: TRUST_E_NOSIGNATURE".into()), false).is_ok());
+        assert!(check_authenticode(Err("tampered: TRUST_E_BAD_DIGEST".into()), true).is_err());
+        assert!(check_authenticode(Err("tampered: TRUST_E_BAD_DIGEST".into()), false).is_err());
+        assert!(check_authenticode(Err("untrusted: CERT_E_UNTRUSTEDROOT".into()), true).is_err());
+        assert!(check_authenticode(Err("untrusted: CERT_E_UNTRUSTEDROOT".into()), false).is_err());
+    }
+
+    #[test]
+    fn parses_handover_flags_preserving_try_and_ready_event() {
+        assert_eq!(parse_handover_args(&[]), (false, None));
+        assert_eq!(parse_handover_args(&["--try".into()]), (true, None));
+        assert_eq!(parse_handover_args(&["--try".into(), "--ready-event".into(), "Local\\SheenReady_42".into()]), (true, Some("Local\\SheenReady_42".into())));
+        assert_eq!(parse_handover_args(&["--ready-event".into(), "Local\\SheenReady_99".into()]), (false, Some("Local\\SheenReady_99".into())));
     }
 }

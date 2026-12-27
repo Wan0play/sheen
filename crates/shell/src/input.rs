@@ -14,9 +14,16 @@ use sheen_core::i18n::tr;
 use sheen_core::layout::{drop_index, move_item};
 use sheen_core::{rect, Rect};
 use sheen_platform::{audio, clipboard, keys, util, wins};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Input::Ime::{GCS_COMPSTR, GCS_RESULTSTR};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, DefWindowProcW, PostMessageW, SetWindowLongPtrW, GWLP_WNDPROC, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_NCDESTROY, WNDPROC,
+};
 
 /// What the held mouse button is doing. Screens are given by their input window.
 pub enum Grab {
@@ -41,6 +48,85 @@ pub enum Grab {
     Island(Island),
     /// A window hanging on the pointer by its picture.
     Window,
+}
+
+thread_local! {
+    static IME_PROCS: RefCell<HashMap<isize, WNDPROC>> = RefCell::new(HashMap::new());
+    static IME_CARETS: RefCell<HashMap<isize, (i32, i32, i32)>> = RefCell::new(HashMap::new());
+    static IME_EVENTS: RefCell<VecDeque<util::ImeEvent>> = const { RefCell::new(VecDeque::new()) };
+    static IME_HOST: Cell<isize> = const { Cell::new(0) };
+    static LAST_FIELD_CLICK: RefCell<Option<(Field, f32, Instant)>> = const { RefCell::new(None) };
+}
+
+pub fn set_ime_host(host: isize) {
+    IME_HOST.set(host);
+}
+
+pub fn attach_ime(win: isize) {
+    let h = util::hwnd(win);
+    IME_PROCS.with_borrow_mut(|procs| {
+        if procs.contains_key(&win) {
+            return;
+        }
+        let prev_raw = unsafe { SetWindowLongPtrW(h, GWLP_WNDPROC, ime_wndproc as *const () as isize) };
+        let prev: WNDPROC =
+            if prev_raw != 0 { Some(unsafe { std::mem::transmute::<isize, unsafe extern "system" fn(windows::Win32::Foundation::HWND, u32, WPARAM, LPARAM) -> LRESULT>(prev_raw) }) } else { None };
+        procs.insert(win, prev);
+    });
+}
+
+pub fn detach_ime(win: isize) {
+    let prev = IME_PROCS.with_borrow_mut(|procs| procs.remove(&win)).flatten();
+    IME_CARETS.with_borrow_mut(|c| c.remove(&win));
+    if let Some(p) = prev {
+        let h = util::hwnd(win);
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(h)).as_bool() } {
+            unsafe { SetWindowLongPtrW(h, GWLP_WNDPROC, p as *const () as isize) };
+        }
+    }
+}
+
+unsafe extern "system" fn ime_wndproc(h: windows::Win32::Foundation::HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let win = util::id(h);
+    let prev = IME_PROCS.with_borrow(|procs| procs.get(&win).copied().flatten());
+    match m {
+        WM_IME_STARTCOMPOSITION => {
+            if let Some((x, y, ch)) = IME_CARETS.with_borrow(|c| c.get(&win).copied()) {
+                unsafe { util::ime_place(win, x, y, ch) };
+            }
+        }
+        WM_IME_COMPOSITION => {
+            let ev = unsafe { util::ime_composition(win, l.0) };
+            IME_EVENTS.with_borrow_mut(|q| q.push_back(ev));
+            let host = IME_HOST.get();
+            if host != 0 {
+                unsafe {
+                    let _ = PostMessageW(Some(util::hwnd(host)), crate::win::WAKE, WPARAM(0), LPARAM(0));
+                }
+            }
+            if l.0 as u32 & (GCS_COMPSTR.0 | GCS_RESULTSTR.0) != 0 || l.0 == 0 {
+                return LRESULT(0);
+            }
+        }
+        WM_IME_ENDCOMPOSITION => {
+            IME_EVENTS.with_borrow_mut(|q| q.push_back(util::ImeEvent { preedit: Some(String::new()), caret: 0, commit: None }));
+            let host = IME_HOST.get();
+            if host != 0 {
+                unsafe {
+                    let _ = PostMessageW(Some(util::hwnd(host)), crate::win::WAKE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        WM_NCDESTROY => {
+            IME_PROCS.with_borrow_mut(|procs| procs.remove(&win));
+            IME_CARETS.with_borrow_mut(|c| c.remove(&win));
+        }
+        _ => {}
+    }
+    match prev {
+        Some(p) => unsafe { CallWindowProcW(Some(p), h, m, w, l) },
+        None => unsafe { DefWindowProcW(h, m, w, l) },
+    }
 }
 
 /// Pointer travel that turns a click into a drag.
@@ -384,7 +470,19 @@ impl App {
             }
             (Act::Field(f), Button::Left) => {
                 self.set_field(Some(*f));
+                let dbl = LAST_FIELD_CLICK.with_borrow_mut(|last| {
+                    let now = Instant::now();
+                    let hit = last.is_some_and(|(lf, lx, lt)| lf == *f && (x - lx).abs() <= 4.0 && now.duration_since(lt) < Duration::from_millis(500));
+                    *last = if hit { None } else { Some((*f, x, now)) };
+                    hit
+                });
                 self.place_caret(n, slot, *f, x, win::held(VK_SHIFT));
+                if dbl {
+                    if let Some(t) = self.st.drafts.get_mut(f) {
+                        t.select_word();
+                        self.dirty |= topic::EDIT;
+                    }
+                }
                 Grab::Text(*f, slot)
             }
             _ => {
@@ -618,10 +716,24 @@ impl App {
             }
             return;
         }
+        if matches!(self.panel(), Some(What::Settings(_))) {
+            if let Some(s) = self.screens[n].surface(slot) {
+                if x - s.rect.x < crate::views::settings::NAV {
+                    let max_scroll = crate::views::settings::nav_max_scroll(s.rect.h);
+                    if max_scroll > 0.0 {
+                        let next = (self.st.nav_scroll.get() - delta as f32 / 120.0 * NOTCH).clamp(0.0, max_scroll);
+                        self.st.nav_scroll.set(next);
+                        self.dirty |= topic::VIEW;
+                        return;
+                    }
+                }
+            }
+        }
         let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
             let what = s.what.clone();
             s.page.scroll(cx, &what, -delta as f32 / 120.0 * NOTCH)
         });
+        self.screens[n].sync_thumbs();
         self.hover = None;
         self.point(n, Some((x, y)));
         self.point_clip();
@@ -656,10 +768,39 @@ impl App {
         }
         self.commit_field();
         self.st.field = f;
+        self.st.ime = None;
         if let Some(f) = f {
             self.st.drafts.entry(f).or_default();
         }
         self.dirty |= topic::EDIT;
+    }
+    pub fn sync_ime(&mut self) {
+        while let Some(ev) = IME_EVENTS.with_borrow_mut(|q| q.pop_front()) {
+            if ev.commit.is_none() && ev.preedit.is_none() {
+                continue;
+            }
+            if self.st.field.is_none() {
+                self.set_field(self.home_field());
+            }
+            let Some(f) = self.st.field else { continue };
+            self.show_focus(None);
+            if let Some(commit) = ev.commit {
+                self.st.ime = None;
+                if !commit.is_empty() {
+                    self.st.drafts.entry(f).or_default().insert(&commit);
+                    self.dirty |= topic::EDIT;
+                    self.edited(f);
+                }
+            }
+            if let Some(pre) = ev.preedit {
+                if pre.is_empty() {
+                    self.st.ime = None;
+                } else {
+                    self.st.ime = Some((f, pre, ev.caret));
+                }
+                self.dirty |= topic::EDIT;
+            }
+        }
     }
     fn place_caret(&mut self, n: usize, slot: Slot, f: Field, x: f32, select: bool) {
         let Some((left, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (r.x + s.rect.x, q))) else { return };
@@ -682,6 +823,16 @@ impl App {
             VK_BACK => t.delete(if ctrl { Move::WordLeft } else { Move::Left }),
             VK_DELETE => t.delete(if ctrl { Move::WordRight } else { Move::Right }),
             VK_A if ctrl => t.select_all(),
+            VK_Z if ctrl => {
+                if shift {
+                    t.redo();
+                } else {
+                    t.undo();
+                }
+            }
+            VK_Y if ctrl => {
+                t.redo();
+            }
             VK_C | VK_X | VK_INSERT if ctrl => {
                 let s = t.selected();
                 // A password is never copied out.
@@ -762,9 +913,10 @@ impl App {
             VK_TAB => return self.step(if shift { -1 } else { 1 }),
             VK_UP | VK_DOWN if menu => return self.step(if k == VK_UP { -1 } else { 1 }),
             VK_UP | VK_DOWN if searching && self.focus.is_none() => {
-                let n = self.st.results.len().min(crate::views::start::ROWS);
+                let n = self.st.results.len();
                 if n > 0 {
                     self.st.selected = (self.st.selected + if k == VK_UP { n - 1 } else { 1 }) % n;
+                    self.reveal = true;
                     self.dirty |= topic::SEARCH;
                 }
                 return;
@@ -955,7 +1107,9 @@ impl App {
                 let s = &self.screens[n];
                 if let Some(r) = s.surface(slot).and_then(|f| Some(f.page.caret()?.offset(f.rect.x, f.rect.y))) {
                     let r = crate::surface::px(r, s.scale);
-                    win::caret(s.input, r.x as i32, r.y as i32, r.h as i32);
+                    let (cx, cy, ch) = (r.x as i32, r.y as i32, r.h as i32);
+                    IME_CARETS.with_borrow_mut(|c| c.insert(s.input, (cx, cy, ch)));
+                    unsafe { util::ime_place(s.input, cx, cy, ch) };
                 }
             }
         }
@@ -1031,6 +1185,7 @@ impl App {
         let n = self.st.switch.len();
         if n > 0 {
             self.st.selected = (self.st.selected as isize + by).rem_euclid(n as isize) as usize;
+            self.reveal = true;
             self.dirty |= topic::VIEW;
         }
     }

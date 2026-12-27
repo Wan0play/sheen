@@ -522,32 +522,51 @@ function Invoke-Removal {
 
 # ---------- the half that runs as you ----------
 
+$script:ShellApi = $null
+
 function Initialize-WindowCheck {
-    if ('SheenShellCheck' -as [type]) { return }
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class SheenShellCheck {
-    [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
-    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w, out uint pid);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr p, IntPtr after, string cls, string name);
-    public static uint ShellPid() { uint p = 0; IntPtr w = GetShellWindow(); if (w != IntPtr.Zero) GetWindowThreadProcessId(w, out p); return p; }
-    public static bool HasTray(uint shell) {
-        IntPtr t = IntPtr.Zero;
-        while ((t = FindWindowEx(IntPtr.Zero, t, "Shell_TrayWnd", null)) != IntPtr.Zero) { uint p; GetWindowThreadProcessId(t, out p); if (p == shell) return true; }
-        return false;
-    }
-}
-'@
+    if ($script:ShellApi) { return }
+    $existing = 'SheenWin32ShellApi' -as [type]
+    if ($existing) { $script:ShellApi = $existing; return }
+    $asmName = New-Object System.Reflection.AssemblyName('SheenWin32ShellAsm')
+    $ab = [AppDomain]::CurrentDomain.DefineDynamicAssembly($asmName, [System.Reflection.Emit.AssemblyBuilderAccess]::Run)
+    $mb = $ab.DefineDynamicModule('SheenWin32ShellMod')
+    $tb = $mb.DefineType('SheenWin32ShellApi', [System.Reflection.TypeAttributes]'Public,Abstract,Sealed,BeforeFieldInit')
+    $attrs = [System.Reflection.MethodAttributes]'Public,Static,PinvokeImpl'
+    $cc = [System.Reflection.CallingConventions]::Standard
+    $winapi = [System.Runtime.InteropServices.CallingConvention]::Winapi
+    $ucs = [System.Runtime.InteropServices.CharSet]::Unicode
+
+    $m1 = $tb.DefinePInvokeMethod('GetShellWindow', 'user32.dll', $attrs, $cc, [IntPtr], [Type[]]@(), $winapi, $ucs)
+    $m1.SetImplementationFlags([System.Reflection.MethodImplAttributes]::PreserveSig)
+
+    $m2 = $tb.DefinePInvokeMethod('GetWindowThreadProcessId', 'user32.dll', $attrs, $cc, [uint32], [Type[]]@([IntPtr], [uint32].MakeByRefType()), $winapi, $ucs)
+    $m2.SetImplementationFlags([System.Reflection.MethodImplAttributes]::PreserveSig)
+
+    $m3 = $tb.DefinePInvokeMethod('FindWindowExW', 'user32.dll', $attrs, $cc, [IntPtr], [Type[]]@([IntPtr], [IntPtr], [string], [string]), $winapi, $ucs)
+    $m3.SetImplementationFlags([System.Reflection.MethodImplAttributes]::PreserveSig)
+
+    $script:ShellApi = $tb.CreateType()
 }
 
 # Explorer is the shell and its own taskbar is there.
 function Test-ExplorerShell {
     if (-not $script:CanLook) { return $false }
-    $id = [SheenShellCheck]::ShellPid()
+    if (-not $script:ShellApi) { Initialize-WindowCheck }
+    $w = $script:ShellApi::GetShellWindow()
+    if ($w -eq [IntPtr]::Zero) { return $false }
+    [uint32]$id = 0
+    [void]$script:ShellApi::GetWindowThreadProcessId($w, [ref]$id)
     if ($id -eq 0) { return $false }
     $p = Get-Process -Id $id -ErrorAction SilentlyContinue
-    return ($p -and $p.ProcessName -eq 'explorer' -and [SheenShellCheck]::HasTray($id))
+    if (-not $p -or $p.ProcessName -ne 'explorer') { return $false }
+    $t = [IntPtr]::Zero
+    while (($t = $script:ShellApi::FindWindowExW([IntPtr]::Zero, $t, 'Shell_TrayWnd', $null)) -ne [IntPtr]::Zero) {
+        [uint32]$tp = 0
+        [void]$script:ShellApi::GetWindowThreadProcessId($t, [ref]$tp)
+        if ($tp -eq $id) { return $true }
+    }
+    return $false
 }
 
 function Wait-Explorer([int]$seconds) {

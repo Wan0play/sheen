@@ -2,6 +2,9 @@
 use crate::config::{Ai, Number, Seat};
 use crate::date::{Date, DAY};
 use serde_json::Value;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Window {
@@ -167,20 +170,178 @@ pub fn claude(json: &str, seen: i64) -> Option<Plan> {
     (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, seen, spare: 0 })
 }
 
+fn parse_codex_line(l: &str, seen: i64) -> Option<Plan> {
+    if !l.contains("rate_limits") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(l).ok()?;
+    let limits = v.pointer("/payload/rate_limits").or_else(|| v.get("rate_limits"))?;
+    let mut windows = vec![];
+    for k in ["primary", "secondary"] {
+        let Some(w) = limits.get(k).filter(|w| w.is_object()) else { continue };
+        let long = num(w, &["window_minutes"]).map(|m| length(Some(m))).unwrap_or(if k == "primary" { 5 * 3600 } else { 7 * DAY });
+        let resets_at = num(w, &["resets_at", "resetsAt", "reset_at"]).map(secs).or_else(|| num(w, &["resets_in_seconds"]).map(|t| seen + secs(t)))?;
+        windows.push(Window { label: String::new(), used: num(w, &["used_percent", "usedPercent"])?.clamp(0.0, 100.0) as f32, resets_at, length: long });
+    }
+    (!windows.is_empty()).then(|| Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows, seen, spare: 0 })
+}
+
 /// The last limits recorded in a Codex session file (one JSON object per line).
 pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
-    jsonl.lines().rev().filter(|l| l.contains("rate_limits")).find_map(|l| {
-        let v: Value = serde_json::from_str(l).ok()?;
-        let limits = v.pointer("/payload/rate_limits").or_else(|| v.get("rate_limits"))?;
-        let mut windows = vec![];
-        for k in ["primary", "secondary"] {
-            let Some(w) = limits.get(k).filter(|w| w.is_object()) else { continue };
-            let long = num(w, &["window_minutes"]).map(|m| length(Some(m))).unwrap_or(if k == "primary" { 5 * 3600 } else { 7 * DAY });
-            let resets_at = num(w, &["resets_at", "resetsAt", "reset_at"]).map(secs).or_else(|| num(w, &["resets_in_seconds"]).map(|t| seen + secs(t)))?;
-            windows.push(Window { label: String::new(), used: num(w, &["used_percent", "usedPercent"])?.clamp(0.0, 100.0) as f32, resets_at, length: long });
+    jsonl.lines().rev().find_map(|l| parse_codex_line(l, seen))
+}
+
+/// Incremental byte-offset tail reader for multi-MB Codex `.jsonl` session logs.
+/// Reads only newly appended bytes on steady polls and resets cleanly on truncation or rotation.
+#[derive(Clone, Debug, Default)]
+pub struct CodexTail {
+    path: Option<PathBuf>,
+    offset: u64,
+    partial: Vec<u8>,
+    last: Option<Plan>,
+}
+
+impl CodexTail {
+    const CHUNK_BYTES: u64 = 64 * 1024;
+    const MAX_INITIAL_SCAN: u64 = 4 * 1024 * 1024;
+    const MAX_PARTIAL_BYTES: usize = 1024 * 1024;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    pub fn poll(&mut self, path: &Path) -> Option<&Plan> {
+        let seen = std::fs::metadata(path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+        self.poll_at(path, seen)
+    }
+
+    pub fn poll_at(&mut self, path: &Path, seen: i64) -> Option<&Plan> {
+        if self.path.as_deref() != Some(path) {
+            self.path = Some(path.to_path_buf());
+            self.offset = 0;
+            self.partial.clear();
+            self.last = None;
         }
-        (!windows.is_empty()).then(|| Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows, seen, spare: 0 })
-    })
+        let mut file = std::fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        if len < self.offset {
+            self.offset = 0;
+            self.partial.clear();
+            self.last = None;
+        }
+        if len == self.offset {
+            return self.last.as_ref();
+        }
+
+        if self.offset == 0 {
+            self.scan_tail(&mut file, len, seen);
+        } else {
+            self.read_appended(&mut file, len, seen);
+        }
+        self.offset = len;
+        self.last.as_ref()
+    }
+
+    fn scan_tail(&mut self, file: &mut std::fs::File, len: u64, seen: i64) {
+        let floor = len.saturating_sub(Self::MAX_INITIAL_SCAN);
+        let mut end = len;
+        let mut carry_head: Vec<u8> = Vec::new();
+        let mut trailing_captured = false;
+
+        while end > floor {
+            let start = end.saturating_sub(Self::CHUNK_BYTES).max(floor);
+            let want = (end - start) as usize;
+            if file.seek(SeekFrom::Start(start)).is_err() {
+                break;
+            }
+            let mut chunk = vec![0u8; want];
+            if file.read_exact(&mut chunk).is_err() {
+                break;
+            }
+            if !carry_head.is_empty() {
+                chunk.extend_from_slice(&carry_head);
+                carry_head.clear();
+            }
+
+            let slice = if start > 0 {
+                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                    carry_head = chunk[..pos].to_vec();
+                    &chunk[pos + 1..]
+                } else {
+                    carry_head = chunk;
+                    end = start;
+                    continue;
+                }
+            } else {
+                &chunk[..]
+            };
+
+            if !trailing_captured {
+                trailing_captured = true;
+                if !slice.is_empty() && !slice.ends_with(b"\n") {
+                    let raw_tail = slice.rsplit(|&b| b == b'\n').next().unwrap_or(&[]);
+                    if serde_json::from_slice::<Value>(raw_tail).is_err() && raw_tail.len() <= Self::MAX_PARTIAL_BYTES {
+                        self.partial = raw_tail.to_vec();
+                    }
+                }
+            }
+
+            let text = String::from_utf8_lossy(slice);
+            if let Some(plan) = text.lines().rev().find_map(|l| parse_codex_line(l, seen)) {
+                self.last = Some(plan);
+                break;
+            }
+
+            end = start;
+        }
+
+        if !trailing_captured && !carry_head.is_empty() && !carry_head.ends_with(b"\n") {
+            let raw_tail = carry_head.rsplit(|&b| b == b'\n').next().unwrap_or(&[]);
+            if serde_json::from_slice::<Value>(raw_tail).is_err() && raw_tail.len() <= Self::MAX_PARTIAL_BYTES {
+                self.partial = raw_tail.to_vec();
+            }
+        }
+    }
+
+    fn read_appended(&mut self, file: &mut std::fs::File, len: u64, seen: i64) {
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        let added = (len - self.offset) as usize;
+        let mut buf = Vec::with_capacity(self.partial.len().saturating_add(added));
+        buf.extend_from_slice(&self.partial);
+        self.partial.clear();
+        let prev_len = buf.len();
+        buf.resize(prev_len + added, 0);
+        if file.read_exact(&mut buf[prev_len..]).is_err() {
+            return;
+        }
+
+        let ends_with_nl = buf.ends_with(b"\n");
+        let mut start = 0usize;
+        for (idx, &b) in buf.iter().enumerate() {
+            if b == b'\n' {
+                let line = String::from_utf8_lossy(&buf[start..idx]);
+                if let Some(plan) = parse_codex_line(line.trim_end_matches('\r'), seen) {
+                    self.last = Some(plan);
+                }
+                start = idx + 1;
+            }
+        }
+        if !ends_with_nl && start < buf.len() {
+            let tail = &buf[start..];
+            let line = String::from_utf8_lossy(tail);
+            if let Some(plan) = parse_codex_line(line.trim_end_matches('\r'), seen) {
+                self.last = Some(plan);
+            } else if serde_json::from_str::<Value>(line.trim_end_matches('\r')).is_err() && tail.len() <= Self::MAX_PARTIAL_BYTES {
+                self.partial = tail.to_vec();
+            }
+        }
+    }
 }
 
 /// One of the files in which T3 Code keeps what it knows about a provider.
@@ -397,5 +558,63 @@ mod tests {
 
         assert_eq!(moment(&Value::String("2026-12-26T25:99:00Z".into())), None);
         assert_eq!(moment(&Value::String("1970-01-02 ".into())), Some(DAY));
+    }
+
+    #[test]
+    fn codex_tail_streams_appends_partials_truncation_and_rotation() {
+        let dir = std::env::temp_dir().join(format!("sheen-codex-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("a.jsonl");
+        let p2 = dir.join("b.jsonl");
+
+        let mut content = String::new();
+        for _ in 0..1000 {
+            content.push_str("{\"type\":\"noise\",\"pad\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}\n");
+        }
+        content.push_str("{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":25.0,\"window_minutes\":300,\"resets_at\":500}}}}\n");
+        std::fs::write(&p1, &content).unwrap();
+
+        let mut tail = CodexTail::new();
+        assert_eq!(tail.poll_at(&p1, 100).unwrap().windows[0].used, 25.0);
+        assert_eq!(tail.offset(), content.len() as u64);
+
+        // Append a partial line without '\n', then complete it.
+        let half = "{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":42.0,";
+        let rest = "\"window_minutes\":300,\"resets_at\":600}}}}\n";
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p1).unwrap();
+        f.write_all(half.as_bytes()).unwrap();
+        assert_eq!(tail.poll_at(&p1, 110).unwrap().windows[0].used, 25.0);
+        f.write_all(rest.as_bytes()).unwrap();
+        assert_eq!(tail.poll_at(&p1, 120).unwrap().windows[0].used, 42.0);
+
+        // Truncate to a shorter log with a new value.
+        std::fs::write(&p1, "{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":7.0,\"window_minutes\":300,\"resets_at\":700}}}}\n").unwrap();
+        assert_eq!(tail.poll_at(&p1, 130).unwrap().windows[0].used, 7.0);
+
+        // Rotate to a different file path.
+        std::fs::write(&p2, "{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":88.0,\"window_minutes\":300,\"resets_at\":800}}}}\n").unwrap();
+        assert_eq!(tail.poll_at(&p2, 140).unwrap().windows[0].used, 88.0);
+
+        // Initial file with 20 valid lines + a ~70 KB incomplete trailing line (> CHUNK_BYTES).
+        let p3 = dir.join("big_partial.jsonl");
+        let mut big = String::new();
+        for i in 0..20 {
+            big.push_str(&format!("{{\"type\":\"noise\",\"i\":{i}}}\n"));
+        }
+        let pad = "x".repeat(70 * 1024);
+        big.push_str(&format!("{{\"pad\":\"{pad}\",\"payload\":{{\"rate_limits\":{{\"primary\":{{\"used_percent\":77.0,"));
+        std::fs::write(&p3, &big).unwrap();
+
+        let mut tail2 = CodexTail::new();
+        assert!(tail2.poll_at(&p3, 150).is_none());
+
+        let mut f3 = std::fs::OpenOptions::new().append(true).open(&p3).unwrap();
+        f3.write_all(b"\"window_minutes\":300,\"resets_at\":900}}}}\n").unwrap();
+        let plan = tail2.poll_at(&p3, 160).expect("completed >64KB initial partial line must parse");
+        assert_eq!(plan.windows[0].used, 77.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

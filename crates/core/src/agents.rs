@@ -1,6 +1,7 @@
 //! What the agents of T3 Code are doing, worked out from its own records.
 use crate::config::Agents;
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// One thread the way T3 Code keeps it. What does not apply is empty.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -82,23 +83,86 @@ fn phase(r: &Row) -> Phase {
 
 /// The threads the user has started. When a helper of one of them waits, the thread does.
 pub fn agents(rows: &[Row]) -> Vec<Agent> {
-    let mut out: Vec<Agent> =
-        rows.iter().filter(|r| r.parent.is_empty()).map(|r| Agent { id: r.id.clone(), title: r.title.trim().into(), project: r.project.clone(), run: r.run.clone(), phase: phase(r) }).collect();
-    for r in rows.iter().filter(|r| !r.parent.is_empty()) {
+    let mut out = Vec::new();
+    let mut out_idx: HashMap<&str, usize> = HashMap::new();
+    let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(rows.len());
+
+    for (i, r) in rows.iter().enumerate() {
+        by_id.entry(r.id.as_str()).or_insert(i);
+        if r.parent.is_empty() {
+            let idx = out.len();
+            out.push(Agent { id: r.id.clone(), title: r.title.trim().into(), project: r.project.clone(), run: r.run.clone(), phase: phase(r) });
+            out_idx.entry(r.id.as_str()).or_insert(idx);
+        }
+    }
+
+    if out.is_empty() {
+        return out;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Walk {
+        Unseen,
+        Visiting,
+        Top(Option<usize>),
+    }
+
+    let mut memo = vec![Walk::Unseen; rows.len()];
+    let mut chain = Vec::new();
+
+    for (start, r) in rows.iter().enumerate() {
+        if r.parent.is_empty() {
+            memo[start] = Walk::Top(Some(start));
+            continue;
+        }
         let asks = phase(r);
         if !asks.waits() {
             continue;
         }
-        let mut top = r;
-        // Helpers can have helpers. Not more often than there are rows, whatever is written there.
-        for _ in 0..rows.len() {
-            match rows.iter().find(|p| p.id == top.parent) {
-                Some(p) => top = p,
-                None => break,
+
+        let top_idx = match memo[start] {
+            Walk::Top(t) => t,
+            Walk::Visiting => None,
+            Walk::Unseen => {
+                chain.clear();
+                let mut cur = start;
+                let resolved;
+                loop {
+                    memo[cur] = Walk::Visiting;
+                    chain.push(cur);
+                    if rows[cur].parent.is_empty() {
+                        resolved = Some(cur);
+                        break;
+                    }
+                    let Some(&p) = by_id.get(rows[cur].parent.as_str()) else {
+                        resolved = Some(cur);
+                        break;
+                    };
+                    match memo[p] {
+                        Walk::Top(t) => {
+                            resolved = t;
+                            break;
+                        }
+                        Walk::Visiting => {
+                            resolved = None;
+                            break;
+                        }
+                        Walk::Unseen => cur = p,
+                    }
+                }
+                for &node in &chain {
+                    memo[node] = Walk::Top(resolved);
+                }
+                resolved
             }
-        }
-        if let Some(a) = out.iter_mut().find(|a| a.id == top.id && a.phase == Phase::Working) {
-            a.phase = asks;
+        };
+
+        if let Some(top) = top_idx {
+            if let Some(&idx) = out_idx.get(rows[top].id.as_str()) {
+                if out[idx].phase == Phase::Working {
+                    out[idx].phase = asks;
+                }
+            }
         }
     }
     out
@@ -169,5 +233,24 @@ mod tests {
         assert_eq!(phases(&v("running", "1"), &asks), [Phase::Question]);
         assert_eq!(phases(&asks, &asks), []);
         assert!(!Phase::Done.wanted(Agents::Needed) && Phase::Done.wanted(Agents::All) && !Phase::Question.wanted(Agents::Off));
+    }
+
+    #[test]
+    fn deep_chain_and_cycles_run_linearly() {
+        let mut rows = vec![row("root", "running")];
+        for i in 1..2000 {
+            let mut r = row(&format!("n{i}"), "running");
+            r.parent = if i == 1 { "root".into() } else { format!("n{}", i - 1) };
+            if i == 1999 {
+                r.request = "user_input".into();
+            }
+            rows.push(r);
+        }
+        // Plus a cycle attached to nothing.
+        rows.push(Row { parent: "cyc2".into(), request: "command".into(), ..row("cyc1", "running") });
+        rows.push(Row { parent: "cyc1".into(), ..row("cyc2", "running") });
+        let v = agents(&rows);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].phase, Phase::Question);
     }
 }

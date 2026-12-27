@@ -3,6 +3,7 @@ use crate::canvas::Picture;
 use crate::text::{bytes, count, natural, rate, span};
 use crate::ui::{g, id, nth, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
 use crate::{rect, Canvas, Color, Palette, Rect};
+use serde::{Deserialize, Serialize};
 use sheen_core::edit::TextBox;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -13,6 +14,7 @@ pub struct Proc {
     pub pid: u32,
     pub parent: u32,
     pub exe: String,
+    pub cmd: String,
     /// What the program calls itself, or the name of its file.
     pub name: String,
     /// The titles of its windows.
@@ -69,6 +71,8 @@ pub struct Now {
     pub gpu_memory: u64,
     pub gpu_total: u64,
     pub gpu_heat: Option<u32>,
+    pub gpu_adapters: Vec<String>,
+    pub gpu_index: usize,
     pub threads: u32,
     pub handles: u32,
     pub uptime: u64,
@@ -103,12 +107,23 @@ pub enum Priority {
     Below,
     Low,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceMode {
+    Automatic,
+    Delayed,
+    Manual,
+    Disabled,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
     End(Vec<u32>),
     EndTree(u32),
     Priority(Vec<u32>, Priority),
     Eco(Vec<u32>, bool),
+    GetAffinity(u32),
+    SetAffinity(Vec<u32>, usize),
+    Dump(u32),
     /// Bring its window forward.
     Show(u32),
     Reveal(String),
@@ -120,6 +135,9 @@ pub enum Ask {
     SetStart(Start, bool),
     Services,
     SetService(String, bool),
+    SetServiceMode(String, ServiceMode),
+    Gpu(usize),
+    Save(String),
     Run(String, bool),
     Admin,
 }
@@ -129,23 +147,43 @@ pub enum Msg {
     Picture(String, Option<Arc<Picture>>),
     Starts(Vec<Start>),
     Services(Vec<Service>),
+    Affinity { pid: u32, proc_mask: usize, sys_mask: usize },
+    Dumped { pid: u32, result: Result<String, String> },
     Failed(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Page {
+    #[default]
     Procs,
     Speed,
     Starts,
     Services,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum By {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum By {
     Name,
+    #[default]
     Cpu,
     Memory,
     Disk,
     Gpu,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeptTasks {
+    pub page: Page,
+    pub by: By,
+    pub down: bool,
+    pub open: Vec<String>,
+    pub cores: bool,
+    pub show_cmd: bool,
+    pub gpu_index: usize,
+}
+impl Default for KeptTasks {
+    fn default() -> Self {
+        KeptTasks { page: Page::Procs, by: By::Cpu, down: true, open: vec![], cores: false, show_cmd: false, gpu_index: 0 }
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Do {
@@ -153,13 +191,19 @@ enum Do {
     EndTree(u32),
     Set(Priority),
     Eco(bool),
+    Affinity(u32),
+    Dump(u32),
     Show(u32),
     Reveal(String),
     Properties(String),
     Web(String),
     Copy(String),
     Priorities,
+    ToggleCmd,
+    Gpu(usize),
     Service(String, bool),
+    ServiceModes(String, String),
+    ServiceMode(String, ServiceMode),
 }
 /// All processes of one program.
 #[derive(Clone, Debug, Default)]
@@ -180,9 +224,20 @@ enum Row {
     Proc(usize, usize),
 }
 
-const KEEP: usize = 62;
+const KEEP: usize = 60;
+const MAX_PICS: usize = 256;
+const MAX_HISTORY_KEYS: usize = 512;
 const FIND: &str = "find";
 const RUN: &str = "run";
+
+#[derive(Clone, Debug)]
+struct AffinityModal {
+    pids: Vec<u32>,
+    name: String,
+    mask: usize,
+    sys_mask: usize,
+    born: f64,
+}
 
 pub struct Tasks {
     pub page: Page,
@@ -197,9 +252,13 @@ pub struct Tasks {
     down: bool,
     scroll: [Scroll; 4],
     history: HashMap<String, VecDeque<f32>>,
+    history_use: VecDeque<String>,
     what: String,
     cores: bool,
+    show_cmd: bool,
+    gpu_index: usize,
     pics: HashMap<String, Option<Arc<Picture>>>,
+    pic_use: VecDeque<String>,
     starts: Option<Vec<Start>>,
     services: Option<Vec<Service>>,
     /// Where the pointer was, and until when everything is drawn as often as the screen can show it.
@@ -208,27 +267,48 @@ pub struct Tasks {
     mem: Memory,
     menu: Option<Menu<Do>>,
     running: Option<(f64, bool)>,
+    affinity: Option<AffinityModal>,
     say: Option<(String, f64)>,
     asks: Vec<Ask>,
 }
 
 impl Default for Tasks {
     fn default() -> Self {
+        Self::new("")
+    }
+}
+
+impl Tasks {
+    pub fn new(keep: &str) -> Self {
+        let kept: KeptTasks = serde_json::from_str(keep).unwrap_or_default();
+        let mut asks = vec![];
+        match kept.page {
+            Page::Starts => asks.push(Ask::Starts),
+            Page::Services => asks.push(Ask::Services),
+            _ => {}
+        }
+        if kept.gpu_index > 0 {
+            asks.push(Ask::Gpu(kept.gpu_index));
+        }
         Tasks {
-            page: Page::Procs,
+            page: kept.page,
             now: Rc::default(),
             at: 0.0,
             came: 0.0,
             groups: vec![],
-            open: HashSet::new(),
+            open: kept.open.into_iter().collect(),
             chosen: None,
-            by: By::Cpu,
-            down: true,
+            by: kept.by,
+            down: kept.down,
             scroll: Default::default(),
             history: HashMap::new(),
+            history_use: VecDeque::new(),
             what: "cpu".into(),
-            cores: false,
+            cores: kept.cores,
+            show_cmd: kept.show_cmd,
+            gpu_index: kept.gpu_index,
             pics: HashMap::new(),
+            pic_use: VecDeque::new(),
             starts: None,
             services: None,
             pointer: (0.0, 0.0),
@@ -236,13 +316,18 @@ impl Default for Tasks {
             mem: Memory::default(),
             menu: None,
             running: None,
+            affinity: None,
             say: None,
-            asks: vec![],
+            asks,
         }
     }
-}
-
-impl Tasks {
+    fn save(&mut self) {
+        let mut open: Vec<String> = self.open.iter().cloned().collect();
+        open.sort();
+        let kept = KeptTasks { page: self.page, by: self.by, down: self.down, open, cores: self.cores, show_cmd: self.show_cmd, gpu_index: self.gpu_index };
+        self.asks.retain(|a| !matches!(a, Ask::Save(_)));
+        self.asks.push(Ask::Save(serde_json::to_string(&kept).unwrap_or_default()));
+    }
     pub fn asks(&mut self) -> Vec<Ask> {
         std::mem::take(&mut self.asks)
     }
@@ -258,12 +343,42 @@ impl Tasks {
                 self.group();
             }
             Msg::Picture(k, p) => {
+                self.touch_pic(&k);
                 self.pics.insert(k, p);
             }
             Msg::Starts(v) => self.starts = Some(v),
             Msg::Services(v) => self.services = Some(v),
+            Msg::Affinity { pid, proc_mask, sys_mask } => {
+                let name = self.now.procs.iter().find(|p| p.pid == pid).map_or_else(|| format!("PID {pid}"), |p| p.name.clone());
+                let pids = {
+                    let v = self.pids();
+                    if v.contains(&pid) {
+                        v
+                    } else {
+                        vec![pid]
+                    }
+                };
+                self.affinity = Some(AffinityModal { pids, name, mask: proc_mask, sys_mask, born: t });
+            }
+            Msg::Dumped { result, .. } => match result {
+                Ok(path) => self.say = Some((format!("Saved dump: {path}"), t)),
+                Err(e) => self.say = Some((e, t)),
+            },
             Msg::Failed(s) => self.say = Some((s, t)),
         }
+    }
+    fn touch_pic(&mut self, k: &str) {
+        if let Some(pos) = self.pic_use.iter().position(|x| x == k) {
+            self.pic_use.remove(pos);
+        }
+        while self.pics.len() >= MAX_PICS {
+            if let Some(old) = self.pic_use.pop_front() {
+                self.pics.remove(&old);
+            } else {
+                break;
+            }
+        }
+        self.pic_use.push_back(k.to_string());
     }
     fn remember(&mut self) {
         let n = &self.now;
@@ -277,6 +392,18 @@ impl Tasks {
             v.push((format!("up {k}"), w.up as f32));
         }
         for (k, x) in v {
+            if let Some(pos) = self.history_use.iter().position(|u| u == &k) {
+                self.history_use.remove(pos);
+            } else {
+                while self.history.len() >= MAX_HISTORY_KEYS {
+                    if let Some(old) = self.history_use.pop_front() {
+                        self.history.remove(&old);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            self.history_use.push_back(k.clone());
             let h = self.history.entry(k).or_default();
             h.push_back(x);
             while h.len() > KEEP {
@@ -292,6 +419,7 @@ impl Tasks {
             if !q.is_empty()
                 && !p.name.to_lowercase().contains(&q)
                 && !p.exe.to_lowercase().contains(&q)
+                && !p.cmd.to_lowercase().contains(&q)
                 && !p.pid.to_string().starts_with(&q)
                 && !p.windows.iter().any(|w| w.to_lowercase().contains(&q))
             {
@@ -374,11 +502,22 @@ impl Tasks {
             }
             Do::Set(p) => self.asks.push(Ask::Priority(v, p)),
             Do::Eco(on) => self.asks.push(Ask::Eco(v, on)),
+            Do::Affinity(p) => self.asks.push(Ask::GetAffinity(p)),
+            Do::Dump(p) => self.asks.push(Ask::Dump(p)),
             Do::Show(p) => self.asks.push(Ask::Show(p)),
             Do::Reveal(p) => self.asks.push(Ask::Reveal(p)),
             Do::Properties(p) => self.asks.push(Ask::Properties(p)),
             Do::Web(s) => self.asks.push(Ask::Web(s)),
             Do::Copy(s) => self.asks.push(Ask::Say(s)),
+            Do::ToggleCmd => {
+                self.show_cmd ^= true;
+                self.save();
+            }
+            Do::Gpu(idx) => {
+                self.gpu_index = idx;
+                self.asks.push(Ask::Gpu(idx));
+                self.save();
+            }
             Do::Priorities => {
                 let at = self.menu.as_ref().map_or(ui.i.mouse, |m| m.at);
                 let m = [
@@ -392,6 +531,13 @@ impl Tasks {
                 self.menu = Some(Menu::new(at, m.into_iter().map(|(n, p)| Item::new(g::SPEED, n, Do::Set(p))).collect(), ui.i.now));
             }
             Do::Service(s, on) => self.asks.push(Ask::SetService(s, on)),
+            Do::ServiceModes(name, cur) => {
+                let at = self.menu.as_ref().map_or(ui.i.mouse, |m| m.at);
+                let modes = [("Automatic", ServiceMode::Automatic), ("Automatic (Delayed)", ServiceMode::Delayed), ("Manual", ServiceMode::Manual), ("Disabled", ServiceMode::Disabled)];
+                let items = modes.into_iter().map(|(label, mode)| Item::new(if cur == label { g::CHECK } else { ' ' }, label, Do::ServiceMode(name.clone(), mode))).collect();
+                self.menu = Some(Menu::new(at, items, ui.i.now));
+            }
+            Do::ServiceMode(name, mode) => self.asks.push(Ask::SetServiceMode(name, mode)),
             _ => {}
         }
     }
@@ -403,13 +549,14 @@ impl Tasks {
                 Page::Services => self.asks.push(Ask::Services),
                 _ => {}
             }
+            self.save();
         }
     }
 
     pub fn frame(&mut self, c: &mut dyn Canvas, i: &Input, p: &Palette, size: (f32, f32)) -> Out {
         let mut mem = std::mem::take(&mut self.mem);
         let mut ui = Ui::new(c, i, &mut mem, p, size);
-        ui.live = self.menu.is_none() && self.running.is_none();
+        ui.live = self.menu.is_none() && self.running.is_none() && self.affinity.is_none();
         if ui.live {
             self.keys(&mut ui);
         }
@@ -436,6 +583,10 @@ impl Tasks {
         if self.running.is_some() {
             ui.live = true;
             self.draw_run(&mut ui, size);
+        }
+        if self.affinity.is_some() {
+            ui.live = self.menu.is_none();
+            self.draw_affinity(&mut ui, size);
         }
         if let Some(mut m) = self.menu.take() {
             ui.live = true;
@@ -531,6 +682,7 @@ impl Tasks {
                         } else {
                             self.open.remove(key);
                         }
+                        self.save();
                     }
                 }
                 _ => {}
@@ -649,14 +801,16 @@ impl Tasks {
         if exe.is_empty() {
             return None;
         }
-        if let Some(p) = self.pics.get(exe) {
-            return p.clone();
+        if let Some(p) = self.pics.get(exe).cloned() {
+            self.touch_pic(exe);
+            return p;
         }
+        self.touch_pic(exe);
         self.pics.insert(exe.into(), None);
         self.asks.push(Ask::Picture(exe.into()));
         None
     }
-    fn columns(&self, r: Rect) -> ([Rect; 5], Rect) {
+    fn columns(&self, r: Rect) -> ([Rect; 5], Rect, Rect) {
         let mut a = rect(r.x + 16.0, r.y, r.w - 40.0, r.h);
         let mut out = [rect(0.0, r.y, 0.0, r.h); 5];
         for n in (1..5).rev() {
@@ -666,27 +820,41 @@ impl Tasks {
                 a.cut_right(4.0);
             }
         }
+        let cmd_col = if self.show_cmd && a.w > 380.0 {
+            let w = (a.w * 0.42).clamp(140.0, 280.0);
+            let r = a.cut_right(w);
+            a.cut_right(8.0);
+            r
+        } else {
+            rect(0.0, r.y, 0.0, r.h)
+        };
         out[0] = a;
-        (out, a)
+        (out, a, cmd_col)
     }
     fn draw_procs(&mut self, ui: &mut Ui, r: Rect) {
         let mut a = r;
         let mut bar = a.cut_top(48.0);
         // What can be done with the one that is chosen.
-        let x = bar.x + 9.0;
+        let mut x = bar.x + 9.0;
         let (w, c) = ui.chip("runnew", x, bar.y + 8.0, Some(g::ADD), "Run new task", false, false);
         if c {
             self.ask_run(ui);
         }
+        x += w + 6.0;
+        let (wc, c) = ui.chip("cmdcol", x, bar.y + 8.0, Some(g::TERMINAL), "Command line", false, self.show_cmd);
+        if c {
+            self.act(Do::ToggleCmd, ui);
+        }
+        x += wc + 6.0;
         let v = self.pids();
         let eco = !v.is_empty() && self.now.procs.iter().filter(|p| v.contains(&p.pid)).all(|p| p.eco);
         if !v.is_empty() {
             let label = if v.len() > 1 { format!("End {} processes", v.len()) } else { "End task".into() };
-            let (w2, c) = ui.chip("end", x + w + 6.0, bar.y + 8.0, Some(g::STOP), &label, false, true);
+            let (w2, c) = ui.chip("end", x, bar.y + 8.0, Some(g::STOP), &label, false, true);
             if c {
                 self.act(Do::End, ui);
             }
-            let (_, c) = ui.chip("eco", x + w + w2 + 12.0, bar.y + 8.0, Some(g::LEAF), if eco { "Full speed" } else { "Efficiency mode" }, false, false);
+            let (_, c) = ui.chip("eco", x + w2 + 6.0, bar.y + 8.0, Some(g::LEAF), if eco { "Full speed" } else { "Efficiency mode" }, false, false);
             if c {
                 self.act(Do::Eco(!eco), ui);
             }
@@ -695,7 +863,7 @@ impl Tasks {
         ui.say_right(&format!("{} processes", count(self.now.procs.len() as u64)), bar, 12.0, 400, ui.p.faint);
         // The head: the whole computer above each column.
         let head = a.cut_top(50.0);
-        let (c, _) = self.columns(head);
+        let (c, _, cmd_col) = self.columns(head);
         let n = &self.now;
         let part = |a: u64, b: u64| if b > 0 { a as f32 / b as f32 } else { 0.0 };
         let disk = n.disks.iter().map(|d| d.busy).fold(0.0, f32::max);
@@ -719,8 +887,12 @@ impl Tasks {
             if h.click {
                 (self.by, self.down) = (by, if on { !self.down } else { by != By::Name });
                 self.regroup(ui);
+                self.save();
                 ui.out.moving = true;
             }
+        }
+        if cmd_col.w > 40.0 {
+            ui.say("Command line", rect(cmd_col.x, cmd_col.y + 22.0, cmd_col.w, 20.0), 12.0, 400, ui.p.dim);
         }
         ui.c.fill(rect(a.x + 1.0, a.y - 1.0, a.w - 2.0, 1.0), 0.0, ui.p.line);
         const H: f32 = 38.0;
@@ -750,13 +922,14 @@ impl Tasks {
                     let g = self.groups[*n].clone();
                     let many = g.procs.len() > 1;
                     let title = g.procs.iter().find_map(|p| p.windows.first().cloned());
+                    let cmd = g.procs.iter().find(|p| !p.cmd.is_empty()).map_or("", |p| p.cmd.as_str());
                     let hung = g.procs.iter().any(|p| p.hung);
                     let eco = g.procs.iter().all(|p| p.eco);
                     let h = self.draw_row(
                         ui,
                         r,
                         (&g.key, 0),
-                        Line { name: &g.name, sub: title.as_deref(), exe: &g.exe, count: if many { g.procs.len() } else { 0 }, load: (g.cpu, g.memory, g.disk, g.gpu), hung, eco, deep: false },
+                        Line { name: &g.name, sub: title.as_deref(), exe: &g.exe, cmd, count: if many { g.procs.len() } else { 0 }, load: (g.cpu, g.memory, g.disk, g.gpu), hung, eco, deep: false },
                     );
                     let fold = rect(r.x + 8.0, r.y, 24.0, r.h);
                     if many {
@@ -765,8 +938,11 @@ impl Tasks {
                         ui.c.icon(if t > 0.5 { crate::ui::g::DOWN } else { crate::ui::g::RIGHT }, fold, 9.0, ui.p.dim);
                     }
                     if h.click || h.double {
-                        if many && (h.double || fold.contains(ui.i.mouse.0, ui.i.mouse.1)) && !self.open.remove(&g.key) {
-                            self.open.insert(g.key.clone());
+                        if many && (h.double || fold.contains(ui.i.mouse.0, ui.i.mouse.1)) {
+                            if !self.open.remove(&g.key) {
+                                self.open.insert(g.key.clone());
+                            }
+                            self.save();
                         }
                         self.chosen = Some((g.key.clone(), 0));
                     }
@@ -779,7 +955,12 @@ impl Tasks {
                     let (key, p) = (self.groups[*n].key.clone(), self.groups[*n].procs[*k].clone());
                     let name = p.windows.first().cloned().unwrap_or_else(|| p.name.clone());
                     let sub = format!("{}", p.pid);
-                    let h = self.draw_row(ui, r, (&key, p.pid), Line { name: &name, sub: Some(&sub), exe: "", count: 0, load: (p.cpu, p.memory, p.disk, p.gpu), hung: p.hung, eco: p.eco, deep: true });
+                    let h = self.draw_row(
+                        ui,
+                        r,
+                        (&key, p.pid),
+                        Line { name: &name, sub: Some(&sub), exe: "", cmd: &p.cmd, count: 0, load: (p.cpu, p.memory, p.disk, p.gpu), hung: p.hung, eco: p.eco, deep: true },
+                    );
                     if h.click {
                         self.chosen = Some((key.clone(), p.pid));
                     }
@@ -807,10 +988,13 @@ impl Tasks {
             }
             m.push(Item::new(g::LEAF, if eco { "Full speed" } else { "Efficiency mode" }, Do::Eco(!eco)).apart());
             m.push(Item::new(g::SPEED, "Priority…", Do::Priorities));
+            m.push(Item::new(g::CPU, "Set affinity…", Do::Affinity(p.pid)).when(p.pid > 4));
+            m.push(Item::new(g::INFO, "Create dump file", Do::Dump(p.pid)).when(p.pid > 4));
             let known = !p.exe.is_empty();
             m.push(Item::new(g::FOLDER, "Open file location", Do::Reveal(p.exe.clone())).when(known).apart());
             m.push(Item::new(g::GLOBE, "Search online", Do::Web(format!("{} {}", crate::text::name_of(&p.exe), p.name))));
             m.push(Item::new(g::COPY, "Copy path", Do::Copy(p.exe.clone())).when(known));
+            m.push(Item::new(g::COPY, "Copy command line", Do::Copy(p.cmd.clone())).when(!p.cmd.is_empty()));
             m.push(Item::new(g::INFO, "Properties", Do::Properties(p.exe.clone())).when(known));
             self.menu = Some(Menu::new(ui.i.mouse, m, ui.i.now));
         }
@@ -829,7 +1013,10 @@ impl Tasks {
         if h.over {
             ui.lit(b, 10.0, 0.4);
         }
-        let (c, mut a) = self.columns(r);
+        let (c, mut a, cmd_col) = self.columns(r);
+        if cmd_col.w > 40.0 && !l.cmd.is_empty() {
+            ui.say(l.cmd, rect(cmd_col.x, r.y, cmd_col.w, r.h), 11.5, 400, ui.p.faint);
+        }
         a.cut_left(if l.deep { 48.0 } else { 18.0 });
         if !l.deep {
             let pic = a.cut_left(22.0).center(22.0, 22.0);
@@ -1010,12 +1197,26 @@ impl Tasks {
             }
         };
         ui.say(&title, rect(head.x, head.y, head.w * 0.5, head.h), 23.0, 600, ui.p.text);
-        ui.say_right(&sub, rect(head.x + head.w * 0.35, head.y, head.w * 0.65 - if key == "cpu" { 98.0 } else { 0.0 }, head.h), 13.0, 400, ui.p.dim);
+        let right_pad = if key == "cpu" {
+            98.0
+        } else if key == "gpu" && n.gpu_adapters.len() > 1 {
+            136.0
+        } else {
+            0.0
+        };
+        ui.say_right(&sub, rect(head.x + head.w * 0.35, head.y, head.w * 0.65 - right_pad, head.h), 13.0, 400, ui.p.dim);
         if key == "cpu" {
             let w = 92.0;
             let (_, c) = ui.chip("cores", head.right() - w + 4.0, head.y + 4.0, None, if self.cores { "One graph" } else { "All cores" }, false, self.cores);
             if c {
                 self.cores ^= true;
+                self.save();
+            }
+        } else if key == "gpu" && n.gpu_adapters.len() > 1 {
+            let (_, c) = ui.chip("gpusel", head.right() - 130.0, head.y + 4.0, Some(g::DESKTOP), &format!("GPU {}", n.gpu_index), true, false);
+            if c {
+                let items = n.gpu_adapters.iter().enumerate().map(|(idx, name)| Item::new(if idx == n.gpu_index { g::CHECK } else { ' ' }, name, Do::Gpu(idx))).collect();
+                self.menu = Some(Menu::new((head.right() - 220.0, head.y + 38.0), items, ui.i.now));
             }
         }
         if key == "cpu" && self.cores && !n.cores.is_empty() {
@@ -1151,6 +1352,7 @@ impl Tasks {
                 let m = vec![
                     Item::new(g::PLAY, "Start", Do::Service(s.name.clone(), true)).when(!s.running),
                     Item::new(g::STOP, "Stop", Do::Service(s.name.clone(), false)).when(s.running),
+                    Item::new(g::SERVICE, "Startup type…", Do::ServiceModes(s.name.clone(), s.mode.clone())).apart(),
                     Item::new(g::GLOBE, "Search online", Do::Web(format!("{} Windows service", s.title))).apart(),
                     Item::new(g::COPY, "Copy the name", Do::Copy(s.name.clone())),
                 ];
@@ -1198,12 +1400,78 @@ impl Tasks {
             ui.m.focus = None;
         }
     }
+    fn draw_affinity(&mut self, ui: &mut Ui, size: (f32, f32)) {
+        let Some(mut modal) = self.affinity.clone() else { return };
+        for k in &ui.i.keys {
+            if *k == Key::Escape {
+                self.affinity = None;
+                return;
+            }
+        }
+        let cores = (0..usize::BITS as usize).filter(|b| (modal.sys_mask >> b) & 1 != 0).collect::<Vec<_>>();
+        let cols = 4usize;
+        let rows = cores.len().div_ceil(cols).clamp(1, 8);
+        let h = 154.0 + rows as f32 * 32.0;
+        let w = (size.0 - 40.0).min(460.0);
+        let t = ui.since(modal.born, 0.2);
+        ui.c.fill(rect(0.0, 0.0, size.0, size.1), 0.0, Color::BLACK.alpha(0.35 * t));
+        let r = rect((size.0 - w) / 2.0, (size.1 - h) / 2.0 + (1.0 - t) * 12.0, w, h);
+        ui.c.layer(t);
+        ui.float(r, 20.0);
+        let mut a = r.inset(22.0, 18.0);
+        ui.say(&format!("Processor affinity — {}", modal.name), a.cut_top(26.0), 15.5, 600, ui.p.text);
+        a.cut_top(6.0);
+        let all_on = modal.mask == modal.sys_mask;
+        let mut all_row = a.cut_top(30.0);
+        if ui.toggle(id("aff_all"), all_row.cut_left(42.0), all_on) {
+            let first = modal.sys_mask & modal.sys_mask.wrapping_neg();
+            modal.mask = if all_on { first.max(1) } else { modal.sys_mask };
+        }
+        all_row.cut_left(8.0);
+        ui.say("All processors", all_row, 13.0, 500, ui.p.text);
+        a.cut_top(8.0);
+        let grid_h = rows as f32 * 32.0;
+        let grid = a.cut_top(grid_h);
+        let cw = grid.w / cols as f32;
+        for (idx, cpu) in cores.iter().enumerate().take(cols * 8) {
+            let cell = rect(grid.x + (idx % cols) as f32 * cw, grid.y + (idx / cols) as f32 * 32.0, cw - 6.0, 28.0);
+            let bit = 1usize << *cpu;
+            let on = modal.mask & bit != 0;
+            let mut q = cell;
+            if ui.toggle(nth(id("aff_cpu"), *cpu), q.cut_left(40.0), on) {
+                let next = modal.mask ^ bit;
+                if next != 0 {
+                    modal.mask = next;
+                }
+            }
+            q.cut_left(6.0);
+            ui.say(&format!("CPU {cpu}"), q, 12.5, 400, ui.p.dim);
+        }
+        a.cut_top(12.0);
+        let mut btns = a.cut_top(34.0);
+        let mut close = false;
+        if ui.button("aff_ok", btns.cut_right(92.0), "Apply", true, modal.mask != 0) {
+            self.asks.push(Ask::SetAffinity(modal.pids.clone(), modal.mask));
+            close = true;
+        }
+        btns.cut_right(8.0);
+        if ui.button("aff_cancel", btns.cut_right(88.0), "Cancel", false, true) {
+            close = true;
+        }
+        ui.c.unlayer();
+        if close || (ui.i.press[0] && !r.contains(ui.i.mouse.0, ui.i.mouse.1)) {
+            self.affinity = None;
+        } else {
+            self.affinity = Some(modal);
+        }
+    }
 }
 
 struct Line<'a> {
     name: &'a str,
     sub: Option<&'a str>,
     exe: &'a str,
+    cmd: &'a str,
     count: usize,
     load: (f32, u64, f64, f32),
     hung: bool,

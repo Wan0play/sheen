@@ -1,6 +1,7 @@
 //! Which folder a window of Explorer shows. Some programs have Explorer show a folder without asking which program is to
 //! open folders ("Show in folder" in browsers), and this is how such a window is recognised.
-use crate::util::hwnd;
+use crate::util::{hwnd, id, CoInitGuard, Event, WinEventGuard};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -9,6 +10,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Ole::READYSTATE_COMPLETE;
 use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -41,6 +43,9 @@ pub(crate) fn see_through(h: isize, on: bool) -> bool {
     let layered = || LAYERED.get_or_init(|| Mutex::new(HashSet::new()));
     unsafe {
         let w = hwnd(h);
+        if !IsWindow(Some(w)).as_bool() {
+            return false;
+        }
         let ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
         let layer = WS_EX_LAYERED.0 as isize;
         if on {
@@ -103,34 +108,144 @@ fn find(list: &IShellWindows, h: isize) -> Result<Option<Shown>> {
     }
 }
 
-/// What this window shows. A new window needs a moment until that is known, so this waits: not for the interface.
+#[implement(IDispatch)]
+struct ShellWinSink(HANDLE);
+impl IDispatch_Impl for ShellWinSink_Impl {
+    fn GetTypeInfoCount(&self) -> Result<u32> {
+        Ok(0)
+    }
+    fn GetTypeInfo(&self, _: u32, _: u32) -> Result<ITypeInfo> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetIDsOfNames(&self, _: *const GUID, _: *const PCWSTR, _: u32, _: u32, _: *mut i32) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn Invoke(
+        &self,
+        _dispidmember: i32,
+        _riid: *const GUID,
+        _lcid: u32,
+        _wflags: DISPATCH_FLAGS,
+        _pdispparams: *const DISPPARAMS,
+        _pvarresult: *mut VARIANT,
+        _pexcepinfo: *mut EXCEPINFO,
+        _puargerr: *mut u32,
+    ) -> Result<()> {
+        if !self.0.is_invalid() {
+            let _ = unsafe { windows::Win32::System::Threading::SetEvent(self.0) };
+        }
+        Ok(())
+    }
+}
+
+const DIID_DSHELL_WINDOWS_EVENTS: GUID = GUID::from_u128(0xfe4106e0_399a_11d0_a48c_00a0c90a8f39);
+
+struct AdviseGuard {
+    cp: IConnectionPoint,
+    cookie: u32,
+}
+impl AdviseGuard {
+    fn attach(list: &IShellWindows, wake: HANDLE) -> Option<Self> {
+        unsafe {
+            let container: IConnectionPointContainer = list.cast().ok()?;
+            let cp = container.FindConnectionPoint(&DIID_DSHELL_WINDOWS_EVENTS).ok()?;
+            let sink: IUnknown = ShellWinSink(wake).into();
+            let cookie = cp.Advise(&sink).ok()?;
+            Some(Self { cp, cookie })
+        }
+    }
+}
+impl Drop for AdviseGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.cp.Unadvise(self.cookie);
+        }
+    }
+}
+
+/// What this window shows. Driven by `DShellWindowsEvents` and `WinEventGuard` without spin-polling.
 pub fn shown(h: isize) -> Option<Shown> {
-    let since = Instant::now();
-    let (mut found, mut empty) = (None, 0);
+    if h == 0 || !unsafe { IsWindow(Some(hwnd(h))).as_bool() } {
+        return None;
+    }
+    let _com = CoInitGuard::mta();
     let list: IShellWindows = unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()? };
-    while since.elapsed() < Duration::from_secs(6) && unsafe { IsWindow(Some(hwnd(h))).as_bool() } {
+    let Ok(wake) = Event::new_auto(None) else { return None };
+    let _advise = AdviseGuard::attach(&list, wake.handle());
+
+    thread_local! {
+        static FOLDER_WAKE: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+    }
+    unsafe extern "system" fn hook(_: HWINEVENTHOOK, _: u32, ev_h: HWND, _: i32, _: i32, _: u32, _: u32) {
+        let (target, evt) = FOLDER_WAKE.get();
+        if evt != 0 && (id(ev_h) == target || id(ev_h) == 0) {
+            let _ = unsafe { windows::Win32::System::Threading::SetEvent(HANDLE(evt as _)) };
+        }
+    }
+    FOLDER_WAKE.set((h, wake.handle().0 as isize));
+    let mut p = 0;
+    let t = unsafe { GetWindowThreadProcessId(hwnd(h), Some(&mut p)) };
+    let _guards = if t != 0 {
+        [
+            WinEventGuard::install(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, Some(hook), p, t, WINEVENT_OUTOFCONTEXT),
+            WinEventGuard::install(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, Some(hook), p, t, WINEVENT_OUTOFCONTEXT),
+            WinEventGuard::install(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, Some(hook), p, t, WINEVENT_OUTOFCONTEXT),
+        ]
+    } else {
+        [None, None, None]
+    };
+
+    let since = Instant::now();
+    let deadline = since + Duration::from_secs(6);
+    let (mut found, mut empty) = (None::<Instant>, 0u32);
+    let handles = [wake.handle()];
+    let mut result = None;
+
+    while Instant::now() < deadline && unsafe { IsWindow(Some(hwnd(h))).as_bool() } {
         let now = find(&list, h);
         if let Ok(Some(s)) = &now {
             if s.folder.is_empty() {
-                // It is asked a few more times, for a window can be done with nothing before it starts with something.
                 empty += 1;
                 if empty > 12 {
-                    return None;
+                    break;
                 }
             } else {
                 empty = 0;
             }
         }
         if let Ok(Some(s)) = now.map(|s| s.filter(|s| !s.folder.is_empty())) {
-            // What is to be selected comes a little after the folder.
-            let late = found.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(250);
+            let first = *found.get_or_insert_with(Instant::now);
+            let late = first.elapsed() > Duration::from_millis(250);
             if s.selected.is_some() || late {
-                return Some(s);
+                result = Some(s);
+                break;
             }
         }
-        std::thread::sleep(Duration::from_millis(15));
+        let mut wait_until = deadline;
+        if let Some(first) = found {
+            wait_until = wait_until.min(first + Duration::from_millis(250));
+        } else if empty > 0 {
+            wait_until = wait_until.min(Instant::now() + Duration::from_millis(80));
+        }
+        let rem = wait_until.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            continue;
+        }
+        let ms = rem.as_millis().min(u32::MAX as u128 - 1) as u32;
+        let r = unsafe { MsgWaitForMultipleObjectsEx(Some(&handles), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+        if r == WAIT_OBJECT_0.0.checked_add(1).map_or(WAIT_FAILED, WAIT_EVENT) {
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
     }
-    None
+
+    FOLDER_WAKE.set((0, 0));
+    result
 }
 pub fn close(h: isize) {
     unsafe {

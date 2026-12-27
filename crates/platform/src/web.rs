@@ -37,10 +37,13 @@ fn status(code: u32) -> HRESULT {
 
 fn crack(url: &str) -> Result<(HSTRING, HSTRING, u16)> {
     let clean = url.split('#').next().unwrap_or(url);
-    let wide: Vec<u16> = clean.encode_utf16().collect();
+    if clean.is_empty() || clean.contains('\0') {
+        return Err(E_INVALIDARG.into());
+    }
+    let wide: Vec<u16> = clean.encode_utf16().chain([0]).collect();
     let mut u = URL_COMPONENTS { dwStructSize: size_of::<URL_COMPONENTS>() as u32, dwHostNameLength: u32::MAX, dwUrlPathLength: u32::MAX, dwExtraInfoLength: u32::MAX, ..Default::default() };
     unsafe {
-        WinHttpCrackUrl(&wide, 0, &mut u)?;
+        WinHttpCrackUrl(&wide[..wide.len() - 1], 0, &mut u)?;
         // Nothing the shell fetches has a reason to travel unencrypted.
         if u.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS || u.lpszHostName.0.is_null() || u.dwHostNameLength == 0 {
             return Err(E_INVALIDARG.into());
@@ -123,6 +126,8 @@ mod tests {
         assert_eq!((host.to_string(), path.to_string()), ("example.com".into(), "/".into()));
 
         assert!(crack("http://example.com/insecure").is_err());
+        assert!(crack("").is_err());
+        assert!(crack("#only-frag").is_err());
     }
 
     #[test]

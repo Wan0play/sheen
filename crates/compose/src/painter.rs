@@ -4,8 +4,11 @@ use crate::gfx::Gfx;
 use sheen_shapes::color::Color;
 use sheen_shapes::{rect, Rect};
 use std::cell::RefCell;
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::core::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -15,6 +18,12 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 const ICONS: &str = "Segoe Fluent Icons";
 const ICONS_FALLBACK: &str = "Segoe MDL2 Assets";
+const WIDTH_CACHE_CAP: usize = 2048;
+const LAYOUT_CACHE_CAP: usize = 256;
+const STACK_UTF16_LEN: usize = 256;
+const NONE_IDX: u32 = u32::MAX;
+
+static NEXT_BITMAP_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Align {
@@ -36,6 +45,190 @@ pub struct TextStyle {
 
 type Key = (u32, u16, Align, bool, bool);
 
+struct Slot<K, V> {
+    key: K,
+    val: V,
+    hash: u64,
+    prev: u32,
+    next: u32,
+    next_bucket: u32,
+}
+
+/// Fixed-capacity O(1) LRU cache supporting borrowed lookup keys without heap allocation.
+pub(crate) struct Lru<K, V> {
+    cap: usize,
+    entries: Vec<Slot<K, V>>,
+    buckets: Vec<u32>,
+    head: u32,
+    tail: u32,
+    hasher: RandomState,
+}
+
+impl<K, V> Lru<K, V> {
+    pub(crate) fn new(cap: usize) -> Self {
+        assert!(cap > 0, "LRU capacity must be positive");
+        let bucket_count = (cap * 2).next_power_of_two();
+        Self { cap, entries: Vec::with_capacity(cap.min(256)), buckets: vec![NONE_IDX; bucket_count], head: NONE_IDX, tail: NONE_IDX, hasher: RandomState::new() }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn cap(&self) -> usize {
+        self.cap
+    }
+
+    pub(crate) fn hash_key<Q: Hash + ?Sized>(&self, q: &Q) -> u64 {
+        self.hasher.hash_one(q)
+    }
+
+    fn touch(&mut self, idx: u32) {
+        if idx == self.head {
+            return;
+        }
+        let prev = self.entries[idx as usize].prev;
+        let next = self.entries[idx as usize].next;
+        if prev != NONE_IDX {
+            self.entries[prev as usize].next = next;
+        }
+        if next != NONE_IDX {
+            self.entries[next as usize].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.entries[idx as usize].prev = NONE_IDX;
+        self.entries[idx as usize].next = self.head;
+        if self.head != NONE_IDX {
+            self.entries[self.head as usize].prev = idx;
+        }
+        self.head = idx;
+        if self.tail == NONE_IDX {
+            self.tail = idx;
+        }
+    }
+
+    fn unlink_bucket(&mut self, idx: u32) {
+        let mask = self.buckets.len() - 1;
+        let b = (self.entries[idx as usize].hash as usize) & mask;
+        let mut prev_b: Option<u32> = None;
+        let mut cur = self.buckets[b];
+        while cur != NONE_IDX {
+            if cur == idx {
+                let next_b = self.entries[idx as usize].next_bucket;
+                match prev_b {
+                    Some(pb) => self.entries[pb as usize].next_bucket = next_b,
+                    None => self.buckets[b] = next_b,
+                }
+                self.entries[idx as usize].next_bucket = NONE_IDX;
+                return;
+            }
+            prev_b = Some(cur);
+            cur = self.entries[cur as usize].next_bucket;
+        }
+    }
+
+    pub(crate) fn get_with<Q: Hash + ?Sized>(&mut self, q: &Q, eq: impl Fn(&K, &Q) -> bool) -> Option<&mut V> {
+        let h = self.hash_key(q);
+        let mask = self.buckets.len() - 1;
+        let mut cur = self.buckets[(h as usize) & mask];
+        while cur != NONE_IDX {
+            let slot = &self.entries[cur as usize];
+            if slot.hash == h && eq(&slot.key, q) {
+                self.touch(cur);
+                return Some(&mut self.entries[cur as usize].val);
+            }
+            cur = slot.next_bucket;
+        }
+        None
+    }
+
+    pub(crate) fn insert(&mut self, key: K, val: V, hash: u64) -> &mut V {
+        let mask = self.buckets.len() - 1;
+        let b = (hash as usize) & mask;
+        if self.entries.len() < self.cap {
+            let idx = self.entries.len() as u32;
+            let next_bucket = self.buckets[b];
+            self.buckets[b] = idx;
+            self.entries.push(Slot { key, val, hash, prev: NONE_IDX, next: self.head, next_bucket });
+            if self.head != NONE_IDX {
+                self.entries[self.head as usize].prev = idx;
+            }
+            self.head = idx;
+            if self.tail == NONE_IDX {
+                self.tail = idx;
+            }
+            &mut self.entries[idx as usize].val
+        } else {
+            let idx = self.tail;
+            self.unlink_bucket(idx);
+            let next_bucket = self.buckets[b];
+            self.buckets[b] = idx;
+            let slot = &mut self.entries[idx as usize];
+            slot.key = key;
+            slot.val = val;
+            slot.hash = hash;
+            slot.next_bucket = next_bucket;
+            self.touch(idx);
+            &mut self.entries[idx as usize].val
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.buckets.fill(NONE_IDX);
+        self.head = NONE_IDX;
+        self.tail = NONE_IDX;
+    }
+}
+
+struct WidthKey {
+    text: Box<str>,
+    size_q: u32,
+    weight: u16,
+}
+
+struct LayoutKey {
+    text: Box<str>,
+    size_q: u32,
+    weight: u16,
+    align: Align,
+    wrap: bool,
+    max_w_bits: u32,
+    max_h_bits: u32,
+}
+
+#[inline]
+fn f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+fn with_utf16<R>(s: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    let mut stack = [0u16; STACK_UTF16_LEN];
+    let mut len = 0usize;
+    let mut overflow = false;
+    for u in s.encode_utf16() {
+        if len < stack.len() {
+            stack[len] = u;
+            len += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow {
+        f(&stack[..len])
+    } else {
+        let mut heap = Vec::with_capacity(s.len());
+        heap.extend(s.encode_utf16());
+        f(&heap)
+    }
+}
+
 /// Fonts; the same for every device.
 pub struct Shared {
     pub dwrite: IDWriteFactory,
@@ -44,11 +237,9 @@ pub struct Shared {
     pub round: ID2D1StrokeStyle,
     /// Figures of equal width, so clocks and percentages do not wobble.
     pub tabular: IDWriteTypography,
-    widths: RefCell<Widths>,
+    widths: RefCell<Lru<WidthKey, (f32, f32)>>,
+    layouts: RefCell<Lru<LayoutKey, IDWriteTextLayout>>,
 }
-
-/// The size of a line of text, by its text, size and weight.
-type Widths = HashMap<(String, u32, u16), (f32, f32)>;
 
 impl Shared {
     pub(crate) fn new(factory: &ID2D1Factory1) -> Result<Self> {
@@ -60,7 +251,8 @@ impl Shared {
             Ok(Self {
                 dwrite,
                 tabular,
-                widths: Default::default(),
+                widths: RefCell::new(Lru::new(WIDTH_CACHE_CAP)),
+                layouts: RefCell::new(Lru::new(LAYOUT_CACHE_CAP)),
                 formats: Default::default(),
                 family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
                 round: factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&cap, None)?,
@@ -73,6 +265,19 @@ impl Shared {
         *self.family.borrow_mut() = if sys { ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into()) } else { (name.into(), name.into()) };
         self.formats.borrow_mut().clear();
         self.widths.borrow_mut().clear();
+        self.layouts.borrow_mut().clear();
+    }
+    pub fn width_cache_len(&self) -> usize {
+        self.widths.borrow().len()
+    }
+    pub fn width_cache_cap(&self) -> usize {
+        self.widths.borrow().cap()
+    }
+    pub fn layout_cache_len(&self) -> usize {
+        self.layouts.borrow().len()
+    }
+    pub fn layout_cache_cap(&self) -> usize {
+        self.layouts.borrow().cap()
     }
     pub fn has_family(&self, name: &str) -> bool {
         unsafe {
@@ -111,29 +316,49 @@ impl Shared {
             Ok(f)
         }
     }
-    fn layout(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> Result<IDWriteTextLayout> {
+    fn text_layout(&self, text: &str, size: f32, weight: u16, align: Align, wrap: bool, bounds: (f32, f32)) -> Result<IDWriteTextLayout> {
+        let size_q = (size * 100.0) as u32;
+        let (max_w, max_h) = bounds;
+        let (max_w_bits, max_h_bits) = (f32_bits(max_w), f32_bits(max_h));
+        let q = (text, size_q, weight, align, wrap, max_w_bits, max_h_bits);
+        if let Some(l) =
+            self.layouts.borrow_mut().get_with(&q, |k, q| k.size_q == q.1 && k.weight == q.2 && k.align == q.3 && k.wrap == q.4 && k.max_w_bits == q.5 && k.max_h_bits == q.6 && k.text.as_ref() == q.0)
+        {
+            return Ok(l.clone());
+        }
         unsafe {
-            let f = self.format(size, weight, Align::Left, wrap.is_some(), false)?;
-            let l = self.dwrite.CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(), &f, wrap.unwrap_or(1e5), 1e5)?;
-            l.SetTypography(&self.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX })?;
+            let f = self.format(size, weight, align, wrap, false)?;
+            let l = with_utf16(text, |utf| -> Result<IDWriteTextLayout> {
+                let l = self.dwrite.CreateTextLayout(utf, &f, max_w, max_h)?;
+                l.SetTypography(&self.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 })?;
+                Ok(l)
+            })?;
+            let mut layouts = self.layouts.borrow_mut();
+            let h = layouts.hash_key(&q);
+            layouts.insert(LayoutKey { text: text.into(), size_q, weight, align, wrap, max_w_bits, max_h_bits }, l.clone(), h);
             Ok(l)
         }
     }
+    fn layout(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> Result<IDWriteTextLayout> {
+        self.text_layout(text, size, weight, Align::Left, wrap.is_some(), (wrap.unwrap_or(1e5), 1e5))
+    }
     /// Width and height of one line, or of a wrapped paragraph.
     pub fn measure(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> (f32, f32) {
-        let key = (text.to_string(), (size * 100.0) as u32, weight);
-        if let Some(m) = self.widths.borrow().get(&key).filter(|_| wrap.is_none()) {
-            return *m;
+        let size_q = (size * 100.0) as u32;
+        if wrap.is_none() {
+            let q = (text, size_q, weight);
+            if let Some(m) = self.widths.borrow_mut().get_with(&q, |k, q| k.size_q == q.1 && k.weight == q.2 && k.text.as_ref() == q.0) {
+                return *m;
+            }
         }
         let mut m = DWRITE_TEXT_METRICS::default();
         let Ok(()) = self.layout(text, size, weight, wrap).and_then(|l| unsafe { l.GetMetrics(&mut m) }) else { return (0.0, 0.0) };
         let out = (m.widthIncludingTrailingWhitespace, m.height);
         if wrap.is_none() {
+            let q = (text, size_q, weight);
             let mut w = self.widths.borrow_mut();
-            if w.len() > 2000 {
-                w.clear();
-            }
-            w.insert(key, out);
+            let h = w.hash_key(&q);
+            w.insert(WidthKey { text: text.into(), size_q, weight }, out, h);
         }
         out
     }
@@ -163,14 +388,14 @@ pub struct Bitmap {
     pub h: u32,
     /// Premultiplied BGRA.
     pub bgra: Vec<u8>,
-    gpu: RefCell<Option<(u64, u64, ID2D1Bitmap1)>>,
+    pub(crate) id: u64,
 }
 
 impl Bitmap {
     pub fn new(w: u32, h: u32, bgra: Vec<u8>) -> Rc<Bitmap> {
         let need = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)).expect("bitmap dimensions overflow");
         assert_eq!(bgra.len(), need);
-        Rc::new(Bitmap { w, h, bgra, gpu: RefCell::new(None) })
+        Rc::new(Bitmap { w, h, bgra, id: NEXT_BITMAP_ID.fetch_add(1, Ordering::Relaxed) })
     }
 }
 
@@ -183,6 +408,7 @@ pub struct Painter<'a> {
     /// What can be seen of the area; anything outside is not worth drawing.
     seen: Rect,
     clips: Vec<Rect>,
+    solid: Option<ID2D1SolidColorBrush>,
 }
 
 fn c(v: Color) -> D2D1_COLOR_F {
@@ -201,7 +427,8 @@ impl<'a> Painter<'a> {
             dc.SetTransform(&base);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         }
-        Self { dc, gfx, base, scale, size, seen: rect(0.0, 0.0, size.0, size.1), clips: vec![] }
+        let solid = gfx.solid_brush(dc);
+        Self { dc, gfx, base, scale, size, seen: rect(0.0, 0.0, size.0, size.1), clips: vec![], solid }
     }
     pub fn shared(&self) -> &'a Shared {
         &self.gfx.shared
@@ -213,8 +440,10 @@ impl<'a> Painter<'a> {
     pub fn sees(&self, a: Rect) -> bool {
         a.w > 0.0 && a.h > 0.0 && a.x < self.seen.right() && a.right() > self.seen.x && a.y < self.seen.bottom() && a.bottom() > self.seen.y
     }
-    fn brush(&self, col: Color) -> Option<ID2D1SolidColorBrush> {
-        unsafe { self.dc.CreateSolidColorBrush(&c(col), None).ok() }
+    fn brush(&self, col: Color) -> Option<&ID2D1SolidColorBrush> {
+        let b = self.solid.as_ref()?;
+        unsafe { b.SetColor(&c(col)) };
+        Some(b)
     }
     fn gradient(&self, stops: &[(f32, Color)], a: (f32, f32), b: (f32, f32)) -> Option<ID2D1LinearGradientBrush> {
         unsafe {
@@ -229,7 +458,7 @@ impl<'a> Painter<'a> {
         }
         let q = radius.min(a.w / 2.0).min(a.h / 2.0);
         if let Some(b) = self.brush(col) {
-            unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b) }
+            unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, b) }
         }
     }
     pub fn fill_gradient(&self, a: Rect, radius: f32, stops: &[(f32, Color)], horizontal: bool) {
@@ -243,12 +472,12 @@ impl<'a> Painter<'a> {
         let a = a.inset(width / 2.0, width / 2.0);
         let q = (radius - width / 2.0).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
         if let Some(b) = self.brush(col) {
-            unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b, width, None) }
+            unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, b, width, None) }
         }
     }
     pub fn circle(&self, x: f32, y: f32, radius: f32, col: Color) {
         if let Some(b) = self.brush(col) {
-            unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: radius, radiusY: radius }, &b) }
+            unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: radius, radiusY: radius }, b) }
         }
     }
     fn path(&self, build: impl FnOnce(&ID2D1GeometrySink)) -> Option<ID2D1PathGeometry1> {
@@ -269,7 +498,7 @@ impl<'a> Painter<'a> {
         }
         if len >= 0.999 {
             if let Some(b) = self.brush(col) {
-                unsafe { self.dc.DrawEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: radius, radiusY: radius }, &b, width, None) }
+                unsafe { self.dc.DrawEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: radius, radiusY: radius }, b, width, None) }
             }
             return;
         }
@@ -289,7 +518,7 @@ impl<'a> Painter<'a> {
             s.EndFigure(D2D1_FIGURE_END_OPEN);
         });
         if let (Some(g), Some(b)) = (g, self.brush(col)) {
-            unsafe { self.dc.DrawGeometry(&g, &b, width, &self.gfx.shared.round) }
+            unsafe { self.dc.DrawGeometry(&g, b, width, &self.gfx.shared.round) }
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -333,22 +562,18 @@ impl<'a> Painter<'a> {
             s.EndFigure(D2D1_FIGURE_END_OPEN);
         });
         if let (Some(g), Some(b)) = (g, self.brush(col)) {
-            unsafe { self.dc.DrawGeometry(&g, &b, width, &self.gfx.shared.round) }
+            unsafe { self.dc.DrawGeometry(&g, b, width, &self.gfx.shared.round) }
         }
     }
     /// One line, vertically centred in `a`, ending with an ellipsis when it does not fit.
     pub fn text(&self, s: &str, a: Rect, t: TextStyle) {
-        if s.is_empty() || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
+        if s.is_empty() || t.color.a <= 0.0 || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
             return;
         }
         let Some(b) = self.brush(t.color) else { return };
+        let Ok(l) = self.gfx.shared.text_layout(s, t.size, t.weight, t.align, t.wrap, (a.w, a.h)) else { return };
         unsafe {
-            let sh = &self.gfx.shared;
-            let Ok(f) = sh.format(t.size, t.weight, t.align, t.wrap, false) else { return };
-            let utf: Vec<u16> = s.encode_utf16().collect();
-            let Ok(l) = sh.dwrite.CreateTextLayout(&utf, &f, a.w, a.h) else { return };
-            let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
-            self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            self.dc.DrawTextLayout(v2(a.x, a.y), &l, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
     }
     pub fn measure(&self, s: &str, size: f32, weight: u16) -> f32 {
@@ -360,7 +585,7 @@ impl<'a> Painter<'a> {
     }
     /// A glyph from the system icon font, centred in `a`.
     pub fn icon(&self, glyph: char, a: Rect, size: f32, col: Color) {
-        if !self.sees(a) {
+        if !self.sees(a) || col.a <= 0.0 {
             return;
         }
         let Some(b) = self.brush(col) else { return };
@@ -368,64 +593,30 @@ impl<'a> Painter<'a> {
             let Ok(f) = self.gfx.shared.format(size, 400, Align::Center, false, true) else { return };
             let mut buf = [0u16; 2];
             let grow = a.inset(-size, -size);
-            self.dc.DrawText(glyph.encode_utf16(&mut buf), &f, &r(grow), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            self.dc.DrawText(glyph.encode_utf16(&mut buf), &f, &r(grow), b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         }
-    }
-    fn upload(&self, b: &Bitmap) -> Option<ID2D1Bitmap1> {
-        if b.w == 0 || b.h == 0 {
-            return None;
-        }
-        let need = (b.w as usize).checked_mul(b.h as usize)?.checked_mul(4)?;
-        if b.bgra.len() < need {
-            return None;
-        }
-        let pitch = b.w.checked_mul(4)?;
-        let key = (self.gfx.id(), self.gfx.generation());
-        if let Some((id, g, x)) = b.gpu.borrow().as_ref() {
-            if (*id, *g) == key {
-                return Some(x.clone());
-            }
-        }
-        let made = unsafe {
-            self.dc.CreateBitmap(
-                D2D_SIZE_U { width: b.w, height: b.h },
-                Some(b.bgra.as_ptr() as _),
-                pitch,
-                &D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    ..Default::default()
-                },
-            )
-        }
-        .ok()?;
-        *b.gpu.borrow_mut() = Some((key.0, key.1, made.clone()));
-        Some(made)
     }
     /// The image covering `a` (cropped, never stretched), with rounded corners.
     pub fn image(&self, b: &Bitmap, a: Rect, radius: f32, opacity: f32) {
-        if b.w == 0 || b.h == 0 || !self.sees(a) {
+        if b.w == 0 || b.h == 0 || opacity <= 0.0 || !self.sees(a) {
             return;
         }
-        let Some(img) = self.upload(b) else { return };
+        let Some((_, Some(br))) = self.gfx.cached_bitmap(self.dc, b, true) else { return };
         let k = (a.w / b.w as f32).max(a.h / b.h as f32);
         let (w, h) = (b.w as f32 * k, b.h as f32 * k);
         let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: a.cx() - w / 2.0, M32: a.cy() - h / 2.0 };
         unsafe {
-            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
-            let bp = D2D1_BRUSH_PROPERTIES { opacity, transform: m };
-            if let Ok(br) = self.dc.CreateBitmapBrush(&img, Some(&props), Some(&bp)) {
-                self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: radius, radiusY: radius }, &br);
-            }
+            br.SetOpacity(opacity);
+            br.SetTransform(&m);
+            self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: radius, radiusY: radius }, &br);
         }
     }
     /// The whole image inside `a`, keeping its shape.
     pub fn image_fit(&self, b: &Bitmap, a: Rect, opacity: f32) {
-        if b.w == 0 || b.h == 0 || !self.sees(a) {
+        if b.w == 0 || b.h == 0 || opacity <= 0.0 || !self.sees(a) {
             return;
         }
-        let Some(img) = self.upload(b) else { return };
+        let Some((img, _)) = self.gfx.cached_bitmap(self.dc, b, false) else { return };
         let k = (a.w / b.w as f32).min(a.h / b.h as f32);
         let to = r(a.center(b.w as f32 * k, b.h as f32 * k));
         unsafe { self.dc.DrawBitmap(&img, Some(&to), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) }
@@ -433,9 +624,8 @@ impl<'a> Painter<'a> {
     /// Draw inside `r` as if it were a painter of its own.
     pub fn inner(&mut self, r: Rect, draw: impl FnOnce(&mut Painter)) {
         let base = Matrix3x2 { M31: self.base.M31 + r.x * self.scale, M32: self.base.M32 + r.y * self.scale, ..self.base };
-        let mut p = Painter::new(self.dc, self.gfx, base, self.scale, (r.w, r.h));
-        // Things may stick out of `r`, so only the outer limits count.
-        p.seen = self.seen.offset(-r.x, -r.y);
+        let mut p = Painter { dc: self.dc, gfx: self.gfx, base, scale: self.scale, size: (r.w, r.h), seen: self.seen.offset(-r.x, -r.y), clips: vec![], solid: self.solid.clone() };
+        unsafe { self.dc.SetTransform(&base) };
         draw(&mut p);
         drop(p);
         unsafe { self.dc.SetTransform(&self.base) }
@@ -461,11 +651,15 @@ impl<'a> Painter<'a> {
         let Some(need) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) else {
             return;
         };
+        let Some(pitch) = w.checked_mul(4) else {
+            return;
+        };
         if bgra.len() < need {
             return;
         }
-        let b = Bitmap { w, h, bgra: bgra.to_vec(), gpu: RefCell::new(None) };
-        if let Some(img) = self.upload(&b) {
+        let props =
+            D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
+        if let Ok(img) = unsafe { self.dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(bgra.as_ptr() as _), pitch, &props) } {
             unsafe { self.dc.DrawBitmap(&img, Some(&r(rect(0.0, 0.0, w as f32 / self.scale, h as f32 / self.scale))), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }
         }
     }

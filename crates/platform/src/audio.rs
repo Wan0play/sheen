@@ -1,16 +1,18 @@
 //! Volume, outputs, per-app volume, and the live levels behind the music animation.
 #![allow(non_snake_case)] // for `IPolicyConfig`, whose names are not ours
-use crate::util::{process_path, take};
+use crate::util::{process_path, take, Actor, Event, InboxItem, InboxSender, WatchGuard};
 use crate::Post;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::mpsc::{RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::*;
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Foundation::{PROPERTYKEY, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Device {
@@ -66,7 +68,7 @@ unsafe trait IPolicyConfig: IUnknown {
 const POLICY: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 
 #[implement(IAudioEndpointVolumeCallback, IMMNotificationClient)]
-struct Listener(Sender<Option<Cmd>>);
+struct Listener(InboxSender<Cmd>);
 impl IAudioEndpointVolumeCallback_Impl for Listener_Impl {
     fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
         let _ = self.0.send(Some(Cmd::Refresh));
@@ -147,10 +149,15 @@ fn sessions(d: &IMMDevice) -> Vec<Session> {
     out
 }
 
-/// Runs until the sender is dropped.
+static SOUND_ACTOR: Mutex<Option<Actor<Cmd>>> = Mutex::new(None);
+static LISTEN_GUARD: Mutex<Option<WatchGuard>> = Mutex::new(None);
+
+/// Runs until the sender is dropped or `audio::stop()` is called.
 pub fn start(post: Post<Sound>) -> Sender<Cmd> {
-    let (tx, own, rx) = crate::util::relay::<Cmd>("sound");
-    crate::util::thread("sound", move || unsafe {
+    if let Some(mut old) = SOUND_ACTOR.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        old.stop();
+    }
+    let actor = Actor::spawn("sound", move |own, inbox, stop_evt| unsafe {
         let Ok(e) = enumerator() else { return };
         let on_volume: IAudioEndpointVolumeCallback = Listener(own.clone()).into();
         let on_device: IMMNotificationClient = Listener(own).into();
@@ -161,7 +168,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
         let mut next = Cmd::Refresh;
         // Taken from the queue, but not yet its turn.
         let mut kept = None;
-        loop {
+        while !stop_evt.wait(0) {
             let current = e.GetDefaultAudioEndpoint(eRender, eMultimedia).ok();
             let id = current.as_ref().and_then(|d| d.GetId().ok()).map(take).unwrap_or_default();
             if open.as_ref().map_or("", |o| o.2.as_str()) != id {
@@ -231,17 +238,17 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             }
             next = match kept.take() {
                 Some(c) => c,
-                None => match if watch { rx.recv_timeout(Duration::from_millis(900)) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } {
-                    Ok(Some(c)) => c,
-                    Ok(None) | Err(RecvTimeoutError::Disconnected) => break,
-                    Err(RecvTimeoutError::Timeout) => Cmd::Refresh,
+                None => match inbox.recv(&stop_evt, if watch { 900 } else { INFINITE }) {
+                    InboxItem::Item(c) => c,
+                    InboxItem::Closed | InboxItem::Stopped => break,
+                    InboxItem::Timeout => Cmd::Refresh,
                 },
             };
             // A dragged slider sends many values; only the latest matters.
-            let mut stop = false;
-            while let Ok(item) = rx.try_recv() {
+            let mut stop_now = false;
+            while let Some(item) = inbox.try_recv() {
                 let Some(c) = item else {
-                    stop = true;
+                    stop_now = true;
                     break;
                 };
                 match (&next, &c) {
@@ -255,7 +262,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     }
                 }
             }
-            if stop {
+            if stop_now {
                 break;
             }
         }
@@ -264,58 +271,96 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
         }
         let _ = e.UnregisterEndpointNotificationCallback(&on_device);
     });
-    tx
+    match actor {
+        Ok((actor, tx)) => {
+            *SOUND_ACTOR.lock().unwrap_or_else(|e| e.into_inner()) = Some(actor);
+            tx
+        }
+        Err(_) => std::sync::mpsc::channel().0,
+    }
 }
+
+/// Stop the audio control actor and level capture listener, joining their threads deterministically.
+pub fn stop() {
+    stop_listening();
+    if let Some(mut a) = SOUND_ACTOR.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        a.stop();
+    }
+}
+
 pub const BANDS: usize = 5;
 static LISTENING: AtomicU32 = AtomicU32::new(0);
 
-/// Listen to what is being played and report how loud each band is, about 30 times a second.
+/// Listen to what is being played and report how loud each band is, event-driven via WASAPI.
 /// Only the loudness leaves this function; the sound itself is thrown away.
 pub fn listen(post: Post<[f32; BANDS]>) {
+    stop_listening();
     let me = LISTENING.fetch_add(1, Relaxed) + 1;
-    crate::util::thread("levels", move || {
+    let Ok(stop_evt) = Event::new_manual(None) else { return };
+    let stop_evt = Arc::new(stop_evt);
+    let stop_w = stop_evt.clone();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_w = stopped.clone();
+    let Ok(handle) = std::thread::Builder::new().name("levels".into()).stack_size(512 * 1024).spawn(move || {
+        let _com = crate::util::CoInitGuard::mta();
         let mut flat = true;
-        while LISTENING.load(Relaxed) == me {
+        let mut scratch = FftScratch::new();
+        while !stopped_w.load(Relaxed) && LISTENING.load(Relaxed) == me {
             // The output may change or vanish; start over with whatever is there.
-            let _ = capture(me, &post, &mut flat);
-            if LISTENING.load(Relaxed) != me {
+            let _ = capture(me, &stop_w, &stopped_w, &post, &mut flat, &mut scratch);
+            if stopped_w.load(Relaxed) || LISTENING.load(Relaxed) != me {
                 break;
             }
             if !flat {
                 post([0.0; BANDS]);
                 flat = true;
             }
-            std::thread::sleep(Duration::from_millis(500));
+            if stop_w.wait(500) {
+                break;
+            }
         }
-    });
+    }) else {
+        return;
+    };
+    *LISTEN_GUARD.lock().unwrap_or_else(|e| e.into_inner()) = Some(WatchGuard::new(handle, move || {
+        stopped.store(true, Relaxed);
+        let _ = stop_evt.set();
+    }));
 }
 pub fn stop_listening() {
     LISTENING.fetch_add(1, Relaxed);
+    if let Some(g) = LISTEN_GUARD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        g.stop();
+    }
 }
 
 const N: usize = 1024;
-fn capture(me: u32, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Result<()> {
+fn capture(me: u32, stop_evt: &Event, stopped: &AtomicBool, post: &Post<[f32; BANDS]>, flat: &mut bool, scratch: &mut FftScratch) -> Result<()> {
     unsafe {
         let d = enumerator()?.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
         let c: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
         let f = c.GetMixFormat()?;
         let (channels, rate, bits) = ((*f).nChannels as usize, (*f).nSamplesPerSec as f32, (*f).wBitsPerSample);
-        let r = c.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2_000_000, 0, f, None);
+        let r = c.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, f, None);
         CoTaskMemFree(Some(f as _));
         r?;
         // The shared mix is always 32-bit float.
         if bits != 32 || channels == 0 {
             return Ok(());
         }
+        let audio_evt = Event::new_auto(None)?;
+        c.SetEventHandle(audio_evt.handle())?;
         let cap: IAudioCaptureClient = c.GetService()?;
         c.Start()?;
-        let mut ring = vec![0f32; N];
+        let mut ring = [0f32; N];
         let mut at = 0;
         let mut out = [0f32; BANDS];
         let mut quiet = 0;
-        while LISTENING.load(Relaxed) == me {
-            std::thread::sleep(Duration::from_millis(33));
-            if LISTENING.load(Relaxed) != me {
+        let handles = [stop_evt.handle(), audio_evt.handle()];
+        while !stopped.load(Relaxed) && LISTENING.load(Relaxed) == me {
+            let wait_ms = if *flat { INFINITE } else { 33 };
+            let r = WaitForMultipleObjects(&handles, false, wait_ms);
+            if r == WAIT_OBJECT_0 || stopped.load(Relaxed) || LISTENING.load(Relaxed) != me {
                 break;
             }
             let mut any = false;
@@ -331,9 +376,9 @@ fn capture(me: u32, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Result<()> {
                 any |= n > 0 && !silent;
                 cap.ReleaseBuffer(n)?;
             }
-            let now = if any { bands(&ring, at, rate) } else { [0.0; BANDS] };
+            let now = if any { bands_with(&ring, at, rate, scratch) } else { [0.0; BANDS] };
             if let Some(levels) = smooth_levels(&mut out, now, &mut quiet) {
-                if LISTENING.load(Relaxed) == me {
+                if !stopped.load(Relaxed) && LISTENING.load(Relaxed) == me {
                     *flat = levels == [0.0; BANDS];
                     post(levels);
                 }
@@ -357,48 +402,99 @@ fn smooth_levels(out: &mut [f32; BANDS], now: [f32; BANDS], quiet: &mut u32) -> 
     (*quiet <= 1).then_some(*out)
 }
 
+struct FftTables {
+    hann: [f32; N],
+    bitrev: [u16; N],
+    /// Flattened twiddle `(cos, sin)` pairs per stage (`len = 2, 4, ..., N`), indexed by `(len - 2) + k_off`.
+    twiddles: [(f32, f32); N - 1],
+}
+
+fn fft_tables() -> &'static FftTables {
+    static TABLES: OnceLock<FftTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let hann = std::array::from_fn(|i| 0.5 - 0.5 * (TAU * i as f32 / N as f32).cos());
+        let mut bitrev = [0u16; N];
+        let mut j = 0usize;
+        for (i, slot) in bitrev.iter_mut().enumerate() {
+            *slot = j as u16;
+            let mut bit = N >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j |= bit;
+            let _ = i;
+        }
+        let mut twiddles = [(1.0f32, 0.0f32); N - 1];
+        let mut len = 2usize;
+        while len <= N {
+            let half = len / 2;
+            let base = half - 1;
+            for k in 0..half {
+                let (sin, cos) = (-TAU * k as f32 / len as f32).sin_cos();
+                twiddles[base + k] = (cos, sin);
+            }
+            len <<= 1;
+        }
+        FftTables { hann, bitrev, twiddles }
+    })
+}
+
+struct FftScratch {
+    re: [f32; N],
+    im: [f32; N],
+}
+impl FftScratch {
+    fn new() -> Self {
+        Self { re: [0.0; N], im: [0.0; N] }
+    }
+}
+
 /// Loudness of five bands, 0–1, from the last `N` samples.
+#[cfg(test)]
 fn bands(ring: &[f32], at: usize, rate: f32) -> [f32; BANDS] {
-    let mut re: Vec<f32> = (0..N).map(|i| ring[(at + i) % N] * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos())).collect();
-    let mut im = vec![0f32; N];
-    fft(&mut re, &mut im);
+    let mut scratch = FftScratch::new();
+    bands_with(ring, at, rate, &mut scratch)
+}
+
+fn bands_with(ring: &[f32], at: usize, rate: f32, scratch: &mut FftScratch) -> [f32; BANDS] {
+    let tables = fft_tables();
+    for (i, (re_slot, im_slot)) in scratch.re.iter_mut().zip(scratch.im.iter_mut()).enumerate() {
+        *re_slot = ring[(at + i) % N] * tables.hann[i];
+        *im_slot = 0.0;
+    }
+    fft(&mut scratch.re, &mut scratch.im, tables);
     const EDGES: [f32; BANDS + 1] = [50.0, 160.0, 400.0, 1000.0, 3000.0, 10000.0];
     std::array::from_fn(|b| {
         let i = |hz: f32| ((hz * N as f32 / rate) as usize).clamp(1, N / 2 - 1);
         let (lo, hi) = (i(EDGES[b]), i(EDGES[b + 1]).max(i(EDGES[b]) + 1));
-        let peak = (lo..hi).map(|k| re[k].hypot(im[k])).fold(0.0, f32::max) / (N as f32 / 4.0);
+        let peak = (lo..hi).map(|k| scratch.re[k].hypot(scratch.im[k])).fold(0.0, f32::max) / (N as f32 / 4.0);
         // Music gets quieter towards the treble; lift it so that all bars dance.
         let db = 20.0 * (peak * (1.0 + b as f32 * 0.9)).max(1e-6).log10();
         ((db + 52.0) / 46.0).clamp(0.0, 1.0)
     })
 }
-fn fft(re: &mut [f32], im: &mut [f32]) {
-    let n = re.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j |= bit;
+
+fn fft(re: &mut [f32; N], im: &mut [f32; N], tables: &FftTables) {
+    for (i, &j) in tables.bitrev.iter().enumerate() {
+        let j = j as usize;
         if i < j {
             re.swap(i, j);
             im.swap(i, j);
         }
     }
     let mut len = 2;
-    while len <= n {
-        let (ws, wc) = (-std::f32::consts::TAU / len as f32).sin_cos();
-        for s in (0..n).step_by(len) {
-            let (mut cr, mut ci) = (1.0f32, 0.0f32);
-            for k in s..s + len / 2 {
-                let m = k + len / 2;
+    while len <= N {
+        let half = len / 2;
+        let tw = &tables.twiddles[half - 1..half - 1 + half];
+        for s in (0..N).step_by(len) {
+            for (k_off, &(cr, ci)) in tw.iter().enumerate() {
+                let k = s + k_off;
+                let m = k + half;
                 let (tr, ti) = (re[m] * cr - im[m] * ci, re[m] * ci + im[m] * cr);
                 (re[m], im[m]) = (re[k] - tr, im[k] - ti);
                 re[k] += tr;
                 im[k] += ti;
-                (cr, ci) = (cr * wc - ci * ws, cr * ws + ci * wc);
             }
         }
         len <<= 1;
@@ -411,7 +507,7 @@ mod tests {
     #[test]
     fn a_tone_lights_up_its_band() {
         for (hz, band) in [(90.0, 0), (250.0, 1), (700.0, 2), (2000.0, 3), (6000.0, 4)] {
-            let ring: Vec<f32> = (0..N).map(|i| (std::f32::consts::TAU * hz * i as f32 / 48000.0).sin() * 0.5).collect();
+            let ring: Vec<f32> = (0..N).map(|i| (TAU * hz * i as f32 / 48000.0).sin() * 0.5).collect();
             let b = bands(&ring, 0, 48000.0);
             let top = (0..BANDS).max_by(|x, y| b[*x].total_cmp(&b[*y])).unwrap();
             assert_eq!(top, band, "{hz} Hz: {b:?}");
@@ -430,5 +526,14 @@ mod tests {
         }
         assert_eq!(sent.last().copied(), Some([0.0; BANDS]));
         assert_eq!(smooth_levels(&mut out, [0.0; BANDS], &mut quiet), None);
+    }
+    #[test]
+    fn stop_completes_immediately_while_sender_is_held() {
+        let tx = start(Arc::new(|_| {}));
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let t = std::time::Instant::now();
+        stop();
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+        drop(tx);
     }
 }

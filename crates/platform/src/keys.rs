@@ -1,8 +1,14 @@
 //! The keys the shell answers instead of Windows. The hook has a thread to itself: whatever the
 //! rest of the program does, typing stays immediate.
+use crate::util::Event;
 use crate::Post;
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::cell::{RefCell, UnsafeCell};
+use std::mem::MaybeUninit;
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
@@ -237,10 +243,73 @@ impl Machine {
     }
 }
 
-thread_local! {
-    static STATE: RefCell<(Machine, Option<std::sync::mpsc::Sender<Key>>)> = RefCell::new((Machine::default(), None));
+const RING_CAP: usize = 256;
+
+#[repr(align(64))]
+struct AlignedUsize(AtomicUsize);
+
+/// Wait-free single-producer single-consumer ring buffer between `WH_KEYBOARD_LL` and the dispatcher thread.
+struct KeyRing {
+    head: AlignedUsize,
+    tail: AlignedUsize,
+    buf: [UnsafeCell<MaybeUninit<Key>>; RING_CAP],
 }
-static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+unsafe impl Send for KeyRing {}
+unsafe impl Sync for KeyRing {}
+
+impl KeyRing {
+    fn new() -> Self {
+        Self { head: AlignedUsize(AtomicUsize::new(0)), tail: AlignedUsize(AtomicUsize::new(0)), buf: std::array::from_fn(|_| UnsafeCell::new(MaybeUninit::uninit())) }
+    }
+    fn push(&self, key: Key) -> bool {
+        let tail = self.tail.0.load(Relaxed);
+        let head = self.head.0.load(Acquire);
+        if tail.wrapping_sub(head) >= RING_CAP {
+            return false;
+        }
+        unsafe {
+            (*self.buf[tail & (RING_CAP - 1)].get()).write(key);
+        }
+        self.tail.0.store(tail.wrapping_add(1), Release);
+        true
+    }
+    fn pop(&self) -> Option<Key> {
+        let head = self.head.0.load(Relaxed);
+        let tail = self.tail.0.load(Acquire);
+        if head == tail {
+            return None;
+        }
+        let key = unsafe { (*self.buf[head & (RING_CAP - 1)].get()).assume_init_read() };
+        self.head.0.store(head.wrapping_add(1), Release);
+        Some(key)
+    }
+}
+
+#[derive(Clone)]
+struct KeySender {
+    ring: Arc<KeyRing>,
+    wake: Arc<Event>,
+}
+impl KeySender {
+    fn send(&self, key: Key) {
+        if self.ring.push(key) {
+            let _ = self.wake.set();
+        }
+    }
+}
+
+thread_local! {
+    static STATE: RefCell<(Machine, Option<KeySender>)> = RefCell::new((Machine::default(), None));
+}
+static LOCK: Mutex<()> = Mutex::new(());
+static RUN: Mutex<Option<Running>> = Mutex::new(None);
+
+struct Running {
+    stop: Arc<Event>,
+    hook_tid: u32,
+    hook_thread: Option<std::thread::JoinHandle<()>>,
+    post_thread: Option<std::thread::JoinHandle<()>>,
+}
 
 const OURS: usize = 0x534d_4f4f;
 
@@ -297,7 +366,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         // Alt was released where we could not see it.
                         SWITCHING.store(false, Relaxed);
                         if let Some(tx) = post.as_ref() {
-                            let _ = tx.send(Key::SwitchDone);
+                            tx.send(Key::SwitchDone);
                         }
                     }
                     let v = m.step(k.vkCode as u16, down, &on);
@@ -306,7 +375,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         if matches!(key, Key::Switch(_)) {
                             SWITCHING.store(true, Relaxed);
                         }
-                        let _ = tx.send(key);
+                        tx.send(key);
                     }
                     v
                 });
@@ -328,46 +397,103 @@ pub fn start(post: Post<Key>) {
     if THREAD.load(Relaxed) != 0 {
         return;
     }
-    let (tx, rx) = std::sync::mpsc::channel();
-    crate::util::thread("keys", move || unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) else {
-            let _ = tx.send(false);
-            return;
-        };
-        let (post_tx, post_rx) = std::sync::mpsc::channel::<Key>();
-        crate::util::thread("keys-post", move || {
-            while let Ok(key) = post_rx.recv() {
+    let Ok(wake) = Event::new_auto(None) else { return };
+    let Ok(stop_evt) = Event::new_manual(None) else { return };
+    let wake = Arc::new(wake);
+    let stop_evt = Arc::new(stop_evt);
+    let ring = Arc::new(KeyRing::new());
+
+    let post_ring = ring.clone();
+    let post_wake = wake.clone();
+    let post_stop = stop_evt.clone();
+    let Ok(post_thread) = std::thread::Builder::new().name("keys-post".into()).stack_size(512 * 1024).spawn(move || {
+        let _com = crate::util::CoInitGuard::mta();
+        let handles = [post_stop.handle(), post_wake.handle()];
+        loop {
+            while let Some(key) = post_ring.pop() {
                 post(key);
             }
-        });
-        STATE.set((Machine::default(), Some(post_tx)));
-        THREAD.store(GetCurrentThreadId(), Relaxed);
-        let _ = tx.send(true);
+            if post_stop.wait(0) {
+                break;
+            }
+            let r = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+            if r == WAIT_OBJECT_0 {
+                while let Some(key) = post_ring.pop() {
+                    post(key);
+                }
+                break;
+            }
+        }
+    }) else {
+        return;
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let hook_sender = KeySender { ring, wake };
+    let Ok(hook_thread) = std::thread::Builder::new().name("keys".into()).stack_size(512 * 1024).spawn(move || unsafe {
+        let _com = crate::util::CoInitGuard::mta();
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) else {
+            let _ = tx.send(0u32);
+            return;
+        };
         let mut m = MSG::default();
+        // Force Win32 message-queue creation before publishing `tid` so rapid `PostThreadMessageW(WM_QUIT)` never fails.
+        let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+        let tid = GetCurrentThreadId();
+        STATE.set((Machine::default(), Some(hook_sender)));
+        THREAD.store(tid, Relaxed);
+        let _ = tx.send(tid);
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {}
         let _ = UnhookWindowsHookEx(h);
         STATE.set((Machine::default(), None));
         THREAD.store(0, Relaxed);
-    });
-    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+    }) else {
+        let _ = stop_evt.set();
+        let _ = post_thread.join();
+        return;
+    };
+
+    let hook_tid = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(0);
+    if hook_tid == 0 {
+        let _ = stop_evt.set();
+        let _ = post_thread.join();
+        let _ = hook_thread.join();
+        return;
+    }
+    *RUN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Running { stop: stop_evt, hook_tid, hook_thread: Some(hook_thread), post_thread: Some(post_thread) });
 }
 /// Remove the hook entirely.
 pub fn stop() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let t = THREAD.load(Relaxed);
-    if t != 0 {
-        unsafe {
-            let _ = PostThreadMessageW(t, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
-        for _ in 0..100 {
-            if THREAD.load(Relaxed) == 0 {
-                break;
+    if let Some(mut run) = RUN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = run.stop.set();
+        if run.hook_tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(run.hook_tid, WM_QUIT, WPARAM(0), LPARAM(0));
             }
-            std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        SWITCHING.store(false, Relaxed);
+        if let Some(h) = run.hook_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(p) = run.post_thread.take() {
+            let _ = p.join();
+        }
+    } else {
+        let t = THREAD.load(Relaxed);
+        if t != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(t, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            for _ in 0..100 {
+                if THREAD.load(Relaxed) == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
     }
+    SWITCHING.store(false, Relaxed);
 }
 
 #[cfg(test)]
@@ -504,5 +630,36 @@ mod tests {
         let off = On { win: false, alt_tab: false, volume: false, clips: false, files: false, tasks: false, switching: false };
         let v = run(&mut Machine::default(), &off, &[(LWIN, true), (0x31, true), (0x56, true), (LWIN, false), (ALT, true), (TAB, true), (ALT, false), (VK_VOLUME_UP.0, true)]);
         assert!(v.iter().all(|v| *v == Verdict::default()));
+    }
+    #[test]
+    fn spsc_ring_handles_full_wrap_and_concurrency() {
+        let ring = Arc::new(KeyRing::new());
+        for i in 0..RING_CAP {
+            assert!(ring.push(Key::SwitchKey(i as u16)));
+        }
+        assert!(!ring.push(Key::Win), "full ring drops without blocking");
+        for i in 0..RING_CAP {
+            assert_eq!(ring.pop(), Some(Key::SwitchKey(i as u16)));
+        }
+        assert_eq!(ring.pop(), None);
+
+        let prod = ring.clone();
+        let t = std::thread::spawn(move || {
+            for i in 0..2000u16 {
+                while !prod.push(Key::SwitchKey(i)) {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        let mut got = Vec::with_capacity(2000);
+        while got.len() < 2000 {
+            if let Some(Key::SwitchKey(v)) = ring.pop() {
+                got.push(v);
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        t.join().unwrap();
+        assert_eq!(got, (0..2000u16).collect::<Vec<_>>());
     }
 }

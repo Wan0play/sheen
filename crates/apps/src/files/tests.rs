@@ -174,7 +174,7 @@ fn a_new_name_keeps_the_ending_unless_it_is_typed_over() {
     r.frame();
     r.f.asks();
     r.key(Key::Enter);
-    assert_eq!(r.f.asks(), [Ask::Op(Op::Rename { path: "E:\\a\\a.png".into(), name: "shot.png".into() })]);
+    assert!(matches!(r.f.asks().as_slice(), [Ask::Op(_, Op::Rename { path, name })] if path == "E:\\a\\a.png" && name == "shot.png"));
     // A name Windows would not take is not sent on.
     r.key(Key::F(2));
     r.frame();
@@ -195,7 +195,7 @@ fn a_new_name_keeps_the_ending_unless_it_is_typed_over() {
     r.i.text = "q".into();
     r.frame();
     r.click(1000.0, 600.0);
-    assert!(r.f.asks().contains(&Ask::Op(Op::Rename { path: "E:\\a\\a.png".into(), name: "q.png".into() })));
+    assert!(r.f.asks().iter().any(|a| matches!(a, Ask::Op(_, Op::Rename { path, name }) if path == "E:\\a\\a.png" && name == "q.png")));
 }
 #[test]
 fn copy_cut_paste_delete_and_undo() {
@@ -212,21 +212,20 @@ fn copy_cut_paste_delete_and_undo() {
     r.i.shift = true;
     r.key(Key::Delete);
     r.i.shift = false;
-    assert_eq!(
-        r.f.asks(),
-        [
-            Ask::Clip { paths: p.clone(), cut: false },
-            Ask::Clip { paths: p.clone(), cut: true },
-            Ask::Paste { into: "E:\\a".into() },
-            Ask::Op(Op::Delete { paths: p.clone(), forever: false }),
-            Ask::Op(Op::Delete { paths: p, forever: true }),
-        ]
-    );
+    let asks = r.f.asks();
+    assert_eq!(asks.len(), 5);
+    assert_eq!(asks[0], Ask::Clip { paths: p.clone(), cut: false });
+    assert_eq!(asks[1], Ask::Clip { paths: p.clone(), cut: true });
+    assert_eq!(asks[2], Ask::Paste { into: "E:\\a".into() });
+    assert!(matches!(&asks[3], Ask::Op(_, Op::Delete { paths, forever: false }) if paths == &p));
+    assert!(matches!(&asks[4], Ask::Op(_, Op::Delete { paths, forever: true }) if paths == &p));
+    let Ask::Op(del_id, _) = asks[3] else { panic!() };
     let back = Op::Back { pairs: vec![("bin".into(), "E:\\a\\a.png".into())] };
-    r.f.hear(Msg::Done { made: vec![], undo: Some(back.clone()), error: None }, r.i.now);
+    r.f.hear(Msg::Done { id: del_id, made: vec![], undo: Some(back.clone()), error: None }, r.i.now);
     r.f.asks();
     r.ctrl(Key::Char('Z'));
-    assert_eq!(r.f.asks(), [Ask::Op(back)]);
+    let undo_asks = r.f.asks();
+    assert!(matches!(undo_asks.as_slice(), [Ask::Op(_, op)] if op == &back));
     r.ctrl(Key::Char('Z'));
     assert!(r.f.asks().is_empty());
 }
@@ -236,8 +235,11 @@ fn a_new_folder_wants_a_name_at_once() {
     r.i.shift = true;
     r.ctrl(Key::Char('N'));
     r.i.shift = false;
-    assert!(r.f.asks().contains(&Ask::Op(Op::NewFolder { into: "E:\\a".into() })));
-    r.f.hear(Msg::Done { made: vec!["E:\\a\\New folder".into()], undo: None, error: None }, r.i.now);
+    let asks = r.f.asks();
+    let Some(Ask::Op(op_id, _)) = asks.iter().find(|a| matches!(a, Ask::Op(_, Op::NewFolder { into }) if into == "E:\\a")) else {
+        panic!("expected NewFolder ask: {asks:?}");
+    };
+    r.f.hear(Msg::Done { id: *op_id, made: vec!["E:\\a\\New folder".into()], undo: None, error: None }, r.i.now);
     r.list(&[("New folder", true, 0), ("z", false, 0)]);
     r.frame();
     r.frame();
@@ -335,7 +337,7 @@ fn what_is_kept_comes_back() {
 
 fn asked(many: bool, kinds: &[&str]) -> Rig {
     let mut r = Rig::new();
-    r.f.hear(Msg::Wish(Wish { many, kinds: kinds.iter().map(|k| k.to_string()).collect(), kind: 0 }), 1.0);
+    r.f.hear(Msg::Wish(Wish { many, kinds: kinds.iter().map(|k| k.to_string()).collect(), kind: 0, mode: WishKind::Open }), 1.0);
     r.frame();
     r
 }
@@ -406,27 +408,33 @@ fn undoing_copy_does_not_ping_pong_and_cut_paste_clears_clip_only_on_success() {
     let mut r = Rig::new();
     r.frame();
     let del = Op::Delete { paths: vec!["E:\\a\\copy.txt".into()], forever: false };
-    r.f.hear(Msg::Done { made: vec!["E:\\a\\copy.txt".into()], undo: Some(del.clone()), error: None }, r.i.now);
+    r.f.hear(Msg::Done { id: OpId(10), made: vec!["E:\\a\\copy.txt".into()], undo: Some(del.clone()), error: None }, r.i.now);
     r.f.asks();
     r.ctrl(Key::Char('Z'));
-    assert_eq!(r.f.asks(), [Ask::Op(del)]);
-    // The undo's own Delete returns an Op::Back, which must not be pushed back onto undo.
+    let asks = r.f.asks();
+    let Some(Ask::Op(undo_id, op)) = asks.first() else { panic!("{asks:?}") };
+    assert_eq!(op, &del);
+    let undo_id = *undo_id;
+    // The undo's own Delete returns an Op::Back, which must go onto redo and NOT back onto undo.
     let back = Op::Back { pairs: vec![("bin".into(), "E:\\a\\copy.txt".into())] };
-    r.f.hear(Msg::Done { made: vec![], undo: Some(back), error: None }, r.i.now);
+    r.f.hear(Msg::Done { id: undo_id, made: vec![], undo: Some(back.clone()), error: None }, r.i.now);
     r.f.asks();
     r.ctrl(Key::Char('Z'));
     assert!(r.f.asks().is_empty());
+    // Ctrl+Y redoes it using the symmetric redo stack.
+    r.ctrl(Key::Char('Y'));
+    assert!(matches!(r.f.asks().as_slice(), [Ask::Op(_, op)] if op == &back));
 
     // Cut-paste emits Ask::ClearClip only when made is non-empty.
     r.f.hear(Msg::Clip { files: true, cut: vec!["E:\\b\\x.txt".into()] }, r.i.now);
     r.ctrl(Key::Char('V'));
     assert!(r.f.asks().contains(&Ask::Paste { into: "E:\\a".into() }));
-    r.f.hear(Msg::Done { made: vec![], undo: None, error: Some("cancelled".into()) }, r.i.now);
+    r.f.hear(Msg::Done { id: OpId(0), made: vec![], undo: None, error: Some("cancelled".into()) }, r.i.now);
     assert!(!r.f.asks().contains(&Ask::ClearClip));
 
     r.ctrl(Key::Char('V'));
     r.f.asks();
-    r.f.hear(Msg::Done { made: vec!["E:\\a\\x.txt".into()], undo: Some(Op::Back { pairs: vec![("E:\\a\\x.txt".into(), "E:\\b\\x.txt".into())] }), error: None }, r.i.now);
+    r.f.hear(Msg::Done { id: OpId(0), made: vec!["E:\\a\\x.txt".into()], undo: Some(Op::Back { pairs: vec![("E:\\a\\x.txt".into(), "E:\\b\\x.txt".into())] }), error: None }, r.i.now);
     assert!(r.f.asks().contains(&Ask::ClearClip));
 }
 #[test]
@@ -467,4 +475,153 @@ fn altgr_type_ahead_selects_matching_file() {
     r.i.text = "b1".into();
     r.frame();
     assert_eq!(r.chosen(), ["b10.txt"]);
+}
+
+#[test]
+fn op_progress_cancel_and_conflict_resolution() {
+    let mut r = Rig::new();
+    r.frame();
+    let (x, y) = r.row(1);
+    r.click(x, y);
+    r.f.asks();
+    r.key(Key::Delete);
+    let asks = r.f.asks();
+    let Some(Ask::Op(op_id, _)) = asks.first() else { panic!("{asks:?}") };
+    let op_id = *op_id;
+
+    r.f.hear(Msg::Progress { id: op_id, done: 1, total: 4, current: "a.png".into() }, r.i.now);
+    assert_eq!(r.f.active_ops.len(), 1);
+    r.i.now += 0.3;
+    r.frame();
+
+    // Conflict modal: toggle apply_all and click "Keep both"
+    r.f.hear(Msg::Conflict { id: op_id, path: "E:\\a\\a.png".into(), is_dir: false }, r.i.now);
+    r.frame();
+    assert!(r.f.conflict.is_some());
+    // Toggle "Apply to all remaining items"
+    let (w, h) = ((SIZE.0 - 40.0).min(480.0), 218.0);
+    let modal = rect((SIZE.0 - w) / 2.0, (SIZE.1 - h) / 2.0, w, h);
+    let mut inner = modal.inset(22.0, 18.0);
+    inner.cut_top(26.0 + 4.0 + 22.0 + 20.0 + 12.0);
+    let mut row = inner.cut_top(28.0);
+    let toggle_r = row.cut_left(42.0);
+    r.click(toggle_r.cx(), toggle_r.cy());
+    inner.cut_top(14.0);
+    let mut btns = inner.cut_top(34.0);
+    let bw = (btns.w / 4.0 - 6.0).max(70.0);
+    let _replace = btns.cut_left(bw);
+    btns.cut_left(8.0);
+    let keep_both = btns.cut_left(bw);
+    r.click(keep_both.cx(), keep_both.cy());
+
+    assert!(r.f.asks().contains(&Ask::ResolveConflict { id: op_id, choice: ConflictChoice::KeepBoth, apply_all: true }));
+    assert!(r.f.conflict.is_none());
+
+    r.f.hear(Msg::Done { id: op_id, made: vec![], undo: None, error: None }, r.i.now);
+    assert!(r.f.active_ops.is_empty());
+}
+
+#[test]
+fn save_and_folder_pickers_and_destructive_action_gating() {
+    // Save picker with filename field and destructive actions disabled
+    let mut f = Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { mode: WishKind::Save, kinds: vec!["Text (*.txt)".into()], kind: 0, many: false });
+    let asks = f.asks();
+    let Some(Ask::List { tab, gen, .. }) = asks.iter().find(|a| matches!(a, Ask::List { .. })) else { panic!() };
+    f.hear(Msg::Listed { tab: *tab, gen: *gen, result: Ok(vec![entry("E:\\a", "sub", true, 0), entry("E:\\a", "notes.txt", false, 10)]) }, 1.0);
+    let p = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let mut i = Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() };
+    f.frame(&mut Nothing, &i, &p, SIZE, 1.0, 0);
+    f.asks();
+
+    // Select all files and try every destructive action while wish.is_some(): none should emit Ask::Op / Ask::EmptyBin / Cut
+    i.keys = vec![Key::Down, Key::Delete, Key::F(2)];
+    f.frame(&mut Nothing, &i, &p, SIZE, 1.0, 0);
+    i.settle();
+    i.ctrl = true;
+    i.keys = vec![Key::Char('X')];
+    f.frame(&mut Nothing, &i, &p, SIZE, 1.0, 0);
+    i.settle();
+    i.shift = true;
+    i.keys = vec![Key::Char('N'), Key::Delete];
+    f.frame(&mut Nothing, &i, &p, SIZE, 1.0, 0);
+    i.settle();
+    i.ctrl = false;
+    i.shift = false;
+    let blocked = f.asks();
+    assert!(!blocked.iter().any(|a| matches!(a, Ask::Op(_, _) | Ask::EmptyBin | Ask::Clip { cut: true, .. })), "picker must block destructive ops: {blocked:?}");
+
+    // Clicking "notes.txt" populates SAVE_NAME and clicking Save hands over "E:\\a\\notes.txt"
+    let l = f.layout(SIZE);
+    let c = f.cell(l.list, 1);
+    i.mouse = (c.x + 80.0, c.cy());
+    (i.press[0], i.down[0]) = (true, true);
+    f.frame(&mut Nothing, &i, &p, SIZE, 1.0, 0);
+    i.settle();
+    (i.release[0], i.down[0]) = (true, false);
+    f.frame(&mut Nothing, &i, &p, SIZE, 1.0, 0);
+    i.settle();
+    let ans = f.answer();
+    assert_eq!(ans, vec!["E:\\a\\notes.txt"]);
+
+    // Folder picker selects chosen folder or current folder
+    let mut fp = Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { mode: WishKind::Folder, ..Default::default() });
+    let asks = fp.asks();
+    let Some(Ask::List { tab, gen, .. }) = asks.iter().find(|a| matches!(a, Ask::List { .. })) else { panic!() };
+    fp.hear(Msg::Listed { tab: *tab, gen: *gen, result: Ok(vec![entry("E:\\a", "sub", true, 0)]) }, 1.0);
+    assert_eq!(fp.answer(), vec!["E:\\a"]);
+    fp.pick(0, false, false);
+    assert_eq!(fp.answer(), vec!["E:\\a\\sub"]);
+}
+
+#[test]
+fn glance_scrolls_and_caches_are_bounded() {
+    let mut r = Rig::new();
+    for k in 0..80 {
+        r.f.hear(Msg::Glance(format!("E:\\a\\file_{k}.txt"), Some(format!("content {k}"))), r.i.now);
+    }
+    assert!(r.f.texts.len() <= MAX_TEXTS);
+
+    for k in 0..600u32 {
+        r.f.ask_picture(Pic { of: format!("E:\\a\\img_{k}.png"), px: 64 });
+    }
+    assert!(r.f.pics.len() <= MAX_PICS);
+
+    // Long text in Glance scrolls with PageDown
+    let long_text = (0..120).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+    r.f.hear(Msg::Glance("E:\\a\\b2.txt".into(), Some(long_text)), r.i.now);
+    r.f.look_at("E:\\a\\b2.txt", r.i.now);
+    r.i.now += 0.3;
+    r.frame();
+    r.key(Key::PageDown);
+    assert!(r.f.glance_scroll.to > 0.0);
+}
+
+#[test]
+fn glance_wrap_lines_handles_consecutive_spaces_and_expanded_tabs() {
+    // Regression: consecutive spaces (such as `\t` expanded to `"    "`) crossing the wrap width must not invert `start..end` and panic.
+    let mut r = Rig::new();
+    let sample = [
+        "    indented_identifier_that_is_fairly_long_and_crosses_width_boundary",
+        "word                                                                         after_many_spaces",
+        "    let x = 1;        // comment with    multiple    consecutive    spaces    wrapping    here",
+        "                                                                                                      ",
+        "a   b   c   d   e   f   g   h   i   j   k   l   m   n   o   p   q   r   s   t   u   v   w   x   y   z",
+    ]
+    .join("\n");
+    r.f.hear(Msg::Glance("E:\\a\\b2.txt".into(), Some(sample.clone())), r.i.now);
+    r.f.look_at("E:\\a\\b2.txt", r.i.now);
+    r.i.now += 0.3;
+    r.frame();
+
+    // Also exercise `wrap_lines` directly across tight widths and multibyte text.
+    let mem = &mut r.f.mem;
+    let p = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let mut nothing = Nothing;
+    let ui = Ui::new(&mut nothing, &r.i, mem, &p, SIZE);
+    for w in [24.0, 60.0, 120.0, 380.0] {
+        let lines = wrap_lines(&sample, w, 13.0, &ui);
+        assert!(!lines.is_empty());
+        let mb = wrap_lines("zażółć        gęślą        jaźń", w, 13.0, &ui);
+        assert!(!mb.is_empty());
+    }
 }

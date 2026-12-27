@@ -383,19 +383,6 @@ pub fn focus(h: isize) {
 pub fn held(k: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(k.0 as i32) < 0 }
 }
-/// Tell the input method where the caret is, so its window opens next to it.
-pub fn caret(h: isize, x: i32, y: i32, height: i32) {
-    use windows::Win32::UI::Input::Ime::*;
-    unsafe {
-        let c = ImmGetContext(hwnd(h));
-        if !c.is_invalid() {
-            let p = POINT { x, y };
-            let _ = ImmSetCompositionWindow(c, &COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: p, rcArea: Default::default() });
-            let _ = ImmSetCandidateWindow(c, &CANDIDATEFORM { dwIndex: 0, dwStyle: CFS_EXCLUDE, ptCurrentPos: p, rcArea: RECT { left: x, top: y, right: x + 1, bottom: y + height } });
-            let _ = ImmReleaseContext(hwnd(h), c);
-        }
-    }
-}
 
 /// Process id of the running instance that owns the host window, if any.
 pub fn host_pid() -> Option<u32> {

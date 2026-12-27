@@ -71,40 +71,6 @@ pub fn title(st: &State, w: &What) -> String {
     }
 }
 
-pub fn topics(w: &What) -> u32 {
-    use sheen_core::config::Island as I;
-    use topic::*;
-    match w {
-        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS,
-        What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY,
-        What::Island(I::Tray) => TRAY | ICONS,
-        What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
-        What::Island(I::Memory | I::Cpu | I::Gpu | I::Disk | I::Network) => STATS,
-        What::Widget(I::Memory | I::Cpu | I::Gpu | I::Disk | I::Network) => STATS | ICONS,
-        What::Island(I::Ai) => LIMITS | CLOCK,
-        What::Widget(I::Ai) => LIMITS | CLOCK | APPS | ICONS,
-        What::Island(I::Github) | What::Widget(I::Github) => GITHUB | CLOCK,
-        What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW | CLOCK | APPS,
-        What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
-        What::Widget(_) => VIEW,
-        What::Home => MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | LISTS | EDIT | VIEW | UPDATE,
-        What::Start => SEARCH | ICONS | APPS | EDIT | VIEW,
-        What::Code => PILL | VIEW,
-        What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK,
-        What::Shot => PILL | LISTS | ICONS | VIEW,
-        What::Update => UPDATE | VIEW,
-        What::Switcher => VIEW | ICONS | EDIT,
-        What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER | PRIVACY,
-        What::Weather => WEATHER,
-        What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
-        What::Carried(_) => APPS | ICONS,
-        What::Menu(_) => VIEW,
-        What::Tip(_) => 0,
-        What::Settings(_) => VIEW | EDIT | ICONS | UPDATE | LIMITS | NOTES,
-        What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE,
-    }
-}
-
 /// What a surface is, in two parts: the panel around the list, and the list in it. The month
 /// in Home is in neither: opening it only makes the panel taller, painted in place.
 pub struct Key {
@@ -173,7 +139,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Carried(_) => widgets::PREVIEW,
         What::Menu(m) => menu::size(st, sh, ctx, m),
         What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(420.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
-        What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
+        What::Settings(_) => (settings::W.min((ctx.w - 24.0).max(260.0)), settings::H.min((ctx.h - 90.0).max(200.0))),
         What::Welcome(_) => welcome::size(ctx),
     }
 }
@@ -232,6 +198,7 @@ pub fn body(ui: &mut Ui, w: &What) {
         What::Start => start::body(ui),
         What::Clips => clips::body(ui),
         What::Quick(q) => quick::body(ui, *q),
+        What::Switcher => switcher::body(ui),
         What::Settings(p) => settings::body(ui, *p),
         What::Update => update::body(ui),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::body(ui, w),
@@ -293,13 +260,159 @@ mod tests {
     fn topics_cover_all_consumed_state() {
         use sheen_core::config::Island as I;
         use topic::*;
-        assert_eq!(topics(&What::Settings(Page::Ai)) & (LIMITS | NOTES), LIMITS | NOTES);
-        assert_eq!(topics(&What::Quick(Quick::Main)) & PRIVACY, PRIVACY);
-        assert_eq!(topics(&What::Widget(I::Ai)) & (APPS | ICONS), APPS | ICONS);
-        assert_eq!(topics(&What::Island(I::Github)) & CLOCK, CLOCK);
-        assert_eq!(topics(&What::Widget(I::Github)) & CLOCK, CLOCK);
-        assert_eq!(topics(&What::Island(I::ScreenTime)) & (CLOCK | APPS), CLOCK | APPS);
-        assert_eq!(topics(&What::Widget(I::ScreenTime)) & (CLOCK | APPS), CLOCK | APPS);
+        let ctx = Ctx { apps: 0, monitor: 1, w: 1280.0, h: 720.0 };
+        with_ui(
+            ctx,
+            |_| {},
+            move |st, ui| {
+                let mut sample = |w: What| {
+                    let sz = size(st, ui.p.shared(), ctx, &w);
+                    let mut mask = 0u32;
+                    ui.p.inner(sheen_core::rect(0.0, 0.0, sz.0.max(1.0), sz.1.max(1.0)), |p| {
+                        st.begin_track();
+                        let mut p_ui = Ui::new(p, st, ctx);
+                        draw(&mut p_ui, &w);
+                        if let Some((r, _)) = p_ui.out.body {
+                            p_ui.p.inner(r, |bp| {
+                                let mut b_ui = Ui::new(bp, st, ctx);
+                                body(&mut b_ui, &w);
+                            });
+                        }
+                        mask = st.take_track();
+                    });
+                    mask
+                };
+                assert_eq!(sample(What::Settings(Page::Ai)) & (LIMITS | VIEW), LIMITS | VIEW);
+                assert_eq!(sample(What::Settings(Page::Alerts)) & (LIMITS | NOTES), LIMITS | NOTES);
+                assert_eq!(sample(What::Quick(Quick::Main)) & PRIVACY, PRIVACY);
+                assert_eq!(sample(What::Widget(I::Ai)) & (APPS | ICONS), APPS | ICONS);
+                assert_eq!(sample(What::Island(I::Github)) & CLOCK, CLOCK);
+                assert_eq!(sample(What::Widget(I::Github)) & CLOCK, CLOCK);
+                assert_eq!(sample(What::Island(I::ScreenTime)) & (CLOCK | APPS), CLOCK | APPS);
+                assert_eq!(sample(What::Widget(I::ScreenTime)) & (CLOCK | APPS), CLOCK | APPS);
+            },
+        );
+    }
+
+    #[test]
+    fn start_scrolls_beyond_7_results_with_overflow_hint() {
+        let ctx = Ctx { apps: 0, monitor: 1, w: 1280.0, h: 720.0 };
+        with_ui(
+            ctx,
+            |st| {
+                let mut tb = sheen_core::edit::TextBox::default();
+                tb.insert("app");
+                st.drafts.insert(Field::Search, tb);
+                for i in 0..15 {
+                    st.results.push(Hit {
+                        title: format!("Result {i}"),
+                        sub: "C:\\Apps".into(),
+                        kind: "App",
+                        icon: IconRef::App(format!("app{i}.exe")),
+                        act: Act::Launch(format!("app{i}.exe")),
+                        more: vec![],
+                        score: 0,
+                    });
+                }
+            },
+            move |st, ui| {
+                let sz = start::size(st, ctx);
+                let mut body_info = None;
+                ui.p.inner(sheen_core::rect(0.0, 0.0, sz.0, sz.1), |p| {
+                    let mut p_ui = Ui::new(p, st, ctx);
+                    start::draw(&mut p_ui);
+                    body_info = p_ui.out.body;
+                });
+                let (rect, total_h) = body_info.expect("search results use scrollable body");
+                assert!(total_h > rect.h, "15 results must overflow visible list height: total={total_h} rect={rect:?}");
+                ui.p.inner(sheen_core::rect(0.0, 0.0, rect.w, total_h), |bp| {
+                    let mut b_ui = Ui::new(bp, st, ctx);
+                    start::body(&mut b_ui);
+                    let radio_count = b_ui.out.spots.iter().filter(|s| matches!(s.role, Role::Radio(_))).count();
+                    assert_eq!(radio_count, 15, "all 15 results must be painted in scrollable body");
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn settings_nav_scrolls_on_tight_height_and_home_scrolls_overflow() {
+        let ctx = Ctx { apps: 0, monitor: 1, w: 640.0, h: 320.0 };
+        with_ui(
+            ctx,
+            |st| {
+                st.cfg.home.media = true;
+                st.cfg.home.timer = true;
+                st.cfg.home.calendar = true;
+                st.month = true;
+                st.nav_scroll.set(999.0);
+            },
+            move |st, ui| {
+                let ssz = size(st, ui.p.shared(), ctx, &What::Settings(Page::General));
+                let max_nav = settings::nav_max_scroll(ssz.1);
+                assert!(max_nav > 0.0, "settings nav should overflow at height {}", ssz.1);
+                ui.p.inner(sheen_core::rect(0.0, 0.0, ssz.0, ssz.1), |p| {
+                    let mut p_ui = Ui::new(p, st, ctx);
+                    settings::draw(&mut p_ui, Page::General);
+                    assert_eq!(st.nav_scroll.get(), max_nav);
+                    assert!(p_ui.out.body.is_some());
+                });
+
+                let hsz = home::size(st, ctx);
+                assert!(hsz.1 <= ctx.h - 24.0);
+                ui.p.inner(sheen_core::rect(0.0, 0.0, hsz.0, hsz.1), |p| {
+                    let mut h_ui = Ui::new(p, st, ctx);
+                    home::draw(&mut h_ui);
+                    let (r, total) = h_ui.out.body.expect("overflowing Home should use body scroller");
+                    assert!(total > r.h);
+                    h_ui.p.inner(sheen_core::rect(0.0, 0.0, r.w, total), |bp| {
+                        let mut hb_ui = Ui::new(bp, st, ctx);
+                        home::body(&mut hb_ui);
+                        assert!(hb_ui.out.spots.iter().any(|s| matches!(s.act, Act::Field(Field::Agenda))));
+                    });
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn quick_bluetooth_and_widgets_emit_uia_spots_and_scroll() {
+        let ctx = Ctx { apps: 0, monitor: 1, w: 480.0, h: 320.0 };
+        with_ui(
+            ctx,
+            |st| {
+                st.net.bluetooth = Some(true);
+                st.net.devices.push(sheen_platform::net::Bluetooth { name: "Headphones".into(), connected: true, battery: Some(80) });
+                st.stats.gpu = vec![("3D".into(), 0.42)];
+                st.stats.gpu_details.apps = vec![("game.exe".into(), 0.42)];
+                for i in 0..8 {
+                    st.top.push(sheen_platform::stats::Process { exe: format!("proc{i}.exe"), cpu: 0.1, memory: 1024 * 1024 });
+                }
+            },
+            move |st, ui| {
+                ui.p.inner(sheen_core::rect(0.0, 0.0, 384.0, 440.0), |bp| {
+                    let mut q_ui = Ui::new(bp, st, ctx);
+                    quick::body(&mut q_ui, Quick::Bluetooth);
+                    assert!(q_ui.out.spots.iter().any(|s| s.label.contains("Headphones")), "Bluetooth row must emit UIA Spot");
+                });
+                for i in [sheen_core::config::Island::Cpu, sheen_core::config::Island::Memory, sheen_core::config::Island::Gpu] {
+                    let wsz = widgets::size(st, ctx, &What::Widget(i));
+                    let mut body_out = None;
+                    ui.p.inner(sheen_core::rect(0.0, 0.0, wsz.0, wsz.1), |p| {
+                        let mut w_ui = Ui::new(p, st, ctx);
+                        widgets::draw(&mut w_ui, &What::Widget(i));
+                        body_out = w_ui.out.body;
+                    });
+                    assert!(body_out.is_some(), "{i:?} should scroll when viewport is tight ({wsz:?})");
+                    let (_, total) = body_out.unwrap();
+                    ui.p.inner(sheen_core::rect(0.0, 0.0, wsz.0, total), |bp| {
+                        let mut wb_ui = Ui::new(bp, st, ctx);
+                        widgets::body(&mut wb_ui, &What::Widget(i));
+                        assert!(!wb_ui.out.spots.is_empty(), "{i:?} rows must emit interactive UIA Spots");
+                    });
+                }
+            },
+        );
     }
 
     #[test]

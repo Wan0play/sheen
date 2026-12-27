@@ -1,5 +1,6 @@
 //! Quick settings: what the status island grows into.
 use super::bar::{battery_glyph, net_glyph, percent, volume_glyph};
+use super::topic;
 use crate::state::*;
 use crate::ui::*;
 use sheen_core::i18n::tr;
@@ -60,6 +61,18 @@ fn main_overflows(st: &State, ctx: Ctx) -> bool {
     main_full_height(st, ctx) > ctx.h - 24.0
 }
 
+fn main_full_body_height(st: &State, ctx: Ctx) -> f32 {
+    let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
+    2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + main_scroll_height(st)
+}
+
+fn main_all_in_body(st: &State, ctx: Ctx) -> bool {
+    let avail = (ctx.h - 24.0) - PAD * 2.0 - 36.0 - 8.0;
+    let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
+    let top_h = 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0;
+    main_overflows(st, ctx) && avail - top_h < 120.0
+}
+
 fn main_scroll_height(st: &State) -> f32 {
     let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
     let mid = if st.mixer { 28.0 + session_height(st) + 12.0 } else { 2.0 * 66.0 + 8.0 + 12.0 };
@@ -78,10 +91,15 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
         Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
         Quick::Power => PAD * 2.0 + 48.0 + power_body_height(st) + 44.0,
     };
-    (W, h.min(ctx.h - 24.0))
+    (W.min((ctx.w - 24.0).max(260.0)), h.min((ctx.h - 24.0).max(160.0)))
+}
+
+fn track_quick(ui: &mut Ui) {
+    ui.read(topic::SOUND | topic::NET | topic::POWER | topic::TRAY | topic::ICONS | topic::VIEW | topic::EDIT | topic::TIMER | topic::PRIVACY);
 }
 
 pub fn draw(ui: &mut Ui, q: Quick) {
+    track_quick(ui);
     let a = ui.p.area().inset(PAD, PAD);
     match q {
         Quick::Main => main(ui, a),
@@ -161,6 +179,39 @@ pub fn mode_name(m: Mode) -> &'static str {
 
 fn main(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
+    if main_all_in_body(st, ui.ctx) {
+        let mut foot = a.cut_bottom(36.0);
+        a.cut_bottom(8.0);
+        draw_foot(ui, &mut foot);
+        ui.out.body = Some((a, main_full_body_height(st, ui.ctx)));
+        return;
+    }
+    main_controls(ui, &mut a);
+
+    let label = tr("Volume mixer");
+    // Use the tile area so the volume control and the tray stay under the pointer.
+    if main_overflows(st, ui.ctx) {
+        let mut foot = a.cut_bottom(36.0);
+        a.cut_bottom(8.0);
+        draw_foot(ui, &mut foot);
+        ui.out.body = Some((a, main_scroll_height(st)));
+        return;
+    }
+    let mut tiles = a.cut_top(152.0);
+    if st.mixer {
+        ui.text(label, tiles.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+        tiles.cut_bottom(12.0);
+        ui.out.body = Some((tiles, session_height(st)));
+    } else {
+        shortcuts(ui, tiles);
+    }
+    draw_tray(ui, &mut a);
+    let mut foot = a.cut_top(36.0);
+    draw_foot(ui, &mut foot);
+}
+
+fn main_controls(ui: &mut Ui, a: &mut Rect) {
+    let st = ui.st;
     let n = &st.net;
     let row = a.cut_top(62.0).columns(2, 8.0);
     let name = if n.name.is_empty() { tr("Not connected") } else { &n.name };
@@ -218,26 +269,6 @@ fn main(ui: &mut Ui, mut a: Rect) {
     let toggle = ui.icon_button(button, if st.mixer { g::UP } else { g::DOWN }, label, Act::Mixer);
     toggle.role = Role::Toggle(st.mixer);
     toggle.tip = Some(label.into());
-
-    // Use the tile area so the volume control and the tray stay under the pointer.
-    if main_overflows(st, ui.ctx) {
-        let mut foot = a.cut_bottom(36.0);
-        a.cut_bottom(8.0);
-        draw_foot(ui, &mut foot);
-        ui.out.body = Some((a, main_scroll_height(st)));
-        return;
-    }
-    let mut tiles = a.cut_top(152.0);
-    if st.mixer {
-        ui.text(label, tiles.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
-        tiles.cut_bottom(12.0);
-        ui.out.body = Some((tiles, session_height(st)));
-    } else {
-        shortcuts(ui, tiles);
-    }
-    draw_tray(ui, &mut a);
-    let mut foot = a.cut_top(36.0);
-    draw_foot(ui, &mut foot);
 }
 
 fn draw_tray(ui: &mut Ui, a: &mut Rect) {
@@ -393,6 +424,7 @@ fn choice(ui: &mut Ui, r: Rect, label: &str, on: bool, act: Act) {
 }
 
 pub fn body(ui: &mut Ui, q: Quick) {
+    track_quick(ui);
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
     match q {
@@ -441,14 +473,18 @@ pub fn body(ui: &mut Ui, q: Quick) {
         }
         Quick::Bluetooth => {
             for d in &st.net.devices {
-                let mut r = a.cut_top(48.0).inset(12.0, 2.0);
+                let row = a.cut_top(48.0).inset(0.0, 2.0);
+                let state = if d.connected { tr("Connected") } else { tr("Paired") };
+                let label = if let Some(b) = d.battery { format!("{}, {}, {b}%", d.name, state) } else { format!("{}, {}", d.name, state) };
+                ui.spot(row, &label, 12.0, Act::Url("ms-settings:bluetooth".into()));
+                let mut r = row.inset(12.0, 0.0);
                 ui.p.icon(g::BLUETOOTH, r.cut_left(20.0), 15.0, if d.connected { c.accent } else { c.dim });
                 r.cut_left(12.0);
                 if let Some(b) = d.battery {
                     ui.right(&format!("{b}%"), r.cut_right(44.0), 12.5, 600, c.dim);
                 }
                 ui.text(&d.name, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 600, c.text);
-                ui.text(if d.connected { tr("Connected") } else { tr("Paired") }, rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
+                ui.text(state, rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
             }
         }
         Quick::Sound => {
@@ -463,6 +499,17 @@ pub fn body(ui: &mut Ui, q: Quick) {
             sessions(ui, a);
         }
         Quick::Power => power_body(ui, a),
+        Quick::Main if main_all_in_body(st, ui.ctx) => {
+            main_controls(ui, &mut a);
+            if st.mixer {
+                ui.text(tr("Volume mixer"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+                sessions(ui, a.cut_top(session_height(st)));
+                a.cut_top(12.0);
+            } else {
+                shortcuts(ui, a.cut_top(2.0 * 66.0 + 8.0 + 12.0));
+            }
+            draw_tray(ui, &mut a);
+        }
         Quick::Main if main_overflows(st, ui.ctx) => {
             if st.mixer {
                 ui.text(tr("Volume mixer"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);

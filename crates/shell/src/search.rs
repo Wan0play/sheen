@@ -114,8 +114,10 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
     if let Some((name, url)) = search::shortcut(q) {
         v.push(hit(&format!("{}: {}", name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
     }
+    let q_folded = search::fold_str(q);
     for a in &st.apps {
-        if let Some(s) = search::score(q, &a.name) {
+        let matched = if a.folded.is_empty() { search::score(q, &a.name) } else { search::score_folded(&q_folded, &a.folded) };
+        if let Some(s) = matched {
             // Something already open or pinned is more likely to be meant.
             let known = st.tasks.iter().any(|t| t.id == a.id) as i32 * 25;
             v.push(app_hit(st, &a.id, s + known));
@@ -184,8 +186,21 @@ mod tests {
     fn state() -> State {
         let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
         let mut st = State::new(Default::default(), look);
-        st.apps = ["Notepad", "Notion", "Steam", "Calculator"].iter().map(|n| sheen_platform::apps::App { id: n.to_lowercase(), name: n.to_string(), ..Default::default() }).collect();
+        st.apps = ["Notepad", "Notion", "Steam", "Calculator"]
+            .iter()
+            .map(|n| sheen_platform::apps::App { id: n.to_lowercase(), name: n.to_string(), folded: search::fold_name(n), ..Default::default() })
+            .collect();
         st
+    }
+    #[test]
+    fn camel_case_and_diacritic_apps_match_via_prefolded_names() {
+        let mut st = state();
+        for (id, name) in [("ps", "PowerShell"), ("msa", "MySpecialApp"), ("pl", "Zażółć")] {
+            st.apps.push(sheen_platform::apps::App { id: id.into(), name: name.into(), folded: search::fold_name(name), ..Default::default() });
+        }
+        assert_eq!(results(&st, "ps")[0].title, "PowerShell");
+        assert_eq!(results(&st, "msa")[0].title, "MySpecialApp");
+        assert_eq!(results(&st, "zazolc")[0].title, "Zażółć");
     }
     #[test]
     fn the_obvious_answer_comes_first() {

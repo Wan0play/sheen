@@ -3,7 +3,8 @@
 use sheen_apps::{rect, Align, Canvas, Color, Picture, Rect, Text};
 use sheen_compose::gfx::Gfx;
 use sheen_compose::painter;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
 use std::rc::Rc;
 use std::sync::Arc;
 use windows::core::*;
@@ -18,12 +19,76 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 /// How many frames something may go unused before it is let go.
 const KEEP: u64 = 240;
+const MAX_LINES: usize = 1024;
+const MAX_LIGHTS: usize = 64;
+const MAX_RAMPS: usize = 128;
+const MAX_PICS: usize = 256;
+const MAX_SHADOWS: usize = 32;
+const SHADOW_PAD: u32 = 22;
 
 type Line = (String, u32, u16, u8, bool, u32, u32);
 
 enum Scope {
     Clip,
     Layer(bool),
+}
+
+struct LruCache<K, V> {
+    cap: usize,
+    map: HashMap<K, (V, u64)>,
+    order: VecDeque<K>,
+}
+impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
+    fn new(cap: usize) -> Self {
+        Self { cap, map: HashMap::new(), order: VecDeque::new() }
+    }
+    fn get_mut(&mut self, key: &K, frame: u64) -> Option<&mut V> {
+        if !self.map.contains_key(key) {
+            return None;
+        }
+        if self.order.back().is_none_or(|b| b != key) {
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+                self.order.push_back(key.clone());
+            }
+        }
+        let e = self.map.get_mut(key)?;
+        e.1 = frame;
+        Some(&mut e.0)
+    }
+    fn insert(&mut self, key: K, val: V, frame: u64) -> &mut V {
+        if self.map.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        } else {
+            while self.map.len() >= self.cap {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.order.push_back(key.clone());
+        let e = self.map.entry(key).or_insert((val, frame));
+        e.1 = frame;
+        &mut e.0
+    }
+    fn prune_old(&mut self, min_frame: u64) {
+        self.map.retain(|_, v| v.1 > min_frame);
+        let map = &self.map;
+        self.order.retain(|k| map.contains_key(k));
+    }
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+struct PicSlot {
+    bitmap: ID2D1Bitmap1,
+    brush: Option<ID2D1BitmapBrush1>,
 }
 
 pub struct Ink {
@@ -39,10 +104,11 @@ pub struct Ink {
     seen: Vec<Rect>,
     stack: Vec<Scope>,
     frame: u64,
-    lines: HashMap<Line, (IDWriteTextLayout, u64)>,
-    lights: HashMap<[u8; 3], ID2D1RadialGradientBrush>,
-    ramps: HashMap<Vec<u32>, (ID2D1LinearGradientBrush, u64)>,
-    pics: HashMap<u64, (ID2D1Bitmap1, u64)>,
+    lines: LruCache<Line, IDWriteTextLayout>,
+    lights: LruCache<[u8; 3], ID2D1RadialGradientBrush>,
+    ramps: LruCache<Vec<u32>, ID2D1LinearGradientBrush>,
+    pics: LruCache<u64, PicSlot>,
+    shadows: LruCache<(u32, bool), ID2D1Bitmap1>,
 }
 
 fn c(v: Color) -> D2D1_COLOR_F {
@@ -91,10 +157,11 @@ impl Ink {
                 seen: vec![],
                 stack: vec![],
                 frame: 0,
-                lines: HashMap::new(),
-                lights: HashMap::new(),
-                ramps: HashMap::new(),
-                pics: HashMap::new(),
+                lines: LruCache::new(MAX_LINES),
+                lights: LruCache::new(MAX_LIGHTS),
+                ramps: LruCache::new(MAX_RAMPS),
+                pics: LruCache::new(MAX_PICS),
+                shadows: LruCache::new(MAX_SHADOWS),
             })
         }
     }
@@ -169,9 +236,10 @@ impl Ink {
         }
         if self.frame.is_multiple_of(KEEP) {
             let old = self.frame - KEEP;
-            self.lines.retain(|_, v| v.1 > old);
-            self.ramps.retain(|_, v| v.1 > old);
-            self.pics.retain(|_, v| v.1 > old);
+            self.lines.prune_old(old);
+            self.ramps.prune_old(old);
+            self.pics.prune_old(old);
+            self.shadows.prune_old(old);
         }
         Ok(())
     }
@@ -211,7 +279,9 @@ impl Ink {
     pub fn rest(&mut self) {
         self.lines.clear();
         self.ramps.clear();
+        self.lights.clear();
         self.pics.clear();
+        self.shadows.clear();
         self.gfx.trim();
     }
 
@@ -230,17 +300,16 @@ impl Ink {
         let q = |v: f32| (v.clamp(0.0, 1.0) * 1023.0) as u32;
         let key: Vec<u32> = stops.iter().flat_map(|(t, c)| [q(*t) << 20 | q(c.a), q(c.r) << 20 | q(c.g) << 10 | q(c.b)]).collect();
         let frame = self.frame;
-        if !self.ramps.contains_key(&key) {
-            let made = unsafe { self.dc.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: a, endPoint: b }, None, &self.stops(stops).ok()?).ok()? };
-            self.ramps.insert(key.clone(), (made, frame));
+        if let Some(brush) = self.ramps.get_mut(&key, frame) {
+            unsafe {
+                brush.SetStartPoint(a);
+                brush.SetEndPoint(b);
+            }
+            return Some(brush.clone());
         }
-        let e = self.ramps.get_mut(&key)?;
-        e.1 = frame;
-        unsafe {
-            e.0.SetStartPoint(a);
-            e.0.SetEndPoint(b);
-        }
-        Some(e.0.clone())
+        let made = unsafe { self.dc.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: a, endPoint: b }, None, &self.stops(stops).ok()?).ok()? };
+        let brush = self.ramps.insert(key, made, frame);
+        Some(brush.clone())
     }
     fn path(&self, build: impl FnOnce(&ID2D1GeometrySink)) -> Option<ID2D1PathGeometry1> {
         unsafe {
@@ -255,20 +324,31 @@ impl Ink {
         let q = |v: f32| (v * 8.0) as u32;
         let key = (s.to_string(), (t.size * 100.0) as u32, t.weight, t.align as u8, wrap, q(a.w), q(a.h));
         let frame = self.frame;
-        if let Some(l) = self.lines.get_mut(&key) {
-            l.1 = frame;
-            return Some(l.0.clone());
+        if let Some(l) = self.lines.get_mut(&key, frame) {
+            return Some(l.clone());
         }
         let sh = &self.gfx.shared;
         let made = unsafe {
             let f = sh.format(t.size, t.weight, align(t.align), wrap, false).ok()?;
-            let utf: Vec<u16> = s.encode_utf16().collect();
-            let l = sh.dwrite.CreateTextLayout(&utf, &f, a.w, a.h).ok()?;
+            let mut stack = [0u16; 256];
+            let mut heap = Vec::new();
+            let utf: &[u16] = if s.len() <= stack.len() {
+                let mut n = 0;
+                for u in s.encode_utf16() {
+                    stack[n] = u;
+                    n += 1;
+                }
+                &stack[..n]
+            } else {
+                heap.extend(s.encode_utf16());
+                &heap
+            };
+            let l = sh.dwrite.CreateTextLayout(utf, &f, a.w, a.h).ok()?;
             let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
             l
         };
-        self.lines.insert(key, (made.clone(), frame));
-        Some(made)
+        let inserted = self.lines.insert(key, made, frame);
+        Some(inserted.clone())
     }
     fn write(&mut self, s: &str, a: Rect, t: Text, wrap: bool) {
         if s.is_empty() || a.w <= 0.0 || a.h <= 0.0 || t.color.a <= 0.0 || !self.sees(a) {
@@ -280,11 +360,14 @@ impl Ink {
             unsafe { self.dc.DrawTextLayout(v2(on(a.x), on(a.y)), &l, self.with(t.color), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP) }
         }
     }
-    fn upload(&mut self, p: &Picture) -> Option<ID2D1Bitmap1> {
+    fn upload(&mut self, p: &Picture, with_brush: bool) -> Option<(ID2D1Bitmap1, Option<ID2D1BitmapBrush1>)> {
         let frame = self.frame;
-        if let Some(b) = self.pics.get_mut(&p.id) {
-            b.1 = frame;
-            return Some(b.0.clone());
+        if let Some(slot) = self.pics.get_mut(&p.id, frame) {
+            if with_brush && slot.brush.is_none() {
+                let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
+                slot.brush = unsafe { self.dc.CreateBitmapBrush(&slot.bitmap, Some(&props), None).ok() };
+            }
+            return Some((slot.bitmap.clone(), slot.brush.clone()));
         }
         if p.w == 0 || p.h == 0 {
             return None;
@@ -295,9 +378,55 @@ impl Ink {
             return None;
         }
         let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: FORMAT, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
-        let b = unsafe { self.dc.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.bgra.as_ptr() as _), stride, &props).ok()? };
-        self.pics.insert(p.id, (b.clone(), frame));
-        Some(b)
+        let bitmap = unsafe { self.dc.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.bgra.as_ptr() as _), stride, &props).ok()? };
+        let brush = if with_brush {
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
+            unsafe { self.dc.CreateBitmapBrush(&bitmap, Some(&props), None).ok() }
+        } else {
+            None
+        };
+        let slot = self.pics.insert(p.id, PicSlot { bitmap, brush }, frame);
+        Some((slot.bitmap.clone(), slot.brush.clone()))
+    }
+    fn shadow_bitmap(&mut self, radius_tenths: u32, dark: bool) -> Option<(ID2D1Bitmap1, u32)> {
+        let rad = radius_tenths as f32 / 10.0;
+        let inner = ((rad.ceil() as u32) * 2 + 8).max(16);
+        let side = inner + SHADOW_PAD * 2;
+        let frame = self.frame;
+        let key = (radius_tenths, dark);
+        if let Some(bmp) = self.shadows.get_mut(&key, frame) {
+            return Some((bmp.clone(), side));
+        }
+        let max_alpha = if dark { 0.36f32 } else { 0.145f32 };
+        let pad_f = SHADOW_PAD as f32;
+        let half = inner as f32 * 0.5;
+        let hx = (half - rad).max(0.0);
+        let hy = (half - rad).max(0.0);
+        let center = pad_f + half;
+        let mut bgra = vec![0u8; (side * side * 4) as usize];
+        for py in 0..side {
+            for px in 0..side {
+                let cx = (px as f32 + 0.5 - center).abs();
+                let cy = (py as f32 + 0.5 - center).abs();
+                let qx = cx - hx;
+                let qy = cy - hy;
+                let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad;
+                let alpha = if dist <= 0.0 {
+                    max_alpha
+                } else if dist < pad_f {
+                    let u = 1.0 - dist / pad_f;
+                    max_alpha * u * u * (3.0 - 2.0 * u) * u
+                } else {
+                    0.0
+                };
+                let idx = ((py * side + px) * 4) as usize;
+                bgra[idx + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: FORMAT, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
+        let bmp = unsafe { self.dc.CreateBitmap(D2D_SIZE_U { width: side, height: side }, Some(bgra.as_ptr() as _), side * 4, &props).ok()? };
+        let cached = self.shadows.insert(key, bmp, frame);
+        Some((cached.clone(), side))
     }
     fn unwind(&mut self) {
         while let Some(s) = self.stack.pop() {
@@ -359,23 +488,25 @@ impl Canvas for Ink {
         }
         let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
         let key = [q(col.r), q(col.g), q(col.b)];
-        if !self.lights.contains_key(&key) {
+        let frame = self.frame;
+        let b = if let Some(b) = self.lights.get_mut(&key, frame) {
+            b.clone()
+        } else {
             let made = self
                 .stops(&[(0.0, col.alpha(1.0)), (0.45, col.alpha(0.35)), (1.0, col.alpha(0.0))])
                 .and_then(|s| unsafe { self.dc.CreateRadialGradientBrush(&D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES::default(), None, &s) });
             let Ok(b) = made else { return };
-            self.lights.insert(key, b);
-        }
-        let Some(b) = self.lights.get(&key) else { return };
+            self.lights.insert(key, b, frame).clone()
+        };
         unsafe {
             b.SetCenter(v2(at.0, at.1));
             b.SetRadiusX(reach);
             b.SetRadiusY(reach);
             b.SetOpacity(col.a);
             if line > 0.0 {
-                self.dc.DrawRoundedRectangle(&round(a.inset(line / 2.0, line / 2.0), radius - line / 2.0), b, line, None);
+                self.dc.DrawRoundedRectangle(&round(a.inset(line / 2.0, line / 2.0), radius - line / 2.0), &b, line, None);
             } else {
-                self.dc.FillRoundedRectangle(&round(a, radius), b);
+                self.dc.FillRoundedRectangle(&round(a, radius), &b);
             }
         }
     }
@@ -470,19 +601,56 @@ impl Canvas for Ink {
         if a.w <= 0.0 || a.h <= 0.0 || opacity <= 0.0 || !self.sees(a) {
             return;
         }
-        let Some(img) = self.upload(p) else { return };
-        let (kx, ky) = (a.w / p.w as f32, a.h / p.h as f32);
+        let (kx, ky) = (a.w / p.w.max(1) as f32, a.h / p.h.max(1) as f32);
         let k = if cover { kx.max(ky) } else { kx.min(ky) };
         let (w, h) = (p.w as f32 * k, p.h as f32 * k);
+        let simple = !cover || (radius <= 0.0 && (w - a.w).abs() < 0.5 && (h - a.h).abs() < 0.5);
+        let Some((img, brush)) = self.upload(p, !simple) else { return };
         unsafe {
-            if !cover || radius <= 0.0 && (w - a.w).abs() < 0.5 && (h - a.h).abs() < 0.5 {
+            if simple {
                 self.dc.DrawBitmap(&img, Some(&r(a.center(w, h))), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
                 return;
             }
-            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
-            let place = D2D1_BRUSH_PROPERTIES { opacity, transform: Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: a.cx() - w / 2.0, M32: a.cy() - h / 2.0 } };
-            if let Ok(b) = self.dc.CreateBitmapBrush(&img, Some(&props), Some(&place)) {
+            if let Some(b) = brush {
+                b.SetOpacity(opacity);
+                b.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: a.cx() - w / 2.0, M32: a.cy() - h / 2.0 });
                 self.dc.FillRoundedRectangle(&round(a, radius), &b);
+            }
+        }
+    }
+    fn shadow(&mut self, a: Rect, radius: f32, dark: bool) {
+        if a.w <= 0.0 || a.h <= 0.0 {
+            return;
+        }
+        let pad = SHADOW_PAD as f32;
+        let dst = rect(a.x - pad, a.y - pad + 7.0, a.w + 2.0 * pad, a.h + 2.0 * pad);
+        if !self.sees(dst) {
+            return;
+        }
+        let rad = radius.clamp(0.0, (a.w.min(a.h) * 0.5).min(64.0));
+        let radius_tenths = (rad * 10.0).round() as u32;
+        let Some((bmp, side)) = self.shadow_bitmap(radius_tenths, dark) else { return };
+        let side_f = side as f32;
+        let sc = pad + (radius_tenths as f32 / 10.0);
+        let dc_x = sc.min(dst.w * 0.5);
+        let dc_y = sc.min(dst.h * 0.5);
+        let sx = [0.0, sc, side_f - sc, side_f];
+        let sy = [0.0, sc, side_f - sc, side_f];
+        let dx = [dst.x, dst.x + dc_x, dst.right() - dc_x, dst.right()];
+        let dy = [dst.y, dst.y + dc_y, dst.bottom() - dc_y, dst.bottom()];
+        unsafe {
+            for row in 0..3 {
+                if dy[row + 1] <= dy[row] || sy[row + 1] <= sy[row] {
+                    continue;
+                }
+                for col in 0..3 {
+                    if dx[col + 1] <= dx[col] || sx[col + 1] <= sx[col] {
+                        continue;
+                    }
+                    let src_r = D2D_RECT_F { left: sx[col], top: sy[row], right: sx[col + 1], bottom: sy[row + 1] };
+                    let dst_r = D2D_RECT_F { left: dx[col], top: dy[row], right: dx[col + 1], bottom: dy[row + 1] };
+                    self.dc.DrawBitmap(&bmp, Some(&dst_r), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, Some(&src_r), None);
+                }
             }
         }
     }

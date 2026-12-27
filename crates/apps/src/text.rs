@@ -125,11 +125,13 @@ pub fn natural(a: &str, b: &str) -> Ordering {
 
 /// The last part of a path, and what is before it.
 pub fn name_of(path: &str) -> &str {
-    let p = path.trim_end_matches(['\\', '/']);
+    let p = path.strip_prefix(r"\\?\UNC\").or_else(|| path.strip_prefix(r"\\?\unc\")).or_else(|| path.strip_prefix(r"\\?\")).unwrap_or(path);
+    let p = p.trim_end_matches(['\\', '/']);
     p.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()).unwrap_or(p)
 }
 pub fn parent_of(path: &str) -> Option<String> {
-    let p = path.trim_end_matches(['\\', '/']);
+    let clean = crate::raw::display_path(path);
+    let p = clean.trim_end_matches(['\\', '/']);
     let at = p.rfind(['\\', '/'])?;
     let up = &p[..at];
     if up.is_empty() {
@@ -155,7 +157,7 @@ pub fn ext_of(name: &str) -> String {
 /// The parts of a path, each with the path that leads there.
 pub fn crumbs(path: &str) -> Vec<(String, String)> {
     let mut out = vec![];
-    let mut at = Some(path.to_string());
+    let mut at = Some(crate::raw::display_path(path));
     while let Some(p) = at {
         let up = parent_of(&p);
         out.push((name_of(&p).to_string(), p));

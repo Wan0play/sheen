@@ -146,6 +146,57 @@ fn normalize_path(p: &str) -> String {
     }
 }
 
+/// Strip Win32 extended-length prefixes (`\\?\`, `\\?\UNC\`) for user-facing display and Shell APIs.
+pub fn display_path(p: &str) -> String {
+    let p = p.replace('/', "\\");
+    let lower = p.to_ascii_lowercase();
+    if lower.starts_with(r"\\?\unc\") {
+        format!(r"\\{}", &p[8..])
+    } else if let Some(rest) = p.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        p
+    }
+}
+
+/// Normalize an absolute Windows path to extended-length Win32 `\\?\` or `\\?\UNC\` form.
+/// Preserves relative paths, device paths (`\\.\`), and shell GUIDs (`::{...}`).
+pub fn long_path(p: &str) -> String {
+    let clean = p.replace('/', "\\");
+    if clean.is_empty() || clean.starts_with(r"\\?\") || clean.starts_with(r"\\.\") || clean.starts_with("::{") {
+        return clean;
+    }
+    if let Some(rest) = clean.strip_prefix(r"\\") {
+        let trimmed = rest.trim_start_matches('\\');
+        return format!(r"\\?\UNC\{trimmed}");
+    }
+    let b = clean.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        if b.len() == 2 {
+            return format!(r"\\?\{clean}\");
+        }
+        if b[2] == b'\\' {
+            let mut out = String::with_capacity(clean.len() + 4);
+            out.push_str(r"\\?\");
+            out.push_str(&clean[..3]);
+            let mut prev_sep = true;
+            for ch in clean[3..].chars() {
+                if ch == '\\' {
+                    if !prev_sep {
+                        out.push('\\');
+                    }
+                    prev_sep = true;
+                } else {
+                    prev_sep = false;
+                    out.push(ch);
+                }
+            }
+            return out;
+        }
+    }
+    clean
+}
+
 /// Two paths on the same disk, or in the same share: between those things are moved, not copied.
 pub fn same_disk(a: &str, b: &str) -> bool {
     fn root(p: &str) -> String {
@@ -274,6 +325,21 @@ mod tests {
         assert_eq!(free_name("x.y", true, there), "x.y (2)");
         assert_eq!(free_name("new", false, there), "new");
         assert_eq!(free_name("loop.txt", false, |_| true), "loop.txt");
+    }
+    #[test]
+    fn long_path_and_display_path_handle_extended_and_unc() {
+        assert_eq!(long_path(r"C:/Users/me/file.txt"), r"\\?\C:\Users\me\file.txt");
+        assert_eq!(long_path(r"\\?\C:\Users\me"), r"\\?\C:\Users\me");
+        assert_eq!(long_path(r"\\nas\share\a/b"), r"\\?\UNC\nas\share\a\b");
+        assert_eq!(long_path(r"\\?\UNC\nas\share"), r"\\?\UNC\nas\share");
+        assert_eq!(long_path("C:"), r"\\?\C:\");
+        assert_eq!(long_path("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+        assert_eq!(display_path(r"\\?\C:\Users\me"), r"C:\Users\me");
+        assert_eq!(display_path(r"\\?\UNC\nas\share\a"), r"\\nas\share\a");
+        let deep = format!(r"C:\{}\file.txt", "a".repeat(300));
+        let lp = long_path(&deep);
+        assert!(lp.starts_with(r"\\?\C:\") && lp.len() > 300);
+        assert_eq!(display_path(&lp), deep);
     }
     #[test]
     fn searching_names() {

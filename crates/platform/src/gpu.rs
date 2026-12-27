@@ -1,6 +1,55 @@
 use std::collections::HashMap;
 use windows::core::{w, PCWSTR};
+use windows::Wdk::Graphics::Direct3D::*;
+use windows::Win32::Foundation::LUID;
 use windows::Win32::System::Performance::*;
+
+const MAX_D3D_HANDLES: usize = 16;
+
+#[derive(Default)]
+struct AdapterHandles {
+    entries: Vec<(u64, u32)>,
+}
+
+impl AdapterHandles {
+    fn key(luid: LUID) -> u64 {
+        ((luid.HighPart as u32 as u64) << 32) | (luid.LowPart as u64)
+    }
+
+    fn get_or_open(&mut self, luid: LUID, open: impl FnOnce(LUID) -> Option<u32>, mut close: impl FnMut(u32)) -> Option<u32> {
+        let k = Self::key(luid);
+        if let Some(pos) = self.entries.iter().position(|&(ek, _)| ek == k) {
+            let entry = self.entries.remove(pos);
+            self.entries.push(entry);
+            return Some(entry.1);
+        }
+        let h = open(luid)?;
+        while self.entries.len() >= MAX_D3D_HANDLES {
+            let (_, old_h) = self.entries.remove(0);
+            close(old_h);
+        }
+        self.entries.push((k, h));
+        Some(h)
+    }
+
+    fn invalidate(&mut self, luid: LUID, mut close: impl FnMut(u32)) {
+        let k = Self::key(luid);
+        if let Some(pos) = self.entries.iter().position(|&(ek, _)| ek == k) {
+            let (_, old_h) = self.entries.remove(pos);
+            close(old_h);
+        }
+    }
+}
+
+impl Drop for AdapterHandles {
+    fn drop(&mut self) {
+        for (_, h) in self.entries.drain(..) {
+            unsafe {
+                let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: h });
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Gpu {
@@ -10,6 +59,7 @@ pub struct Gpu {
     adapter: Option<Adapter>,
     misses: u8,
     recheck: u8,
+    d3d_adapters: AdapterHandles,
     /// The busiest engine of each process, 0–1.
     pub by_process: HashMap<u32, f32>,
 }
@@ -54,7 +104,7 @@ impl Gpu {
         }
         self.misses = 0;
         self.by_process = by_process(&samples);
-        let info = if details { details_for(&samples, self.memory, adapter) } else { Details::default() };
+        let info = if details { details_for(&samples, self.memory, adapter, &mut self.d3d_adapters) } else { Details::default() };
         (engines(samples.into_iter()), info)
     }
 
@@ -251,7 +301,7 @@ fn choose(devices: Vec<Adapter>, samples: &[(String, f64)]) -> Option<Adapter> {
         .max_by_key(|d| d.total)
 }
 
-fn details_for(samples: &[(String, f64)], memory: PDH_HCOUNTER, device: &Adapter) -> Details {
+fn details_for(samples: &[(String, f64)], memory: PDH_HCOUNTER, device: &Adapter, handles: &mut AdapterHandles) -> Details {
     let mut info = Details { name: device.name.clone(), total: device.total, ..Default::default() };
     let adapter = &device.id;
 
@@ -273,19 +323,25 @@ fn details_for(samples: &[(String, f64)], memory: PDH_HCOUNTER, device: &Adapter
     let id = format!("luid_{adapter}");
     info.used = values(memory).and_then(|rows| rows.into_iter().find(|x| x.0.eq_ignore_ascii_case(&id)).map(|x| x.1 as u64));
     let luid = device.luid;
-    use windows::Wdk::Graphics::Direct3D::*;
-    unsafe {
-        let mut open = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: luid, ..Default::default() };
-        if D3DKMTOpenAdapterFromLuid(&mut open).is_ok() {
-            let mut data = D3DKMT_ADAPTER_PERFDATA { PhysicalAdapterIndex: device.index, ..Default::default() };
-            let mut request =
-                D3DKMT_QUERYADAPTERINFO { hAdapter: open.hAdapter, Type: KMTQAITYPE_ADAPTERPERFDATA, pPrivateDriverData: (&raw mut data).cast(), PrivateDriverDataSize: size_of_val(&data) as u32 };
-            let result = D3DKMTQueryAdapterInfo(&mut request);
-            let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: open.hAdapter });
-            if result.is_ok() && (1..=1500).contains(&data.Temperature) {
+    let open_luid = |l: LUID| unsafe {
+        let mut open = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: l, ..Default::default() };
+        D3DKMTOpenAdapterFromLuid(&mut open).is_ok().then_some(open.hAdapter)
+    };
+    let close_h = |h: u32| unsafe {
+        let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: h });
+    };
+    for _ in 0..2 {
+        let Some(h) = handles.get_or_open(luid, open_luid, close_h) else { break };
+        let mut data = D3DKMT_ADAPTER_PERFDATA { PhysicalAdapterIndex: device.index, ..Default::default() };
+        let mut request = D3DKMT_QUERYADAPTERINFO { hAdapter: h, Type: KMTQAITYPE_ADAPTERPERFDATA, pPrivateDriverData: (&raw mut data).cast(), PrivateDriverDataSize: size_of_val(&data) as u32 };
+        let result = unsafe { D3DKMTQueryAdapterInfo(&mut request) };
+        if result.is_ok() {
+            if (1..=1500).contains(&data.Temperature) {
                 info.temperature = Some((data.Temperature + 5) / 10);
             }
+            break;
         }
+        handles.invalidate(luid, close_h);
     }
     info
 }
@@ -307,4 +363,44 @@ fn software_renderer_never_displaces_hardware() {
         assert_eq!(chosen.index, 1);
         assert_eq!(engines(rows.into_iter().filter(|(n, _)| chosen.matches(n)))[0].1, load as f32 / 100.);
     }
+}
+#[test]
+fn d3dkmt_handle_cache_reuses_bounds_and_invalidates() {
+    let mut cache = AdapterHandles::default();
+    let mut opens = 0u32;
+    let mut closed = Vec::new();
+    for i in 0..20u32 {
+        let luid = LUID { LowPart: i, HighPart: 0 };
+        let h = cache
+            .get_or_open(
+                luid,
+                |l| {
+                    opens += 1;
+                    Some(l.LowPart + 100)
+                },
+                |h| closed.push(h),
+            )
+            .unwrap();
+        assert_eq!(h, i + 100);
+        // Second lookup hits cache without opening again.
+        let h2 = cache
+            .get_or_open(
+                luid,
+                |_| {
+                    opens += 1;
+                    Some(999)
+                },
+                |h| closed.push(h),
+            )
+            .unwrap();
+        assert_eq!(h2, h);
+    }
+    assert_eq!(opens, 20);
+    assert_eq!(cache.entries.len(), MAX_D3D_HANDLES);
+    assert_eq!(closed, vec![100, 101, 102, 103]);
+    let target = LUID { LowPart: 19, HighPart: 0 };
+    cache.invalidate(target, |h| closed.push(h));
+    assert_eq!(closed.last().copied(), Some(119));
+    // Clear before AdapterHandles::drop runs so Drop doesn't call D3DKMTCloseAdapter on synthetic test handles.
+    cache.entries.clear();
 }

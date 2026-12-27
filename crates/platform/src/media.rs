@@ -1,13 +1,15 @@
 //! What is playing, from whichever app plays it.
 use crate::image::{self, Pixels};
+use crate::util::{Actor, InboxItem, InboxSender};
 use crate::Post;
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::*;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::*;
 use windows::Storage::Streams::*;
+use windows::Win32::System::Threading::INFINITE;
 
 type Session = GlobalSystemMediaTransportControlsSession;
 type Manager = GlobalSystemMediaTransportControlsSessionManager;
@@ -89,6 +91,14 @@ pub struct Player {
     pub can_next: bool,
 }
 
+enum Internal {
+    User(Cmd),
+    ManagerReady(Manager),
+    SongReady { gen: u64, title: String, artist: String, cover: Option<Pixels> },
+}
+
+static MEDIA_ACTOR: Mutex<Option<Actor<Internal>>> = Mutex::new(None);
+
 struct Transport {
     key: u64,
     app: String,
@@ -96,11 +106,11 @@ struct Transport {
     token: i64,
 }
 impl Transport {
-    fn new(key: u64, session: Session, tx: &Sender<Option<Cmd>>) -> Result<Self> {
+    fn new(key: u64, session: Session, tx: &InboxSender<Internal>) -> Result<Self> {
         let app = session.SourceAppUserModelId()?.to_string();
         let tx = tx.clone();
         let token = session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = tx.send(Some(Cmd::Players));
+            let _ = tx.send(Some(Internal::User(Cmd::Players)));
             Ok(())
         }))?;
         Ok(Self { key, app, session, token })
@@ -167,16 +177,28 @@ fn cover(r: &IRandomAccessStreamReference) -> Option<Pixels> {
     image::decode(&b, 400).ok()
 }
 
+fn fetch_song_async(session: Session, gen: u64, tx: &InboxSender<Internal>) {
+    let tx = tx.clone();
+    // Run WinRT `.join()` + thumbnail decoding off the media actor thread so transport commands and `stop()` never stall.
+    crate::util::thread("media-song", move || {
+        let Ok(p) = session.TryGetMediaPropertiesAsync().and_then(|a| a.join()) else { return };
+        let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
+        let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
+        let cov = p.Thumbnail().ok().and_then(|t| cover(&t));
+        let _ = tx.send(Some(Internal::SongReady { gen, title, artist, cover: cov }));
+    });
+}
+
 struct Watch {
     session: Session,
     tokens: [i64; 3],
 }
 impl Watch {
-    fn new(session: Session, tx: &Sender<Option<Cmd>>) -> Result<Watch> {
+    fn new(session: Session, tx: &InboxSender<Internal>) -> Result<Watch> {
         let send = |c: Cmd| {
             let tx = tx.clone();
             move || {
-                let _ = tx.send(Some(c));
+                let _ = tx.send(Some(Internal::User(c)));
                 Ok(())
             }
         };
@@ -224,29 +246,82 @@ fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usiz
 }
 
 pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Sender<Cmd> {
-    let (tx, own, rx) = crate::util::relay::<Cmd>("media");
-    crate::util::thread("media", move || {
-        let Ok(m) = Manager::RequestAsync().and_then(|a| a.join()) else { return };
-        let send = own.clone();
-        let cur_token = m.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = send.send(Some(Cmd::Sessions));
-            Ok(())
-        }));
-        let send = own.clone();
-        let ses_token = m.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = send.send(Some(Cmd::Sessions));
-            Ok(())
-        }));
+    stop();
+    let Ok((actor, user_tx)) = Actor::<Internal>::spawn_mapped("media", Internal::User, move |own, inbox, stop_evt| {
+        let tx_m = own.clone();
+        crate::util::thread("media-init", move || {
+            if let Ok(m) = Manager::RequestAsync().and_then(|a| a.join()) {
+                let _ = tx_m.send(Some(Internal::ManagerReady(m)));
+            }
+        });
+
+        let mut manager: Option<Manager> = None;
+        let mut cur_token = None;
+        let mut ses_token = None;
         let mut watch: Option<Watch> = None;
         let mut picked: Option<String> = None;
-        let mut song = (String::new(), String::new(), None);
+        let mut song: (String, String, Option<Arc<Pixels>>) = (String::new(), String::new(), None);
+        let mut song_gen = 0u64;
         let mut last: Option<Track> = None;
-        let mut cmd = Cmd::Sessions;
-        let mut transports = Vec::new();
-        let mut players = Vec::new();
-        let mut sequence = 0;
+        let mut transports: Vec<Transport> = Vec::new();
+        let mut players: Vec<Player> = Vec::new();
+        let mut sequence = 0u64;
         let mut all: Vec<Session> = vec![];
-        loop {
+
+        while !stop_evt.wait(0) {
+            let mut msg = match inbox.recv(&stop_evt, INFINITE) {
+                InboxItem::Item(c) => c,
+                InboxItem::Closed | InboxItem::Stopped | InboxItem::Timeout => break,
+            };
+            // Coalesce bursty `Changed` notifications without dropping other commands.
+            let mut stop_now = false;
+            while matches!(msg, Internal::User(Cmd::Changed)) {
+                match inbox.try_recv() {
+                    Some(Some(c)) => msg = c,
+                    Some(None) => {
+                        stop_now = true;
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            if stop_now || stop_evt.wait(0) {
+                break;
+            }
+
+            let mut cmd = match msg {
+                Internal::ManagerReady(m) => {
+                    let send1 = own.clone();
+                    cur_token = m
+                        .CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+                            let _ = send1.send(Some(Internal::User(Cmd::Sessions)));
+                            Ok(())
+                        }))
+                        .ok();
+                    let send2 = own.clone();
+                    ses_token = m
+                        .SessionsChanged(&TypedEventHandler::new(move |_, _| {
+                            let _ = send2.send(Some(Internal::User(Cmd::Sessions)));
+                            Ok(())
+                        }))
+                        .ok();
+                    manager = Some(m);
+                    Cmd::Sessions
+                }
+                Internal::SongReady { gen, title, artist, cover: new } => {
+                    if gen == song_gen {
+                        let keep = song.0 == title && song.1 == artist && song.2.as_deref() == new.as_ref();
+                        if !keep {
+                            song = (title, artist, new.map(Arc::new));
+                        }
+                    }
+                    Cmd::Changed
+                }
+                Internal::User(c) => c,
+            };
+
+            let Some(m) = manager.as_ref() else { continue };
+
             if cmd == Cmd::Sessions {
                 all = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
                 // A stale preview click must never control a replacement session.
@@ -280,6 +355,8 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c);
                 if !same {
                     watch = chosen.and_then(|c| Watch::new(c, &own).ok());
+                    song = Default::default();
+                    song_gen = song_gen.wrapping_add(1);
                     cmd = Cmd::Song;
                 }
             }
@@ -293,16 +370,8 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     _ => Ok(()),
                 };
                 if cmd == Cmd::Song {
-                    if let Ok(p) = s.TryGetMediaPropertiesAsync().and_then(|a| a.join()) {
-                        let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
-                        let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
-                        let new = p.Thumbnail().ok().and_then(|t| cover(&t));
-                        // Keep the same picture object when nothing changed, so nothing is redrawn.
-                        let keep = song.0 == title && song.1 == artist && song.2.as_deref() == new.as_ref();
-                        if !keep {
-                            song = (title, artist, new.map(Arc::new));
-                        }
-                    }
+                    song_gen = song_gen.wrapping_add(1);
+                    fetch_song_async(s.clone(), song_gen, &own);
                 }
             } else {
                 song = Default::default();
@@ -312,34 +381,28 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 last = now.clone();
                 post(now);
             }
-            cmd = match rx.recv() {
-                Ok(Some(c)) => c,
-                Ok(None) | Err(_) => break,
-            };
-            // Players announce every change several times over.
-            let mut stop = false;
-            while cmd == Cmd::Changed {
-                match rx.try_recv() {
-                    Ok(Some(c)) => cmd = c,
-                    Ok(None) => {
-                        stop = true;
-                        break;
-                    }
-                    Err(_) => break,
-                }
-            }
-            if stop {
-                break;
-            }
         }
         transports.clear();
         drop(watch);
-        if let Ok(t) = cur_token {
-            let _ = m.RemoveCurrentSessionChanged(t);
+        if let Some(m) = manager {
+            if let Some(t) = cur_token {
+                let _ = m.RemoveCurrentSessionChanged(t);
+            }
+            if let Some(t) = ses_token {
+                let _ = m.RemoveSessionsChanged(t);
+            }
         }
-        if let Ok(t) = ses_token {
-            let _ = m.RemoveSessionsChanged(t);
-        }
-    });
-    tx
+    }) else {
+        return std::sync::mpsc::channel().0;
+    };
+
+    *MEDIA_ACTOR.lock().unwrap_or_else(|e| e.into_inner()) = Some(actor);
+    user_tx
+}
+
+/// Stop the media session actor and join its thread deterministically.
+pub fn stop() {
+    if let Some(mut a) = MEDIA_ACTOR.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        a.stop();
+    }
 }

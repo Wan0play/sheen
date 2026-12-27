@@ -23,6 +23,7 @@ use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::Ime::{GCS_COMPSTR, GCS_RESULTSTR};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::PropertiesSystem::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -72,6 +73,7 @@ pub static FRAMES: std::sync::Mutex<Vec<f32>> = std::sync::Mutex::new(vec![]);
 /// Whose work is done.
 pub const WAKE: u32 = WM_APP + 1;
 const TIMER: usize = 1;
+const DRAG_TIMER: usize = 2;
 /// How much body the glass has. It lies behind long lists, so it has more than the bar.
 const BODY: f32 = 0.55;
 
@@ -118,6 +120,7 @@ struct Hits {
     caption: Vec<Rect>,
     solid: Vec<Rect>,
     max: Option<Rect>,
+    ime_rect: Option<Rect>,
     cursor: Cursor,
     scale: f32,
 }
@@ -132,6 +135,7 @@ thread_local! {
     static HITS: RefCell<Hits> = RefCell::new(Hits::default());
     static KEYS: RefCell<Keyboard> = RefCell::new(Keyboard::default());
     static DIRTY: Cell<bool> = const { Cell::new(true) };
+    static LAST_DRAG: Cell<Option<Instant>> = const { Cell::new(None) };
     static LEAST: Cell<(f32, f32)> = const { Cell::new((400.0, 300.0)) };
     /// The menu of Windows that is open just now and wants to hear about its own drawing.
     pub static MENU: RefCell<Option<windows::Win32::UI::Shell::IContextMenu2>> = const { RefCell::new(None) };
@@ -407,13 +411,17 @@ impl Host {
         }
         let out = out.unwrap_or_default();
         (self.moving, self.at) = (out.moving, out.at);
+        let ime_rect = out.ime_rect;
         HITS.with_borrow_mut(|h| {
             let turned = h.cursor != out.cursor;
-            *h = Hits { caption: out.caption, solid: out.solid, max: out.maximize, cursor: out.cursor, scale };
+            *h = Hits { caption: out.caption, solid: out.solid, max: out.maximize, ime_rect, cursor: out.cursor, scale };
             if turned {
                 show_cursor(h.cursor);
             }
         });
+        if ime_rect.is_some() {
+            place_ime(win);
+        }
         let title = self.app.title();
         if title != self.title {
             unsafe {
@@ -478,9 +486,18 @@ fn frame(hurry: bool) {
 fn with<T>(f: impl FnOnce(&mut Host) -> T) -> Option<T> {
     HOST.with(|h| h.try_borrow_mut().ok().and_then(|mut h| h.as_mut().map(f)))
 }
+fn place_ime(h: HWND) {
+    let info = HITS.with_borrow(|s| s.ime_rect.map(|r| (r, s.scale)));
+    if let Some((r, scale)) = info {
+        let s = if scale > 0.0 { scale } else { 1.0 };
+        unsafe {
+            util::ime_place(id(h), (r.x * s).round() as i32, (r.y * s).round() as i32, (r.h * s).round() as i32);
+        }
+    }
+}
 /// Something is dragged over the window by the hand of Windows, which keeps our own loop from running.
 pub fn dragged(screen: Option<(i32, i32)>) -> Option<String> {
-    let to = with(|h| {
+    let (to, win) = with(|h| {
         let at = screen.map(|(x, y)| {
             let mut p = POINT { x, y };
             unsafe {
@@ -495,10 +512,30 @@ pub fn dragged(screen: Option<(i32, i32)>) -> Option<String> {
                 (i.mouse, i.inside) = (at, true);
             }
         });
-        h.app.dragged(at, size)
-    })
-    .flatten();
-    frame(true);
+        (h.app.dragged(at, size), h.win)
+    })?;
+    if screen.is_none() {
+        LAST_DRAG.set(None);
+        unsafe {
+            let _ = KillTimer(Some(hwnd(win)), DRAG_TIMER);
+        }
+        dirty();
+        return to;
+    }
+    let now = Instant::now();
+    let due = LAST_DRAG.get().is_none_or(|t| now.duration_since(t) >= Duration::from_millis(16));
+    if due {
+        LAST_DRAG.set(Some(now));
+        unsafe {
+            let _ = KillTimer(Some(hwnd(win)), DRAG_TIMER);
+        }
+        frame(true);
+    } else {
+        dirty();
+        unsafe {
+            SetTimer(Some(hwnd(win)), DRAG_TIMER, 16, None);
+        }
+    }
     to
 }
 
@@ -645,6 +682,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     frame(true);
                 }
             }
+            WM_TIMER if w.0 == DRAG_TIMER => {
+                let _ = KillTimer(Some(h), DRAG_TIMER);
+                if DIRTY.get() {
+                    LAST_DRAG.set(Some(Instant::now()));
+                    frame(true);
+                }
+            }
             WM_DPICHANGED => {
                 let dpi = (w.0 & 0xffff) as u32;
                 if dpi > 0 {
@@ -727,8 +771,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     (i.mouse, i.press[b], i.down[b], i.inside) = (p, true, true, true);
                     i.double |= m == WM_LBUTTONDBLCLK;
                 });
-                // What is pressed and let go within one frame must still be seen as both.
-                frame(false);
             }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
                 let (p, b) = (at(h, l, false), button(m));
@@ -736,7 +778,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 if w.0 as u32 & (MK_BUTTONS) == 0 {
                     let _ = ReleaseCapture();
                 }
-                frame(false);
             }
             WM_CAPTURECHANGED => input(|i| i.down = [false; 3]),
             WM_XBUTTONUP => {
@@ -755,8 +796,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     if m == WM_SYSKEYDOWN && matches!(k, Key::Space | Key::F(4) | Key::Tab) {
                         return default();
                     }
-                    input(|i| i.keys.push(k));
-                    frame(false);
+                    let ctrl_only = held(VK_CONTROL) && !held(VK_MENU);
+                    let shift = held(VK_SHIFT);
+                    input(|i| {
+                        if ctrl_only {
+                            match k {
+                                Key::Char('Z') if !shift => i.ctrl_z = true,
+                                Key::Char('Z') if shift => i.ctrl_y = true,
+                                Key::Char('Y') => i.ctrl_y = true,
+                                _ => {}
+                            }
+                        }
+                        i.keys.push(k);
+                    });
                     return LRESULT(0);
                 }
                 return default();
@@ -764,6 +816,42 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             // Alt and F10 alone would open a menu that is not there.
             WM_SYSKEYUP if matches!(VIRTUAL_KEY(w.0 as u16), VK_MENU | VK_F10) => {}
             WM_SYSCHAR if w.0 != 0x20 => {}
+            WM_IME_STARTCOMPOSITION => {
+                place_ime(h);
+                return default();
+            }
+            WM_IME_COMPOSITION => {
+                let ev = util::ime_composition(id(h), l.0);
+                input(|i| {
+                    if let Some(c) = ev.commit {
+                        if !c.is_empty() {
+                            i.ime_commit.get_or_insert_with(String::new).push_str(&c);
+                        }
+                    }
+                    if let Some(p) = ev.preedit {
+                        if p.is_empty() {
+                            i.ime_preedit = None;
+                            i.ime_caret = 0;
+                        } else {
+                            i.ime_preedit = Some(p);
+                            i.ime_caret = ev.caret;
+                        }
+                    }
+                });
+                place_ime(h);
+                let flags = l.0 as u32;
+                if flags == 0 || flags & (GCS_COMPSTR.0 | GCS_RESULTSTR.0) != 0 {
+                    return LRESULT(0);
+                }
+                return default();
+            }
+            WM_IME_ENDCOMPOSITION => {
+                input(|i| {
+                    i.ime_preedit = None;
+                    i.ime_caret = 0;
+                });
+                return default();
+            }
             WM_CHAR => {
                 let u = w.0 as u16;
                 KEYS.with_borrow_mut(|k| {

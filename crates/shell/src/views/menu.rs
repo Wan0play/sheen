@@ -1,4 +1,5 @@
 //! Right-click menus.
+use super::topic;
 use crate::search;
 use crate::state::*;
 use crate::ui::*;
@@ -156,6 +157,14 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> (f32, f32) {
 }
 
 pub fn draw(ui: &mut Ui, m: &Menu) {
+    ui.read(match m {
+        Menu::App(_) => topic::APPS | topic::ICONS | topic::VIEW,
+        Menu::StartApp(_) => topic::SEARCH | topic::APPS | topic::ICONS | topic::VIEW,
+        Menu::Bar => topic::UPDATE | topic::VIEW,
+        Menu::Tray(_, _) => topic::TRAY | topic::VIEW,
+        Menu::Stash(_) => topic::LISTS | topic::VIEW,
+        _ => topic::VIEW | topic::APPS,
+    });
     let c = ui.c;
     let mut a = ui.p.area().inset(7.0, 7.0);
     for i in items(ui.st, ui.ctx.monitor, m) {

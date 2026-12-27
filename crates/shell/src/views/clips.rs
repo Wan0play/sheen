@@ -1,6 +1,7 @@
 //! What was copied: the list under Win+V with a closer look at what is selected, and the card of a
 //! screenshot that was just taken.
 use super::home::ago;
+use super::topic;
 use crate::icons::BIG;
 use crate::state::*;
 use crate::ui::*;
@@ -28,6 +29,7 @@ fn grid(st: &State) -> bool {
 }
 
 pub fn draw(ui: &mut Ui) {
+    ui.read(topic::LISTS | topic::ICONS | topic::EDIT | topic::VIEW | topic::CLOCK);
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
     let mut top = a.cut_top(TOP);
@@ -94,6 +96,7 @@ fn pins(st: &State) -> usize {
 }
 
 pub fn body(ui: &mut Ui) {
+    ui.read(topic::LISTS | topic::ICONS | topic::EDIT | topic::VIEW | topic::CLOCK);
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
     if grid(st) {
@@ -355,6 +358,7 @@ pub fn shot_size(st: &State) -> (f32, f32) {
 }
 /// The screenshot preview, ready to drag away, draw on, keep or delete.
 pub fn shot(ui: &mut Ui) {
+    ui.read(topic::PILL | topic::LISTS | topic::ICONS | topic::VIEW);
     let (st, c) = (ui.st, ui.c);
     let Some(i) = shot_item(st) else { return };
     let Some(p) = i.face() else { return };

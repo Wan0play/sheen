@@ -1,5 +1,6 @@
 //! The panels that open above the smaller islands.
 use super::bar::*;
+use super::topic;
 use crate::state::*;
 use crate::ui::*;
 use sheen_core::config::{Count, Island, Seat};
@@ -17,8 +18,9 @@ const TRANSPORT: f32 = 44.0;
 pub const PREVIEW: (f32, f32) = (230.0, 170.0);
 
 pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
-    let max = ctx.h - 90.0;
-    match w {
+    let max = (ctx.h - 90.0).max(120.0);
+    let max_w = (ctx.w - 24.0).max(220.0);
+    let (ww, wh) = match w {
         What::Weather => (400.0, 376.0f32.min(max)),
         What::Windows(id) => {
             let n = st.windows_on(id, ctx.monitor).len().max(1);
@@ -42,7 +44,8 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             _ => (300.0, 200.0),
         },
         _ => (300.0, 200.0),
-    }
+    };
+    (ww.min(max_w), wh)
 }
 
 fn title(ui: &mut Ui, a: &mut Rect, s: &str, right: &str) {
@@ -53,8 +56,25 @@ fn title(ui: &mut Ui, a: &mut Rect, s: &str, right: &str) {
     ui.text(s, h, 15.0, 600, ui.c.text);
 }
 
+fn track_widget(ui: &mut Ui, w: &What) {
+    let m = match w {
+        What::Weather => topic::WEATHER | topic::VIEW | topic::CLOCK,
+        What::Windows(_) => topic::APPS | topic::ICONS | topic::PLAYERS | topic::MEDIA | topic::VIEW,
+        What::Carried(_) => topic::APPS | topic::ICONS | topic::VIEW,
+        What::Widget(Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network) => topic::STATS | topic::ICONS | topic::NET | topic::VIEW,
+        What::Widget(Island::Ai) => topic::LIMITS | topic::CLOCK | topic::APPS | topic::ICONS | topic::VIEW,
+        What::Widget(Island::Github) => topic::GITHUB | topic::CLOCK | topic::VIEW,
+        What::Widget(Island::ScreenTime) => topic::SCREEN | topic::ICONS | topic::VIEW | topic::CLOCK | topic::APPS,
+        What::Widget(Island::Wallpaper) => topic::WALL | topic::ICONS | topic::VIEW,
+        What::Widget(Island::Apps) => topic::APPS | topic::ICONS | topic::VIEW,
+        _ => topic::VIEW,
+    };
+    ui.read(m);
+}
+
 pub fn draw(ui: &mut Ui, w: &What) {
-    let (st, c) = (ui.st, ui.c);
+    track_widget(ui, w);
+    let st = ui.st;
     let mut a = ui.p.area().inset(PAD, PAD);
     let i = match w {
         What::Weather => return weather(ui, a),
@@ -71,95 +91,37 @@ pub fn draw(ui: &mut Ui, w: &What) {
     match i {
         Island::Memory => {
             let s = &st.stats;
-            let v = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 } else { 0.0 };
             title(ui, &mut a, tr("Memory"), &format!("{} / {}", bytes(s.mem_used), bytes(s.mem_total)));
-            big(ui, &mut a, v, tr("in use"));
-            top(ui, a, true);
+            let need = memory_height(st);
+            if need > a.h {
+                ui.out.body = Some((a, need));
+            } else {
+                draw_memory_body(ui, a);
+            }
         }
         Island::Cpu | Island::Gpu => {
             let gpu = i == Island::Gpu;
             title(ui, &mut a, if gpu { tr("Graphics processor") } else { tr("Processor") }, "");
-            let load = if gpu {
-                let Some((_, v)) = st.stats.gpu.first() else {
-                    ui.center(tr("Not available"), a, 14.0, 400, c.dim);
-                    return;
-                };
-                *v
-            } else {
-                st.stats.cpu
-            };
-            let mut r = a.cut_top(80.0);
-            a.cut_top(12.0);
-            ui.card(r);
-            r = r.inset(14.0, 12.0);
-            ui.text(&percent(load), r.cut_left(86.0), 26.0, 600, c.text);
-            let mut h: Vec<f32> = (if gpu { &st.gpu } else { &st.cpu }).iter().copied().collect();
-            while h.len() < 60 {
-                h.insert(0, 0.0);
+            if gpu && st.stats.gpu.is_empty() {
+                ui.center(tr("Not available"), a, 14.0, 400, ui.c.dim);
+                return;
             }
-            ui.p.chart(r, &h, 2.0, load_color(&c, load), true);
-            if gpu {
-                let info = &st.stats.gpu_details;
-                let mut device = a.cut_top(30.0);
-                if let Some(t) = info.temperature {
-                    ui.right(&format!("{t} °C"), device.cut_right(62.0), 13.0, 600, c.text);
-                }
-                ui.text(&info.name, device, 13.0, 600, c.text);
-                let mut mem = a.cut_top(30.0);
-                let usage = match info.used {
-                    Some(v) if info.total > 0 => format!("{} / {}", bytes(v), bytes(info.total)),
-                    Some(v) => bytes(v),
-                    None => tr("Not available").into(),
-                };
-                ui.right(&usage, mem.cut_right(182.0), 13.0, 600, c.text);
-                ui.text(tr("Video memory"), mem, 13.0, 400, c.dim);
-                for (name, value) in st.stats.gpu.iter().take(2) {
-                    let mut row = a.cut_top(32.0);
-                    ui.right(&percent(*value), row.cut_right(60.0), 13.0, 600, load_color(&c, *value));
-                    let label = match name.as_str() {
-                        "Copy" => tr("GPU copy"),
-                        "VideoDecode" => tr("Video decoding"),
-                        "VideoEncode" => tr("Video encoding"),
-                        "LegacyOverlay" => tr("Legacy overlay"),
-                        "Security" => tr("Security engine"),
-                        _ => name,
-                    };
-                    ui.text(label, row, 13.0, 400, c.text);
-                }
-                ui.text(tr("Top GPU apps"), a.cut_top(34.0), 12.5, 600, c.dim);
-                for (exe, value) in &info.apps {
-                    if a.h < 38.0 {
-                        break;
-                    }
-                    let mut row = a.cut_top(38.0);
-                    ui.picture(&IconRef::App(exe.clone()), row.cut_left(26.0).center(24.0, 24.0));
-                    row.cut_left(10.0);
-                    ui.right(&share(*value), row.cut_right(68.0), 12.5, 600, c.text);
-                    ui.text(&st.app_name(exe), row, 13.0, 400, c.text);
-                }
+            let need = if gpu { gpu_height(st) } else { cpu_height(st) };
+            if need > a.h {
+                ui.out.body = Some((a, need));
+            } else if gpu {
+                draw_gpu_body(ui, a);
             } else {
-                top(ui, a, false);
+                draw_cpu_body(ui, a);
             }
         }
         Island::Network => {
             title(ui, &mut a, tr("Network"), if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name });
-            let r = a.cut_top(138.0);
-            a.cut_top(12.0);
-            ui.card(r);
-            let peak = st.traffic.iter().flat_map(|t| [t.0, t.1]).fold(64.0 * 1024.0, f32::max);
-            for (k, col) in [(0, c.accent), (1, c.good)] {
-                let mut h: Vec<f32> = st.traffic.iter().map(|t| if k == 0 { t.0 } else { t.1 } / peak).collect();
-                while h.len() < 60 {
-                    h.insert(0, 0.0);
-                }
-                ui.p.chart(r.inset(12.0, 16.0), &h, 2.0, col, k == 0);
-            }
-            ui.right(&speed(peak as f64), rect(r.x, r.y + 5.0, r.w - 10.0, 14.0), 10.5, 400, c.faint);
-            for (r, (l, v, col)) in a.columns(2, 10.0).into_iter().zip([(tr("Download"), st.stats.down, c.accent), (tr("Upload"), st.stats.up, c.good)]) {
-                ui.card(r);
-                ui.p.circle(r.x + 17.0, r.y + 21.0, 4.0, col);
-                ui.text(l, rect(r.x + 28.0, r.y + 11.0, r.w - 34.0, 18.0), 12.0, 400, c.dim);
-                ui.text(&speed(v), rect(r.x + 14.0, r.y + 31.0, r.w - 20.0, 22.0), 15.0, 600, c.text);
+            let need = 138.0 + 12.0 + 66.0;
+            if need > a.h {
+                ui.out.body = Some((a, need));
+            } else {
+                draw_network_body(ui, a);
             }
         }
         Island::Disk => {
@@ -260,22 +222,141 @@ fn share(v: f32) -> String {
         s
     }
 }
+fn memory_height(st: &State) -> f32 {
+    92.0 + 34.0 + st.top.len().min(TOP) as f32 * 38.0
+}
+
+fn cpu_height(st: &State) -> f32 {
+    92.0 + 34.0 + st.top.len().min(TOP) as f32 * 38.0
+}
+
+fn gpu_height(st: &State) -> f32 {
+    let engines = st.stats.gpu.iter().take(2).count() as f32 * 32.0;
+    92.0 + 30.0 + 30.0 + engines + 34.0 + st.stats.gpu_details.apps.len() as f32 * 38.0
+}
+
+fn draw_memory_body(ui: &mut Ui, mut a: Rect) {
+    let s = &ui.st.stats;
+    let v = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 } else { 0.0 };
+    big(ui, &mut a, v, tr("in use"));
+    top(ui, a, true);
+}
+
+fn draw_cpu_body(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let load = st.stats.cpu;
+    let mut r = a.cut_top(80.0);
+    a.cut_top(12.0);
+    ui.card(r);
+    r = r.inset(14.0, 12.0);
+    ui.text(&percent(load), r.cut_left(86.0), 26.0, 600, c.text);
+    let mut h: Vec<f32> = st.cpu.iter().copied().collect();
+    while h.len() < 60 {
+        h.insert(0, 0.0);
+    }
+    ui.p.chart(r, &h, 2.0, load_color(&c, load), true);
+    top(ui, a, false);
+}
+
+fn draw_gpu_body(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let Some((_, load)) = st.stats.gpu.first() else {
+        return;
+    };
+    let load = *load;
+    let mut r = a.cut_top(80.0);
+    a.cut_top(12.0);
+    ui.card(r);
+    r = r.inset(14.0, 12.0);
+    ui.text(&percent(load), r.cut_left(86.0), 26.0, 600, c.text);
+    let mut h: Vec<f32> = st.gpu.iter().copied().collect();
+    while h.len() < 60 {
+        h.insert(0, 0.0);
+    }
+    ui.p.chart(r, &h, 2.0, load_color(&c, load), true);
+    let info = &st.stats.gpu_details;
+    let mut device = a.cut_top(30.0);
+    if let Some(t) = info.temperature {
+        ui.right(&format!("{t} °C"), device.cut_right(62.0), 13.0, 600, c.text);
+    }
+    ui.text(&info.name, device, 13.0, 600, c.text);
+    let mut mem = a.cut_top(30.0);
+    let usage = match info.used {
+        Some(v) if info.total > 0 => format!("{} / {}", bytes(v), bytes(info.total)),
+        Some(v) => bytes(v),
+        None => tr("Not available").into(),
+    };
+    ui.right(&usage, mem.cut_right(182.0), 13.0, 600, c.text);
+    ui.text(tr("Video memory"), mem, 13.0, 400, c.dim);
+    for (name, value) in st.stats.gpu.iter().take(2) {
+        let mut row = a.cut_top(32.0);
+        ui.right(&percent(*value), row.cut_right(60.0), 13.0, 600, load_color(&c, *value));
+        let label = match name.as_str() {
+            "Copy" => tr("GPU copy"),
+            "VideoDecode" => tr("Video decoding"),
+            "VideoEncode" => tr("Video encoding"),
+            "LegacyOverlay" => tr("Legacy overlay"),
+            "Security" => tr("Security engine"),
+            _ => name,
+        };
+        ui.text(label, row, 13.0, 400, c.text);
+    }
+    ui.text(tr("Top GPU apps"), a.cut_top(34.0), 12.5, 600, c.dim);
+    for (exe, value) in &info.apps {
+        let hit = a.cut_top(38.0);
+        let name = st.app_name(exe);
+        let val = share(*value);
+        ui.spot(hit, &format!("{name}, {val}"), 10.0, Act::App(exe.clone()));
+        let mut row = hit;
+        ui.picture(&IconRef::App(exe.clone()), row.cut_left(26.0).center(24.0, 24.0));
+        row.cut_left(10.0);
+        ui.right(&val, row.cut_right(68.0), 12.5, 600, c.text);
+        ui.text(&name, row, 13.0, 400, c.text);
+    }
+}
+
+fn draw_network_body(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let r = a.cut_top(138.0);
+    a.cut_top(12.0);
+    ui.card(r);
+    let peak = st.traffic.iter().flat_map(|t| [t.0, t.1]).fold(64.0 * 1024.0, f32::max);
+    for (k, col) in [(0, c.accent), (1, c.good)] {
+        let mut h: Vec<f32> = st.traffic.iter().map(|t| if k == 0 { t.0 } else { t.1 } / peak).collect();
+        while h.len() < 60 {
+            h.insert(0, 0.0);
+        }
+        ui.p.chart(r.inset(12.0, 16.0), &h, 2.0, col, k == 0);
+    }
+    ui.right(&speed(peak as f64), rect(r.x, r.y + 5.0, r.w - 10.0, 14.0), 10.5, 400, c.faint);
+    for (r, (l, v, col)) in a.cut_top(66.0).columns(2, 10.0).into_iter().zip([(tr("Download"), st.stats.down, c.accent), (tr("Upload"), st.stats.up, c.good)]) {
+        ui.card(r);
+        ui.p.circle(r.x + 17.0, r.y + 21.0, 4.0, col);
+        ui.text(l, rect(r.x + 28.0, r.y + 11.0, r.w - 34.0, 18.0), 12.0, 400, c.dim);
+        ui.text(&speed(v), rect(r.x + 14.0, r.y + 31.0, r.w - 20.0, 22.0), 15.0, 600, c.text);
+    }
+}
+
 fn top(ui: &mut Ui, mut a: Rect, memory: bool) {
     let (st, c) = (ui.st, ui.c);
     ui.text(if memory { tr("Takes the most memory") } else { tr("Works the hardest") }, a.cut_top(28.0), 12.5, 600, c.dim);
     a.cut_top(6.0);
     for p in st.top.iter().take(TOP) {
-        let mut r = a.cut_top(38.0);
+        let hit = a.cut_top(38.0);
+        let name = st.app_name(&p.exe);
+        let val = if memory { bytes(p.memory) } else { share(p.cpu) };
+        ui.spot(hit, &format!("{name}, {val}"), 10.0, Act::App(p.exe.clone()));
+        let mut r = hit;
         ui.picture(&IconRef::App(p.exe.clone()), r.cut_left(26.0).center(24.0, 24.0));
         r.cut_left(10.0);
-        ui.right(&if memory { bytes(p.memory) } else { share(p.cpu) }, r.cut_right(74.0), 12.5, 600, c.text);
-        ui.text(&st.app_name(&p.exe), r, 13.0, 400, c.text);
+        ui.right(&val, r.cut_right(74.0), 12.5, 600, c.text);
+        ui.text(&name, r, 13.0, 400, c.text);
     }
 }
 
 fn weather(ui: &mut Ui, mut a: Rect) {
-    let (st, c) = (ui.st, ui.c);
-    let Some(w) = &st.weather else {
+    let st = ui.st;
+    if st.weather.is_none() {
         let town = st.cfg.weather.town.as_ref().map(|t| t.name.as_str()).unwrap_or("");
         if town.is_empty() {
             ui.empty(rect(a.x, a.y, a.w, (a.h - 46.0).max(0.0)), g::GLOBE, tr("Weather"), tr("Open settings"));
@@ -284,7 +365,18 @@ fn weather(ui: &mut Ui, mut a: Rect) {
             ui.empty(a, g::GLOBE, town, tr("Nothing to show yet"));
         }
         return;
-    };
+    }
+    let need = 340.0;
+    if need > a.h {
+        ui.out.body = Some((a, need));
+    } else {
+        draw_weather_body(ui, a);
+    }
+}
+
+fn draw_weather_body(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let Some(w) = &st.weather else { return };
     let town = st.cfg.weather.town.as_ref().map_or("", |t| t.name.as_str());
     let mut h = a.cut_top(64.0);
     ui.p.text(sky_glyph(w.sky, w.day), h.cut_left(60.0), Ui::style(42.0, 400, c.text, sheen_compose::Align::Left));
@@ -450,14 +542,26 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
 }
 
 fn github(ui: &mut Ui, mut a: Rect) {
-    let (st, c) = (ui.st, ui.c);
+    let st = ui.st;
     let user = &st.cfg.feeds.github;
     title(ui, &mut a, "GitHub", user);
     if user.is_empty() || st.github.is_empty() {
-        ui.empty(rect(a.x, a.y, a.w, a.h - 46.0), g::CODE, if user.is_empty() { tr("Whose contributions?") } else { tr("Nothing to show yet") }, tr("Enter a user name in settings"));
+        ui.empty(rect(a.x, a.y, a.w, (a.h - 46.0).max(0.0)), g::CODE, if user.is_empty() { tr("Whose contributions?") } else { tr("Nothing to show yet") }, tr("Enter a user name in settings"));
         ui.button(a.cut_bottom(36.0), None, tr("Open settings"), Kind::Normal, Act::Open(What::Settings(Page::Feeds)));
         return;
     }
+    let cell = (a.w + 3.0) / 24.0;
+    let need = 56.0 + 12.0 + 7.0 * cell;
+    if need > a.h {
+        ui.out.body = Some((a, need));
+    } else {
+        draw_github_body(ui, a);
+    }
+}
+
+fn draw_github_body(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let user = &st.cfg.feeds.github;
     let today = st.today();
     let sum = |n: i64| st.github.iter().filter(|d| d.0 > today.add(-n) && d.0 <= today).map(|d| d.2 as u64).sum::<u64>();
     let row = a.cut_top(56.0).columns(3, 8.0);
@@ -498,12 +602,25 @@ fn screen(ui: &mut Ui, mut a: Rect) {
         h.cut_right(30.0);
     }
     ui.icon_button(h.cut_right(30.0).center(28.0, 28.0), g::LEFT, tr("Previous day"), Act::ScreenDay(st.screen_day - 1));
+    ui.text(tr("Screen time"), h, 15.0, 600, c.text);
+    let top_count = st.screen.top(day, 6).len().max(1) as f32;
+    let need = 60.0 + 118.0 + 8.0 + top_count * 38.0;
+    if need > a.h {
+        ui.out.body = Some((a, need));
+    } else {
+        draw_screen_body(ui, a);
+    }
+}
+
+fn draw_screen_body(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let today = st.today();
+    let day = today.add(st.screen_day);
     let name = match st.screen_day {
         0 => tr("Today").to_string(),
         -1 => tr("Yesterday").to_string(),
         _ => sheen_core::i18n::long_date(day),
     };
-    ui.text(tr("Screen time"), h, 15.0, 600, c.text);
     let mut t = a.cut_top(60.0);
     ui.text(&span(st.screen.total(day)), rect(t.x, t.y, t.w, 34.0), 28.0, 600, c.text);
     ui.text(&name, rect(t.x, t.y + 35.0, t.w, 18.0), 12.5, 400, c.dim);
@@ -536,11 +653,15 @@ fn screen(ui: &mut Ui, mut a: Rect) {
         ui.text(tr("Nothing recorded that day"), a.cut_top(38.0), 13.0, 400, c.faint);
     }
     for (id, s) in top {
-        let mut r = a.cut_top(38.0);
+        let hit = a.cut_top(38.0);
+        let app_name = st.app_name(&id);
+        let dur = span(s);
+        ui.spot(hit, &format!("{app_name}, {dur}"), 10.0, Act::App(id.clone()));
+        let mut r = hit;
         ui.picture(&IconRef::App(id.clone()), r.cut_left(26.0).center(24.0, 24.0));
         r.cut_left(10.0);
-        ui.right(&span(s), r.cut_right(74.0), 12.5, 600, c.text);
-        ui.text(&st.app_name(&id), r, 13.0, 400, c.text);
+        ui.right(&dur, r.cut_right(74.0), 12.5, 600, c.text);
+        ui.text(&app_name, r, 13.0, 400, c.text);
     }
 }
 
@@ -557,7 +678,7 @@ fn preview_player<'a>(st: &'a State, id: &str) -> Option<&'a Player> {
 
 /// All windows of one app, as live pictures.
 fn app_windows(ui: &mut Ui, id: &str) {
-    let (st, c) = (ui.st, ui.c);
+    let st = ui.st;
     let list = st.windows_on(id, ui.ctx.monitor);
     let mut area = ui.p.area();
     let player = preview_player(st, id);
@@ -569,10 +690,19 @@ fn app_windows(ui: &mut Ui, id: &str) {
     }
     let rows = list.len().div_ceil(4).max(1);
     let max_rows = (((area.h - 20.0) / 88.0).floor() as usize).max(1);
-    let shown_rows = rows.min(max_rows);
-    let step = ((area.h - 20.0) / shown_rows as f32).clamp(88.0, 176.0);
-    for (n, w) in list.iter().take(shown_rows * 4).enumerate() {
-        let r = rect(13.0 + (n % 4) as f32 * 236.0, 13.0 + (n / 4) as f32 * step, PREVIEW.0, step - 6.0);
+    if rows > max_rows {
+        let grid = area.inset(13.0, 10.0);
+        ui.out.body = Some((grid, rows as f32 * 176.0));
+        return;
+    }
+    let step = ((area.h - 20.0) / rows as f32).clamp(88.0, 176.0);
+    draw_windows_grid(ui, id, &list, player, 13.0, 13.0, step);
+}
+
+fn draw_windows_grid(ui: &mut Ui, _id: &str, list: &[&Win], player: Option<&Player>, ox: f32, oy: f32, step: f32) {
+    let (st, c) = (ui.st, ui.c);
+    for (n, w) in list.iter().enumerate() {
+        let r = rect(ox + (n % 4) as f32 * 236.0, oy + (n / 4) as f32 * step, PREVIEW.0, step - 6.0);
         let on = w.hwnd == st.active;
         if on {
             ui.p.fill(r, 15.0, c.accent.alpha(0.18));
@@ -621,8 +751,43 @@ fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool, player: Option<&Player>)
 }
 
 pub fn body(ui: &mut Ui, w: &What) {
+    track_widget(ui, w);
     let st = ui.st;
     let mut a = ui.p.area();
+    if *w == What::Weather {
+        draw_weather_body(ui, a);
+        return;
+    }
+    if let What::Windows(id) = w {
+        let list = st.windows_on(id, ui.ctx.monitor);
+        let player = preview_player(st, id);
+        draw_windows_grid(ui, id, &list, player, 0.0, 3.0, 176.0);
+        return;
+    }
+    if *w == What::Widget(Island::Memory) {
+        draw_memory_body(ui, a);
+        return;
+    }
+    if *w == What::Widget(Island::Cpu) {
+        draw_cpu_body(ui, a);
+        return;
+    }
+    if *w == What::Widget(Island::Gpu) {
+        draw_gpu_body(ui, a);
+        return;
+    }
+    if *w == What::Widget(Island::Network) {
+        draw_network_body(ui, a);
+        return;
+    }
+    if *w == What::Widget(Island::Github) {
+        draw_github_body(ui, a);
+        return;
+    }
+    if *w == What::Widget(Island::ScreenTime) {
+        draw_screen_body(ui, a);
+        return;
+    }
     if *w == What::Widget(Island::Disk) {
         draw_disks(ui, a);
         return;

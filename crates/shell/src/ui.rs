@@ -200,6 +200,10 @@ impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
         Ui { p, st, c: st.pal, out: Out::default(), ctx }
     }
+    #[inline]
+    pub fn read(&self, topic_mask: u32) {
+        self.st.track(topic_mask);
+    }
     pub fn style(size: f32, weight: u16, color: Color, align: Align) -> TextStyle {
         TextStyle { size, weight, align, color, wrap: false }
     }
@@ -317,25 +321,51 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// The text of a field, its selection and caret.
     pub fn edit(&mut self, a: Rect, f: Field, placeholder: &str, size: f32) {
+        self.st.track(crate::views::topic::EDIT);
         let empty = Default::default();
         let t = self.st.drafts.get(&f).unwrap_or(&empty);
         let on = self.st.field == Some(f);
         let secret = f == Field::WifiPassword;
-        let mask = |s: String| if secret { "•".repeat(s.chars().count()) } else { s };
-        let shown = mask(t.text.clone());
+        let preedit = if on && !secret { self.st.ime.as_ref().filter(|(field, s, _)| *field == f && !s.is_empty()).map(|(_, s, c)| (s.as_str(), *c)) } else { None };
+        let shown = if secret {
+            "•".repeat(t.len())
+        } else if let Some((pre, _)) = preedit {
+            let b = t.byte_of(t.caret);
+            format!("{}{}{}", &t.text[..b], pre, &t.text[b..])
+        } else {
+            t.text.clone()
+        };
         if shown.is_empty() {
             self.text(placeholder, a, size, 400, self.c.faint);
         }
-        let x = |at: usize| self.p.measure(&mask(t.before(at)), size, 400);
-        let caret = x(t.caret);
+        let measure_at = |at: usize| {
+            if secret {
+                let s = "•".repeat(at.min(t.len()));
+                self.p.shared().measure(&s, size, 400, None).0
+            } else {
+                self.p.shared().measure(t.before_str(at), size, 400, None).0
+            }
+        };
+        let pre_l = measure_at(t.caret);
+        let pre_w = preedit.map_or(0.0, |(pre, _)| self.p.shared().measure(pre, size, 400, None).0);
+        let caret = match preedit {
+            Some((pre, c_chars)) => {
+                let b_pre: String = pre.chars().take(c_chars).collect();
+                pre_l + self.p.shared().measure(&b_pre, size, 400, None).0
+            }
+            None => pre_l,
+        };
         let marked = t.selection();
-        let marked = (marked.0 != marked.1).then(|| (x(marked.0), x(marked.1)));
+        let marked = (marked.0 != marked.1 && preedit.is_none()).then(|| (measure_at(marked.0), measure_at(marked.1)));
         // Keep the caret in view.
         let shift = (caret - a.w + 4.0).max(0.0);
         self.out.edits.push((f, rect(a.x - shift, a.y, a.w + shift, a.h), size));
         self.p.clip(a.inset(-1.0, 0.0));
         if let Some((l, r)) = marked.filter(|_| on) {
             self.p.fill(rect(a.x + l - shift, a.cy() - size * 0.75, r - l, size * 1.5), 4.0, self.c.accent.alpha(0.35));
+        }
+        if preedit.is_some() && pre_w > 0.0 {
+            self.p.fill(rect(a.x + pre_l - shift, a.cy() + size * 0.58, pre_w, 1.5), 0.75, self.c.accent);
         }
         if !shown.is_empty() {
             self.text(&shown, rect(a.x - shift, a.y, a.w + shift + 1000.0, a.h), size, 400, self.c.text);

@@ -3,7 +3,7 @@
 //! The shape is five numbers in one property set. Springs run on those numbers inside the
 //! compositor, and everything else is an expression of them, so no part can lag behind another.
 use crate::effect::Effect;
-use crate::gfx::Gfx;
+use crate::gfx::{Gfx, Layer};
 use crate::parts::Lens;
 use crate::play::light;
 use sheen_motion::{Animated, Spring};
@@ -47,7 +47,9 @@ pub struct GlassStyle {
     pub backdrop: Backdrop,
     pub shadow: CompositionNineGridBrush,
     pub shadow_reach: f32,
+    _shadow_layer: Layer,
     scale: f32,
+    strength: f32,
 }
 
 impl GlassStyle {
@@ -62,7 +64,34 @@ impl GlassStyle {
         let nine = gfx.compositor.CreateNineGridBrush()?;
         nine.SetInsets(inset)?;
         nine.SetSource(layer.brush())?;
-        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach, scale })
+        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach, _shadow_layer: layer, scale, strength })
+    }
+
+    pub fn shadow_layer(&self) -> &Layer {
+        &self._shadow_layer
+    }
+
+    pub fn shadow_stale(&self) -> bool {
+        self._shadow_layer.stale()
+    }
+
+    /// Repaint the retained shadow texture if the graphics device was recovered.
+    pub fn recover(&self) -> Result<()> {
+        if !self._shadow_layer.stale() {
+            return Ok(());
+        }
+        self.repaint()
+    }
+
+    pub fn repaint(&self) -> Result<()> {
+        let (reach, corner) = ((34.0 * self.scale).round(), (22.0 * self.scale).round());
+        let inset = reach + corner;
+        let n = (inset * 2.0) as u32 + 2;
+        let px = shadow_pixels(n, reach, corner, self.strength);
+        self._shadow_layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
+        self._shadow_layer.stretch()?;
+        self.shadow.SetInsets(inset)?;
+        self.shadow.SetSource(self._shadow_layer.brush())
     }
 }
 
@@ -273,7 +302,19 @@ impl Glass {
         Ok(x)
     }
 
+    pub fn has_frost(&self) -> bool {
+        self.frost.borrow().is_some()
+    }
+    pub fn frost_active(&self) -> bool {
+        self.frost.borrow().as_ref().is_some_and(|f| f.IsVisible().unwrap_or(false) && f.Brush().is_ok())
+    }
+    /// Restore shadow and glass visuals after `Gfx::recover()`.
+    pub fn recover(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
+        s.recover()?;
+        self.style(s, p)
+    }
     pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
+        s.recover()?;
         let c = &self.gfx.compositor;
         // How much body the glass needs at least to be read on, where the brightest is not held back.
         let mut body = 0.0f32;
@@ -292,12 +333,14 @@ impl Glass {
             Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
         }
         if let Some(f) = &*self.frost.borrow() {
-            let live = matches!(s.backdrop, Backdrop::Live | Backdrop::Mixed(_) | Backdrop::Clear(_));
+            let live = matches!(s.backdrop, Backdrop::Live | Backdrop::Mixed(_));
             if live {
                 let src = CompositionEffectSourceParameter::Create(h!("below"))?;
                 let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow_reach * 0.6))?.CreateBrush()?;
                 brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
                 f.SetBrush(&brush)?;
+            } else {
+                f.SetBrush(None)?;
             }
             f.SetIsVisible(live)?;
         }

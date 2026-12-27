@@ -221,3 +221,86 @@ fn duplicate_network_adapters_keep_separate_histories_and_scroll_uses_row_height
     t.frame(&mut Nothing, &i, &p, (900.0, 240.0));
     assert!(t.scroll[0].to > 0.0);
 }
+
+#[test]
+fn power_user_suite_cmdline_affinity_dump_service_mode_gpu_and_persistence() {
+    let mut t = Tasks::default();
+    let mut p = proc(42, "worker", 0.2, 64, false);
+    p.cmd = "C:\\worker.exe --secret-flag".into();
+    t.hear(
+        Msg::Now(Box::new(Now {
+            procs: vec![p],
+            memory: 1,
+            memory_total: 2,
+            gpu_adapters: vec!["Intel UHD".into(), "RTX 4090".into()],
+            gpu_index: 0,
+            gpu_name: "Intel UHD".into(),
+            ..Default::default()
+        })),
+        1.0,
+    );
+
+    // Command line filtering
+    let mut i = input();
+    i.ctrl = true;
+    i.keys = vec![Key::Char('F')];
+    frame(&mut t, &mut i);
+    i.ctrl = false;
+    i.text = "secret-flag".into();
+    frame(&mut t, &mut i);
+    assert_eq!(t.groups.len(), 1);
+    assert_eq!(t.groups[0].procs[0].pid, 42);
+    i.keys = vec![Key::Escape];
+    frame(&mut t, &mut i);
+
+    // Toggle Cmd column + Affinity + Dump + ServiceMode + Gpu + Persistence
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let (mut c, mut mem) = (Nothing, Memory::default());
+    let ui = Ui::new(&mut c, &i, &mut mem, &pal, SIZE);
+    t.asks();
+    t.act(Do::ToggleCmd, &ui);
+    t.act(Do::Affinity(42), &ui);
+    t.act(Do::Dump(42), &ui);
+    t.act(Do::ServiceMode("Spooler".into(), ServiceMode::Delayed), &ui);
+    t.act(Do::Gpu(1), &ui);
+    let asks = t.asks();
+    assert!(asks.contains(&Ask::GetAffinity(42)));
+    assert!(asks.contains(&Ask::Dump(42)));
+    assert!(asks.contains(&Ask::SetServiceMode("Spooler".into(), ServiceMode::Delayed)));
+    assert!(asks.contains(&Ask::Gpu(1)));
+    let saved_json = asks.iter().rev().find_map(|a| if let Ask::Save(s) = a { Some(s.clone()) } else { None }).unwrap();
+
+    // Persistence restores show_cmd and gpu_index
+    let mut restored = Tasks::new(&saved_json);
+    assert!(restored.show_cmd);
+    assert_eq!(restored.gpu_index, 1);
+    assert!(restored.asks().contains(&Ask::Gpu(1)));
+
+    // Affinity modal Apply emits Ask::SetAffinity
+    t.hear(Msg::Affinity { pid: 42, proc_mask: 0b0011, sys_mask: 0b1111 }, 2.0);
+    assert!(t.affinity.is_some());
+    t.asks();
+    let cols = 4usize;
+    let rows = 1usize;
+    let h = 154.0 + rows as f32 * 32.0;
+    let w = (SIZE.0 - 40.0).min(460.0);
+    let modal = rect((SIZE.0 - w) / 2.0, (SIZE.1 - h) / 2.0, w, h);
+    let mut inner = modal.inset(22.0, 18.0);
+    inner.cut_top(26.0 + 6.0 + 30.0 + 8.0 + rows as f32 * 32.0 + 12.0);
+    let mut btns = inner.cut_top(34.0);
+    let ok = btns.cut_right(92.0);
+    let _ = cols;
+    i.mouse = (ok.cx(), ok.cy());
+    (i.press[0], i.down[0]) = (true, true);
+    frame(&mut t, &mut i);
+    (i.release[0], i.down[0]) = (true, false);
+    frame(&mut t, &mut i);
+    assert!(t.asks().contains(&Ask::SetAffinity(vec![42], 0b0011)));
+    assert!(t.affinity.is_none());
+
+    // Bounded picture cache <= 256
+    for k in 0..320 {
+        t.hear(Msg::Picture(format!("C:\\app_{k}.exe"), None), 3.0);
+    }
+    assert!(t.pics.len() <= MAX_PICS);
+}

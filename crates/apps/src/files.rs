@@ -1,11 +1,12 @@
 //! The file manager. It asks for things (`Ask`) and is told about them (`Msg`); it never touches a file itself.
 use crate::canvas::{Align, Picture, Text};
+use crate::raw;
 use crate::text::{self as words, bytes, ext_of, items, join, name_of, natural, parent_of, when};
 use crate::ui::{ease, g, id, nth, Cmd, Cursor, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
 use crate::{rect, Canvas, Color, Palette, Rect};
 use serde::{Deserialize, Serialize};
 use sheen_core::edit::TextBox;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -116,6 +117,25 @@ pub enum Op {
         pairs: Vec<(String, String)>,
     },
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OpId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictChoice {
+    Skip,
+    Replace,
+    KeepBoth,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WishKind {
+    #[default]
+    Open,
+    Save,
+    Folder,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
     List {
@@ -135,7 +155,13 @@ pub enum Ask {
     /// Places, drives, recent files.
     Sides,
     Watch(Option<String>),
-    Op(Op),
+    Op(OpId, Op),
+    CancelOp(OpId),
+    ResolveConflict {
+        id: OpId,
+        choice: ConflictChoice,
+        apply_all: bool,
+    },
     Open(Vec<String>),
     /// Copy or cut files to the clipboard, paste them from there.
     Clip {
@@ -177,6 +203,7 @@ pub struct Wish {
     /// The kinds it offers, such as `Pictures (*.png;*.jpg)`, and the one that is on.
     pub kinds: Vec<String>,
     pub kind: usize,
+    pub mode: WishKind,
 }
 impl Wish {
     /// How the names of the kind that is on may end. `None` if anything goes, or if Windows does not tell.
@@ -230,7 +257,19 @@ pub enum Msg {
     },
     /// Something in a folder is different.
     Changed(String),
+    Progress {
+        id: OpId,
+        done: u64,
+        total: u64,
+        current: String,
+    },
+    Conflict {
+        id: OpId,
+        path: String,
+        is_dir: bool,
+    },
     Done {
+        id: OpId,
         made: Vec<String>,
         undo: Option<Op>,
         error: Option<String>,
@@ -324,6 +363,7 @@ enum Do {
     Look(Look, f32),
     Hidden,
     Undo,
+    Redo,
     All,
     Refresh,
     Show,
@@ -402,6 +442,32 @@ enum Held {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpMode {
+    Normal { cut_paste: bool },
+    Undo,
+    Redo,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveOp {
+    id: OpId,
+    label: &'static str,
+    started: f64,
+    done: u64,
+    total: u64,
+    current: String,
+}
+
+#[derive(Clone, Debug)]
+struct ConflictPrompt {
+    id: OpId,
+    path: String,
+    is_dir: bool,
+    apply_all: bool,
+    born: f64,
+}
+
 pub struct Files {
     tabs: Vec<Tab>,
     on: usize,
@@ -412,7 +478,7 @@ pub struct Files {
     recent: Vec<Entry>,
     user: String,
     pics: HashMap<Pic, (Option<Arc<Picture>>, bool)>,
-    pic_use: Vec<Pic>,
+    pic_use: VecDeque<Pic>,
     mem: Memory,
     menu: Option<(Menu<Do>, String)>,
     held: Held,
@@ -420,13 +486,17 @@ pub struct Files {
     /// A name that was clicked alone waits to be renamed.
     slow: Option<(String, f64)>,
     glance: Option<(String, f64)>,
+    glance_scroll: Scroll,
     texts: HashMap<String, Option<String>>,
+    text_use: VecDeque<String>,
     undo: Vec<Op>,
-    undoing: bool,
+    redo: Vec<Op>,
+    next_op_id: u64,
+    op_modes: HashMap<OpId, OpMode>,
+    active_ops: Vec<ActiveOp>,
+    conflict: Option<ConflictPrompt>,
     cut_paste: bool,
     say: Option<(String, f64, bool)>,
-    /// What takes a while and is not done yet.
-    work: Option<(&'static str, f64)>,
     typed: (String, f64),
     can_paste: bool,
     cut: HashSet<String>,
@@ -450,6 +520,9 @@ const ROW: f32 = 34.0;
 const SEARCH: &str = "search";
 const PATH: &str = "path";
 const NAME: &str = "rename";
+const SAVE_NAME: &str = "save_name";
+const MAX_PICS: usize = 512;
+const MAX_TEXTS: usize = 64;
 /// Files whose picture says more than the icon of their kind.
 const SEEN: &[&str] = &[
     "png", "jpg", "jpeg", "jfif", "gif", "bmp", "webp", "avif", "heic", "heif", "tif", "tiff", "ico", "svg", "psd", "raw", "arw", "cr2", "cr3", "nef", "dng", "mp4", "mov", "mkv", "avi", "webm",
@@ -507,6 +580,10 @@ const PACKED: &[&str] = &["zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "
 impl Files {
     /// `keep` is what `Ask::Save` handed out last time.
     pub fn new(keep: &str, place: Place, choose: Option<String>) -> Files {
+        let place = match place {
+            Place::Folder(p) => Place::Folder(raw::display_path(&p)),
+            other => other,
+        };
         let mut f = Files {
             tabs: vec![],
             on: 0,
@@ -517,19 +594,24 @@ impl Files {
             recent: vec![],
             user: String::new(),
             pics: HashMap::new(),
-            pic_use: vec![],
+            pic_use: VecDeque::new(),
             mem: Memory::default(),
             menu: None,
             held: Held::No,
             rename: None,
             slow: None,
             glance: None,
+            glance_scroll: Scroll::default(),
             texts: HashMap::new(),
+            text_use: VecDeque::new(),
             undo: vec![],
-            undoing: false,
+            redo: vec![],
+            next_op_id: 1,
+            op_modes: HashMap::new(),
+            active_ops: vec![],
+            conflict: None,
             cut_paste: false,
             say: None,
-            work: None,
             typed: (String::new(), 0.0),
             can_paste: false,
             cut: HashSet::new(),
@@ -546,23 +628,69 @@ impl Files {
             wish: None,
         };
         f.add_tab(place, 0.0);
-        f.tabs[0].want.extend(choose);
+        f.tabs[0].want.extend(choose.map(|c| raw::display_path(&c)));
         f
     }
     /// A window that chooses files for another program.
     pub fn asking(keep: &str, place: Place) -> Files {
-        Files { wish: Some(Wish::default()), ..Files::new(keep, place, None) }
+        Self::asking_wish(keep, place, Wish::default())
+    }
+    /// A window that chooses files/folders/save-targets with an upfront `Wish`.
+    pub fn asking_wish(keep: &str, place: Place, wish: Wish) -> Files {
+        let mut f = Files { wish: Some(wish), ..Files::new(keep, place, None) };
+        if f.wish.as_ref().is_some_and(|w| w.mode == WishKind::Save) {
+            f.mem.boxes.entry(id(SAVE_NAME)).or_default();
+        }
+        f
     }
     fn one(&self) -> bool {
-        self.wish.as_ref().is_some_and(|w| !w.many)
+        self.wish.as_ref().is_some_and(|w| w.mode != WishKind::Open || !w.many)
     }
-    /// The files that would be handed over now.
+    fn emit_op(&mut self, op: Op, mode: OpMode, label: &'static str, now: f64) -> OpId {
+        let op_id = OpId(self.next_op_id);
+        self.next_op_id += 1;
+        self.op_modes.insert(op_id, mode);
+        self.active_ops.push(ActiveOp { id: op_id, label, started: now, done: 0, total: 0, current: String::new() });
+        self.asks.push(Ask::Op(op_id, op));
+        op_id
+    }
+    /// The files or folder that would be handed over now.
     fn answer(&self) -> Vec<String> {
         if self.t().place == Place::Bin {
             return vec![];
         }
-        let v = self.t().chosen().into_iter().filter(|e| !e.dir).map(|e| e.path.clone());
-        v.take(if self.one() { 1 } else { usize::MAX }).collect()
+        let Some(w) = &self.wish else {
+            return vec![];
+        };
+        match w.mode {
+            WishKind::Open => {
+                let v = self.t().chosen().into_iter().filter(|e| !e.dir).map(|e| e.path.clone());
+                v.take(if self.one() { 1 } else { usize::MAX }).collect()
+            }
+            WishKind::Folder => {
+                if let Some(dir) = self.t().chosen().into_iter().find(|e| e.dir).map(|e| e.path.clone()) {
+                    vec![dir]
+                } else if let Place::Folder(p) = &self.t().place {
+                    vec![p.clone()]
+                } else {
+                    vec![]
+                }
+            }
+            WishKind::Save => {
+                let Place::Folder(dir) = &self.t().place else { return vec![] };
+                let raw_name = self.mem.boxes.get(&id(SAVE_NAME)).map_or("", |b| b.text.trim());
+                if raw_name.is_empty() || words::bad_name(raw_name).is_some() {
+                    return vec![];
+                }
+                let mut name = raw_name.to_string();
+                if !name.contains('.') {
+                    if let Some(ext) = w.ends().and_then(|v| v.into_iter().next()) {
+                        name.push_str(&ext);
+                    }
+                }
+                vec![join(dir, &name)]
+            }
+        }
     }
     fn hand_over(&mut self, files: Vec<String>, cmds: &mut Vec<Cmd>) {
         if let Some(up) = files.first().and_then(|f| parent_of(f)) {
@@ -574,7 +702,18 @@ impl Files {
     }
     pub fn title(&self) -> String {
         if let Some(w) = &self.wish {
-            return if w.many { "Choose files" } else { "Choose a file" }.into();
+            return match w.mode {
+                WishKind::Save => "Save file",
+                WishKind::Folder => "Choose a folder",
+                WishKind::Open => {
+                    if w.many {
+                        "Choose files"
+                    } else {
+                        "Choose a file"
+                    }
+                }
+            }
+            .into();
         }
         self.tabs.get(self.on).map_or("Files".into(), |t| t.place.name())
     }
@@ -689,6 +828,10 @@ impl Files {
         }
     }
     pub fn go(&mut self, to: Place, now: f64) {
+        let to = match to {
+            Place::Folder(p) => Place::Folder(raw::display_path(&p)),
+            other => other,
+        };
         if self.t().place == to {
             return self.refresh();
         }
@@ -853,20 +996,50 @@ impl Files {
             }
             Msg::Changed(p) => {
                 self.texts.clear();
+                self.text_use.clear();
                 if self.t().place.path().is_some_and(|x| x.eq_ignore_ascii_case(&p)) && self.t().query.is_empty() {
                     self.refresh();
                 }
             }
-            Msg::Done { made, undo, error } => {
-                self.work = None;
-                let undoing = std::mem::take(&mut self.undoing);
-                let cut_paste = std::mem::take(&mut self.cut_paste);
-                if cut_paste && !made.is_empty() && matches!(undo.as_ref(), Some(Op::Back { .. })) {
-                    self.cut.clear();
-                    self.asks.push(Ask::ClearClip);
+            Msg::Progress { id, done, total, current } => {
+                if let Some(op) = self.active_ops.iter_mut().find(|o| o.id == id) {
+                    op.done = done;
+                    op.total = total;
+                    op.current = current;
+                } else {
+                    self.active_ops.push(ActiveOp { id, label: "Working…", started: now, done, total, current });
                 }
-                if let Some(u) = undo.filter(|_| !undoing) {
-                    self.undo.push(u);
+            }
+            Msg::Conflict { id, path, is_dir } => {
+                self.conflict = Some(ConflictPrompt { id, path, is_dir, apply_all: false, born: now });
+            }
+            Msg::Done { id, made, undo, error } => {
+                self.active_ops.retain(|o| o.id != id);
+                if self.conflict.as_ref().is_some_and(|c| c.id == id) {
+                    self.conflict = None;
+                }
+                let mode = self.op_modes.remove(&id).unwrap_or(OpMode::Normal { cut_paste: std::mem::take(&mut self.cut_paste) });
+                match mode {
+                    OpMode::Normal { cut_paste } => {
+                        if cut_paste && !made.is_empty() && matches!(undo.as_ref(), Some(Op::Back { .. })) {
+                            self.cut.clear();
+                            self.asks.push(Ask::ClearClip);
+                        }
+                        if let Some(u) = undo {
+                            self.redo.clear();
+                            self.undo.push(u);
+                        }
+                    }
+                    OpMode::Undo => {
+                        if let Some(r) = undo {
+                            self.redo.push(r);
+                        }
+                    }
+                    OpMode::Redo => {
+                        if let Some(u) = undo {
+                            self.undo.push(u);
+                        }
+                    }
                 }
                 if let Some(e) = error {
                     self.say = Some((e, now, true));
@@ -878,9 +1051,23 @@ impl Files {
                 self.asks.push(Ask::Sides);
             }
             Msg::Glance(p, t) => {
+                if let Some(pos) = self.text_use.iter().position(|x| x == &p) {
+                    self.text_use.remove(pos);
+                }
+                while self.texts.len() >= MAX_TEXTS {
+                    if let Some(old) = self.text_use.pop_front() {
+                        self.texts.remove(&old);
+                    } else {
+                        break;
+                    }
+                }
+                self.text_use.push_back(p.clone());
                 self.texts.insert(p, t);
             }
             Msg::Wish(w) => {
+                if w.mode == WishKind::Save {
+                    self.mem.boxes.entry(id(SAVE_NAME)).or_default();
+                }
                 self.wish = Some(w);
                 self.arrange();
             }
@@ -937,6 +1124,11 @@ impl Files {
     // What can be done.
 
     fn act(&mut self, d: Do, ui: &mut Ui) {
+        if self.wish.is_some()
+            && matches!(d, Do::Delete | Do::Forever | Do::Cut | Do::Rename | Do::NewFolder | Do::NewFile(_) | Do::Zip | Do::Unzip | Do::Restore | Do::EmptyBin | Do::Paste | Do::Undo | Do::Redo)
+        {
+            return;
+        }
         let now = ui.i.now;
         let paths = self.t().paths();
         let dir = self.t().place.path().map(str::to_string);
@@ -969,53 +1161,44 @@ impl Files {
             }
             Do::Rename => self.start_rename(),
             Do::Delete if !paths.is_empty() => {
-                self.undoing = false;
                 self.cut_paste = false;
-                self.asks.push(Ask::Op(Op::Delete { paths, forever: place == Place::Bin }));
+                self.emit_op(Op::Delete { paths, forever: place == Place::Bin }, OpMode::Normal { cut_paste: false }, "Deleting…", now);
             }
             Do::Forever if !paths.is_empty() => {
-                self.undoing = false;
                 self.cut_paste = false;
-                self.asks.push(Ask::Op(Op::Delete { paths, forever: true }));
+                self.emit_op(Op::Delete { paths, forever: true }, OpMode::Normal { cut_paste: false }, "Deleting…", now);
             }
             Do::Restore => {
                 let pairs = self.t().chosen().into_iter().filter(|e| !e.from.is_empty()).map(|e| (e.path.clone(), join(&e.from, &e.name))).collect();
-                self.undoing = false;
                 self.cut_paste = false;
-                self.asks.push(Ask::Op(Op::Back { pairs }));
+                self.emit_op(Op::Back { pairs }, OpMode::Normal { cut_paste: false }, "Restoring…", now);
             }
             Do::EmptyBin => self.asks.push(Ask::EmptyBin),
             Do::NewFolder => {
                 if let Some(into) = dir {
                     self.tab().rename = true;
-                    self.undoing = false;
                     self.cut_paste = false;
-                    self.asks.push(Ask::Op(Op::NewFolder { into }));
+                    self.emit_op(Op::NewFolder { into }, OpMode::Normal { cut_paste: false }, "Creating…", now);
                 }
             }
             Do::NewFile(name) => {
                 if let Some(into) = dir {
                     self.tab().rename = true;
-                    self.undoing = false;
                     self.cut_paste = false;
-                    self.asks.push(Ask::Op(Op::NewFile { into, name: name.into() }));
+                    self.emit_op(Op::NewFile { into, name: name.into() }, OpMode::Normal { cut_paste: false }, "Creating…", now);
                 }
             }
             Do::Zip => {
                 if let (Some(into), false) = (dir, paths.is_empty()) {
-                    self.work = Some(("Compressing…", now));
-                    self.undoing = false;
                     self.cut_paste = false;
-                    self.asks.push(Ask::Op(Op::Zip { paths, into }));
+                    self.emit_op(Op::Zip { paths, into }, OpMode::Normal { cut_paste: false }, "Compressing…", now);
                 }
             }
             Do::Unzip => {
                 for path in paths {
                     if let Some(into) = parent_of(&path) {
-                        self.work = Some(("Extracting…", now));
-                        self.undoing = false;
                         self.cut_paste = false;
-                        self.asks.push(Ask::Op(Op::Unzip { path, into }));
+                        self.emit_op(Op::Unzip { path, into }, OpMode::Normal { cut_paste: false }, "Extracting…", now);
                     }
                 }
             }
@@ -1054,9 +1237,14 @@ impl Files {
             }
             Do::Undo => {
                 if let Some(op) = self.undo.pop() {
-                    self.undoing = true;
                     self.cut_paste = false;
-                    self.asks.push(Ask::Op(op));
+                    self.emit_op(op, OpMode::Undo, "Undoing…", now);
+                }
+            }
+            Do::Redo => {
+                if let Some(op) = self.redo.pop() {
+                    self.cut_paste = false;
+                    self.emit_op(op, OpMode::Redo, "Redoing…", now);
                 }
             }
             Do::All if self.one() => {}
@@ -1114,6 +1302,9 @@ impl Files {
         }
     }
     fn start_rename(&mut self) {
+        if self.wish.is_some() {
+            return;
+        }
         let Some(e) = self.t().chosen().first().map(|e| (*e).clone()).filter(|_| self.t().place != Place::Bin) else { return };
         let stem = if e.dir { e.name.chars().count() } else { e.name.rfind('.').filter(|i| *i > 0).map_or(e.name.chars().count(), |i| e.name[..i].chars().count()) };
         let mut b = TextBox::new(&e.name);
@@ -1132,9 +1323,8 @@ impl Files {
             if let Some(e) = words::bad_name(&name) {
                 self.say = Some((e.into(), now, true));
             } else {
-                self.undoing = false;
                 self.cut_paste = false;
-                self.asks.push(Ask::Op(Op::Rename { path, name }));
+                self.emit_op(Op::Rename { path, name }, OpMode::Normal { cut_paste: false }, "Renaming…", now);
             }
         }
     }
@@ -1144,34 +1334,41 @@ impl Files {
         let bin = self.t().place == Place::Bin;
         let found = !self.t().query.is_empty();
         let dir = self.t().place.path().map(str::to_string);
+        let picker = self.wish.is_some();
         let mut m: Vec<Item<Do>> = vec![];
         if bin {
             if n > 0 {
-                m.push(Item::new(g::UNDO, "Restore", Do::Restore));
-                m.push(Item::new(g::DELETE, "Delete permanently", Do::Forever).alarm());
+                m.push(Item::new(g::UNDO, "Restore", Do::Restore).when(!picker));
+                m.push(Item::new(g::DELETE, "Delete permanently", Do::Forever).when(!picker).alarm());
                 m.push(Item::new(g::INFO, "Properties", Do::Properties).apart());
             } else {
-                m.push(Item::new(g::DELETE, "Empty the Recycle Bin", Do::EmptyBin).when(!self.t().all.is_empty()).alarm());
+                m.push(Item::new(g::DELETE, "Empty the Recycle Bin", Do::EmptyBin).when(!picker && !self.t().all.is_empty()).alarm());
                 m.push(Item::new(g::REFRESH, "Refresh", Do::Refresh).keys("F5"));
             }
         } else if let Some(e) = one {
-            m.push(Item::new(if e.dir { g::FOLDER } else { g::WINDOW }, if self.wish.is_some() && !e.dir { "Choose" } else { "Open" }, Do::Open).keys("Enter"));
+            m.push(Item::new(if e.dir { g::FOLDER } else { g::WINDOW }, if picker && !e.dir { "Choose" } else { "Open" }, Do::Open).keys("Enter"));
             if e.dir {
                 m.push(Item::new(g::ADD, "Open in a new tab", Do::OpenTab));
-                m.push(Item::new(g::WINDOW, "Open in a new window", Do::OpenWindow));
+                if !picker {
+                    m.push(Item::new(g::WINDOW, "Open in a new window", Do::OpenWindow));
+                }
             }
             if found {
                 m.push(Item::new(g::FOLDER, "Open file location", Do::Show));
             }
-            m.push(Item::new(g::CUT, "Cut", Do::Cut).keys("Ctrl+X").apart());
-            m.push(Item::new(g::COPY, "Copy", Do::Copy).keys("Ctrl+C"));
+            if !picker {
+                m.push(Item::new(g::CUT, "Cut", Do::Cut).keys("Ctrl+X").apart());
+            }
+            m.push(Item::new(g::COPY, "Copy", Do::Copy).keys("Ctrl+C").apart());
             m.push(Item::new(g::LINK, "Copy as path", Do::CopyPath).keys("Ctrl+Shift+C"));
-            m.push(Item::new(g::RENAME, "Rename", Do::Rename).keys("F2").apart());
-            m.push(Item::new(g::DELETE, "Delete", Do::Delete).keys("Del").alarm());
-            if !e.dir && n == 1 && PACKED.contains(&ext_of(&e.name).as_str()) {
-                m.push(Item::new(g::ZIP, "Extract here", Do::Unzip).apart());
-            } else {
-                m.push(Item::new(g::ZIP, "Compress to a ZIP file", Do::Zip).apart());
+            if !picker {
+                m.push(Item::new(g::RENAME, "Rename", Do::Rename).keys("F2").apart());
+                m.push(Item::new(g::DELETE, "Delete", Do::Delete).keys("Del").alarm());
+                if !e.dir && n == 1 && PACKED.contains(&ext_of(&e.name).as_str()) {
+                    m.push(Item::new(g::ZIP, "Extract here", Do::Unzip).apart());
+                } else {
+                    m.push(Item::new(g::ZIP, "Compress to a ZIP file", Do::Zip).apart());
+                }
             }
             if e.dir && n == 1 {
                 m.push(if self.kept.pins.iter().any(|p| p.eq_ignore_ascii_case(&e.path)) {
@@ -1184,11 +1381,14 @@ impl Files {
             m.push(Item::new(g::INFO, "Properties", Do::Properties).keys("Alt+Enter").apart());
             m.push(Item::new(g::MORE, "Show more options", Do::More).keys("Shift+F10"));
         } else if dir.is_some() {
-            m.push(Item::new(g::NEW_FOLDER, "New folder", Do::NewFolder).keys("Ctrl+Shift+N"));
-            m.push(Item::new(g::FILE, "New text file", Do::NewFile("New text file.txt")));
-            m.push(Item::new(g::PASTE, "Paste", Do::Paste).keys("Ctrl+V").when(self.can_paste).apart());
-            m.push(Item::new(g::UNDO, "Undo", Do::Undo).keys("Ctrl+Z").when(!self.undo.is_empty()));
-            m.push(Item::new(g::REFRESH, "Refresh", Do::Refresh).keys("F5"));
+            if !picker {
+                m.push(Item::new(g::NEW_FOLDER, "New folder", Do::NewFolder).keys("Ctrl+Shift+N"));
+                m.push(Item::new(g::FILE, "New text file", Do::NewFile("New text file.txt")));
+                m.push(Item::new(g::PASTE, "Paste", Do::Paste).keys("Ctrl+V").when(self.can_paste).apart());
+                m.push(Item::new(g::UNDO, "Undo", Do::Undo).keys("Ctrl+Z").when(!self.undo.is_empty()));
+                m.push(Item::new(g::FORWARD, "Redo", Do::Redo).keys("Ctrl+Y").when(!self.redo.is_empty()));
+            }
+            m.push(Item::new(g::REFRESH, "Refresh", Do::Refresh).keys("F5").apart());
             m.push(Item::new(g::EYE, if self.kept.hidden { "Hide hidden files" } else { "Show hidden files" }, Do::Hidden).keys("Ctrl+H"));
             m.push(Item::new(g::TERMINAL, "Open in Terminal", Do::Terminal(false)).apart());
             m.push(Item::new(g::SHIELD, "Terminal as administrator", Do::Terminal(true)));
@@ -1289,7 +1489,7 @@ impl Files {
         (self.now, self.scale) = (now, scale);
         let mut mem = std::mem::take(&mut self.mem);
         let mut ui = Ui::new(c, i, &mut mem, p, size);
-        let above = self.menu.is_some() || self.glance.is_some();
+        let above = self.menu.is_some() || self.glance.is_some() || self.conflict.is_some();
         // Fields are part of `mem`, which is away while we draw; what starts a rename puts it back by hand.
         ui.live = !above;
         if !above {
@@ -1316,8 +1516,12 @@ impl Files {
             self.drag_side(&mut ui, l.side);
         }
         if self.glance.is_some() {
-            ui.live = self.menu.is_none();
+            ui.live = self.menu.is_none() && self.conflict.is_none();
             self.draw_glance(&mut ui, size);
+        }
+        if self.conflict.is_some() {
+            ui.live = self.menu.is_none();
+            self.draw_conflict(&mut ui, size);
         }
         if let Some((mut m, of)) = self.menu.take() {
             ui.live = true;
@@ -1449,7 +1653,9 @@ impl Files {
                 Key::Char('C') if ctrl => self.act(Do::Copy, ui),
                 Key::Char('X') if ctrl => self.act(Do::Cut, ui),
                 Key::Char('V') if ctrl => self.act(Do::Paste, ui),
+                Key::Char('Z') if ctrl && shift => self.act(Do::Redo, ui),
                 Key::Char('Z') if ctrl => self.act(Do::Undo, ui),
+                Key::Char('Y') if ctrl => self.act(Do::Redo, ui),
                 Key::Char('N') if ctrl && shift => self.act(Do::NewFolder, ui),
                 Key::Char('H') if ctrl => self.act(Do::Hidden, ui),
                 Key::F(2) => self.act(Do::Rename, ui),
@@ -1529,8 +1735,9 @@ impl Files {
     /// Choose a thing: alone, in addition, or everything from the last one to it.
     fn pick(&mut self, n: usize, add: bool, range: bool) {
         let (add, range) = if self.one() { (false, false) } else { (add, range) };
+        let save_mode = self.wish.as_ref().is_some_and(|w| w.mode == WishKind::Save);
         let t = self.tab();
-        let Some(path) = t.entry(n).map(|e| e.path.clone()) else { return };
+        let Some((path, name, is_dir)) = t.entry(n).map(|e| (e.path.clone(), e.name.clone(), e.dir)) else { return };
         if range {
             let (a, b) = (t.anchor.min(n), t.anchor.max(n));
             let new: HashSet<String> = (a..=b).filter_map(|k| t.entry(k)).map(|e| e.path.clone()).collect();
@@ -1546,6 +1753,9 @@ impl Files {
             t.anchor = n;
         }
         t.at = Some(n);
+        if save_mode && !is_dir {
+            self.mem.boxes.insert(id(SAVE_NAME), TextBox::new(&name));
+        }
     }
     fn edit_path(&mut self, ui: &mut Ui) {
         let mut b = TextBox::new(self.t().place.path().unwrap_or(""));
@@ -1567,6 +1777,7 @@ impl Files {
     }
     fn look_at(&mut self, path: &str, now: f64) {
         self.glance = Some((path.into(), now));
+        self.glance_scroll = Scroll::default();
         if TEXTS.contains(&ext_of(name_of(path)).as_str()) && !self.texts.contains_key(path) {
             self.asks.push(Ask::Glance(path.into()));
         }
@@ -1977,12 +2188,13 @@ impl Files {
         let bin = self.t().place == Place::Bin;
         let dir = self.t().place.path().is_some();
         let some = !self.t().chosen.is_empty();
+        let picker = self.wish.is_some();
         let mut x = r.x + 8.0;
         let y = r.y + 7.0;
         let mut act = None;
         if bin {
             let (w, c) = ui.chip("restore", x, y, Some(g::UNDO), if some { "Restore" } else { "Restore all" }, false, false);
-            if c && !self.t().all.is_empty() {
+            if c && !picker && !self.t().all.is_empty() {
                 if !some {
                     self.act(Do::All, ui);
                 }
@@ -1990,12 +2202,12 @@ impl Files {
             }
             x += w + 4.0;
             let (_, c) = ui.chip("empty", x, y, Some(g::DELETE), "Empty the bin", false, false);
-            if c {
+            if c && !picker {
                 act = Some(Do::EmptyBin);
             }
         } else {
             let (w, c) = ui.chip("new", x, y, Some(g::ADD), "New", true, false);
-            if c {
+            if c && !picker {
                 let m = vec![
                     Item::new(g::NEW_FOLDER, "Folder", Do::NewFolder).keys("Ctrl+Shift+N").when(dir),
                     Item::new(g::FILE, "Text file", Do::NewFile("New text file.txt")).when(dir),
@@ -2005,11 +2217,11 @@ impl Files {
             }
             x += w + 6.0;
             for (name, gl, tip, d, on) in [
-                ("cut", g::CUT, "Cut (Ctrl+X)", Do::Cut, some),
+                ("cut", g::CUT, "Cut (Ctrl+X)", Do::Cut, some && !picker),
                 ("copy", g::COPY, "Copy (Ctrl+C)", Do::Copy, some),
-                ("paste", g::PASTE, "Paste (Ctrl+V)", Do::Paste, self.can_paste && dir),
-                ("name", g::RENAME, "Rename (F2)", Do::Rename, some),
-                ("del", g::DELETE, "Delete (Del)", Do::Delete, some),
+                ("paste", g::PASTE, "Paste (Ctrl+V)", Do::Paste, self.can_paste && dir && !picker),
+                ("name", g::RENAME, "Rename (F2)", Do::Rename, some && !picker),
+                ("del", g::DELETE, "Delete (Del)", Do::Delete, some && !picker),
             ] {
                 if ui.icon_button(name, rect(x, y, 34.0, 32.0), gl, tip, on) {
                     act = Some(d);
@@ -2086,16 +2298,21 @@ impl Files {
     }
     fn ask_picture(&mut self, k: Pic) -> Option<Arc<Picture>> {
         if let Some((Some(p), _)) = self.pics.get(&k) {
+            if let Some(pos) = self.pic_use.iter().position(|x| x == &k) {
+                self.pic_use.remove(pos);
+                self.pic_use.push_back(k);
+            }
             return Some(p.clone());
         }
         if !self.pics.contains_key(&k) {
-            // The oldest go when there are too many.
-            self.pic_use.push(k.clone());
-            if self.pic_use.len() > 900 {
-                for old in self.pic_use.drain(..300) {
+            while self.pics.len() >= MAX_PICS {
+                if let Some(old) = self.pic_use.pop_front() {
                     self.pics.remove(&old);
+                } else {
+                    break;
                 }
             }
+            self.pic_use.push_back(k.clone());
             self.pics.insert(k.clone(), (None, false));
             self.asks.push(Ask::Picture(k.clone()));
         }
@@ -2716,9 +2933,20 @@ impl Files {
     fn draw_answer(&mut self, ui: &mut Ui, r: Rect, w: &Wish) {
         let files = self.answer();
         let mut a = rect(r.x + 6.0, r.y + 12.0, r.w - 12.0, 34.0);
-        let one_dir = files.is_empty() && self.t().chosen().iter().any(|e| e.dir);
-        if ui.button("answer", a.cut_right(112.0), if one_dir { "Open folder" } else { "Choose" }, true, !files.is_empty() || one_dir) {
-            self.act(Do::Open, ui);
+        let one_dir = w.mode == WishKind::Open && files.is_empty() && self.t().chosen().iter().any(|e| e.dir);
+        let action_label = match w.mode {
+            WishKind::Save => "Save",
+            WishKind::Folder => "Choose folder",
+            WishKind::Open if one_dir => "Open folder",
+            WishKind::Open => "Choose",
+        };
+        let can_submit = !files.is_empty() || one_dir;
+        let btn_w = if w.mode == WishKind::Folder { 132.0 } else { 112.0 };
+        if ui.button("answer", a.cut_right(btn_w), action_label, true, can_submit) {
+            match w.mode {
+                WishKind::Save | WishKind::Folder => self.hand_over(files.clone(), &mut ui.out.cmds),
+                WishKind::Open => self.act(Do::Open, ui),
+            }
         }
         a.cut_right(8.0);
         if ui.button("never mind", a.cut_right(88.0), "Cancel", false, true) {
@@ -2731,7 +2959,7 @@ impl Files {
             ui.out.cmds.push(Cmd::Close);
         }
         a.cut_right(8.0);
-        if !w.kinds.is_empty() && a.w > 330.0 {
+        if w.mode != WishKind::Folder && !w.kinds.is_empty() && a.w > 330.0 {
             let on = w.kinds.get(w.kind).map_or("All files", |k| Wish::label(k));
             let wide = 37.0 + ui.width(on, 12.5, 500);
             let c = a.cut_right(wide.min(220.0));
@@ -2744,13 +2972,27 @@ impl Files {
             }
             a.cut_right(10.0);
         }
-        let (s, col) = match files.as_slice() {
-            [] if w.many => ("Choose one or more files".to_string(), ui.p.dim),
-            [] => ("Choose a file".to_string(), ui.p.dim),
-            [one] => (name_of(one).to_string(), ui.p.text),
-            v => (format!("{} files, {}", v.len(), bytes(self.t().chosen().iter().filter(|e| !e.dir).map(|e| e.size).sum())), ui.p.text),
-        };
-        ui.say(&s, a, 13.0, 500, col);
+        if w.mode == WishKind::Save {
+            ui.c.fill(a, 9.0, ui.p.well);
+            ui.c.stroke(a, 9.0, 1.0, ui.p.line);
+            let typed = ui.field(id(SAVE_NAME), a.inset(10.0, 0.0), "File name", 13.0);
+            if typed.enter {
+                let submit_files = self.answer();
+                if !submit_files.is_empty() {
+                    self.hand_over(submit_files, &mut ui.out.cmds);
+                }
+            }
+        } else {
+            let (s, col) = match (w.mode, files.as_slice()) {
+                (WishKind::Folder, [one]) => (one.clone(), ui.p.text),
+                (WishKind::Folder, _) => ("Open a folder or choose one".to_string(), ui.p.dim),
+                (_, []) if w.many => ("Choose one or more files".to_string(), ui.p.dim),
+                (_, []) => ("Choose a file".to_string(), ui.p.dim),
+                (_, [one]) => (name_of(one).to_string(), ui.p.text),
+                (_, v) => (format!("{} files, {}", v.len(), bytes(self.t().chosen().iter().filter(|e| !e.dir).map(|e| e.size).sum())), ui.p.text),
+            };
+            ui.say(&s, a, 13.0, 500, col);
+        }
     }
     fn draw_status(&mut self, ui: &mut Ui, r: Rect) {
         match self.wish.clone() {
@@ -2782,20 +3024,40 @@ impl Files {
     }
     /// What is being done, and what came of it.
     fn draw_news(&mut self, ui: &mut Ui, r: Rect) {
-        if let Some((s, at)) = self.work {
-            let k = ui.since(at, 0.2);
-            let w = ui.width(s, 13.0, 500) + 74.0;
-            let b = rect((ui.size.0 - w) / 2.0, r.y - 46.0 + (1.0 - k) * 10.0, w, 38.0);
-            ui.c.layer(k);
-            ui.float(b, 19.0);
-            let t = ((ui.i.now - at) * 0.9).fract() as f32;
-            ui.c.arc(b.x + 22.0, b.cy(), 7.0, 2.2, (0.0, 1.0), ui.p.track);
-            for (a, z) in [(t, (t + 0.3).min(1.0)), (0.0, (t - 0.7).max(0.0))] {
-                ui.c.arc(b.x + 22.0, b.cy(), 7.0, 2.2, (a, z), ui.p.accent);
+        if let Some(op) = self.active_ops.last().cloned() {
+            let show = op.total > 0 || ui.i.now - op.started >= 0.25;
+            if !show {
+                ui.again(op.started + 0.26);
+            } else {
+                let k = ui.since(op.started, 0.2);
+                let text = if op.current.is_empty() {
+                    op.label.to_string()
+                } else if op.total > 0 {
+                    format!("{} {} ({}/{})", op.label, op.current, op.done, op.total)
+                } else {
+                    format!("{} {}", op.label, op.current)
+                };
+                let w = (ui.width(&text, 13.0, 500) + 114.0).clamp(240.0, (ui.size.0 - 40.0).max(240.0));
+                let b = rect((ui.size.0 - w) / 2.0, r.y - 48.0 + (1.0 - k) * 10.0, w, 40.0);
+                ui.c.layer(k);
+                ui.float(b, 20.0);
+                let t = ((ui.i.now - op.started) * 0.9).fract() as f32;
+                ui.c.arc(b.x + 22.0, b.cy(), 7.0, 2.2, (0.0, 1.0), ui.p.track);
+                if op.total > 0 {
+                    let frac = (op.done as f32 / op.total as f32).clamp(0.0, 1.0);
+                    ui.c.arc(b.x + 22.0, b.cy(), 7.0, 2.2, (0.0, frac), ui.p.accent);
+                } else {
+                    for (a, z) in [(t, (t + 0.3).min(1.0)), (0.0, (t - 0.7).max(0.0))] {
+                        ui.c.arc(b.x + 22.0, b.cy(), 7.0, 2.2, (a, z), ui.p.accent);
+                    }
+                    ui.again(ui.i.now + 0.016);
+                }
+                ui.say(&text, rect(b.x + 40.0, b.y, b.w - 80.0, b.h), 13.0, 500, ui.p.text);
+                if ui.icon_button("cancel_op", rect(b.right() - 36.0, b.cy() - 14.0, 28.0, 28.0), g::CLOSE, "Cancel", true) {
+                    self.asks.push(Ask::CancelOp(op.id));
+                }
+                ui.c.unlayer();
             }
-            ui.say(s, rect(b.x + 40.0, b.y, b.w - 50.0, b.h), 13.0, 500, ui.p.text);
-            ui.c.unlayer();
-            ui.again(ui.i.now + 0.016);
         }
         if let Some((s, at, bad)) = self.say.clone() {
             let age = ui.i.now - at;
@@ -2818,6 +3080,56 @@ impl Files {
             }
         }
     }
+    fn draw_conflict(&mut self, ui: &mut Ui, size: (f32, f32)) {
+        let Some(mut c) = self.conflict.clone() else { return };
+        for k in &ui.i.keys {
+            if *k == Key::Escape {
+                self.asks.push(Ask::ResolveConflict { id: c.id, choice: ConflictChoice::Cancel, apply_all: c.apply_all });
+                self.conflict = None;
+                return;
+            }
+        }
+        let t = ui.since(c.born, 0.2);
+        ui.c.fill(rect(0.0, 0.0, size.0, size.1), 0.0, Color::BLACK.alpha(0.38 * t));
+        let (w, h) = ((size.0 - 40.0).min(480.0), 218.0);
+        let r = rect((size.0 - w) / 2.0, (size.1 - h) / 2.0 + (1.0 - t) * 12.0, w, h);
+        ui.c.layer(t);
+        ui.float(r, 20.0);
+        let mut a = r.inset(22.0, 18.0);
+        let title = if c.is_dir { "Folder already exists" } else { "File already exists" };
+        ui.say(title, a.cut_top(26.0), 16.0, 600, ui.p.text);
+        a.cut_top(4.0);
+        ui.say(name_of(&c.path), a.cut_top(22.0), 13.5, 500, ui.p.text);
+        ui.say(&parent_of(&c.path).unwrap_or_default(), a.cut_top(20.0), 12.0, 400, ui.p.dim);
+        a.cut_top(12.0);
+        let mut row = a.cut_top(28.0);
+        if ui.toggle(id("conflict_all"), row.cut_left(42.0), c.apply_all) {
+            c.apply_all = !c.apply_all;
+            self.conflict = Some(c.clone());
+        }
+        row.cut_left(8.0);
+        ui.say("Apply to all remaining items", row, 12.5, 400, ui.p.dim);
+        a.cut_top(14.0);
+        let mut btns = a.cut_top(34.0);
+        let mut picked = None;
+        for (key, label, choice, strong) in [
+            ("c_replace", "Replace", ConflictChoice::Replace, true),
+            ("c_keep", "Keep both", ConflictChoice::KeepBoth, false),
+            ("c_skip", "Skip", ConflictChoice::Skip, false),
+            ("c_cancel", "Cancel", ConflictChoice::Cancel, false),
+        ] {
+            let bw = (btns.w / 4.0 - 6.0).max(70.0);
+            if ui.button(key, btns.cut_left(bw), label, strong, true) {
+                picked = Some(choice);
+            }
+            btns.cut_left(8.0);
+        }
+        ui.c.unlayer();
+        if let Some(choice) = picked {
+            self.asks.push(Ask::ResolveConflict { id: c.id, choice, apply_all: c.apply_all });
+            self.conflict = None;
+        }
+    }
     /// A large look at one thing, with the space bar.
     fn draw_glance(&mut self, ui: &mut Ui, size: (f32, f32)) {
         let Some((path, at)) = self.glance.clone() else { return };
@@ -2832,6 +3144,14 @@ impl Files {
                 Key::Enter => {
                     self.glance = None;
                     return self.open(false, ui.i.now, &mut ui.out.cmds);
+                }
+                Key::PageDown => {
+                    self.glance_scroll.to += (size.1 - 180.0).max(120.0);
+                    continue;
+                }
+                Key::PageUp => {
+                    self.glance_scroll.to -= (size.1 - 180.0).max(120.0);
+                    continue;
                 }
                 Key::Left | Key::Up => -1,
                 Key::Right | Key::Down => 1,
@@ -2873,7 +3193,21 @@ impl Files {
         let text = self.texts.get(&path).cloned().flatten();
         if let Some(s) = text {
             ui.c.fill(a, 12.0, ui.p.well);
-            ui.c.paragraph(&s, a.inset(18.0, 14.0), Text { size: 13.0, weight: 400, color: ui.p.text.alpha(0.92), align: Align::Left });
+            let inner = a.inset(18.0, 14.0);
+            let lines = wrap_lines(&s, (inner.w - 14.0).max(60.0), 13.0, ui);
+            let line_h = 19.0;
+            let total = lines.len() as f32 * line_h + 28.0;
+            ui.clip(a);
+            let first = ((self.glance_scroll.at - 14.0) / line_h).floor().max(0.0) as usize;
+            let vis = (a.h / line_h).ceil() as usize + 2;
+            for (idx, line) in lines.iter().enumerate().skip(first).take(vis) {
+                let ly = inner.y + idx as f32 * line_h - self.glance_scroll.at;
+                ui.say(line, rect(inner.x, ly, inner.w - 12.0, line_h), 13.0, 400, ui.p.text.alpha(0.92));
+            }
+            let mut sc = self.glance_scroll;
+            sc.run(ui, "glance", a, total);
+            self.glance_scroll = sc;
+            ui.unclip();
         } else {
             self.draw_sign(
                 ui,
@@ -2893,6 +3227,53 @@ impl Files {
             self.glance = None;
         }
     }
+}
+
+fn wrap_lines<'a>(s: &'a str, max_w: f32, size: f32, ui: &Ui) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for para in s.split('\n') {
+        let line = para.trim_end_matches('\r');
+        if line.is_empty() || ui.width(line, size, 400) <= max_w {
+            out.push(line);
+            continue;
+        }
+        let mut start = 0;
+        while start < line.len() {
+            if ui.width(&line[start..], size, 400) <= max_w {
+                out.push(&line[start..]);
+                break;
+            }
+            let mut last_ok = start;
+            let mut split = None;
+            for (rel, ch) in line[start..].char_indices() {
+                let idx = start + rel;
+                let end = idx + ch.len_utf8();
+                if ui.width(&line[start..end], size, 400) > max_w {
+                    split = Some(if last_ok > start {
+                        last_ok
+                    } else if idx > start {
+                        idx
+                    } else {
+                        end
+                    });
+                    break;
+                }
+                if ch == ' ' {
+                    last_ok = end;
+                }
+            }
+            let Some(split) = split else {
+                out.push(&line[start..]);
+                break;
+            };
+            out.push(line[start..split].trim_end());
+            start = split;
+            while start < line.len() && line[start..].starts_with(' ') {
+                start += 1;
+            }
+        }
+    }
+    out
 }
 
 struct Layout {

@@ -1,15 +1,23 @@
 //! Notifications that other apps show.
 use crate::sqlite::Db;
+use crate::util::{Event as WinEvent, WatchGuard};
 use crate::Post;
 use sheen_core::looks::Looks;
 use sheen_core::toast::{face, lines, link, Face};
-use std::collections::HashSet;
-use std::ffi::CStr;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::CString;
 use std::fs::File;
-use std::path::PathBuf;
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::time::{Duration, SystemTime};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Storage::FileSystem::{
+    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+};
+use windows::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
 use windows::UI::Notifications::Management::*;
 use windows::UI::Notifications::*;
 
@@ -33,6 +41,7 @@ pub enum Event {
     /// Everything there is, and which of it is new.
     All(Vec<Note>, Vec<u32>),
 }
+
 #[derive(Clone, Copy, Debug)]
 pub enum Cmd {
     Look,
@@ -40,13 +49,34 @@ pub enum Cmd {
     Clear,
 }
 
+static WATCH_GUARD: Mutex<Option<WatchGuard>> = Mutex::new(None);
+
+struct DirWatch(HANDLE);
+unsafe impl Send for DirWatch {}
+impl DirWatch {
+    fn open(dir: &Path) -> Option<Self> {
+        let h = unsafe { FindFirstChangeNotificationW(&HSTRING::from(dir.as_os_str()), false, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE) }.ok()?;
+        (!h.is_invalid()).then_some(Self(h))
+    }
+    fn next(&self) -> bool {
+        unsafe { FindNextChangeNotification(self.0).is_ok() }
+    }
+}
+impl Drop for DirWatch {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = FindCloseChangeNotification(self.0);
+            }
+        }
+    }
+}
+
 /// The list that Windows itself keeps.
 fn database() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\Windows\Notifications\wpndatabase.db"))
 }
 type Stamp = (u64, SystemTime);
-/// Changes whenever a notification comes or goes, and costs next to nothing to ask for. The time in the
-/// folder lags behind, only an open file tells the real one.
 fn stamp() -> Option<(Stamp, Option<Stamp>)> {
     let of = |p: PathBuf| {
         let m = File::open(p).ok()?.metadata().ok()?;
@@ -62,30 +92,61 @@ fn filetime_to_unix(s: &str) -> Option<i64> {
     (ticks >= 11_644_473_600 * 10_000_000).then(|| ticks / 10_000_000 - 11_644_473_600)
 }
 
+fn batch_query(ids: &[u32]) -> Option<CString> {
+    if ids.is_empty() {
+        return None;
+    }
+    let mut sql = String::from("SELECT n.Id, n.Payload, h.PrimaryId, n.ArrivalTime FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Id IN (");
+    for (i, id) in ids.iter().enumerate() {
+        if i > 0 {
+            sql.push(',');
+        }
+        sql.push_str(&id.to_string());
+    }
+    sql.push_str(") ORDER BY n.ArrivalTime DESC");
+    CString::new(sql).ok()
+}
+
+/// Read notifications from the Windows notification database in a single batched `WHERE Id IN (...)` query.
+pub fn read_from_db(db_path: &Path, ids: &[u32], known: &[Note]) -> Option<Vec<Note>> {
+    if ids.is_empty() {
+        return Some(vec![]);
+    }
+    let sql = batch_query(ids)?;
+    let db = Db::open(db_path)?;
+    let rows = db.rows(&sql, 0)?;
+    let mut by_id: HashMap<u32, Note> = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let Ok([id_str, xml, sender, at]) = <[String; 4]>::try_from(row) else { continue };
+        let Ok(id) = id_str.trim().parse::<u32>() else { continue };
+        if by_id.contains_key(&id) {
+            continue;
+        }
+        let mut lines = lines(&xml);
+        let title = if lines.is_empty() { String::new() } else { lines.remove(0) };
+        by_id.insert(
+            id,
+            Note {
+                id,
+                app: known.iter().find(|n| n.aumid == sender).map_or_else(|| crate::apps::sender_name(&sender), |n| n.app.clone()),
+                aumid: sender,
+                title,
+                body: lines.join("\n"),
+                at: filetime_to_unix(&at).unwrap_or(0),
+                face: face(&xml),
+                link: link(&xml),
+            },
+        );
+    }
+    Some(ids.iter().filter_map(|id| by_id.remove(id)).collect())
+}
+
 /// Read them from the list that Windows itself keeps. The official way to the words of a notification brings
 /// some builds of Windows 11 down, along with whoever asked, as soon as there are three of them. It also leaves
 /// out the pictures. `None` when the list cannot be read or looks different than expected. `known` are those
 /// from the last time.
 fn read(ids: &[u32], known: &[Note]) -> Option<Vec<Note>> {
-    const ONE: &CStr = c"SELECT n.Payload, h.PrimaryId, n.ArrivalTime FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Id = ?1 ORDER BY n.ArrivalTime DESC LIMIT 1";
-    let db = Db::open(&database()?)?;
-    let mut out = vec![];
-    for id in ids {
-        let Some([xml, sender, at]) = db.rows(ONE, *id as i64)?.pop().and_then(|r| <[String; 3]>::try_from(r).ok()) else { continue };
-        let mut lines = lines(&xml);
-        let title = if lines.is_empty() { String::new() } else { lines.remove(0) };
-        out.push(Note {
-            id: *id,
-            app: known.iter().find(|n| n.aumid == sender).map_or_else(|| crate::apps::sender_name(&sender), |n| n.app.clone()),
-            aumid: sender,
-            title,
-            body: lines.join("\n"),
-            at: filetime_to_unix(&at).unwrap_or(0),
-            face: face(&xml),
-            link: link(&xml),
-        });
-    }
-    Some(out)
+    read_from_db(&database()?, ids, known)
 }
 /// The official way, in case the other one stops working.
 fn ask(n: &UserNotification) -> Result<Note> {
@@ -114,36 +175,97 @@ fn ask(n: &UserNotification) -> Result<Note> {
 }
 
 pub fn start(post: Post<Event>) -> Sender<Cmd> {
-    let (tx, rx) = channel();
-    crate::util::thread("notifications", move || {
-        let Ok(l) = UserNotificationListener::Current() else { return post(Event::Denied) };
+    stop();
+    let (user_tx, user_rx) = channel::<Cmd>();
+    let Ok(stop_evt) = WinEvent::new_manual(None) else {
+        return user_tx;
+    };
+    let Ok(cmd_wake) = WinEvent::new_auto(None) else {
+        return user_tx;
+    };
+    let stop_evt = Arc::new(stop_evt);
+    let cmd_wake = Arc::new(cmd_wake);
+    let queue: Arc<Mutex<VecDeque<Option<Cmd>>>> = Arc::new(Mutex::new(VecDeque::new()));
+
+    let q_relay = queue.clone();
+    let wake_relay = cmd_wake.clone();
+    let _ = std::thread::Builder::new().name("notifications-rx".into()).stack_size(128 * 1024).spawn(move || {
+        while let Ok(cmd) = user_rx.recv() {
+            q_relay.lock().unwrap_or_else(|e| e.into_inner()).push_back(Some(cmd));
+            let _ = wake_relay.set();
+        }
+        q_relay.lock().unwrap_or_else(|e| e.into_inner()).push_back(None);
+        let _ = wake_relay.set();
+    });
+
+    let stop_w = stop_evt.clone();
+    let wake_w = cmd_wake.clone();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_w = stopped.clone();
+    let Ok(handle) = std::thread::Builder::new().name("notifications".into()).stack_size(512 * 1024).spawn(move || {
+        let _com = crate::util::CoInitGuard::mta();
+        let Ok(l) = UserNotificationListener::Current() else {
+            post(Event::Denied);
+            return;
+        };
         let allowed = |s: Result<UserNotificationListenerAccessStatus>| s.is_ok_and(|s| s == UserNotificationListenerAccessStatus::Allowed);
         if !allowed(l.GetAccessStatus()) && !allowed(l.RequestAccessAsync().and_then(|a| a.join())) {
             post(Event::Denied);
         }
+        let mut dir_watch = database().and_then(|p| p.parent().and_then(DirWatch::open));
         let mut last: Vec<Note> = vec![];
-        // What there was at the last look, words or not.
         let (mut looked, mut late): (Vec<u32>, u32) = (vec![], 0);
         let mut seen: Option<HashSet<u32>> = None;
         let mut looks = Looks::default();
-        loop {
-            // The change event only works for packaged apps, so look every now and then. Every notification
-            // there is costs several calls into another process, so ask first whether anything was written.
-            match rx.recv_timeout(Duration::from_millis(1500)) {
-                Ok(Cmd::Remove(id)) => {
-                    let _ = l.RemoveNotification(id);
+        let mut first = true;
+        while !stopped_w.load(Relaxed) {
+            if !first {
+                let mut handles = vec![stop_w.handle(), wake_w.handle()];
+                if let Some(dw) = &dir_watch {
+                    handles.push(dw.0);
+                }
+                let timeout = if late > 0 { 150 } else { INFINITE };
+                let r = unsafe { WaitForMultipleObjects(&handles, false, timeout) };
+                if r == WAIT_OBJECT_0 || stopped_w.load(Relaxed) {
+                    break;
+                }
+                if r.0 == WAIT_OBJECT_0.0 + 2 {
+                    if let Some(dw) = &dir_watch {
+                        if !dw.next() {
+                            dir_watch = None;
+                        }
+                    }
                     looks.again();
                 }
-                Ok(Cmd::Clear) => {
-                    let _ = l.ClearNotifications();
-                    looks.again();
-                }
-                Ok(Cmd::Look) => looks.again(),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(_) => break,
             }
-            // Before the look: what is written during it counts for the next one.
-            if !looks.due(stamp()) {
+            first = false;
+            let mut disconnected = false;
+            loop {
+                let cmd = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                match cmd {
+                    Some(Some(Cmd::Remove(id))) => {
+                        let _ = l.RemoveNotification(id);
+                        looks.again();
+                    }
+                    Some(Some(Cmd::Clear)) => {
+                        let _ = l.ClearNotifications();
+                        looks.again();
+                    }
+                    Some(Some(Cmd::Look)) => looks.again(),
+                    Some(None) => {
+                        disconnected = true;
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            if disconnected || stopped_w.load(Relaxed) {
+                break;
+            }
+            if dir_watch.is_some() && late == 0 && !looks.due(stamp()) {
+                continue;
+            }
+            if dir_watch.is_none() && !looks.due(stamp()) {
                 continue;
             }
             if !allowed(l.GetAccessStatus()) {
@@ -167,7 +289,6 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
                 }
                 None => list.into_iter().filter_map(|n| ask(&n).ok()).collect(),
             };
-            // One that is not written down yet is there the next time. If it never is, that is that.
             late = if now.len() < ids.len() && late < 5 { late + 1 } else { 0 };
             looked = if late == 0 {
                 ids
@@ -178,7 +299,6 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
             now.retain(|n| !n.title.is_empty() || !n.body.is_empty());
             now.sort_by_key(|n| std::cmp::Reverse(n.at));
             let ids: HashSet<u32> = now.iter().map(|n| n.id).collect();
-            // What was there before we started is not news.
             let new = seen.as_ref().map_or(vec![], |s| ids.difference(s).copied().collect());
             seen = Some(ids);
             if now != last {
@@ -186,8 +306,21 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
                 post(Event::All(now, new));
             }
         }
-    });
-    tx
+    }) else {
+        return user_tx;
+    };
+    *WATCH_GUARD.lock().unwrap_or_else(|e| e.into_inner()) = Some(WatchGuard::new(handle, move || {
+        stopped.store(true, Relaxed);
+        let _ = stop_evt.set();
+    }));
+    user_tx
+}
+
+/// Stop the notification watcher and join its worker thread.
+pub fn stop() {
+    if let Some(g) = WATCH_GUARD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        g.stop();
+    }
 }
 
 #[cfg(test)]
@@ -200,5 +333,13 @@ mod tests {
         assert_eq!(filetime_to_unix("0"), None);
         assert_eq!(filetime_to_unix("116444736000000000"), Some(0));
         assert_eq!(filetime_to_unix(" 133000000000000000 "), Some(1_655_526_400));
+    }
+
+    #[test]
+    fn batch_query_builds_single_in_clause() {
+        assert!(batch_query(&[]).is_none());
+        let sql = batch_query(&[10, 42, 7]).unwrap().into_string().unwrap();
+        assert!(sql.contains("WHERE n.Id IN (10,42,7)"));
+        assert!(sql.contains("ORDER BY n.ArrivalTime DESC"));
     }
 }

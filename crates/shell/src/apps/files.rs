@@ -1,10 +1,12 @@
 //! The file manager as a window: it passes the questions of `sheen_apps::files` on to whoever can answer them.
 use super::window::{self, App, Errand, Kind};
 use super::{disk, hand, ops, Link};
-use sheen_apps::files::{Answer, Ask, Files, Kept, Msg, Op, Pic, Place, Wish};
+use sheen_apps::files::{Answer, Ask, Files, Kept, Msg, Op, OpId, Pic, Place, Wish, WishKind};
+use sheen_apps::raw;
 use sheen_apps::ui::{Input, Out};
 use sheen_apps::{Canvas, Palette, Picture};
 use sheen_platform::{asking, util};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
@@ -13,6 +15,12 @@ use windows::Win32::System::Com::*;
 
 pub const ID: &str = "Sheen.Files";
 const KEPT: &str = "files.json";
+type OpMap = Arc<Mutex<HashMap<OpId, Arc<ops::OpControl>>>>;
+static NEXT_OP_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_op_id() -> OpId {
+    OpId(0x8000_0000_0000_0000 | NEXT_OP_ID.fetch_add(1, Relaxed))
+}
 
 /// Pictures that are wanted. The last one asked for is the first to be made: it is what is looked at now.
 #[derive(Default)]
@@ -30,6 +38,7 @@ struct FilesApp {
     /// The search that is under way; any other one is over.
     search: Arc<AtomicU64>,
     wanted: Arc<Wanted>,
+    ops: OpMap,
 }
 /// What was chosen for another program. It gets it once the window is closed.
 static ANSWER: Mutex<Option<Answer>> = Mutex::new(None);
@@ -66,10 +75,13 @@ fn painters(wanted: &Arc<Wanted>, link: &Link<Msg>) {
 }
 
 impl FilesApp {
-    fn op(link: &Link<Msg>, op: Op) {
-        let (link, busy) = (link.clone(), ops::Busy::new());
+    fn op(link: &Link<Msg>, ops: &OpMap, id: OpId, op: Op) {
+        let ctrl = ops::OpControl::new();
+        ops.lock().unwrap_or_else(|e| e.into_inner()).insert(id, ctrl.clone());
+        let (link, ops, busy) = (link.clone(), ops.clone(), ops::Busy::new());
         apart("files", move || {
-            let m = ops::run(link.win, op);
+            let m = ops::run_with(link.win, id, op, Some(link.clone()), Some(ctrl));
+            ops.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             drop(busy);
             link.send(m);
         });
@@ -118,10 +130,20 @@ impl FilesApp {
                     self.watched = if self.watch.is_some() { dir } else { None };
                 }
             }
-            Ask::Op(op) => Self::op(&link, op),
+            Ask::Op(id, op) => Self::op(&link, &self.ops, id, op),
+            Ask::CancelOp(id) => {
+                if let Some(ctrl) = self.ops.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned() {
+                    ctrl.cancel();
+                }
+            }
+            Ask::ResolveConflict { id, choice, apply_all } => {
+                if let Some(ctrl) = self.ops.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned() {
+                    ctrl.resolve_conflict(choice, apply_all);
+                }
+            }
             Ask::Open(v) => apart("open", move || {
                 if let Some(e) = hand::open(link.win, &v) {
-                    link.send(Msg::Done { made: vec![], undo: None, error: Some(e) });
+                    link.send(Msg::Done { id: next_op_id(), made: vec![], undo: None, error: Some(e) });
                 }
             }),
             Ask::Clip { paths, cut } => {
@@ -130,11 +152,12 @@ impl FilesApp {
                 }))
             }
             Ask::Paste { into } => {
+                let ops = self.ops.clone();
                 return Some(Box::new(move |h| {
                     if let Some(op) = hand::paste(h, &into) {
-                        Self::op(&link, op);
+                        Self::op(&link, &ops, next_op_id(), op);
                     }
-                }))
+                }));
             }
             Ask::Say(s) => {
                 return Some(Box::new(move |h| {
@@ -159,7 +182,7 @@ impl FilesApp {
             Ask::EmptyBin => {
                 return Some(Box::new(move |h| {
                     hand::empty_bin(h);
-                    link.send(Msg::Done { made: vec![], undo: None, error: None });
+                    link.send(Msg::Done { id: next_op_id(), made: vec![], undo: None, error: None });
                 }))
             }
             Ask::Glance(p) => util::thread("glance", move || {
@@ -229,8 +252,8 @@ pub fn run(what: &str, choose: Option<String>) -> windows::core::Result<()> {
         "bin" => Place::Bin,
         p => {
             // Windows hands folders over in several ways.
-            let p = p.trim().trim_matches('"');
-            let p = if p.len() == 2 && p.ends_with(':') { format!("{p}\\") } else { p.replace('/', "\\") };
+            let p = raw::display_path(p.trim().trim_matches('"'));
+            let p = if p.len() == 2 && p.ends_with(':') { format!("{p}\\") } else { p };
             Place::Folder(if p.len() > 3 { p.trim_end_matches('\\').into() } else { p })
         }
     };
@@ -243,10 +266,12 @@ fn app(win: isize, make: impl FnOnce(&str) -> Files, ready: impl FnOnce(&Link<Ms
     let wanted = Arc::<Wanted>::default();
     painters(&wanted, &link);
     let kept = std::fs::read_to_string(crate::app::file(KEPT)).unwrap_or_default();
+    let ops = OpMap::default();
     let post = link.clone();
-    hand::accept(win, Box::new(move |op| FilesApp::op(&post, op)));
+    let post_ops = ops.clone();
+    hand::accept(win, Box::new(move |op| FilesApp::op(&post, &post_ops, next_op_id(), op)));
     ready(&link);
-    Box::new(FilesApp { f: make(&kept), link, news, watch: None, watched: None, has_sides: false, search: Default::default(), wanted })
+    Box::new(FilesApp { f: make(&kept), link, news, watch: None, watched: None, has_sides: false, search: Default::default(), wanted, ops })
 }
 
 /// Choose files for the program that opened this dialog of Windows. The dialog is there all the time, but cannot be seen.
@@ -255,18 +280,33 @@ pub fn ask(dialog: isize) -> windows::core::Result<()> {
         return Ok(());
     }
     let owner = asking::owner(dialog);
-    let kind = Kind { class: w!("SheenAsk"), app_id: ID, icon: 2, name: "Choose a file", size: (1040.0, 680.0), least: (560.0, 380.0), over: Some(owner.unwrap_or(dialog)) };
+    // Upfront `Wish` resolution before/as the picker opens so mode (Open / Save / Folder) and filters are active from frame 0.
+    let asked = asking::read(dialog);
+    let mode = match asked.mode {
+        asking::DialogKind::Open => WishKind::Open,
+        asking::DialogKind::Save => WishKind::Save,
+        asking::DialogKind::Folder => WishKind::Folder,
+    };
+    let wish = Wish { many: asked.many, kinds: asked.kinds, kind: asked.kind, mode };
+    let title = match mode {
+        WishKind::Save => "Save file",
+        WishKind::Folder => "Choose a folder",
+        WishKind::Open => {
+            if wish.many {
+                "Choose files"
+            } else {
+                "Choose a file"
+            }
+        }
+    };
+    let kind = Kind { class: w!("SheenAsk"), app_id: ID, icon: 2, name: title, size: (1040.0, 680.0), least: (560.0, 380.0), over: Some(owner.unwrap_or(dialog)) };
     let done = window::run(kind, move |win| {
         let make = |kept: &str| {
-            let last = serde_json::from_str::<Kept>(kept).unwrap_or_default().asked;
-            Files::asking(kept, if std::path::Path::new(&last).is_dir() { Place::Folder(last) } else { Place::Home })
+            let last = raw::display_path(&serde_json::from_str::<Kept>(kept).unwrap_or_default().asked);
+            let lp = raw::long_path(&last);
+            Files::asking_wish(kept, if !last.is_empty() && std::path::Path::new(&lp).is_dir() { Place::Folder(last) } else { Place::Home }, wish)
         };
-        app(win, make, |link| {
-            let link = link.clone();
-            util::thread("wish", move || {
-                let a = asking::read(dialog);
-                link.send(Msg::Wish(Wish { many: a.many, kinds: a.kinds, kind: a.kind }));
-            });
+        app(win, make, |_| {
             // A click on the program that waits brings its dialog forward, and nobody can see that one.
             util::thread("dialog", move || asking::follow(dialog, move || sheen_platform::wins::activate(win), move || window::shut(win)));
         })

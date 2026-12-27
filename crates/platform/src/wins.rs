@@ -179,10 +179,13 @@ impl Lister {
                 Some(Win { hwnd: id(h), title: t, aumid: o.aumid, exe: o.exe, pid: o.pid, minimized: unsafe { IsIconic(h).as_bool() }, monitor })
             })
             .collect();
-        let live: std::collections::HashSet<isize> = out.iter().map(|w| w.hwnd).collect();
-        owners.retain(|h, _| live.contains(h));
+        prune_owners(&mut owners, |h, o| unsafe { IsWindow(Some(hwnd(h))).as_bool() } && pid(hwnd(h)) == o.frame_pid);
         out
     }
+}
+
+fn prune_owners(owners: &mut HashMap<isize, Owner>, still_valid: impl Fn(isize, &Owner) -> bool) {
+    owners.retain(|h, o| still_valid(*h, o));
 }
 
 pub fn foreground() -> isize {
@@ -511,13 +514,14 @@ const MOVES: Duration = Duration::from_millis(50);
 
 thread_local! {
     static POST: RefCell<Option<Post<Change>>> = const { RefCell::new(None) };
-    static FOLLOWED: Cell<Option<HWINEVENTHOOK>> = const { Cell::new(None) };
+    static FOLLOWED: RefCell<Option<crate::util::WinEventGuard>> = const { RefCell::new(None) };
     static MOVED: Cell<Option<Instant>> = const { Cell::new(None) };
     static SHOWN: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 static FOLLOW_ATTACHED: AtomicBool = AtomicBool::new(false);
 static WATCH_THREAD: AtomicU32 = AtomicU32::new(0);
+static WATCH_GUARD: std::sync::Mutex<Option<crate::util::WatchGuard>> = std::sync::Mutex::new(None);
 
 fn sync_follow_hint() {
     if FOLLOW.load(Relaxed) != FOLLOW_ATTACHED.load(Relaxed) {
@@ -530,8 +534,8 @@ fn sync_follow_hint() {
     }
 }
 
-/// Watch for what the shell hook does not report. Runs on its own thread; costs nothing while nothing happens.
-pub fn watch(post: Post<Change>) {
+/// Watch for what the shell hook does not report and return an RAII guard that stops and joins on drop.
+pub fn watch_guarded(post: Post<Change>) -> crate::util::WatchGuard {
     unsafe extern "system" fn hook(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
         if obj != OBJID_WINDOW.0 || child != 0 || h.is_invalid() {
             return;
@@ -591,26 +595,33 @@ pub fn watch(post: Post<Change>) {
     /// Places are reported for everything that moves, the pointer included, so listen to one thread only.
     fn follow(h: HWND) {
         unsafe {
-            if let Some(old) = FOLLOWED.take() {
-                let _ = UnhookWinEvent(old);
-            }
+            FOLLOWED.set(None);
             let on = FOLLOW.load(Relaxed);
             FOLLOW_ATTACHED.store(on, Relaxed);
             if on {
                 let thread = GetWindowThreadProcessId(h, None);
                 if thread != 0 {
                     let e = EVENT_OBJECT_LOCATIONCHANGE;
-                    let hk = SetWinEventHook(e, e, None, Some(hook), 0, thread, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-                    if !hk.is_invalid() {
-                        FOLLOWED.set(Some(hk));
-                    }
+                    FOLLOWED.set(crate::util::WinEventGuard::install(e, e, Some(hook), 0, thread, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS));
                 }
             }
         }
     }
-    crate::util::thread("windows", move || unsafe {
+    let (tid_tx, tid_rx) = std::sync::mpsc::channel::<u32>();
+    let stopped = std::sync::Arc::new(AtomicBool::new(false));
+    let stopped_w = stopped.clone();
+    let Ok(handle) = std::thread::Builder::new().name("windows".into()).stack_size(512 * 1024).spawn(move || unsafe {
+        let _com = crate::util::CoInitGuard::mta();
+        let mut m = MSG::default();
+        // Force Win32 message-queue creation before publishing `tid` so rapid `PostThreadMessageW(WM_QUIT)` never fails.
+        let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+        let tid = GetCurrentThreadId();
+        let _ = tid_tx.send(tid);
+        if stopped_w.load(Relaxed) {
+            return;
+        }
         POST.set(Some(post));
-        WATCH_THREAD.store(GetCurrentThreadId(), Relaxed);
+        WATCH_THREAD.store(tid, Relaxed);
         let mut hooks = Vec::new();
         for (a, b) in [
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
@@ -619,30 +630,49 @@ pub fn watch(post: Post<Change>) {
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
         ] {
-            let hk = SetWinEventHook(a, b, None, Some(hook), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-            if !hk.is_invalid() {
+            if let Some(hk) = crate::util::WinEventGuard::install(a, b, Some(hook), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) {
                 hooks.push(hk);
             }
         }
         follow(GetForegroundWindow());
-        let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).0 > 0 {
+        while !stopped_w.load(Relaxed) && GetMessageW(&mut m, None, 0, 0).0 > 0 {
             if m.message == WM_APP {
                 follow(GetForegroundWindow());
             } else {
                 DispatchMessageW(&m);
             }
         }
-        for hk in hooks {
-            let _ = UnhookWinEvent(hk);
-        }
-        if let Some(old) = FOLLOWED.take() {
-            let _ = UnhookWinEvent(old);
-        }
+        drop(hooks);
+        FOLLOWED.set(None);
         FOLLOW_ATTACHED.store(false, Relaxed);
         WATCH_THREAD.store(0, Relaxed);
         POST.set(None);
-    });
+    }) else {
+        return crate::util::WatchGuard::empty();
+    };
+    let tid = tid_rx.recv().unwrap_or(0);
+    crate::util::WatchGuard::new(handle, move || {
+        stopped.store(true, Relaxed);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    })
+}
+
+/// Watch for what the shell hook does not report. Runs on its own thread; costs nothing while nothing happens.
+pub fn watch(post: Post<Change>) {
+    stop();
+    let guard = watch_guarded(post);
+    *WATCH_GUARD.lock().unwrap_or_else(|e| e.into_inner()) = Some(guard);
+}
+
+/// Stop the window watcher installed by `watch` and join its thread.
+pub fn stop() {
+    if let Some(g) = WATCH_GUARD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        g.stop();
+    }
 }
 
 /// A readable name for a program without one: its file description, else the file name.
@@ -729,5 +759,27 @@ mod tests {
         assert!(is_frame_host(r"C:\Windows\System32\ApplicationFrameHost.exe"));
         assert!(is_frame_host(r"C:\Windows\System32\applicationframehost.exe"));
         assert!(!is_frame_host(r"C:\Windows\System32\notepad.exe"));
+    }
+    #[test]
+    fn prune_owners_preserves_cloaked_windows_until_destroyed_or_reused() {
+        let mut owners = HashMap::new();
+        owners.insert(101, Owner { aumid: "app1".into(), exe: "a.exe".into(), pid: 10, frame_pid: 10 });
+        owners.insert(102, Owner { aumid: "app2".into(), exe: "b.exe".into(), pid: 20, frame_pid: 20 });
+        owners.insert(103, Owner { aumid: "app3".into(), exe: "c.exe".into(), pid: 30, frame_pid: 30 });
+        // 101 is cloaked on another desktop (still IsWindow & pid 10); 102 was destroyed; 103 was reused by pid 99.
+        prune_owners(&mut owners, |h, o| match h {
+            101 => o.frame_pid == 10,
+            103 => o.frame_pid == 99,
+            _ => false,
+        });
+        assert!(owners.contains_key(&101));
+        assert!(!owners.contains_key(&102));
+        assert!(!owners.contains_key(&103));
+    }
+    #[test]
+    fn watch_guarded_stops_and_cleans_up_deterministically() {
+        let g = watch_guarded(std::sync::Arc::new(|_| {}));
+        g.stop();
+        assert_eq!(WATCH_THREAD.load(Relaxed), 0);
     }
 }

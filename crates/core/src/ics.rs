@@ -1,5 +1,6 @@
 //! Reads calendars in iCalendar form and lists what happens between two days.
 use crate::date::{Date, DAY};
+use crate::tz;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event {
@@ -12,15 +13,19 @@ pub struct Event {
 }
 
 #[derive(Default, Clone)]
-struct Raw<'a> {
+struct Raw {
     title: String,
     place: String,
     /// By the clocks of its zone. The other times are local seconds.
-    start: Option<(i64, bool, Option<&'a Zone>)>,
+    start: Option<(i64, bool, Option<usize>)>,
     end: Option<i64>,
     length: Option<i64>,
     rule: String,
+    rdates: Vec<i64>,
     skip: Vec<i64>,
+    skip_days: Vec<Date>,
+    skip_all_day: Vec<Date>,
+    skip_ranges: Vec<(i64, i64)>,
     recurrence_id: Option<i64>,
     uid: String,
     cancelled: bool,
@@ -61,6 +66,7 @@ fn offset(v: &str) -> Option<i64> {
 #[derive(Default)]
 struct Zone {
     name: String,
+    base: i64,
     /// When its clocks change, in UTC, and how far ahead of UTC they are before and after.
     changes: Vec<(i64, i64, i64)>,
 }
@@ -68,7 +74,7 @@ struct Zone {
 impl Zone {
     fn ahead(&self, changed: usize) -> i64 {
         match changed {
-            0 => self.changes.first().map_or(0, |c| c.1),
+            0 => self.changes.first().map_or(self.base, |c| c.1),
             n => self.changes[n - 1].2,
         }
     }
@@ -86,8 +92,8 @@ impl Zone {
 /// The time zones a calendar describes, with the changes of their clocks until `hi`.
 fn zones(text: &str, hi: i64) -> Vec<Zone> {
     // UTC needs no description.
-    let mut all = vec![Zone { name: "UTC".into(), changes: vec![] }];
-    for block in text.split("\nBEGIN:VTIMEZONE\n").skip(1) {
+    let mut all = vec![Zone { name: "UTC".into(), base: 0, changes: vec![] }];
+    for block in text.split("BEGIN:VTIMEZONE\n").skip(1) {
         let block = block.split("\nEND:VTIMEZONE").next().unwrap_or("");
         let mut zone = Zone::default();
         // Standard time and summer time have a part each.
@@ -100,7 +106,7 @@ fn zones(text: &str, hi: i64) -> Vec<Zone> {
                     "TZOFFSETTO" => to = offset(val),
                     "DTSTART" => start = stamp(val, &|u| u),
                     "RRULE" => rule = val,
-                    "RDATE" => dates.extend(val.split(',').filter_map(|v| stamp(v, &|u| u))),
+                    "RDATE" => dates.extend(val.split(',').filter_map(|v| stamp(v.trim(), &|u| u))),
                     _ => {}
                 }
             }
@@ -116,6 +122,16 @@ fn zones(text: &str, hi: i64) -> Vec<Zone> {
         }
     }
     all
+}
+
+fn resolve_zone(zones: &mut Vec<Zone>, name: &str, min_year: i32, max_year: i32) -> Option<usize> {
+    if let Some(idx) = zones.iter().position(|z| z.name.eq_ignore_ascii_case(name)) {
+        return Some(idx);
+    }
+    let (base, changes) = tz::changes(name, min_year, max_year)?;
+    let idx = zones.len();
+    zones.push(Zone { name: name.to_string(), base, changes });
+    Some(idx)
 }
 
 /// `20261224T150000Z`, `20261224T150000`, `20261224`. Returns local seconds and "is a whole day".
@@ -160,22 +176,36 @@ fn length(v: &str) -> Option<i64> {
     (any && num.is_empty()).then_some(total)
 }
 
+fn has_value_date(params: &str) -> bool {
+    params.split(';').filter_map(|p| p.split_once('=')).any(|(k, v)| k.eq_ignore_ascii_case("VALUE") && v.trim_matches('"').eq_ignore_ascii_case("DATE"))
+}
+
 /// Everything touching `from..to` (days, `to` excluded). `to_local` turns UTC seconds into local ones.
 pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -> Vec<Event> {
     let unfolded = text.replace("\r\n", "\n").replace("\n ", "").replace("\n\t", "");
     let (lo, hi) = (from.days() * DAY, to.days() * DAY);
     // No two clocks in the world are further apart.
     const APART: i64 = 2 * DAY;
-    let zones = zones(&unfolded, hi + APART);
-    // A time, whether it is a whole day, and the zone it is written in. Whole days are the same everywhere, and a time in a
-    // zone nobody has described is taken as a local one.
-    let read = |params: &str, val: &str| {
+    let mut zones = zones(&unfolded, hi + APART);
+    let min_year = 1970.min(from.y - 2);
+    let max_year = to.y.max(2040) + 2;
+    // A time, whether it is a whole day, and the zone it is written in. Whole days are the same everywhere, and an
+    // unknown zone nobody has described falls back to local time after checking VTIMEZONE and the embedded tz table.
+    let read = |zones: &mut Vec<Zone>, params: &str, val: &str| {
+        let val = val.trim();
         let (t, day) = stamp(val, &|u| u)?;
-        let name = if val.ends_with('Z') { Some("UTC") } else { tzid(params) };
-        Some((t, day, zones.iter().find(|z| !day && name == Some(z.name.as_str()))))
+        let z_idx = if day {
+            None
+        } else if val.ends_with('Z') {
+            Some(0)
+        } else {
+            let y = Date::of(t).y;
+            tzid(params).and_then(|name| resolve_zone(zones, name, min_year.min(y - 1), max_year.max(y + 1)))
+        };
+        Some((t, day, z_idx))
     };
-    let here = |t: i64, zone: Option<&Zone>| zone.map_or(t, |z| to_local(z.utc(t)));
-    let local = |params: &str, val: &str| read(params, val).map(|(t, _, zone)| here(t, zone));
+    let here = |zones: &[Zone], t: i64, z_idx: Option<usize>| z_idx.map_or(t, |i| to_local(zones[i].utc(t)));
+    let local = |zones: &mut Vec<Zone>, params: &str, val: &str| read(zones, params, val).map(|(t, _, z_idx)| here(zones, t, z_idx));
     let mut raws: Vec<Raw> = Vec::new();
     let mut cur: Option<Raw> = None;
     let mut nested = 0usize;
@@ -197,12 +227,39 @@ pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -
         match name.as_str() {
             "SUMMARY" => r.title = unescape(val),
             "LOCATION" => r.place = unescape(val),
-            "DTSTART" => r.start = read(params, val),
-            "DTEND" => r.end = local(params, val),
+            "DTSTART" => r.start = read(&mut zones, params, val),
+            "DTEND" => r.end = local(&mut zones, params, val),
             "DURATION" => r.length = length(val),
             "RRULE" => r.rule = val.to_string(),
-            "EXDATE" => r.skip.extend(val.split(',').filter_map(|v| local(params, v))),
-            "RECURRENCE-ID" => r.recurrence_id = local(params, val),
+            "RDATE" => {
+                for v in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(s) = local(&mut zones, params, v) {
+                        r.rdates.push(s);
+                    }
+                }
+            }
+            "EXDATE" => {
+                for v in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some((t, day, z_idx)) = read(&mut zones, params, v) {
+                        if day || has_value_date(params) {
+                            let d = Date::of(t);
+                            let ex_z = tzid(params).and_then(|name| resolve_zone(&mut zones, name, min_year.min(d.y - 1), max_year.max(d.y + 1)));
+                            if let Some(zi) = ex_z {
+                                let start_day = here(&zones, d.days() * DAY, Some(zi));
+                                let end_day = here(&zones, d.add(1).days() * DAY, Some(zi));
+                                r.skip_ranges.push((start_day, end_day));
+                                r.skip_all_day.push(d);
+                            } else {
+                                r.skip_days.push(d);
+                            }
+                            r.skip.push(here(&zones, t, z_idx));
+                        } else {
+                            r.skip.push(here(&zones, t, z_idx));
+                        }
+                    }
+                }
+            }
+            "RECURRENCE-ID" => r.recurrence_id = local(&mut zones, params, val),
             "UID" => r.uid = val.to_string(),
             "STATUS" => r.cancelled = val.eq_ignore_ascii_case("CANCELLED"),
             _ => {}
@@ -211,24 +268,36 @@ pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -
     let moved: Vec<(String, i64)> = raws.iter().filter_map(|r| r.recurrence_id.map(|t| (r.uid.clone(), t))).collect();
     let mut out = Vec::new();
     for r in &raws {
-        let Some((first, all_day, zone)) = r.start else { continue };
+        let Some((first, all_day, z_idx)) = r.start else { continue };
         if r.cancelled {
             continue;
         }
-        let start = here(first, zone);
+        let start = here(&zones, first, z_idx);
         let len = (r.end.or(r.length.map(|l| start + l)).unwrap_or(start + if all_day { DAY } else { 0 }) - start).max(0);
-        let mut push = |t: i64| {
-            let s = here(t, zone);
-            let gone = r.skip.contains(&s) || r.recurrence_id.is_none() && moved.iter().any(|m| m.0 == r.uid && m.1 == s);
-            if !gone && s < hi && (s + len > lo || s >= lo) {
+        let mut emitted: Vec<i64> = Vec::new();
+        let mut emit_local = |s: i64| {
+            let gone = r.skip.contains(&s)
+                || r.skip_days.contains(&Date::of(s))
+                || (all_day && r.skip_all_day.contains(&Date::of(s)))
+                || (!all_day && r.skip_ranges.iter().any(|&(a, b)| s >= a && s < b))
+                || r.recurrence_id.is_none() && moved.iter().any(|m| m.0 == r.uid && m.1 == s);
+            if !gone && s < hi && (s + len > lo || s >= lo) && !emitted.contains(&s) {
+                emitted.push(s);
                 out.push(Event { title: r.title.clone(), place: r.place.clone(), start: s, end: s + len, all_day });
             }
         };
         if r.rule.is_empty() || r.recurrence_id.is_some() {
-            push(first);
+            emit_local(start);
         } else {
             // It repeats by the clocks of its zone. Those here may change on another day, so each one is translated by itself.
-            repeat(&r.rule, first, lo - len - APART, hi + APART, &|u| zone.map_or_else(|| to_local(u), |z| z.clock(u)), &mut push);
+            repeat(&r.rule, first, lo - len - APART, hi + APART, &|u| z_idx.map_or_else(|| to_local(u), |i| zones[i].clock(u)), &mut |t| {
+                emit_local(here(&zones, t, z_idx));
+            });
+        }
+        if r.recurrence_id.is_none() {
+            for &rs in &r.rdates {
+                emit_local(rs);
+            }
         }
     }
     out.sort_by(|a, b| (a.start, &a.title).cmp(&(b.start, &b.title)));
@@ -237,23 +306,26 @@ pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -
 
 /// The times are by the clocks the rule goes by, and `to_local` turns UTC seconds into those.
 fn repeat(rule: &str, start: i64, lo: i64, hi: i64, to_local: &dyn Fn(i64) -> i64, push: &mut dyn FnMut(i64)) {
-    let get = |k: &str| rule.split(';').find_map(|p| p.split_once('=').filter(|x| x.0 == k).map(|x| x.1));
+    let get = |k: &str| rule.split(';').find_map(|p| p.split_once('=').filter(|x| x.0.eq_ignore_ascii_case(k)).map(|x| x.1));
     let step = get("INTERVAL").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1).max(1);
     let mut left = get("COUNT").and_then(|v| v.parse::<i64>().ok()).unwrap_or(i64::MAX);
     let until = get("UNTIL").and_then(|v| stamp(v, to_local)).map(|(t, day)| if day { t + DAY - 1 } else { t }).unwrap_or(i64::MAX);
     let (d0, tod) = (Date::of(start), start.rem_euclid(DAY));
     let names = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
+    let wkst = get("WKST").and_then(|w| names.iter().position(|m| m.eq_ignore_ascii_case(w.trim()))).unwrap_or(0);
     let by: Vec<(i64, usize)> = get("BYDAY")
         .map(|v| {
             v.split(',')
                 .filter_map(|x| {
+                    let x = x.trim();
                     let (n, d) = x.split_at_checked(x.len().checked_sub(2)?)?;
-                    Some((n.parse().unwrap_or(0), names.iter().position(|m| *m == d)?))
+                    let ord = if n.is_empty() { 0 } else { n.parse::<i64>().ok()? };
+                    Some((ord, names.iter().position(|m| m.eq_ignore_ascii_case(d))?))
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let numbers = |k: &str| -> Vec<i64> { get(k).map(|v| v.split(',').filter_map(|n| n.parse().ok()).collect()).unwrap_or_default() };
+    let numbers = |k: &str| -> Vec<i64> { get(k).map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect()).unwrap_or_default() };
     let (places, mut dates, mut months) = (numbers("BYSETPOS"), numbers("BYMONTHDAY"), numbers("BYMONTH"));
     let explicit_dates = !dates.is_empty();
     if by.is_empty() && dates.is_empty() {
@@ -263,6 +335,17 @@ fn repeat(rule: &str, start: i64, lo: i64, hi: i64, to_local: &dyn Fn(i64) -> i6
     months.sort();
     months.dedup();
     let freq = get("FREQ").unwrap_or("");
+    let apply_setpos = |days: Vec<Date>| -> Vec<Date> {
+        if places.is_empty() {
+            return days;
+        }
+        let n = days.len() as i64;
+        days.into_iter().zip(1..).filter(|(_, i)| places.contains(i) || places.contains(&(i - n - 1))).map(|d| d.0).collect()
+    };
+    let day_matches_monthday = |d: Date| -> bool {
+        let len = d.month_len() as i64;
+        dates.contains(&(d.d as i64)) || dates.contains(&(d.d as i64 - len - 1))
+    };
     // The days of these months that fit, each once and in order, before COUNT and UNTIL are applied.
     let fitting = |months: &[Date]| -> Vec<Date> {
         let fits = |first: &Date, day: i64| {
@@ -274,8 +357,7 @@ fn repeat(rule: &str, start: i64, lo: i64, hi: i64, to_local: &dyn Fn(i64) -> i6
         };
         let days: Vec<Date> = months.iter().flat_map(|first| (0..first.month_len() as i64).filter(|&day| fits(first, day)).map(|day| first.add(day))).collect();
         // "The second Tuesday" is `BYDAY=TU;BYSETPOS=2` in some programs, "the last working day" in all of them.
-        let n = days.len() as i64;
-        days.into_iter().zip(1..).filter(|(_, i)| places.is_empty() || places.contains(i) || places.contains(&(i - n - 1))).map(|d| d.0).collect()
+        apply_setpos(days)
     };
     let before_hi = |d: Date| d.days().checked_mul(DAY).is_some_and(|s| s < hi);
     let mut emit = |d: Date| -> bool {
@@ -305,13 +387,17 @@ fn repeat(rule: &str, start: i64, lo: i64, hi: i64, to_local: &dyn Fn(i64) -> i6
                     break;
                 }
                 let d = Date::from_days(days);
-                if by.is_empty() || by.iter().any(|b| b.1 == d.weekday()) {
+                let ok = (by.is_empty() || by.iter().any(|b| b.1 == d.weekday()))
+                    && (months.is_empty() || months.contains(&(d.m as i64)))
+                    && (!explicit_dates || day_matches_monthday(d))
+                    && (places.is_empty() || places.contains(&1) || places.contains(&-1));
+                if ok {
                     emit(d)
                 } else {
                     before_hi(d)
                 }
             }
-            "WEEKLY" if by.is_empty() => {
+            "WEEKLY" if by.is_empty() && !explicit_dates && months.is_empty() && places.is_empty() => {
                 let Some(days) = k.checked_mul(7).and_then(|x| d0.days().checked_add(x)) else { break };
                 if days > i64::MAX / DAY - 1_000_000 {
                     break;
@@ -319,15 +405,25 @@ fn repeat(rule: &str, start: i64, lo: i64, hi: i64, to_local: &dyn Fn(i64) -> i6
                 emit(Date::from_days(days))
             }
             "WEEKLY" => {
-                let Some(days) = k.checked_mul(7).and_then(|x| d0.week_start(true).days().checked_add(x)) else { break };
+                let back = (d0.weekday() + 7 - wkst) % 7;
+                let w0 = d0.add(-(back as i64));
+                let Some(days) = k.checked_mul(7).and_then(|x| w0.days().checked_add(x)) else { break };
                 if days > i64::MAX / DAY - 1_000_000 {
                     break;
                 }
-                let mon = Date::from_days(days);
-                let mut days: Vec<usize> = by.iter().map(|b| b.1).collect();
-                days.sort();
-                days.dedup();
-                days.into_iter().all(|w| emit(mon.add(w as i64)))
+                let week_start = Date::from_days(days);
+                if !before_hi(week_start) {
+                    false
+                } else {
+                    let candidates: Vec<Date> = (0..7i64)
+                        .map(|off| week_start.add(off))
+                        .filter(|&d| {
+                            let wd_ok = if by.is_empty() && !explicit_dates { d.weekday() == d0.weekday() } else { by.is_empty() || by.iter().any(|b| b.1 == d.weekday()) };
+                            wd_ok && (months.is_empty() || months.contains(&(d.m as i64))) && (!explicit_dates || day_matches_monthday(d))
+                        })
+                        .collect();
+                    apply_setpos(candidates).into_iter().all(&mut emit)
+                }
             }
             "MONTHLY" => {
                 let Ok(k_i32) = i32::try_from(k) else { break };
@@ -548,5 +644,37 @@ mod tests {
         // Stray END:VALARM before DTSTART/SUMMARY must not underflow nested.
         let stray = list("BEGIN:VEVENT\nEND:VALARM\nSUMMARY:Kept\nDTSTART:20261224T090000\nEND:VEVENT", Date::new(2026, 12, 24), 1);
         assert_eq!(stray, [("Kept".to_string(), "2026-12-24 9:00".to_string())]);
+    }
+
+    #[test]
+    fn wkst_rdate_exdate_and_embedded_tz_fallback() {
+        // WKST=SU vs WKST=MO with INTERVAL=2;BYDAY=SU,MO starting Wednesday 2026-12-09.
+        let wkst_mo = list("BEGIN:VEVENT\nSUMMARY:x\nDTSTART:20261209T090000\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=SU,MO;WKST=MO;COUNT=3\nEND:VEVENT", Date::new(2026, 12, 9), 21);
+        assert_eq!(wkst_mo.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["2026-12-13 9:00", "2026-12-21 9:00", "2026-12-27 9:00"]);
+        let wkst_su = list("BEGIN:VEVENT\nSUMMARY:x\nDTSTART:20261209T090000\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=SU,MO;WKST=SU;COUNT=3\nEND:VEVENT", Date::new(2026, 12, 9), 28);
+        assert_eq!(wkst_su.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["2026-12-20 9:00", "2026-12-21 9:00", "2027-01-03 9:00"]);
+
+        // VEVENT RDATE + EXDATE (lists, multi-line, TZID, VALUE=DATE, UTC Z) + embedded IANA/Windows TZID without VTIMEZONE.
+        let r = list(
+            "BEGIN:VEVENT\nSUMMARY:Sync\nDTSTART;TZID=Eastern Standard Time:20261207T093000\nRRULE:FREQ=DAILY;COUNT=4\nRDATE;TZID=America/New_York:20261212T100000,20261213T100000\nEXDATE;TZID=America/New_York:20261208T093000\nEXDATE:20261209T143000Z\nEXDATE;VALUE=DATE:20261210\nEND:VEVENT",
+            Date::new(2026, 12, 7), 10,
+        );
+        assert_eq!(r.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["2026-12-07 15:30", "2026-12-12 16:00", "2026-12-13 16:00"]);
+
+        // DST transition in embedded America/New_York without VTIMEZONE.
+        let dst = list("BEGIN:VEVENT\nSUMMARY:NY\nDTSTART;TZID=America/New_York:20270308T093000\nRRULE:FREQ=WEEKLY;BYDAY=MO\nEND:VEVENT", Date::new(2027, 3, 8), 14);
+        assert_eq!(dst.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["2027-03-08 15:30", "2027-03-15 14:30"]);
+
+        // Explicit VTIMEZONE overrides embedded tz table when present.
+        let custom_vtz = "BEGIN:VTIMEZONE\nTZID:America/New_York\nBEGIN:STANDARD\nTZOFFSETFROM:+0000\nTZOFFSETTO:+0000\nDTSTART:19700101T000000\nEND:STANDARD\nEND:VTIMEZONE\nBEGIN:VEVENT\nSUMMARY:Custom\nDTSTART;TZID=America/New_York:20261207T093000\nEND:VEVENT";
+        assert_eq!(list(custom_vtz, Date::new(2026, 12, 7), 1), [("Custom".to_string(), "2026-12-07 10:30".to_string())]);
+
+        // EXDATE;VALUE=DATE;TZID=... resolves across local timezone boundary (20:00 NY on Dec 24 is 02:00 UTC+1 on Dec 25).
+        let exdate_tzid_date = list(
+            "BEGIN:VEVENT\nSUMMARY:LateNY\nDTSTART;TZID=America/New_York:20261224T200000\nRRULE:FREQ=DAILY;COUNT=3\nEXDATE;VALUE=DATE;TZID=America/New_York:20261224\nEND:VEVENT",
+            Date::new(2026, 12, 24),
+            5,
+        );
+        assert_eq!(exdate_tzid_date.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["2026-12-26 2:00", "2026-12-27 2:00"]);
     }
 }

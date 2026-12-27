@@ -6,7 +6,7 @@ use sheen_apps::tasks::{Ask, Msg, Tasks};
 use sheen_apps::ui::{Input, Out};
 use sheen_apps::{Canvas, Palette, Picture};
 use sheen_platform::{util, wins};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +14,7 @@ use windows::core::{w, HSTRING};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const ID: &str = "Sheen.Tasks";
+const KEPT: &str = "tasks.json";
 
 struct TasksApp {
     t: Tasks,
@@ -22,14 +23,16 @@ struct TasksApp {
     /// Wakes the one who measures before its second is over.
     now: Sender<()>,
     seen: Arc<AtomicBool>,
+    gpu_index: Arc<AtomicUsize>,
 }
 
 /// Measures once a second, but not while nobody can see it.
-fn measure(link: Link<Msg>, now: Receiver<()>, seen: Arc<AtomicBool>) {
+fn measure(link: Link<Msg>, now: Receiver<()>, seen: Arc<AtomicBool>, gpu_index: Arc<AtomicUsize>) {
     util::thread("measure", move || {
         let mut s = procs::Sampler::default();
         loop {
             if seen.load(Relaxed) {
+                s.gpu_index = gpu_index.load(Relaxed);
                 link.send(Msg::Now(Box::new(s.read())));
             }
             match now.recv_timeout(Duration::from_millis(1000)) {
@@ -57,6 +60,15 @@ impl TasksApp {
             Ask::EndTree(p) => util::thread("end", move || after(procs::tree(p).into_iter().filter(|p| procs::end(*p).is_err()).count(), "Ending all of this")),
             Ask::Priority(v, to) => after(v.iter().filter(|p| procs::set_priority(**p, to).is_err()).count(), "Changing this"),
             Ask::Eco(v, on) => after(v.iter().filter(|p| procs::set_eco(**p, on).is_err()).count(), "Changing this"),
+            Ask::GetAffinity(pid) => util::thread("affinity", move || match procs::get_affinity(pid) {
+                Ok((proc_mask, sys_mask)) => link.send(Msg::Affinity { pid, proc_mask, sys_mask }),
+                Err(_) => link.send(Msg::Failed("Reading affinity needs administrator rights".into())),
+            }),
+            Ask::SetAffinity(v, mask) => util::thread("affinity", move || after(v.iter().filter(|p| procs::set_affinity(**p, mask).is_err()).count(), "Changing affinity")),
+            Ask::Dump(pid) => util::thread("dump", move || {
+                let result = procs::dump(pid);
+                link.send(Msg::Dumped { pid, result });
+            }),
             Ask::Show(pid) => {
                 if let Some(x) = wins::Lister::default().list().into_iter().find(|x| x.pid == pid) {
                     wins::activate(x.hwnd);
@@ -95,6 +107,19 @@ impl TasksApp {
                     link.send(Msg::Services(procs::services()));
                 }
             }),
+            Ask::SetServiceMode(n, mode) => util::thread("services", move || {
+                if !procs::set_service_mode(&n, mode) {
+                    link.send(Msg::Failed("Changing service startup type needs administrator rights".into()));
+                }
+                link.send(Msg::Services(procs::services()));
+            }),
+            Ask::Gpu(idx) => {
+                self.gpu_index.store(idx, Relaxed);
+                let _ = self.now.send(());
+            }
+            Ask::Save(s) => {
+                let _ = std::fs::write(crate::app::file(KEPT), s);
+            }
             Ask::Run(line, admin) => util::thread("run", move || {
                 let (exe, args) = raw::command(&line, |p| std::path::Path::new(p).exists());
                 if !util::run(&exe, &args, admin) {
@@ -154,7 +179,9 @@ pub fn run() -> windows::core::Result<()> {
         let (link, news) = Link::new(win);
         let (now, bell) = channel();
         let seen = Arc::new(AtomicBool::new(true));
-        measure(link.clone(), bell, seen.clone());
-        Box::new(TasksApp { t: Tasks::default(), link, news, now, seen })
+        let gpu_index = Arc::new(AtomicUsize::new(0));
+        let kept = std::fs::read_to_string(crate::app::file(KEPT)).unwrap_or_default();
+        measure(link.clone(), bell, seen.clone(), gpu_index.clone());
+        Box::new(TasksApp { t: Tasks::new(&kept), link, news, now, seen, gpu_index })
     })
 }

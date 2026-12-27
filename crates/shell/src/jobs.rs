@@ -7,18 +7,89 @@ use sheen_core::i18n::tr;
 use sheen_core::ics::{self, Event};
 use sheen_core::removal::Remove;
 use sheen_core::stash::{is_shot, Picture, StashKind};
-use sheen_core::usage::{self, Plan};
+use sheen_core::usage::{self, CodexTail, Plan};
 use sheen_platform as os;
 use sheen_platform::image::Pixels;
-use sheen_platform::util::{data_dir, hwnd, thread, to_local};
+use sheen_platform::util::{data_dir, hwnd, to_local, CoInitGuard};
 use sheen_platform::Post;
+use std::collections::{HashSet, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+const POOL_WORKERS: usize = 4;
+const MAX_FETCHED: usize = 64;
+
+struct WorkerPool {
+    queue: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+    wake: Condvar,
+}
+
+impl WorkerPool {
+    fn global() -> &'static WorkerPool {
+        static POOL: OnceLock<WorkerPool> = OnceLock::new();
+        POOL.get_or_init(|| WorkerPool { queue: Mutex::new(VecDeque::new()), wake: Condvar::new() })
+    }
+
+    fn ensure_started(&'static self) {
+        static STARTED: OnceLock<()> = OnceLock::new();
+        STARTED.get_or_init(|| {
+            for i in 0..POOL_WORKERS {
+                let _ = std::thread::Builder::new().name(format!("jobs-{i}")).stack_size(512 * 1024).spawn(move || {
+                    let _com = CoInitGuard::mta();
+                    loop {
+                        let task = {
+                            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                            while q.is_empty() {
+                                q = self.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                            q.pop_front()
+                        };
+                        if let Some(job) = task {
+                            let _ = catch_unwind(AssertUnwindSafe(job));
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn spawn(&'static self, job: impl FnOnce() + Send + 'static) {
+        self.ensure_started();
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(Box::new(job));
+        self.wake.notify_one();
+    }
+}
+
+fn pool_spawn(job: impl FnOnce() + Send + 'static) {
+    WorkerPool::global().spawn(job);
+}
+
+fn supervise(name: &'static str, mut run: impl FnMut() -> bool + Send + 'static) {
+    let _ = std::thread::Builder::new().name(name.into()).stack_size(512 * 1024).spawn(move || {
+        let mut backoff_ms = 50u64;
+        loop {
+            let started = Instant::now();
+            let done = catch_unwind(AssertUnwindSafe(|| {
+                let _com = CoInitGuard::mta();
+                run()
+            }));
+            if matches!(done, Ok(true)) {
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                backoff_ms = 50;
+            }
+            std::thread::sleep(Duration::from_millis(backoff_ms));
+            backoff_ms = (backoff_ms * 2).min(5000);
+        }
+    });
+}
 
 /// Everything that arrives from other threads.
 pub enum Msg {
@@ -113,8 +184,8 @@ impl Loader {
         let rx = Arc::new(Mutex::new(rx));
         for _ in 0..4 {
             let (rx, link) = (rx.clone(), link.clone());
-            thread("pictures", move || loop {
-                let Ok(key) = rx.lock().unwrap().recv() else { return };
+            supervise("pictures", move || loop {
+                let Ok(key) = rx.lock().unwrap_or_else(|e| e.into_inner()).recv() else { return true };
                 let p = crate::icons::load(&key);
                 link.send(Msg::Icon(key, p));
             });
@@ -137,12 +208,19 @@ pub struct Copied {
 /// and a big picture takes a while to save.
 pub fn clips(link: &Link) -> Sender<()> {
     let (tx, rx) = channel::<()>();
+    let rx = Arc::new(Mutex::new(rx));
+    let seq = Arc::new(Mutex::new(0u32));
     let link = link.clone();
-    thread("clipboard", move || {
-        let mut sequence = 0;
-        while rx.recv().is_ok() {
-            // Of several in a row only the last is still there.
-            while rx.try_recv().is_ok() {}
+    supervise("clipboard", move || {
+        loop {
+            {
+                let rx = rx.lock().unwrap_or_else(|e| e.into_inner());
+                if rx.recv().is_err() {
+                    return true;
+                }
+                // Of several in a row only the last is still there.
+                while rx.try_recv().is_ok() {}
+            }
             // What we copied ourselves is already where it belongs.
             if os::clipboard::owner() == link.host {
                 continue;
@@ -150,7 +228,10 @@ pub fn clips(link: &Link) -> Sender<()> {
             // Asked first: the program may be gone once its picture has been read.
             let from = os::clipboard::owner_program().unwrap_or_default();
             let plain = |kind| Some(Copied { kind, picture: None, small: None });
-            let c = os::clipboard::read_changed(0, &mut sequence).and_then(|c| match c {
+            let mut sequence = *seq.lock().unwrap_or_else(|e| e.into_inner());
+            let clip = os::clipboard::read_changed(0, &mut sequence);
+            *seq.lock().unwrap_or_else(|e| e.into_inner()) = sequence;
+            let c = clip.and_then(|c| match c {
                 os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
                 os::clipboard::Clip::Files(f) => plain(StashKind::Files(f)),
                 os::clipboard::Clip::Image(p) => keep_picture(&p, None, &from),
@@ -220,13 +301,21 @@ pub struct StatsAsk {
 }
 pub fn stats(link: &Link) -> Sender<StatsAsk> {
     let (tx, rx) = channel::<StatsAsk>();
+    let rx = Arc::new(Mutex::new(rx));
     let link = link.clone();
-    thread("stats", move || {
+    supervise("stats", move || {
         let mut s = os::stats::Sampler::default();
-        while let Ok(mut ask) = rx.recv() {
-            while let Ok(next) = rx.try_recv() {
-                ask = next;
-            }
+        loop {
+            let mut ask = {
+                let rx = rx.lock().unwrap_or_else(|e| e.into_inner());
+                let Ok(first) = rx.recv() else { return true };
+                let mut cur = first;
+                while let Ok(next) = rx.try_recv() {
+                    cur = next;
+                }
+                cur
+            };
+            let _ = &mut ask;
             let now = s.sample(ask.disks, ask.disk_activity, ask.gpu, ask.gpu_details);
             let list = match ask.top {
                 Some(m) => Some(s.top(6, m)),
@@ -245,7 +334,7 @@ static APPS: AtomicU64 = AtomicU64::new(0);
 pub fn apps(link: &Link) {
     let link = link.clone();
     let turn = APPS.fetch_add(1, SeqCst) + 1;
-    thread("apps", move || {
+    pool_spawn(move || {
         // Quick to read, so the bar does not wait for the list of apps to have its pins.
         link.send(Msg::Pins(os::apps::taskbar_pins()));
         let mut v = os::apps::installed();
@@ -258,7 +347,7 @@ pub fn apps(link: &Link) {
         // Two of the program's own, which Windows does not know about.
         for (id, name) in [(crate::apps::files::ID, tr("Files")), (crate::apps::tasks::ID, tr("Task Manager"))] {
             v.retain(|a| a.id != id);
-            v.push(os::apps::App { id: id.into(), name: name.into(), ..Default::default() });
+            v.push(os::apps::App { id: id.into(), name: name.into(), folded: sheen_core::search::fold_name(name), ..Default::default() });
         }
         v.sort_by_key(|a| a.name.chars().flat_map(|c| sheen_core::search::fold(c).to_lowercase()).collect::<String>());
         // A newer scan has started in the meantime.
@@ -271,7 +360,7 @@ pub fn apps(link: &Link) {
 /// work, so what counts is the list of Windows. After ten minutes nobody waits any more.
 pub fn uninstall(link: &Link, a: os::apps::App) {
     let link = link.clone();
-    thread("uninstall", move || {
+    sheen_platform::util::thread("uninstall", move || {
         let there = || match &a.remove {
             Remove::Entry(e) => os::apps::listed(e),
             Remove::Steam(_) => os::apps::steam().iter().any(|g| g.id == a.id),
@@ -297,25 +386,25 @@ pub fn uninstall(link: &Link, a: os::apps::App) {
 }
 pub fn describe(link: &Link, exe: String) {
     let link = link.clone();
-    thread("name", move || {
+    pool_spawn(move || {
         let name = os::wins::describe(&exe);
         link.send(Msg::Name(exe, name));
     });
 }
 pub fn recent(link: &Link) {
     let link = link.clone();
-    thread("recent", move || link.send(Msg::Recent(os::apps::recent(6))));
+    pool_spawn(move || link.send(Msg::Recent(os::apps::recent(6))));
 }
 pub fn wallpapers(link: &Link) {
     let link = link.clone();
-    thread("wallpapers", move || link.send(Msg::Wallpapers(os::wallpaper::choices(60))));
+    pool_spawn(move || link.send(Msg::Wallpapers(os::wallpaper::choices(60))));
 }
 
 static QUERY: AtomicU64 = AtomicU64::new(0);
 pub fn files(link: &Link, query: String) {
     let link = link.clone();
     let turn = QUERY.fetch_add(1, SeqCst) + 1;
-    thread("files", move || {
+    pool_spawn(move || {
         const MAX: usize = 8;
         // Something else may be typed in the meantime.
         let current = || QUERY.load(SeqCst) == turn;
@@ -339,18 +428,18 @@ pub fn weather(link: &Link, t: &Town) {
         t.lat, t.lon
     );
     let link = link.clone();
-    thread("weather", move || link.send(Msg::Weather(os::web::get(&url).ok().and_then(|j| feeds::weather(&j)))));
+    pool_spawn(move || link.send(Msg::Weather(os::web::get(&url).ok().and_then(|j| feeds::weather(&j)))));
 }
 pub fn towns(link: &Link, name: &str) {
     let lang = if sheen_core::i18n::polish() { "pl" } else { "en" };
     let url = format!("https://geocoding-api.open-meteo.com/v1/search?count=6&language={lang}&name={}", sheen_core::search::encode(name));
     let link = link.clone();
-    thread("towns", move || link.send(Msg::Towns(os::web::get(&url).map(|j| feeds::towns(&j)).unwrap_or_default())));
+    pool_spawn(move || link.send(Msg::Towns(os::web::get(&url).map(|j| feeds::towns(&j)).unwrap_or_default())));
 }
 /// Calendars from last year to next year; a calendar that cannot be fetched keeps its last copy.
 pub fn calendars(link: &Link, urls: Vec<String>) {
     let link = link.clone();
-    thread("calendars", move || {
+    pool_spawn(move || {
         let today = Date::of(os::util::local_now());
         let dir = data_dir().join("calendars");
         let _ = std::fs::create_dir_all(&dir);
@@ -379,7 +468,7 @@ pub fn github(link: &Link, user: &str) {
     }
     let url = format!("https://github.com/users/{user}/contributions");
     let link = link.clone();
-    thread("github", move || {
+    pool_spawn(move || {
         if let Ok(t) = os::web::get(&url) {
             link.send(Msg::Github(feeds::contributions(&t)));
         }
@@ -413,7 +502,7 @@ fn t3_files() -> Option<Vec<PathBuf>> {
 }
 pub fn agents(link: &Link) {
     let link = link.clone();
-    thread("agents", move || {
+    pool_spawn(move || {
         let rows = os::agents::root().and_then(|r| os::agents::read(&r));
         link.send(Msg::Agents(rows.map(|r| sheen_core::agents::agents(&r))));
     });
@@ -421,7 +510,7 @@ pub fn agents(link: &Link) {
 /// Reads the limits the tools left on this computer, and whatever else the settings name.
 pub fn limits(link: &Link, cfg: &sheen_core::config::Ai) {
     let (link, cfg) = (link.clone(), cfg.clone());
-    thread("limits", move || {
+    pool_spawn(move || {
         let f = claude_file();
         let mut all: Vec<Plan> = std::fs::read_to_string(&f).ok().and_then(|t| usage::claude(&t, age(&f)?)).into_iter().collect();
         if cfg.codex {
@@ -459,18 +548,48 @@ pub fn limits(link: &Link, cfg: &sheen_core::config::Ai) {
         link.send(Msg::Limits(all, found));
     });
 }
-/// A page, asked for at most every five minutes.
-fn fetched(url: &str) -> String {
-    static KEPT: Mutex<Vec<(String, Instant, String)>> = Mutex::new(vec![]);
-    let mut kept = KEPT.lock().unwrap();
-    if let Some(k) = kept.iter().find(|k| k.0 == url && k.1.elapsed().as_secs() < 290) {
-        return k.2.clone();
+
+#[derive(Default)]
+struct FetchCache {
+    entries: VecDeque<(String, Instant, String)>,
+    in_flight: HashSet<String>,
+}
+
+fn fetch_cached_with(cache: &(Mutex<FetchCache>, Condvar), url: &str, max_entries: usize, fetch: impl FnOnce(&str) -> String) -> String {
+    let (lock, cvar) = cache;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while state.in_flight.contains(url) {
+        state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
     }
-    let text = os::web::get(url).unwrap_or_default();
-    kept.retain(|k| k.0 != url);
-    kept.push((url.into(), Instant::now(), text.clone()));
+    if let Some(pos) = state.entries.iter().position(|k| k.0 == url && k.1.elapsed().as_secs() < 290) {
+        let entry = state.entries.remove(pos).unwrap();
+        let out = entry.2.clone();
+        state.entries.push_back(entry);
+        return out;
+    }
+    state.in_flight.insert(url.to_string());
+    drop(state);
+
+    let text = fetch(url);
+
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    state.in_flight.remove(url);
+    state.entries.retain(|k| k.0 != url);
+    state.entries.push_back((url.into(), Instant::now(), text.clone()));
+    while state.entries.len() > max_entries {
+        state.entries.pop_front();
+    }
+    cvar.notify_all();
     text
 }
+
+/// A page, asked for at most every five minutes, bounded by LRU without holding any lock across network I/O.
+fn fetched(url: &str) -> String {
+    static KEPT: OnceLock<(Mutex<FetchCache>, Condvar)> = OnceLock::new();
+    let cache = KEPT.get_or_init(|| (Mutex::new(FetchCache::default()), Condvar::new()));
+    fetch_cached_with(cache, url, MAX_FETCHED, |u| os::web::get(u).unwrap_or_default())
+}
+
 /// Where the command line tool of Antigravity is.
 fn agy() -> Option<PathBuf> {
     let under = |var: &str, rest: &[&str]| std::env::var_os(var).map(PathBuf::from).into_iter().flat_map(|d| rest.iter().map(move |r| d.join(r)).collect::<Vec<_>>()).collect::<Vec<_>>();
@@ -480,16 +599,30 @@ fn agy() -> Option<PathBuf> {
     places.extend(std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).filter(|d| d.is_absolute()).map(|d| d.join("agy.exe")).collect::<Vec<_>>()));
     places.into_iter().find(|p| p.is_file())
 }
-/// It asks Google and takes a few seconds, so not more often than every five minutes, whatever the answer was.
+
+#[derive(Default)]
+struct AgyCache {
+    last: Option<(Instant, Vec<Plan>)>,
+    in_flight: bool,
+}
+
+/// It asks Google and takes a few seconds, so not more often than every five minutes, without holding a static lock across CLI I/O.
 fn antigravity(exe: &std::path::Path) -> Vec<Plan> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    static KEPT: Mutex<Option<(Instant, Vec<Plan>)>> = Mutex::new(None);
-    // Held while it runs, so that nobody starts a second one in the meantime.
-    let mut kept = KEPT.lock().unwrap();
-    if let Some((_, plans)) = kept.as_ref().filter(|k| k.0.elapsed().as_secs() < 290) {
+    static KEPT: OnceLock<(Mutex<AgyCache>, Condvar)> = OnceLock::new();
+    let cache = KEPT.get_or_init(|| (Mutex::new(AgyCache::default()), Condvar::new()));
+    let (lock, cvar) = cache;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while state.in_flight {
+        state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    if let Some((_, plans)) = state.last.as_ref().filter(|k| k.0.elapsed().as_secs() < 290) {
         return plans.clone();
     }
+    state.in_flight = true;
+    drop(state);
+
     let ask = || {
         const NO_WINDOW: u32 = 0x0800_0000;
         let mut p = Command::new(exe).args(["usage", "--json"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(NO_WINDOW).spawn().ok()?;
@@ -512,11 +645,16 @@ fn antigravity(exe: &std::path::Path) -> Vec<Plan> {
         Some(usage::antigravity(&String::from_utf8_lossy(&text.join().ok()??), os::util::now()))
     };
     let plans = ask().unwrap_or_default();
-    *kept = Some((Instant::now(), plans.clone()));
+
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    state.in_flight = false;
+    state.last = Some((Instant::now(), plans.clone()));
+    cvar.notify_all();
     plans
 }
+
 fn codex() -> Option<Plan> {
-    use std::io::{Read, Seek, SeekFrom};
+    static TAIL: OnceLock<Mutex<CodexTail>> = OnceLock::new();
     let root = PathBuf::from(std::env::var_os("USERPROFILE")?).join(r".codex\sessions");
     // Year, month, day: the newest folders are the last ones by name.
     let newest = |p: &PathBuf| {
@@ -528,22 +666,19 @@ fn codex() -> Option<Plan> {
     let days = newest(&root).into_iter().take(2).flat_map(|y| newest(&y).into_iter().take(2)).flat_map(|m| newest(&m).into_iter().take(4));
     let mut files: Vec<_> = days.take(6).flat_map(|d| newest(&d)).filter_map(|f| Some((age(&f)?, f))).collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.iter().take(5).find_map(|(at, f)| {
-        // The limits are repeated all the time, so the end of the file is enough.
-        let mut f = std::fs::File::open(f).ok()?;
-        let len = f.metadata().ok()?.len();
-        f.seek(SeekFrom::Start(len.saturating_sub(512 << 10))).ok()?;
-        let mut b = vec![];
-        f.read_to_end(&mut b).ok()?;
-        usage::codex(&String::from_utf8_lossy(&b), *at)
-    })
+    let (newest_at, newest_file) = files.first()?;
+    let tail_mutex = TAIL.get_or_init(|| Mutex::new(CodexTail::new()));
+    if let Some(plan) = tail_mutex.lock().unwrap_or_else(|e| e.into_inner()).poll_at(newest_file, *newest_at).cloned() {
+        return Some(plan);
+    }
+    files.iter().skip(1).take(4).find_map(|(at, f)| CodexTail::new().poll_at(f, *at).cloned())
 }
 
 /// `screens`: the ones that need a blurred picture, as id, x, y, width, height. `exact`: none at all rather than one
 /// that differs from what is on screen.
 pub fn wallpaper(link: &Link, main: (i32, i32), screens: Vec<(isize, i32, i32, i32, i32)>, exact: bool) {
     let link = link.clone();
-    thread("wallpaper", move || {
+    pool_spawn(move || {
         let small = os::wallpaper::pixels(&os::wallpaper::current(main.0, main.1), 320, 180);
         let accent = sheen_core::color::accent(&small.rgba());
         let blurred = screens
@@ -563,7 +698,7 @@ pub fn wallpaper(link: &Link, main: (i32, i32), screens: Vec<(isize, i32, i32, i
 /// Let the user choose a picture for an app.
 pub fn choose_icon(link: &Link, id: String) {
     let link = link.clone();
-    thread("icon", move || {
+    sheen_platform::util::thread("icon", move || {
         if let Some(p) = crate::pick::file() {
             link.send(Msg::ChosenIcon(id, p));
         }
@@ -585,5 +720,28 @@ mod tests {
         c_bytes[32..36].copy_from_slice(&[1, 2, 3, 255]);
         d_bytes[32..36].copy_from_slice(&[9, 8, 7, 255]);
         assert_ne!(picture_hash(&Pixels { w: 3, h: 3, bgra: c_bytes }), picture_hash(&Pixels { w: 3, h: 3, bgra: d_bytes }));
+    }
+
+    #[test]
+    fn fetch_cache_evicts_lru_and_does_not_hold_lock_across_io() {
+        let cache = (Mutex::new(FetchCache::default()), Condvar::new());
+        assert_eq!(fetch_cached_with(&cache, "https://a", 2, |_| "A".into()), "A");
+        assert_eq!(fetch_cached_with(&cache, "https://b", 2, |_| "B".into()), "B");
+        // Touch "a" so "b" becomes LRU.
+        assert_eq!(fetch_cached_with(&cache, "https://a", 2, |_| unreachable!()), "A");
+        assert_eq!(fetch_cached_with(&cache, "https://c", 2, |_| "C".into()), "C");
+        let guard = cache.0.lock().unwrap();
+        assert_eq!(guard.entries.len(), 2);
+        assert!(guard.entries.iter().any(|e| e.0 == "https://a"));
+        assert!(guard.entries.iter().any(|e| e.0 == "https://c"));
+        assert!(!guard.entries.iter().any(|e| e.0 == "https://b"));
+        drop(guard);
+
+        // Lock is NOT held during the fetch closure.
+        let got = fetch_cached_with(&cache, "https://d", 2, |_| {
+            assert!(cache.0.try_lock().is_ok(), "mutex must not be held during network I/O");
+            "D".into()
+        });
+        assert_eq!(got, "D");
     }
 }
