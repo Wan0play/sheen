@@ -201,12 +201,11 @@ fn split_conversion(query: &str) -> Option<(f64, String, String)> {
         return None;
     }
     let lower = q.to_ascii_lowercase();
-    let (lhs, rhs) = lower
-        .find(" in ")
-        .map(|i| (&q[..i], &q[i + 4..]))
-        .or_else(|| lower.find(" to ").map(|i| (&q[..i], &q[i + 4..])))
-        .or_else(|| lower.find(" as ").map(|i| (&q[..i], &q[i + 4..])))
-        .or_else(|| q.find("->").map(|i| (&q[..i], &q[i + 2..])))?;
+    let (lhs, rhs) = [lower.rfind(" in ").map(|i| (i, 4)), lower.rfind(" to ").map(|i| (i, 4)), lower.rfind(" as ").map(|i| (i, 4)), q.rfind("->").map(|i| (i, 2))]
+        .into_iter()
+        .flatten()
+        .max_by_key(|&(i, _)| i)
+        .map(|(i, len)| (&q[..i], &q[i + len..]))?;
     let lhs = lhs.trim();
     let rhs = rhs.trim();
     if lhs.is_empty() || rhs.is_empty() {
@@ -526,6 +525,9 @@ mod tests {
         assert!((convert_unit("2 h to min").unwrap().value - 120.0).abs() < 1e-9);
         assert!((convert_unit("1 ha to m2").unwrap().value - 10_000.0).abs() < 1e-9);
         assert!((convert_unit("2 l to ml").unwrap().value - 2000.0).abs() < 1e-9);
+        assert!((convert_unit("10 in to cm").unwrap().value - 25.4).abs() < 1e-9);
+        assert!((convert_unit("10 in in cm").unwrap().value - 25.4).abs() < 1e-9);
+        assert!((convert_unit("25.4 cm in in").unwrap().value - 10.0).abs() < 1e-9);
         assert_eq!(convert_unit("10 kg to km"), None);
     }
 

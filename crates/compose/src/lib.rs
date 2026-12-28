@@ -269,4 +269,38 @@ mod tests {
             frame.hide(Duration::from_millis(80)).expect("hide");
         });
     }
+
+    #[test]
+    fn compose_guards_nan_negative_radii_and_zero_scales() {
+        with_gfx(|| {
+            let gfx = Gfx::new().expect("gfx");
+            let bmp = Bitmap::new(2, 2, vec![255; 16]);
+            let px = gfx
+                .offscreen(32, 32, 1.0, |p| {
+                    p.fill(rect(0.0, 0.0, 16.0, 16.0), -5.0, Color::WHITE);
+                    p.fill_gradient(rect(0.0, 0.0, 16.0, 16.0), f32::NAN, &[(0.0, Color::WHITE), (1.0, Color::BLACK)], true);
+                    p.stroke(rect(2.0, 2.0, 12.0, 12.0), -2.0, 1.0, Color::WHITE);
+                    p.image(&bmp, rect(0.0, 0.0, 16.0, 16.0), -4.0, 1.0);
+                    p.image_fit(&bmp, rect(0.0, 0.0, 16.0, 16.0), f32::NAN);
+                    p.arc(16.0, 16.0, 8.0, 2.0, f32::NAN, 1.0, Color::WHITE);
+                    p.ring(16.0, 16.0, 8.0, 2.0, f32::NAN, Color::WHITE, Color::WHITE.alpha(0.2));
+                    p.icon('\u{E768}', rect(0.0, 0.0, 16.0, 16.0), 0.0, Color::WHITE);
+                })
+                .expect("offscreen guards");
+            assert_eq!(px.len(), 32 * 32 * 4);
+
+            let lens = parts::Lens::new(&gfx).expect("lens");
+            let glass = Glass::new(&gfx, (200.0, 100.0), &lens, 1.0).expect("glass");
+            glass.move_to(Shape { rect: rect(0.0, 0.0, 100.0, 40.0), radius: 12.0 }, None).expect("move");
+            glass.move_to(Shape { rect: rect(f32::NAN, 0.0, 100.0, 40.0), radius: 12.0 }, None).expect("nan move ignored");
+            glass.gleam(0.0, Duration::from_millis(100), Duration::ZERO).expect("zero scale gleam");
+            glass.gleam(f32::NAN, Duration::from_millis(100), Duration::ZERO).expect("nan scale gleam");
+
+            let _ = GlassStyle::new(&gfx, Backdrop::Solid, 0.0, f32::NAN).expect("sanitized glass style");
+            let _ = play::bloom(&gfx, rect(0.0, 0.0, -10.0, 20.0), -5.0, (5.0, 5.0), Color::WHITE, Duration::from_millis(100)).expect("bloom");
+            let dummy = gfx.compositor.CreateSpriteVisual().expect("sprite");
+            let dummy_vis: windows::UI::Composition::Visual = windows::core::Interface::cast(&dummy).expect("visual");
+            lens.attach(&dummy_vis, 0.0, 1.5).expect("zero reach lens");
+        });
+    }
 }

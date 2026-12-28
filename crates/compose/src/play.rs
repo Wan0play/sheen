@@ -199,18 +199,21 @@ pub fn fly(gfx: &Rc<Gfx>, b: &Bitmap, k: f32, from: Rect, to: Rect, radius: f32,
 
 /// Light that spreads from the point of a click inside a rounded place. Stays for `time`.
 pub fn bloom(gfx: &Gfx, r: Rect, radius: f32, at: (f32, f32), col: Color, time: Duration) -> Result<ContainerVisual> {
+    let rw = if r.w.is_finite() { r.w.max(0.0) } else { 0.0 };
+    let rh = if r.h.is_finite() { r.h.max(0.0) } else { 0.0 };
     let c = &gfx.compositor;
     let spot = c.CreateContainerVisual()?;
     spot.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
-    spot.SetSize(Vector2 { X: r.w, Y: r.h })?;
+    spot.SetSize(Vector2 { X: rw, Y: rh })?;
     let geo = c.CreateRoundedRectangleGeometry()?;
-    geo.SetSize(Vector2 { X: r.w, Y: r.h })?;
-    let q = radius.min(r.w / 2.0).min(r.h / 2.0);
+    geo.SetSize(Vector2 { X: rw, Y: rh })?;
+    let r_clamp = if radius.is_finite() { radius.max(0.0) } else { 0.0 };
+    let q = r_clamp.min(rw / 2.0).min(rh / 2.0);
     geo.SetCornerRadius(Vector2 { X: q, Y: q })?;
     spot.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
     let (x, y) = (at.0 - r.x, at.1 - r.y);
     // As far as the furthest corner.
-    let reach = x.max(r.w - x).hypot(y.max(r.h - y)) * 1.35;
+    let reach = x.max(rw - x).hypot(y.max(rh - y)).max(1.0) * 1.35;
     let v = c.CreateSpriteVisual()?;
     v.SetSize(Vector2 { X: reach * 2.0, Y: reach * 2.0 })?;
     v.SetOffset(Vector3 { X: x - reach, Y: y - reach, Z: 0.0 })?;

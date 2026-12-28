@@ -24,10 +24,12 @@ impl Spring {
 
     /// Position and velocity `t` seconds after starting at `x0` with velocity `v0`.
     pub fn sample(&self, x0: f32, v0: f32, target: f32, t: f32) -> (f32, f32) {
-        let (w, z, d) = (self.omega, self.zeta, x0 - target);
-        if !w.is_finite() || w <= 0.0 || !t.is_finite() || t <= 0.0 {
+        let (w, z) = (self.omega, self.zeta);
+        if !w.is_finite() || w <= 0.0 || !z.is_finite() || !t.is_finite() || t <= 0.0 || !x0.is_finite() || !v0.is_finite() || !target.is_finite() {
             return (x0, v0);
         }
+        let z = z.max(0.0);
+        let d = x0 - target;
         if (z - 1.0).abs() < 1e-3 {
             let c = v0 + w * d;
             let e = (-w * t).exp();
@@ -42,8 +44,9 @@ impl Spring {
             let v = -z * w * x + e * wd * (b * c - d * s);
             return (target + x, v);
         }
-        let q = w * (z * z - 1.0).sqrt();
-        let (r1, r2) = (-z * w + q, -z * w - q);
+        let s = (z * z - 1.0).sqrt();
+        let r1 = -w / (z + s);
+        let r2 = -w * (z + s);
         let c2 = (v0 - r1 * d) / (r2 - r1);
         let c1 = d - c2;
         let (e1, e2) = ((r1 * t).exp(), (r2 * t).exp());
@@ -52,8 +55,11 @@ impl Spring {
 
     /// Time until the envelope is within `eps` of the travelled distance.
     pub fn settle(&self, eps: f32) -> f32 {
-        let eps = eps.clamp(1e-9, 0.9999);
-        let decay = if self.zeta <= 1.0 { self.zeta * self.omega } else { self.omega * (self.zeta - (self.zeta * self.zeta - 1.0).sqrt()) };
+        if !self.omega.is_finite() || self.omega <= 0.0 || !self.zeta.is_finite() || self.zeta <= 0.0 {
+            return 0.0;
+        }
+        let eps = if eps.is_finite() { eps.clamp(1e-9, 0.9999) } else { 1e-4 };
+        let decay = if self.zeta <= 1.0 { self.zeta * self.omega } else { self.omega / (self.zeta + (self.zeta * self.zeta - 1.0).sqrt()) };
         if !decay.is_finite() || decay <= 1e-6 {
             return 0.0;
         }
@@ -61,10 +67,11 @@ impl Spring {
     }
 
     pub fn overshoot(&self) -> f32 {
-        if self.zeta >= 1.0 {
+        if !self.zeta.is_finite() || self.zeta >= 1.0 {
             0.0
         } else {
-            (-self.zeta * std::f32::consts::PI / (1.0 - self.zeta * self.zeta).sqrt()).exp()
+            let z = self.zeta.max(0.0);
+            (-z * std::f32::consts::PI / (1.0 - z * z).sqrt()).exp()
         }
     }
 }
@@ -111,6 +118,7 @@ impl Animated {
         if self.settled(now) {
             return Duration::ZERO;
         }
+        let eps = if eps.is_finite() { eps.max(0.0) } else { 0.0 };
         let gone = now.saturating_duration_since(self.start).as_secs_f32();
         const STEP: f32 = 0.004;
         let steps = ((self.settle_time() - gone) / STEP).clamp(0.0, 25_000.0) as u32;
@@ -175,7 +183,7 @@ impl Motion {
         Some(Spring::new(omega * self.k(), zeta))
     }
     fn time(&self, ms: f32) -> Duration {
-        if self.reduced {
+        if self.reduced || !ms.is_finite() || ms <= 0.0 {
             Duration::ZERO
         } else {
             Duration::from_secs_f32(ms / 1000.0 / self.k())
@@ -367,5 +375,19 @@ mod tests {
         assert!(!a.settled(t0 + unit_settle));
         assert!((a.value(t0 + unit_settle) - 3000.0).abs() > 1.0);
         assert!(a.left(t0, 1.0) > unit_settle);
+
+        // Large overdamped zeta must not cancel r1/decay to zero in f32.
+        let stiff = Spring::new(2000.0, 5000.0);
+        let settle_t = stiff.settle(1e-4);
+        assert!(settle_t > 0.0);
+        let (x_mid, _) = stiff.sample(0.0, 0.0, 100.0, 10.0);
+        assert!((x_mid - 86.4665).abs() < 0.05, "expected ~86.4665 at t=10, got {x_mid}");
+        let (x_far, v_far) = stiff.sample(0.0, 0.0, 100.0, settle_t);
+        assert!((x_far - 100.0).abs() < 0.05 && v_far.is_finite(), "overdamped cancellation: x={x_far}");
+
+        // NaN/negative zeta and NaN eps stay finite and safe.
+        assert_eq!(Spring::new(15.0, f32::NAN).sample(1.0, 2.0, 5.0, 0.5), (1.0, 2.0));
+        assert!(Spring::new(15.0, -0.5).sample(0.0, 0.0, 10.0, 2.0).0.abs() <= 20.0);
+        assert!(a.left(t0, f32::NAN) > Duration::ZERO);
     }
 }

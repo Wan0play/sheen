@@ -16,6 +16,7 @@ use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageW, WM_COPYDATA};
 
 pub const ID: &str = "Sheen.Files";
@@ -459,6 +460,32 @@ fn app(win: isize, make: impl FnOnce(&str) -> Files, ready: impl FnOnce(&Link<Ms
     })
 }
 
+fn normalize_folder(p: &str) -> String {
+    let p = raw::display_path(p);
+    let p = if p.len() == 2 && p.ends_with(':') { format!("{p}\\") } else { p };
+    if p.len() > 3 {
+        p.trim_end_matches('\\').into()
+    } else {
+        p
+    }
+}
+
+fn known_folder_dir(folder_id: &windows::core::GUID) -> Option<std::path::PathBuf> {
+    unsafe {
+        let raw_pw = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None).ok()?;
+        let path = util::take(raw_pw);
+        (!path.is_empty()).then(|| std::path::PathBuf::from(path)).filter(|p| p.is_dir())
+    }
+}
+
+fn default_save_dir() -> Option<String> {
+    let candidate = sheen_platform::live_ops::downloads_dir()
+        .or_else(|| known_folder_dir(&FOLDERID_Documents))
+        .or_else(|| known_folder_dir(&FOLDERID_Desktop))
+        .or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).filter(|p| p.is_dir()));
+    candidate.map(|p| normalize_folder(&p.to_string_lossy()))
+}
+
 /// Choose files for the program that opened this dialog of Windows. The dialog is there all the time, but cannot be seen.
 pub fn ask(dialog: isize) -> windows::core::Result<()> {
     if !asking::there(dialog) {
@@ -491,18 +518,19 @@ pub fn ask(dialog: isize) -> windows::core::Result<()> {
             }
         }
     };
+    *ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let kind = Kind { class: w!("SheenAsk"), app_id: ID, icon: 2, name: title, size: (1040.0, 680.0), least: (560.0, 380.0), over: Some(owner.unwrap_or(dialog)) };
     let done = window::run(kind, move |win| {
         let make = |kept: &str| {
             let start_dir = if !initial_folder.is_empty() && std::path::Path::new(&raw::long_path(&initial_folder)).is_dir() {
-                Some(raw::display_path(&initial_folder))
+                Some(normalize_folder(&initial_folder))
             } else {
-                let last = raw::display_path(&serde_json::from_str::<Kept>(kept).unwrap_or_default().asked);
+                let last = normalize_folder(&serde_json::from_str::<Kept>(kept).unwrap_or_default().asked);
                 let lp = raw::long_path(&last);
                 if !last.is_empty() && std::path::Path::new(&lp).is_dir() {
                     Some(last)
                 } else if mode == WishKind::Save {
-                    sheen_platform::live_ops::downloads_dir().map(|p| raw::display_path(&p.to_string_lossy()))
+                    default_save_dir()
                 } else {
                     None
                 }

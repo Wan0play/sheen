@@ -191,6 +191,7 @@ impl Marquee {
         let c = &gfx.compositor;
         // The edge on the left lies before the text, so its first letter is whole at rest.
         const SOFT: f32 = 8.0;
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let r = rect(r.x - SOFT * scale, r.y, r.w + SOFT * scale, r.h);
         let one = gfx.shared.measure(text, style.size, style.weight, None).0.ceil() + 36.0;
         let (w, h) = (r.w / scale, r.h / scale);
@@ -316,6 +317,7 @@ impl Lens {
     }
     /// Let a visual centred at `x` (in the lens' coordinates) grow up to `max` times.
     pub fn attach(&self, v: &Visual, reach: f32, max: f32) -> Result<()> {
+        let reach = if reach.is_finite() { reach.max(1.0) } else { 1.0 };
         let c = v.Compositor()?;
         let near = "Max(0, 1 - Abs(this.Target.Offset.X + this.Target.Size.X / 2 - l.x) / r)";
         let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Vector3(1 + l.k * m * {near} * {near} * (3 - 2 * {near}), 1 + l.k * m * {near} * {near} * (3 - 2 * {near}), 1)")))?;

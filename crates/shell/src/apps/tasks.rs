@@ -356,8 +356,8 @@ impl App for TasksApp {
     fn title(&self) -> String {
         "Task Manager".into()
     }
-    fn frame(&mut self, c: &mut dyn Canvas, i: &Input, p: &Palette, size: (f32, f32), _: f32) -> Out {
-        self.t.frame(c, i, p, size)
+    fn frame(&mut self, c: &mut dyn Canvas, i: &Input, p: &Palette, size: (f32, f32), scale: f32) -> Out {
+        self.t.frame_scaled(c, i, p, size, scale)
     }
     fn hear(&mut self, now: f64) -> bool {
         let mut any = false;
@@ -435,4 +435,79 @@ pub fn run() -> windows::core::Result<()> {
         }
         Box::new(TasksApp { t, link, news, now, seen, gpu_index, rules, rules_gen, foreground_balance })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheen_apps::{Color, Rect, Text};
+
+    struct RecordingCanvas {
+        strokes: Vec<f32>,
+    }
+    impl Canvas for RecordingCanvas {
+        fn fill(&mut self, _: Rect, _: f32, _: Color) {}
+        fn gradient(&mut self, _: Rect, _: f32, _: &[(f32, Color)], _: bool) {}
+        fn stroke(&mut self, _: Rect, _: f32, width: f32, _: Color) {
+            self.strokes.push(width);
+        }
+        fn rim(&mut self, _: Rect, _: f32, width: f32, _: &[(f32, Color)]) {
+            self.strokes.push(width);
+        }
+        fn light(&mut self, _: Rect, _: f32, _: (f32, f32), _: f32, _: Color, line: f32) {
+            if line > 0.0 {
+                self.strokes.push(line);
+            }
+        }
+        fn circle(&mut self, _: f32, _: f32, _: f32, _: Color) {}
+        fn arc(&mut self, _: f32, _: f32, _: f32, width: f32, _: (f32, f32), _: Color) {
+            self.strokes.push(width);
+        }
+        fn chart(&mut self, _: Rect, _: &[f32], width: f32, _: Color, _: bool) {
+            self.strokes.push(width);
+        }
+        fn text(&mut self, _: &str, _: Rect, _: Text) {}
+        fn paragraph(&mut self, _: &str, _: Rect, _: Text) {}
+        fn measure(&self, s: &str, size: f32, _: u16) -> f32 {
+            s.chars().count() as f32 * size * 0.5
+        }
+        fn char_at(&self, s: &str, size: f32, _: u16, x: f32) -> usize {
+            ((x / size * 2.0).round().max(0.0) as usize).min(s.chars().count())
+        }
+        fn icon(&mut self, _: char, _: Rect, _: f32, _: Color) {}
+        fn picture(&mut self, _: &Arc<Picture>, _: Rect, _: f32, _: f32, _: bool) {}
+        fn clip(&mut self, _: Rect) {}
+        fn unclip(&mut self) {}
+        fn layer(&mut self, _: f32) {}
+        fn unlayer(&mut self) {}
+    }
+
+    #[test]
+    fn tasks_app_frame_forwards_dpi_scale_to_tasks() {
+        let make_app = || {
+            let (link, news) = Link::new(0);
+            let (now, _bell) = channel();
+            TasksApp {
+                t: Tasks::new(""),
+                link,
+                news,
+                now,
+                seen: Arc::new(AtomicBool::new(true)),
+                gpu_index: Arc::new(AtomicUsize::new(0)),
+                rules: Arc::new(Mutex::new(RuleStore::default())),
+                rules_gen: Arc::new(AtomicU64::new(0)),
+                foreground_balance: Arc::new(AtomicBool::new(false)),
+            }
+        };
+        let pal = Palette::new(true, sheen_core::color::rgb(0x7aa2f7), 0.25);
+        let input = Input::default();
+        let mut c1 = RecordingCanvas { strokes: vec![] };
+        let mut c2 = RecordingCanvas { strokes: vec![] };
+        let mut app1 = make_app();
+        let mut app2 = make_app();
+        let _ = app1.frame(&mut c1, &input, &pal, (1120.0, 740.0), 1.0);
+        let _ = app2.frame(&mut c2, &input, &pal, (1120.0, 740.0), 2.0);
+        assert!(c1.strokes.iter().any(|w| (*w - 1.0).abs() < 0.01), "expected 1px hairlines at 1x: {:?}", c1.strokes);
+        assert!(c2.strokes.iter().any(|w| (*w - 0.5).abs() < 0.01), "expected 0.5 DIP hairlines at 2x HiDPI: {:?}", c2.strokes);
+    }
 }

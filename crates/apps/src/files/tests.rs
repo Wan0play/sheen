@@ -544,7 +544,7 @@ fn save_and_folder_pickers_and_destructive_action_gating() {
     f.frame(&mut Nothing, &i, &p, SIZE, 1.0, 0);
     i.settle();
     i.shift = true;
-    i.keys = vec![Key::Char('N'), Key::Delete];
+    i.keys = vec![Key::Delete];
     f.frame(&mut Nothing, &i, &p, SIZE, 1.0, 0);
     i.settle();
     i.ctrl = false;
@@ -1028,6 +1028,7 @@ fn zip_archive_operations_search_glance_split_pane_and_drop() {
 #[derive(Default)]
 struct SpyCanvas {
     fills: Vec<(Rect, f32, Color)>,
+    strokes: Vec<(Rect, Color)>,
     circles: Vec<(f32, f32, f32, Color)>,
     texts: Vec<(String, Color)>,
     pictures: usize,
@@ -1038,7 +1039,9 @@ impl Canvas for SpyCanvas {
         self.fills.push((r, rad, c));
     }
     fn gradient(&mut self, _: Rect, _: f32, _: &[(f32, Color)], _: bool) {}
-    fn stroke(&mut self, _: Rect, _: f32, _: f32, _: Color) {}
+    fn stroke(&mut self, r: Rect, _: f32, _: f32, c: Color) {
+        self.strokes.push((r, c));
+    }
     fn rim(&mut self, _: Rect, _: f32, _: f32, _: &[(f32, Color)]) {}
     fn light(&mut self, _: Rect, _: f32, _: (f32, f32), _: f32, _: Color, _: f32) {}
     fn circle(&mut self, x: f32, y: f32, radius: f32, c: Color) {
@@ -1471,4 +1474,378 @@ fn treemap_storage_lens_and_duplicate_finder_recycle_bin_delete() {
         )),
         "expected Recycle Bin Op::Delete for unchecked duplicates, got {del_asks:?}"
     );
+}
+
+#[test]
+fn save_picker_enables_save_button_clicks_and_submits_with_enter() {
+    let mut r = Rig {
+        f: Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { mode: WishKind::Save, kinds: vec!["Text (*.txt)".into()], kind: 0, many: false, name: "draft".into() }),
+        i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() },
+        out: Out::default(),
+    };
+    r.list(&[("sub", true, 0), ("notes.txt", false, 10)]);
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let mut spy = SpyCanvas::default();
+    r.out = r.f.frame(&mut spy, &r.i, &pal, SIZE, 1.0, 1_700_000_000);
+    r.i.settle();
+    r.i.now += 0.016;
+
+    // Save button must be rendered ENABLED (using on_accent, not faint) on frame 0!
+    assert!(spy.texts.iter().any(|(t, c)| t == "Save" && *c == pal.on_accent), "expected enabled Save button, got {:?}", spy.texts);
+
+    // Clicking the actual Save button in the status bar hands over E:\a\draft.txt and closes.
+    let l = r.f.layout(SIZE);
+    let save_btn = rect(l.status.x + 6.0 + (l.status.w - 12.0) - 112.0, l.status.y + 12.0, 112.0, 34.0);
+    r.f.asks();
+    r.click(save_btn.cx(), save_btn.cy());
+    assert_eq!(answer(&mut r), Some(Answer::Files(vec!["E:\\a\\draft.txt".into()])));
+    assert!(r.out.cmds.contains(&Cmd::Close));
+
+    // Typing a new filename into SAVE_NAME and pressing Enter submits the newly typed filename immediately.
+    let mut r2 = Rig {
+        f: Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { mode: WishKind::Save, kinds: vec!["Text (*.txt)".into()], kind: 0, many: false, name: "".into() }),
+        i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() },
+        out: Out::default(),
+    };
+    r2.list(&[("sub", true, 0)]);
+    r2.frame();
+    let l2 = r2.f.layout(SIZE);
+    let field_x = l2.status.x + 40.0;
+    let field_y = l2.status.y + 28.0;
+    r2.click(field_x, field_y);
+    assert_eq!(r2.f.mem.focus, Some(id(SAVE_NAME)));
+    r2.i.text = "custom".into();
+    r2.frame();
+    assert_eq!(r2.f.answer(), vec!["E:\\a\\custom.txt"]);
+    r2.f.asks();
+    r2.key(Key::Enter);
+    assert_eq!(answer(&mut r2), Some(Answer::Files(vec!["E:\\a\\custom.txt".into()])));
+    assert!(r2.out.cmds.contains(&Cmd::Close));
+
+    // Explicit extension is kept, and "All files" mode (w.kind == w.kinds.len()) does not force .txt.
+    r2.f.mem.boxes.insert(id(SAVE_NAME), TextBox::new("readme.md"));
+    r2.f.save_name = "readme.md".into();
+    assert_eq!(r2.f.answer(), vec!["E:\\a\\readme.md"]);
+    r2.f.wish.as_mut().unwrap().kind = 1;
+    r2.f.mem.boxes.insert(id(SAVE_NAME), TextBox::new("Makefile"));
+    r2.f.save_name = "Makefile".into();
+    assert_eq!(r2.f.answer(), vec!["E:\\a\\Makefile"]);
+}
+
+#[test]
+fn save_picker_home_pc_bin_disable_save_and_spot_click_enables_save() {
+    let mut r = Rig {
+        f: Files::asking_wish("", Place::Home, Wish { mode: WishKind::Save, kinds: vec!["Text (*.txt)".into()], kind: 0, many: false, name: "draft.txt".into() }),
+        i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() },
+        out: Out::default(),
+    };
+    r.f.hear(
+        Msg::Sides { spots: vec![Spot { name: "Downloads".into(), path: "C:\\Users\\Demo\\Downloads".into(), glyph: g::DOWNLOAD }], drives: vec![], recent: vec![], user: "Demo".into() },
+        r.i.now,
+    );
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let mut spy = SpyCanvas::default();
+    r.f.frame(&mut spy, &r.i, &pal, SIZE, 1.0, 1_700_000_000);
+    r.i.settle();
+    r.i.now += 0.016;
+
+    assert!(r.f.answer().is_empty());
+    assert!(spy.texts.iter().any(|(t, c)| t == "Save" && *c == pal.faint), "Save must be disabled in Home");
+    assert!(spy.texts.iter().any(|(t, _)| t == "Open a folder to save here"));
+
+    // Click the Downloads spot card in Place::Home -> navigates to Downloads -> Save becomes enabled!
+    let l = r.f.layout(SIZE);
+    r.click(l.list.x + 60.0, l.list.y + 100.0);
+    assert_eq!(r.f.t().place, Place::Folder("C:\\Users\\Demo\\Downloads".into()));
+    r.list(&[]);
+    let mut spy2 = SpyCanvas::default();
+    r.f.frame(&mut spy2, &r.i, &pal, SIZE, 1.0, 1_700_000_000);
+    assert!(spy2.texts.iter().any(|(t, c)| t == "Save" && *c == pal.on_accent), "Save must enable after opening a folder");
+    assert_eq!(r.f.answer(), vec!["C:\\Users\\Demo\\Downloads\\draft.txt"]);
+
+    // Place::Pc and Place::Bin also keep Save disabled.
+    r.f.go(Place::Pc, r.i.now);
+    assert!(r.f.answer().is_empty());
+    r.f.go(Place::Bin, r.i.now);
+    r.list(&[]);
+    assert!(r.f.answer().is_empty());
+}
+
+#[test]
+fn picker_folder_navigation_open_folder_button_and_save_name_preservation() {
+    let mut r = Rig {
+        f: Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { mode: WishKind::Save, kinds: vec!["Text (*.txt)".into()], kind: 0, many: false, name: "report.txt".into() }),
+        i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() },
+        out: Out::default(),
+    };
+    r.list(&[("sub", true, 0), ("other.txt", false, 10)]);
+    r.frame();
+
+    // Double-click "sub" navigates into subfolder while preserving SAVE_NAME.
+    let (sx, sy) = r.row(0);
+    r.i.double = true;
+    r.click(sx, sy);
+    assert_eq!(r.f.t().place, Place::Folder("E:\\a\\sub".into()));
+    r.list(&[]);
+    r.frame();
+    assert_eq!(r.f.answer(), vec!["E:\\a\\sub\\report.txt"]);
+
+    // Alt+Up returns to E:\a and preserves SAVE_NAME.
+    r.i.alt = true;
+    r.key(Key::Up);
+    r.i.alt = false;
+    assert_eq!(r.f.t().place, Place::Folder("E:\\a".into()));
+    r.list(&[("sub", true, 0), ("other.txt", false, 10)]);
+    r.frame();
+    assert_eq!(r.f.answer(), vec!["E:\\a\\report.txt"]);
+
+    // When SAVE_NAME is empty and a folder is selected, button offers "Open folder" and opens the folder on click.
+    r.f.mem.boxes.insert(id(SAVE_NAME), TextBox::default());
+    r.f.save_name.clear();
+    r.f.pick(0, false, false);
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let mut spy = SpyCanvas::default();
+    r.f.frame(&mut spy, &r.i, &pal, SIZE, 1.0, 1_700_000_000);
+    r.i.settle();
+    assert!(spy.texts.iter().any(|(t, c)| t == "Open folder" && *c == pal.on_accent));
+    let l = r.f.layout(SIZE);
+    let btn = rect(l.status.x + 6.0 + (l.status.w - 12.0) - 112.0, l.status.y + 12.0, 112.0, 34.0);
+    r.click(btn.cx(), btn.cy());
+    assert_eq!(r.f.t().place, Place::Folder("E:\\a\\sub".into()));
+
+    // WishKind::Folder clicking "Choose folder" hands over current folder.
+    let mut fp = Rig {
+        f: Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { mode: WishKind::Folder, ..Default::default() }),
+        i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() },
+        out: Out::default(),
+    };
+    fp.list(&[("sub", true, 0)]);
+    fp.frame();
+    let fl = fp.f.layout(SIZE);
+    let choose_btn = rect(fl.status.x + 6.0 + (fl.status.w - 12.0) - 132.0, fl.status.y + 12.0, 132.0, 34.0);
+    fp.f.asks();
+    fp.click(choose_btn.cx(), choose_btn.cy());
+    assert_eq!(answer(&mut fp), Some(Answer::Files(vec!["E:\\a".into()])));
+}
+
+#[test]
+fn picker_allows_new_folder_and_inline_rename_while_blocking_destructive_ops() {
+    let mut r = Rig {
+        f: Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { mode: WishKind::Save, kinds: vec![], kind: 0, many: false, name: "doc.txt".into() }),
+        i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() },
+        out: Out::default(),
+    };
+    r.list(&[("existing.txt", false, 10)]);
+    r.frame();
+
+    // Focus SAVE_NAME, then press Ctrl+Shift+N -> NewFolder must work even while SAVE_NAME is focused!
+    let l = r.f.layout(SIZE);
+    r.click(l.status.x + 40.0, l.status.y + 28.0);
+    assert_eq!(r.f.mem.focus, Some(id(SAVE_NAME)));
+    r.f.asks();
+    r.i.shift = true;
+    r.ctrl(Key::Char('N'));
+    r.i.shift = false;
+    let asks = r.f.asks();
+    let Some(Ask::Op(op_id, Op::NewFolder { into })) = asks.iter().find(|a| matches!(a, Ask::Op(_, Op::NewFolder { .. }))) else {
+        panic!("expected NewFolder in picker mode, got {asks:?}");
+    };
+    assert_eq!(into, "E:\\a");
+
+    // Completing NewFolder selects it and enters inline rename in picker mode!
+    r.f.hear(Msg::Done { id: *op_id, made: vec!["E:\\a\\New folder".into()], undo: None, error: None }, r.i.now);
+    r.list(&[("New folder", true, 0), ("existing.txt", false, 10)]);
+    r.frame();
+    assert!(r.f.rename.is_some());
+    assert_eq!(r.f.mem.focus, Some(id(NAME)));
+    r.i.text = "assets".into();
+    r.frame();
+    r.f.asks();
+    r.key(Key::Enter);
+    let ren_asks = r.f.asks();
+    assert!(ren_asks.iter().any(|a| matches!(a, Ask::Op(_, Op::Rename { path, name }) if path == "E:\\a\\New folder" && name == "assets")));
+    assert!(!ren_asks.iter().any(|a| matches!(a, Ask::Answer(_))), "Enter on inline rename must not submit Save dialog");
+
+    // Clicking the toolbar "New folder" button also emits Op::NewFolder.
+    r.f.asks();
+    r.click(l.tools.x + 40.0, l.tools.cy());
+    assert!(r.f.asks().iter().any(|a| matches!(a, Ask::Op(_, Op::NewFolder { into }) if into == "E:\\a")));
+
+    // Background context menu in picker mode includes "New folder".
+    r.f.tab().chosen.clear();
+    r.f.menu_here((400.0, 400.0), r.i.now);
+    assert!(r.f.menu.as_ref().is_some_and(|(m, _)| m.items.iter().any(|it| it.label == "New folder" && it.on)));
+    r.f.menu = None;
+
+    // Toolbar "New folder" is disabled in Place::Home (no Op::NewFolder emitted).
+    r.f.go(Place::Home, r.i.now);
+    r.frame();
+    r.f.asks();
+    r.click(l.tools.x + 40.0, l.tools.cy());
+    assert!(!r.f.asks().iter().any(|a| matches!(a, Ask::Op(_, Op::NewFolder { .. }))));
+}
+
+#[test]
+fn save_picker_invalid_names_escape_blur_home_recent_and_archive_guard() {
+    let mut r = Rig {
+        f: Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { mode: WishKind::Save, kinds: vec!["Text (*.txt)".into()], kind: 0, many: false, name: "ok.txt".into() }),
+        i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() },
+        out: Out::default(),
+    };
+    r.list(&[("pack.zip", false, 100)]);
+    r.frame();
+
+    // Invalid names keep answer empty and stroke SAVE_NAME with pal.bad.
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    for bad in ["", "   ", "bad?name", "trailing.", "a/b", "CON"] {
+        r.f.mem.boxes.insert(id(SAVE_NAME), TextBox::new(bad));
+        r.f.save_name = bad.into();
+        let mut spy_bad = SpyCanvas::default();
+        r.f.frame(&mut spy_bad, &r.i, &pal, SIZE, 1.0, 1_700_000_000);
+        r.i.settle();
+        assert!(r.f.answer().is_empty(), "invalid name {bad:?} must disable Save");
+        if !bad.trim().is_empty() {
+            assert!(spy_bad.strokes.iter().any(|(_, c)| *c == pal.bad), "expected bad_name stroke for {bad:?}");
+        }
+    }
+
+    // "All files" in kinds menu retains its item and displays g::CHECK when w.kind == w.kinds.len().
+    r.f.wish.as_mut().unwrap().kind = 1;
+    let kl = r.f.layout(SIZE);
+    let kinds_x = kl.status.right() - 6.0 - 112.0 - 8.0 - 88.0 - 8.0 - 34.0 - 8.0 - 40.0;
+    r.click(kinds_x, kl.status.y + 28.0);
+    let (kinds_menu, _) = r.f.menu.as_ref().expect("kinds dropdown menu");
+    assert!(kinds_menu.items.iter().any(|it| it.label == "All files" && it.glyph == g::CHECK), "expected checked All files item");
+    r.f.menu = None;
+
+    // Escape blurs SAVE_NAME first without closing; second Escape closes the picker window.
+    let l = r.f.layout(SIZE);
+    r.click(l.status.x + 40.0, l.status.y + 28.0);
+    assert_eq!(r.f.mem.focus, Some(id(SAVE_NAME)));
+    r.key(Key::Escape);
+    assert_eq!(r.f.mem.focus, None);
+    assert!(!r.out.cmds.contains(&Cmd::Close));
+    r.key(Key::Escape);
+    assert!(r.out.cmds.contains(&Cmd::Close));
+
+    // Ctrl+L onto a real archive path in picker mode selects it in its parent folder instead of entering Place::Archive.
+    let tmp_dir = std::env::temp_dir().join(format!("sheen_picker_arch_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let tmp_zip = tmp_dir.join("pack.zip");
+    std::fs::write(&tmp_zip, b"").unwrap();
+    let tmp_dir_str = tmp_dir.to_string_lossy().trim_end_matches('\\').to_string();
+    let tmp_zip_str = tmp_zip.to_string_lossy().to_string();
+
+    r.out.cmds.clear();
+    r.ctrl(Key::Char('L'));
+    r.frame();
+    r.i.text = tmp_zip_str.clone();
+    r.frame();
+    r.key(Key::Enter);
+    assert_eq!(r.f.t().place, Place::Folder(tmp_dir_str.clone()));
+    assert!(!r.f.t().place.is_archive());
+    assert_eq!(r.f.t().want, vec![tmp_zip_str.clone()]);
+    assert!(r.f.answer_with("pack.zip").iter().all(|p| !p.contains("::")));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // go() onto Place::Archive in picker mode also stays out of Place::Archive.
+    r.f.go(Place::archive("E:\\b\\arch.zip", "sub"), r.i.now);
+    assert_eq!(r.f.t().place, Place::Folder("E:\\b".into()));
+
+    // draw_home Recent click behavior per WishKind:
+    // Save navigates to parent folder and populates SAVE_NAME without immediate handover.
+    let mut home_save = Rig {
+        f: Files::asking_wish("", Place::Home, Wish { mode: WishKind::Save, ..Default::default() }),
+        i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() },
+        out: Out::default(),
+    };
+    home_save.f.hear(Msg::Sides { spots: vec![], drives: vec![], recent: vec![entry("D:\\docs", "plan.md", false, 50)], user: String::new() }, home_save.i.now);
+    home_save.frame();
+    let hl = home_save.f.layout(SIZE);
+    home_save.f.asks();
+    home_save.click(hl.list.x + 80.0, hl.list.y + 110.0);
+    assert_eq!(home_save.f.t().place, Place::Folder("D:\\docs".into()));
+    assert_eq!(home_save.f.save_name, "plan.md");
+    assert_eq!(answer(&mut home_save), None);
+
+    // Folder picker Recent click navigates to parent folder without handing over a file.
+    let mut home_folder = Rig {
+        f: Files::asking_wish("", Place::Home, Wish { mode: WishKind::Folder, ..Default::default() }),
+        i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() },
+        out: Out::default(),
+    };
+    home_folder.f.hear(Msg::Sides { spots: vec![], drives: vec![], recent: vec![entry("D:\\docs", "plan.md", false, 50)], user: String::new() }, home_folder.i.now);
+    home_folder.frame();
+    let hfl = home_folder.f.layout(SIZE);
+    home_folder.f.asks();
+    home_folder.click(hfl.list.x + 80.0, hfl.list.y + 110.0);
+    assert_eq!(home_folder.f.t().place, Place::Folder("D:\\docs".into()));
+    assert_eq!(answer(&mut home_folder), None);
+
+    // Open picker Recent click hands over the file directly.
+    let mut home_open = Rig {
+        f: Files::asking_wish("", Place::Home, Wish { mode: WishKind::Open, ..Default::default() }),
+        i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() },
+        out: Out::default(),
+    };
+    home_open.f.hear(Msg::Sides { spots: vec![], drives: vec![], recent: vec![entry("D:\\docs", "plan.md", false, 50)], user: String::new() }, home_open.i.now);
+    home_open.frame();
+    let hol = home_open.f.layout(SIZE);
+    home_open.f.asks();
+    home_open.click(hol.list.x + 80.0, hol.list.y + 110.0);
+    assert_eq!(answer(&mut home_open), Some(Answer::Files(vec!["D:\\docs\\plan.md".into()])));
+}
+
+#[test]
+fn altgr_characters_do_not_trigger_ctrl_or_alt_shortcuts_in_save_as_or_file_list() {
+    // Inside Save As SAVE_NAME: AltGr+E ('ę'), AltGr+L ('ł'), AltGr+Shift+N ('Ń'), AltGr+D, AltGr+P
+    // must insert characters cleanly into SAVE_NAME without jumping to SEARCH/PATH or triggering NewFolder.
+    let mut r = Rig {
+        f: Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { mode: WishKind::Save, kinds: vec!["Text (*.txt)".into()], kind: 0, many: false, name: "".into() }),
+        i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() },
+        out: Out::default(),
+    };
+    r.list(&[("sub", true, 0)]);
+    r.frame();
+
+    let l = r.f.layout(SIZE);
+    r.click(l.status.x + 40.0, l.status.y + 28.0);
+    assert_eq!(r.f.mem.focus, Some(id(SAVE_NAME)));
+    r.f.asks();
+
+    for (key, ch, shift) in [(Key::Char('E'), "ę", false), (Key::Char('L'), "ł", false), (Key::Char('N'), "Ń", true)] {
+        r.i.ctrl = true;
+        r.i.alt = true;
+        r.i.shift = shift;
+        r.i.keys.push(key);
+        r.i.text = ch.into();
+        r.frame();
+        r.i.ctrl = false;
+        r.i.alt = false;
+        r.i.shift = false;
+
+        assert_eq!(r.f.mem.focus, Some(id(SAVE_NAME)), "AltGr+{key:?} must not steal focus from SAVE_NAME");
+        assert!(!r.f.editing, "AltGr+L must not open path editor");
+        assert!(r.f.asks().is_empty(), "AltGr+{key:?} must not emit NewFolder or other ops");
+    }
+    assert_eq!(r.f.save_name, "ęłŃ");
+    assert_eq!(r.f.answer(), vec!["E:\\a\\ęłŃ.txt"]);
+
+    // Outside any text field: AltGr+W / AltGr+T / AltGr+C must not close tabs, open tabs, or copy;
+    // instead they perform type-ahead selection.
+    let mut normal = Rig::new();
+    normal.f.refresh();
+    normal.list(&[("ęk.txt", false, 1), ("łza.txt", false, 1), ("b.txt", false, 1)]);
+    normal.ctrl(Key::Char('T'));
+    assert_eq!(normal.f.tabs.len(), 2);
+    normal.f.asks();
+    normal.i.ctrl = true;
+    normal.i.alt = true;
+    normal.i.keys.push(Key::Char('W'));
+    normal.i.text = "ę".into();
+    normal.frame();
+    normal.i.ctrl = false;
+    normal.i.alt = false;
+    assert_eq!(normal.f.tabs.len(), 2, "AltGr+W must not close the tab");
+    assert!(!normal.out.cmds.contains(&Cmd::Close));
 }

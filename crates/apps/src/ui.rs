@@ -559,7 +559,7 @@ impl<'a> Ui<'a> {
         }
         if mine {
             let was = b.text.clone();
-            let (word, sel) = (self.i.ctrl, self.i.shift);
+            let (word, sel) = (self.i.ctrl && !self.i.alt, self.i.shift);
             let (mut did_undo, mut did_redo) = (false, false);
             for k in &self.i.keys {
                 match k {
@@ -767,8 +767,9 @@ impl Scroll {
             self.to -= ui.i.wheel * 108.0;
         }
         let i = id(name);
-        if most > 0.0 {
-            let track = rect(view.right() - 12.0, view.y + 4.0, 10.0, view.h - 8.0);
+        let track_h = (view.h - 8.0).max(0.0);
+        if most > 0.0 && track_h > 4.0 {
+            let track = rect(view.right() - 12.0, view.y + 4.0, 10.0, track_h);
             let len = (view.h / total * track.h).max(36.0).min(track.h);
             let at = |s: f32| track.y + (track.h - len) * (s / most).clamp(0.0, 1.0);
             let thumb = rect(track.x, at(self.at), track.w, len);
@@ -999,6 +1000,33 @@ mod tests {
             assert!(!t.changed);
         }
         assert_eq!(mem.boxes[&fid].text, "ż@");
+
+        // AltGr+A (`ą`) and AltGr+Z (`ż`) with Key::Char('A') / Key::Char('Z') must NOT trigger Ctrl+A (wipe) or Ctrl+Z (undo).
+        i.ctrl = true;
+        i.alt = true;
+        i.keys = vec![Key::Char('A')];
+        i.text = "ą".into();
+        i.now += 0.016;
+        {
+            let mut ui = Ui::new(&mut c, &i, &mut mem, &p, (400.0, 200.0));
+            assert!(ui.field(fid, box_rect, "", 13.0).changed);
+        }
+        assert_eq!(mem.boxes[&fid].text, "ż@ą");
+
+        i.keys = vec![Key::Char('Z')];
+        i.text = "ż".into();
+        i.now += 0.016;
+        {
+            let mut ui = Ui::new(&mut c, &i, &mut mem, &p, (400.0, 200.0));
+            assert!(ui.field(fid, box_rect, "", 13.0).changed);
+        }
+        assert_eq!(mem.boxes[&fid].text, "ż@ąż");
+
+        // Tiny viewport Scroll::run must not draw negative-height scrollbar thumb.
+        let mut s = Scroll::default();
+        let tiny_i = Input { now: 2.0, dt: 0.016, ..Default::default() };
+        let mut ui = Ui::new(&mut c, &tiny_i, &mut mem, &p, (400.0, 200.0));
+        s.run(&mut ui, "tiny_scroll", rect(0.0, 0.0, 100.0, 6.0), 500.0);
     }
 
     #[test]

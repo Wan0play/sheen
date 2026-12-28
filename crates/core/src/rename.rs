@@ -69,10 +69,15 @@ fn apply_case(s: &str, case: CaseTransform) -> String {
 }
 
 fn is_valid_filename(name: &str) -> bool {
-    if name.is_empty() || name == "." || name == ".." || name.ends_with([' ', '.']) {
+    if name.trim().is_empty() || name == "." || name == ".." || name.ends_with([' ', '.']) {
         return false;
     }
-    !name.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control())
+    if name.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    !reserved
 }
 
 pub fn apply_spec(original: &str, index: usize, spec: &RenameSpec) -> String {
@@ -179,5 +184,13 @@ mod tests {
         let bad = preview_batch(&["a.txt"], &RenameSpec { pattern: "bad:name.{ext}".into(), ..Default::default() });
         assert!(!bad[0].valid);
         assert!(has_collisions(&bad));
+
+        for reserved in ["CON", "con", "NUL", "prn", "aux", "COM1", "lpt9"] {
+            let res = preview_batch(&["a.txt"], &RenameSpec { pattern: reserved.into(), ..Default::default() });
+            assert!(!res[0].valid, "reserved Windows device name {reserved} must be invalid");
+            assert!(has_collisions(&res));
+        }
+        let non_reserved = preview_batch(&["a.txt"], &RenameSpec { pattern: "console".into(), ..Default::default() });
+        assert!(non_reserved[0].valid);
     }
 }

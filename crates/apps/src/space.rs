@@ -204,8 +204,19 @@ fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+fn win_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if s.len() >= 240 && !s.starts_with(r"\\?\") {
+        let lp = crate::raw::long_path(&s);
+        if lp != s {
+            return PathBuf::from(lp);
+        }
+    }
+    p.to_path_buf()
+}
+
 fn head_tail_fingerprint(path: &Path, size: u64) -> Option<u64> {
-    let mut f = File::open(path).ok()?;
+    let mut f = File::open(win_path(path)).ok()?;
     let mut buf = [0u8; 4096];
     let mut h = fnv1a_update(FNV_OFFSET, &size.to_le_bytes());
 
@@ -330,7 +341,7 @@ impl Sha256 {
 }
 
 fn sha256_file(path: &Path, cancel: &dyn Fn() -> bool) -> Result<Option<String>, String> {
-    let Ok(mut f) = File::open(path) else { return Ok(None) };
+    let Ok(mut f) = File::open(win_path(path)) else { return Ok(None) };
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65_536];
     loop {
@@ -351,13 +362,14 @@ fn sha256_file(path: &Path, cancel: &dyn Fn() -> bool) -> Result<Option<String>,
 /// 2. Narrow same-size candidates via a 4 KB head + 4 KB tail FNV-1a fingerprint.
 /// 3. Confirm exact duplicates with streaming SHA-256.
 pub fn find_duplicates_with(root: &Path, mut progress: impl FnMut(u64, u64, &str), cancel: impl Fn() -> bool) -> Result<Vec<DupGroup>, String> {
-    if !root.is_dir() {
+    let root_w = win_path(root);
+    if !root_w.is_dir() {
         return Err(format!("Folder not found: {}", root.display()));
     }
 
     // Stage 1: iterative walk + group by byte size >= 1.
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = vec![root_w];
     let mut scanned = 0u64;
     while let Some(dir) = stack.pop() {
         if cancel() {

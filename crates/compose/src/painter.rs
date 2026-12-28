@@ -554,7 +554,8 @@ impl<'a> Painter<'a> {
             a.y = Self::snap_px(a.y, self.scale);
             a.h = Self::snap_stroke(a.h, self.scale);
         }
-        let q = radius.min(a.w / 2.0).min(a.h / 2.0);
+        let r_clamp = if radius.is_finite() { radius.max(0.0) } else { 0.0 };
+        let q = r_clamp.min(a.w / 2.0).min(a.h / 2.0);
         if let Some(b) = self.brush(col) {
             unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, b) }
         }
@@ -563,7 +564,8 @@ impl<'a> Painter<'a> {
         if stops.is_empty() || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
             return;
         }
-        let q = radius.min(a.w / 2.0).min(a.h / 2.0);
+        let r_clamp = if radius.is_finite() { radius.max(0.0) } else { 0.0 };
+        let q = r_clamp.min(a.w / 2.0).min(a.h / 2.0);
         let end = if horizontal { (a.right(), a.y) } else { (a.x, a.bottom()) };
         if let Some(b) = self.gradient(stops, (a.x, a.y), end) {
             unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b) }
@@ -582,13 +584,14 @@ impl<'a> Painter<'a> {
         let r_edge = Self::snap_px(a.right(), self.scale);
         let b_edge = Self::snap_px(a.bottom(), self.scale);
         let snapped = rect(l, t, (r_edge - l).max(width), (b_edge - t).max(width)).inset(width / 2.0, width / 2.0);
-        let q = (radius - width / 2.0).max(0.0).min(snapped.w / 2.0).min(snapped.h / 2.0);
+        let r_clamp = if radius.is_finite() { (radius - width / 2.0).max(0.0) } else { 0.0 };
+        let q = r_clamp.min(snapped.w / 2.0).min(snapped.h / 2.0);
         if let Some(b) = self.brush(col) {
             unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(snapped), radiusX: q, radiusY: q }, b, width, None) }
         }
     }
     pub fn circle(&self, x: f32, y: f32, radius: f32, col: Color) {
-        if col.a <= 0.0 || radius <= 0.0 || !self.sees(rect(x - radius, y - radius, radius * 2.0, radius * 2.0)) {
+        if col.a <= 0.0 || !radius.is_finite() || radius <= 0.0 || !self.sees(rect(x - radius, y - radius, radius * 2.0, radius * 2.0)) {
             return;
         }
         if let Some(b) = self.brush(col) {
@@ -607,6 +610,9 @@ impl<'a> Painter<'a> {
     /// An arc from twelve o'clock, clockwise; `from` and `to` in 0..=1.
     #[allow(clippy::too_many_arguments)]
     pub fn arc(&self, x: f32, y: f32, radius: f32, width: f32, from: f32, to: f32, col: Color) {
+        if !from.is_finite() || !to.is_finite() || !radius.is_finite() || !width.is_finite() || width <= 0.0 {
+            return;
+        }
         let len = (to - from).clamp(0.0, 1.0);
         let ext = radius + width;
         if len <= 0.002 || col.a <= 0.0 || radius <= 0.0 || !self.sees(rect(x - ext, y - ext, ext * 2.0, ext * 2.0)) {
@@ -639,8 +645,9 @@ impl<'a> Painter<'a> {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn ring(&self, x: f32, y: f32, radius: f32, width: f32, value: f32, col: Color, track: Color) {
+        let value = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
         self.arc(x, y, radius, width, 0.0, 1.0, track);
-        self.arc(x, y, radius, width, 0.0, value.clamp(0.0, 1.0), col);
+        self.arc(x, y, radius, width, 0.0, value, col);
     }
     /// A smooth line through `values` (0..=1, left to right), optionally with a soft fill below.
     pub fn chart(&self, a: Rect, values: &[f32], width: f32, col: Color, fill: bool) {
@@ -708,7 +715,7 @@ impl<'a> Painter<'a> {
     }
     /// A glyph from the system icon font, optically centred in `a`.
     pub fn icon(&self, glyph: char, a: Rect, size: f32, col: Color) {
-        if !self.sees(a) || col.a <= 0.0 {
+        if !self.sees(a) || col.a <= 0.0 || !size.is_finite() || size <= 0.0 {
             return;
         }
         let Some(b) = self.brush(col) else { return };
@@ -722,22 +729,23 @@ impl<'a> Painter<'a> {
     }
     /// The image covering `a` (cropped, never stretched), with rounded corners.
     pub fn image(&self, b: &Bitmap, a: Rect, radius: f32, opacity: f32) {
-        if b.w == 0 || b.h == 0 || opacity <= 0.0 || !self.sees(a) {
+        if b.w == 0 || b.h == 0 || !opacity.is_finite() || opacity <= 0.0 || !self.sees(a) {
             return;
         }
         let Some((_, Some(br))) = self.gfx.cached_bitmap(self.dc, b, true) else { return };
         let k = (a.w / b.w as f32).max(a.h / b.h as f32);
         let (w, h) = (b.w as f32 * k, b.h as f32 * k);
+        let q = if radius.is_finite() { radius.max(0.0) } else { 0.0 }.min(a.w / 2.0).min(a.h / 2.0);
         let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: a.cx() - w / 2.0, M32: a.cy() - h / 2.0 };
         unsafe {
             br.SetOpacity(opacity);
             br.SetTransform(&m);
-            self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: radius, radiusY: radius }, &br);
+            self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &br);
         }
     }
     /// The whole image inside `a`, keeping its shape.
     pub fn image_fit(&self, b: &Bitmap, a: Rect, opacity: f32) {
-        if b.w == 0 || b.h == 0 || opacity <= 0.0 || !self.sees(a) {
+        if b.w == 0 || b.h == 0 || !opacity.is_finite() || opacity <= 0.0 || !self.sees(a) {
             return;
         }
         let Some((img, _)) = self.gfx.cached_bitmap(self.dc, b, false) else { return };

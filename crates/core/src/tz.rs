@@ -248,7 +248,8 @@ pub fn lookup(tzid: &str) -> Option<TzSpec> {
         return Some(*spec);
     }
     // Support POSIX/IANA fixed Etc/GMT+N / Etc/GMT-N (where sign is inverted per POSIX).
-    if let Some(rest) = key.strip_prefix("Etc/GMT").or_else(|| key.strip_prefix("etc/gmt")) {
+    if key.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("etc/gmt")) {
+        let rest = &key[7..];
         if let Ok(h) = rest.parse::<i64>() {
             if (-14..=12).contains(&h) {
                 return Some(fixed(-h, 0));
@@ -402,7 +403,7 @@ pub fn parse_query(query: &str, now_utc: i64) -> Option<TzConversion> {
         return None;
     }
     let lower = q.to_ascii_lowercase();
-    let (lhs, rhs) = lower.rfind(" in ").map(|i| (&q[..i], &q[i + 4..])).or_else(|| lower.rfind(" to ").map(|i| (&q[..i], &q[i + 4..])))?;
+    let (lhs, rhs) = [lower.rfind(" in "), lower.rfind(" to ")].into_iter().flatten().max().map(|i| (&q[..i], &q[i + 4..]))?;
     let to_zone = resolve_zone(rhs)?;
     let lhs_trim = lhs.trim();
 
@@ -547,5 +548,6 @@ mod tests {
         assert_eq!(q4.to_minutes, 6 * 60);
 
         assert_eq!(parse_query("hello world", now_winter), None);
+        assert_eq!(lookup("ETC/GMT+5"), lookup("Etc/GMT+5"));
     }
 }

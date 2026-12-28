@@ -315,6 +315,7 @@ pub struct Tasks {
     lock_query: String,
     locks: Option<Vec<LockInfo>>,
     lock_loading: bool,
+    lock_refresh_pids: HashSet<u32>,
     lock_scroll: Scroll,
     /// Where the pointer was, and until when everything is drawn as often as the screen can show it.
     pointer: (f32, f32),
@@ -379,6 +380,7 @@ impl Tasks {
             lock_query: String::new(),
             locks: None,
             lock_loading: false,
+            lock_refresh_pids: HashSet::new(),
             lock_scroll: Scroll::default(),
             pointer: (0.0, 0.0),
             lively: 0.0,
@@ -410,6 +412,7 @@ impl Tasks {
         let trimmed = path.trim().trim_matches('"').to_string();
         self.turn(Page::Locks, now);
         self.mem.boxes.insert(id(LOCK_PATH), TextBox::new(&trimmed));
+        self.lock_refresh_pids.clear();
         if !trimmed.is_empty() {
             self.lock_query = trimmed.clone();
             self.lock_loading = true;
@@ -440,6 +443,14 @@ impl Tasks {
             Msg::Now(n) => {
                 let alive: HashMap<u32, &str> = n.procs.iter().map(|p| (p.pid, p.exe.as_str())).collect();
                 self.dismissed_runaway.retain(|pid, exe| alive.get(pid).is_some_and(|cur| exe.is_empty() || cur.eq_ignore_ascii_case(exe)));
+                if !n.procs.is_empty() && !self.lock_refresh_pids.is_empty() && !self.lock_loading {
+                    let any_gone = self.locks.as_ref().is_some_and(|ls| ls.iter().any(|l| self.lock_refresh_pids.contains(&l.pid) && !alive.contains_key(&l.pid)));
+                    self.lock_refresh_pids.retain(|pid| alive.contains_key(pid));
+                    if any_gone && self.page == Page::Locks && !self.lock_query.is_empty() {
+                        self.lock_loading = true;
+                        self.asks.push(Ask::FindLocks(self.lock_query.clone()));
+                    }
+                }
                 self.now = Rc::new(*n);
                 self.at = t;
                 self.remember();
@@ -484,12 +495,17 @@ impl Tasks {
             Msg::Locks(path, list) => {
                 self.lock_query = path;
                 self.lock_loading = false;
+                self.lock_refresh_pids.retain(|pid| list.iter().any(|l| l.pid == *pid));
                 self.locks = Some(list);
                 self.lock_scroll = Scroll::default();
             }
             Msg::FindLock(path) => self.find_locks(&path, t),
             Msg::FocusPid(pid) => self.focus_pid(pid, t),
-            Msg::Failed(s) => self.say = Some((s, t)),
+            Msg::Failed(s) => {
+                self.lock_loading = false;
+                self.lock_refresh_pids.clear();
+                self.say = Some((s, t));
+            }
             Msg::Rules(store) => self.rules = store,
             Msg::Runaway(alert) => {
                 self.runaway = alert.filter(|a| !self.dismissed_runaway.get(&a.pid).is_some_and(|exe| exe.eq_ignore_ascii_case(&a.exe)));
@@ -791,8 +807,12 @@ impl Tasks {
     }
 
     pub fn frame(&mut self, c: &mut dyn Canvas, i: &Input, p: &Palette, size: (f32, f32)) -> Out {
+        self.frame_scaled(c, i, p, size, 1.0)
+    }
+
+    pub fn frame_scaled(&mut self, c: &mut dyn Canvas, i: &Input, p: &Palette, size: (f32, f32), scale: f32) -> Out {
         let mut mem = std::mem::take(&mut self.mem);
-        let mut ui = Ui::new(c, i, &mut mem, p, size);
+        let mut ui = Ui::new(c, i, &mut mem, p, size).with_scale(scale);
         ui.live = self.menu.is_none() && self.running.is_none() && self.affinity.is_none();
         if ui.live {
             self.keys(&mut ui);
@@ -872,18 +892,20 @@ impl Tasks {
         out
     }
     fn keys(&mut self, ui: &mut Ui) {
+        let ctrl = ui.i.ctrl && !ui.i.alt;
         for k in ui.i.keys.clone() {
             match k {
-                Key::Char('F') if ui.i.ctrl => ui.m.focus = Some(id(FIND)),
-                Key::Char(c @ '1'..='5') if ui.i.ctrl => self.turn([Page::Procs, Page::Speed, Page::Starts, Page::Services, Page::Locks][c as usize - '1' as usize], ui.i.now),
-                Key::Tab if ui.i.ctrl => {
+                Key::Char('F') if ctrl => ui.m.focus = Some(id(FIND)),
+                Key::Char(c @ '1'..='5') if ctrl => self.turn([Page::Procs, Page::Speed, Page::Starts, Page::Services, Page::Locks][c as usize - '1' as usize], ui.i.now),
+                Key::Tab if ctrl => {
                     let all = [Page::Procs, Page::Speed, Page::Starts, Page::Services, Page::Locks];
                     let n = all.iter().position(|p| *p == self.page).unwrap_or(0);
                     self.turn(all[(n + if ui.i.shift { all.len() - 1 } else { 1 }) % all.len()], ui.i.now);
                 }
                 _ if ui.m.focus.is_some() => {}
+                Key::Escape if self.conns_open.is_some() => self.conns_open = None,
                 Key::Delete => self.act(Do::End, ui),
-                Key::Char('N') if ui.i.ctrl => self.ask_run(ui),
+                Key::Char('N') if ctrl => self.ask_run(ui),
                 Key::Up | Key::Down if self.page == Page::Procs => {
                     let mut y = 4.0f32;
                     let mut rows = vec![];
@@ -1485,9 +1507,13 @@ impl Tasks {
                 self.locks = None;
                 self.lock_query.clear();
                 self.lock_loading = false;
+                self.lock_refresh_pids.clear();
             }
         }
         let typed = ui.field(id(LOCK_PATH), q, "Enter file or folder path (e.g. C:\\work\\report.docx)", 13.0);
+        if typed.escape {
+            ui.m.focus = None;
+        }
         let trigger = typed.enter || ui.button("lock_search", go_btn, "Search", true, !ui.typed(id(LOCK_PATH)).trim().is_empty());
         if trigger {
             let p = ui.typed(id(LOCK_PATH)).trim().trim_matches('"').to_string();
@@ -1495,6 +1521,7 @@ impl Tasks {
                 self.lock_query = p.clone();
                 self.lock_loading = true;
                 self.locks = None;
+                self.lock_refresh_pids.clear();
                 self.asks.push(Ask::FindLocks(p));
             }
         }
@@ -1533,11 +1560,20 @@ impl Tasks {
                     ui.say(&title, rect(q.x, row.y + 8.0, q.w, 20.0), 13.0, 600, ui.p.text);
                     ui.say(&l.exe, rect(q.x, row.y + 29.0, q.w, 18.0), 11.5, 400, ui.p.faint);
                     if ui.button(&format!("lock_jump_{idx}"), jump_btn, "Show process", false, true) {
+                        if !ui.typed(id(FIND)).is_empty() {
+                            ui.m.boxes.remove(&id(FIND));
+                            self.regroup(ui);
+                        }
                         self.focus_pid(l.pid, ui.i.now);
                     }
                     let can_end = !l.vital && l.pid > 4 && !self.now.procs.iter().any(|p| p.pid == l.pid && p.vital);
                     if ui.button(&format!("lock_end_{idx}"), end_btn, if can_end { "End task" } else { "Critical" }, false, can_end) {
                         self.asks.push(Ask::End(vec![l.pid]));
+                        if !self.lock_query.is_empty() {
+                            self.lock_refresh_pids.insert(l.pid);
+                            self.lock_loading = true;
+                            self.asks.push(Ask::FindLocks(self.lock_query.clone()));
+                        }
                     }
                 }
                 let mut sc = self.lock_scroll;

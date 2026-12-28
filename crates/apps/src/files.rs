@@ -780,6 +780,8 @@ pub struct Files {
     asks: Vec<Ask>,
     /// This window chooses files for another program.
     wish: Option<Wish>,
+    /// Current Save As filename mirrored across `frame()` while `self.mem` is taken into `ui.m`.
+    save_name: String,
 }
 
 const ROW: f32 = 34.0;
@@ -865,11 +867,17 @@ impl Files {
         Self::new_inner(keep, place, None, Some(wish))
     }
     fn new_inner(keep: &str, place: Place, choose: Option<String>, wish: Option<Wish>) -> Files {
-        let place = match place {
-            Place::Folder(p) => Place::Folder(raw::display_path(&p)),
+        let mut place = match place {
+            Place::Folder(p) => Place::Folder(norm_folder(&p)),
             Place::Archive { archive, inner } => Place::archive(archive, inner),
             other => other,
         };
+        if wish.is_some() {
+            if let Place::Archive { archive, .. } = place {
+                place = parent_of(&archive).map(Place::Folder).unwrap_or(Place::Home);
+            }
+        }
+        let initial_save_name = wish.as_ref().filter(|w| w.mode == WishKind::Save).map(|w| w.name.trim().to_string()).unwrap_or_default();
         let mut f = Files {
             tabs: vec![],
             on: 0,
@@ -934,11 +942,12 @@ impl Files {
             scale: 1.0,
             asks: vec![Ask::Sides],
             wish,
+            save_name: initial_save_name,
         };
         if let Some(w) = f.wish.as_ref().filter(|w| w.mode == WishKind::Save) {
             let entry = f.mem.boxes.entry(id(SAVE_NAME)).or_default();
             if !w.name.is_empty() {
-                *entry = TextBox::new(&w.name);
+                *entry = TextBox::new(&f.save_name);
             }
         }
         f.add_tab(place.clone(), 0.0);
@@ -974,7 +983,11 @@ impl Files {
     }
     /// The files or folder that would be handed over now.
     fn answer(&self) -> Vec<String> {
-        if self.t().place == Place::Bin {
+        let save_name = self.mem.boxes.get(&id(SAVE_NAME)).map_or(self.save_name.as_str(), |b| b.text.as_str());
+        self.answer_with(save_name)
+    }
+    fn answer_with(&self, save_name: &str) -> Vec<String> {
+        if self.t().place == Place::Bin || self.t().place.is_archive() {
             return vec![];
         }
         let Some(w) = &self.wish else {
@@ -996,7 +1009,7 @@ impl Files {
             }
             WishKind::Save => {
                 let Place::Folder(dir) = &self.t().place else { return vec![] };
-                let raw_name = self.mem.boxes.get(&id(SAVE_NAME)).map_or("", |b| b.text.trim());
+                let raw_name = save_name.trim();
                 if raw_name.is_empty() || words::bad_name(raw_name).is_some() {
                     return vec![];
                 }
@@ -1161,6 +1174,16 @@ impl Files {
         }
     }
     fn add_tab(&mut self, place: Place, now: f64) {
+        let mut place = match place {
+            Place::Folder(p) => Place::Folder(norm_folder(&p)),
+            Place::Archive { archive, inner } => Place::archive(archive, inner),
+            other => other,
+        };
+        if self.wish.is_some() {
+            if let Place::Archive { archive, .. } = place {
+                place = parent_of(&archive).map(Place::Folder).unwrap_or(Place::Home);
+            }
+        }
         self.active_pane = 0;
         let t = self.make_tab(place, now);
         let at = if self.tabs.is_empty() { 0 } else { self.on + 1 };
@@ -1213,7 +1236,7 @@ impl Files {
     fn arrive_again(&mut self) {
         self.leave_fields();
         if std::mem::take(&mut self.tab().rename) && !self.t().chosen.is_empty() {
-            self.start_rename();
+            self.start_rename_inner(true);
         }
         let q = self.t().query.clone();
         self.mem.boxes.insert(id(SEARCH), TextBox::new(&q));
@@ -1279,18 +1302,27 @@ impl Files {
         }
     }
     pub fn go(&mut self, to: Place, now: f64) {
+        let mut redirect_want = None;
         let to = match to {
-            Place::Folder(p) => Place::Folder(raw::display_path(&p)),
+            Place::Folder(p) => Place::Folder(norm_folder(&p)),
+            Place::Archive { archive, inner: _ } if self.wish.is_some() => {
+                let arch = raw::display_path(&archive);
+                redirect_want = Some(arch.clone());
+                parent_of(&arch).map(Place::Folder).unwrap_or(Place::Home)
+            }
             Place::Archive { archive, inner } => Place::archive(archive, inner),
             other => other,
         };
         if self.t().place == to {
+            if let Some(w) = redirect_want {
+                self.tab().want = vec![w];
+            }
             return self.refresh();
         }
         let view = self.view_of(&to);
         let t = self.tab();
         // Coming up from a folder or archive, select the child we came from.
-        let from = match (&t.place, &to) {
+        let from = redirect_want.or_else(|| match (&t.place, &to) {
             (Place::Folder(p), Place::Folder(dst)) if parent_of(p).as_deref() == Some(dst.as_str()) => Some(p.clone()),
             (Place::Archive { archive, inner }, Place::Folder(dst)) if inner.is_empty() && parent_of(archive).as_deref() == Some(dst.as_str()) => Some(archive.clone()),
             (Place::Archive { archive, inner }, Place::Archive { archive: dst_a, inner: dst_i })
@@ -1299,7 +1331,7 @@ impl Files {
                 Some(pack::entry_path(archive, inner))
             }
             _ => None,
-        };
+        });
         let was = std::mem::replace(&mut t.place, to);
         t.back.push((was, t.scroll.at));
         t.forward.clear();
@@ -1708,6 +1740,7 @@ impl Files {
                     if entry.text.is_empty() && !w.name.is_empty() {
                         *entry = TextBox::new(&w.name);
                     }
+                    self.save_name = entry.text.clone();
                 }
                 self.wish = Some(w);
                 self.arrange();
@@ -1734,7 +1767,7 @@ impl Files {
         (t.at, t.anchor) = (Some(first), first);
         if active {
             if std::mem::take(&mut t.rename) {
-                self.start_rename();
+                self.start_rename_inner(true);
             }
             self.bring(first);
         }
@@ -1799,7 +1832,6 @@ impl Files {
                     | Do::Forever
                     | Do::Cut
                     | Do::Rename
-                    | Do::NewFolder
                     | Do::NewFile(_)
                     | Do::Zip
                     | Do::Unzip
@@ -2130,13 +2162,21 @@ impl Files {
         if bin {
             return self.asks.push(Ask::Properties(v.into_iter().map(|e| e.path).take(1).collect()));
         }
-        if self.wish.is_some() && !tab {
-            if v.len() == 1 && v[0].dir {
-                return self.go(Place::Folder(v[0].path.clone()), now);
+        if self.wish.is_some() {
+            if !tab {
+                if v.len() == 1 && v[0].dir {
+                    return self.go(Place::Folder(v[0].path.clone()), now);
+                }
+                let files = self.answer();
+                if !files.is_empty() {
+                    self.hand_over(files, cmds);
+                }
+                return;
             }
-            let files = self.answer();
-            if !files.is_empty() {
-                self.hand_over(files, cmds);
+            for e in v {
+                if e.dir {
+                    self.add_tab(Place::Folder(e.path), now);
+                }
             }
             return;
         }
@@ -2169,7 +2209,10 @@ impl Files {
         }
     }
     fn start_rename(&mut self) {
-        if self.wish.is_some() || self.t().place == Place::Bin || (self.t().place.is_archive() && !self.t().place.is_writable_archive()) {
+        self.start_rename_inner(false);
+    }
+    fn start_rename_inner(&mut self, allow_in_picker: bool) {
+        if (!allow_in_picker && self.wish.is_some()) || self.t().place == Place::Bin || (self.t().place.is_archive() && !self.t().place.is_writable_archive()) {
             return;
         }
         let chosen: Vec<Entry> = self.t().chosen().into_iter().cloned().collect();
@@ -2330,8 +2373,8 @@ impl Files {
             m.push(Item::new(g::INFO, "Properties", Do::Properties).keys("Alt+Enter").apart());
             m.push(Item::new(g::MORE, "Show more options", Do::More).keys("Shift+F10"));
         } else if dir.is_some() {
+            m.push(Item::new(g::NEW_FOLDER, "New folder", Do::NewFolder).keys("Ctrl+Shift+N"));
             if !picker {
-                m.push(Item::new(g::NEW_FOLDER, "New folder", Do::NewFolder).keys("Ctrl+Shift+N"));
                 m.push(Item::new(g::FILE, "New text file", Do::NewFile("New text file.txt")));
                 m.push(Item::new(g::PASTE, "Paste", Do::Paste).keys("Ctrl+V").when(self.can_paste).apart());
                 m.push(Item::new(g::UNDO, "Undo", Do::Undo).keys("Ctrl+Z").when(!self.undo.is_empty()));
@@ -2622,7 +2665,7 @@ impl Files {
         }
         let typing = ui.m.focus.is_some();
         for k in i.keys.clone() {
-            let (ctrl, shift, alt) = (i.ctrl, i.shift, i.alt);
+            let (ctrl, shift, alt) = (i.ctrl && !i.alt, i.shift, i.alt && !i.ctrl);
             // These work wherever the keyboard is.
             match k {
                 Key::Char('T') if ctrl => {
@@ -2696,6 +2739,10 @@ impl Files {
                     self.save();
                     continue;
                 }
+                Key::Char('N') if ctrl && shift && (!typing || (ui.m.focus == Some(id(SAVE_NAME)) && self.rename.is_none())) => {
+                    self.act(Do::NewFolder, ui);
+                    continue;
+                }
                 _ => {}
             }
             if typing {
@@ -2728,7 +2775,7 @@ impl Files {
                     self.tab().chosen.clear();
                 }
                 // In the middle of a name it is a letter like any other.
-                Key::Space if !ctrl && (self.typed.0.is_empty() || now - self.typed.1 > 0.9) => {
+                Key::Space if !i.ctrl && !i.alt && (self.typed.0.is_empty() || now - self.typed.1 > 0.9) => {
                     let chosen: Vec<Entry> = self.t().chosen().into_iter().cloned().collect();
                     if chosen.len() == 2 && !chosen[0].dir && !chosen[1].dir {
                         self.look_at_diff(&chosen[0].path, &chosen[1].path, now);
@@ -2813,6 +2860,7 @@ impl Files {
         }
         t.at = Some(n);
         if save_mode && !is_dir {
+            self.save_name = name.clone();
             self.mem.boxes.insert(id(SAVE_NAME), TextBox::new(&name));
         }
     }
@@ -3008,7 +3056,16 @@ impl Files {
                     _ if s.starts_with("shell:") || s.contains("://") => self.asks.push(Ask::Foreign(s)),
                     _ => {
                         if let Some((archive, inner)) = pack::split_archive_path(&s) {
-                            self.go(Place::archive(archive, inner), now);
+                            if self.wish.is_some() {
+                                if let Some(up) = parent_of(&archive) {
+                                    self.go(Place::Folder(up), now);
+                                    self.tab().want = vec![archive];
+                                } else {
+                                    self.say = Some(("Archives cannot be opened in a file picker".into(), now, true));
+                                }
+                            } else {
+                                self.go(Place::archive(archive, inner), now);
+                            }
                         } else {
                             self.go(Place::Folder(if s.ends_with(':') { s + "\\" } else { s }), now);
                         }
@@ -3346,17 +3403,19 @@ impl Files {
         let y = r.y + 7.0;
         let mut act = None;
         if bin {
-            let (w, c) = ui.chip("restore", x, y, Some(g::UNDO), if some { "Restore" } else { "Restore all" }, false, false);
-            if c && !picker && !self.t().all.is_empty() {
-                if !some {
-                    self.act(Do::All, ui);
+            if !picker {
+                let (w, c) = ui.chip("restore", x, y, Some(g::UNDO), if some { "Restore" } else { "Restore all" }, false, false);
+                if c && !self.t().all.is_empty() {
+                    if !some {
+                        self.act(Do::All, ui);
+                    }
+                    act = Some(Do::Restore);
                 }
-                act = Some(Do::Restore);
-            }
-            x += w + 4.0;
-            let (_, c) = ui.chip("empty", x, y, Some(g::DELETE), "Empty the bin", false, false);
-            if c && !picker {
-                act = Some(Do::EmptyBin);
+                x += w + 4.0;
+                let (_, c) = ui.chip("empty", x, y, Some(g::DELETE), "Empty the bin", false, false);
+                if c {
+                    act = Some(Do::EmptyBin);
+                }
             }
         } else if in_archive {
             let writable_arch = self.t().place.is_writable_archive();
@@ -3398,16 +3457,23 @@ impl Files {
                 x += ro_w + 8.0;
             }
         } else {
-            let (w, c) = ui.chip("new", x, y, Some(g::ADD), "New", true, false);
-            if c && !picker {
-                let m = vec![
-                    Item::new(g::NEW_FOLDER, "Folder", Do::NewFolder).keys("Ctrl+Shift+N").when(dir),
-                    Item::new(g::FILE, "Text file", Do::NewFile("New text file.txt")).when(dir),
-                    Item::new(g::FILE, "Markdown file", Do::NewFile("New note.md")).when(dir),
-                ];
-                self.menu = Some((Menu::new((x, y + 36.0), m, ui.i.now), "new".into()));
+            if picker {
+                if ui.button("new_folder", rect(x, y, 104.0, 32.0), "New folder", false, dir) {
+                    act = Some(Do::NewFolder);
+                }
+                x += 110.0;
+            } else {
+                let (w, c) = ui.chip("new", x, y, Some(g::ADD), "New", true, false);
+                if c {
+                    let m = vec![
+                        Item::new(g::NEW_FOLDER, "Folder", Do::NewFolder).keys("Ctrl+Shift+N").when(dir),
+                        Item::new(g::FILE, "Text file", Do::NewFile("New text file.txt")).when(dir),
+                        Item::new(g::FILE, "Markdown file", Do::NewFile("New note.md")).when(dir),
+                    ];
+                    self.menu = Some((Menu::new((x, y + 36.0), m, ui.i.now), "new".into()));
+                }
+                x += w + 6.0;
             }
-            x += w + 6.0;
             for (name, gl, tip, d, on) in [
                 ("cut", g::CUT, "Cut (Ctrl+X)", Do::Cut, some && !picker),
                 ("copy", g::COPY, "Copy (Ctrl+C)", Do::Copy, some),
@@ -4158,11 +4224,39 @@ impl Files {
                 }
             }
         }
-        match open {
-            Some(p) if self.wish.is_some() => self.hand_over(vec![p], &mut ui.out.cmds),
-            Some(p) if pack::is_archive_ext(&p) => self.go(Place::archive(p, ""), ui.i.now),
-            Some(p) => self.asks.push(Ask::Open(vec![p])),
-            None => {}
+        if let Some(p) = open {
+            if let Some(w) = &self.wish {
+                match w.mode {
+                    WishKind::Open => {
+                        let is_dir = self.recent.iter().any(|e| e.path == p && e.dir);
+                        if is_dir {
+                            self.go(Place::Folder(p), ui.i.now);
+                        } else {
+                            self.hand_over(vec![p], &mut ui.out.cmds);
+                        }
+                    }
+                    WishKind::Save => {
+                        let leaf = name_of(&p).to_string();
+                        if !leaf.is_empty() {
+                            self.save_name = leaf.clone();
+                            self.mem.boxes.insert(id(SAVE_NAME), TextBox::new(&leaf));
+                        }
+                        if let Some(up) = parent_of(&p) {
+                            self.go(Place::Folder(up), ui.i.now);
+                            self.tab().want = vec![p];
+                        }
+                    }
+                    WishKind::Folder => {
+                        if let Some(up) = parent_of(&p) {
+                            self.go(Place::Folder(up), ui.i.now);
+                        }
+                    }
+                }
+            } else if pack::is_archive_ext(&p) {
+                self.go(Place::archive(p, ""), ui.i.now);
+            } else {
+                self.asks.push(Ask::Open(vec![p]));
+            }
         }
         ui.c.unlayer();
         let total = a.y - top + 40.0;
@@ -4342,23 +4436,9 @@ impl Files {
     }
     /// What a program asked for, and the answer.
     fn draw_answer(&mut self, ui: &mut Ui, r: Rect, w: &Wish) {
-        let files = self.answer();
         let mut a = rect(r.x + 6.0, r.y + 12.0, r.w - 12.0, 34.0);
-        let one_dir = w.mode == WishKind::Open && files.is_empty() && self.t().chosen().iter().any(|e| e.dir);
-        let action_label = match w.mode {
-            WishKind::Save => "Save",
-            WishKind::Folder => "Choose folder",
-            WishKind::Open if one_dir => "Open folder",
-            WishKind::Open => "Choose",
-        };
-        let can_submit = !files.is_empty() || one_dir;
         let btn_w = if w.mode == WishKind::Folder { 132.0 } else { 112.0 };
-        if ui.button("answer", a.cut_right(btn_w), action_label, true, can_submit) {
-            match w.mode {
-                WishKind::Save | WishKind::Folder => self.hand_over(files.clone(), &mut ui.out.cmds),
-                WishKind::Open => self.act(Do::Open, ui),
-            }
-        }
+        let btn_r = a.cut_right(btn_w);
         a.cut_right(8.0);
         if ui.button("never mind", a.cut_right(88.0), "Cancel", false, true) {
             ui.out.cmds.push(Cmd::Close);
@@ -4376,24 +4456,54 @@ impl Files {
             let c = a.cut_right(wide.min(220.0));
             if ui.chip("kinds", c.x, c.y + 1.0, None, on, true, false).1 {
                 let mut m: Vec<Item<Do>> = w.kinds.iter().enumerate().map(|(n, k)| Item::new(if n == w.kind { g::CHECK } else { ' ' }, Wish::label(k), Do::Of(n))).collect();
-                if w.ends().is_some() && !w.kinds.iter().any(|k| k.contains("*.*")) {
-                    m.push(Item::new(' ', "All files", Do::Of(w.kinds.len())));
+                if (w.kind == w.kinds.len() || w.ends().is_some()) && !w.kinds.iter().any(|k| k.contains("*.*")) {
+                    m.push(Item::new(if w.kind == w.kinds.len() { g::CHECK } else { ' ' }, "All files", Do::Of(w.kinds.len())));
                 }
                 self.menu = Some((Menu::new((c.x, c.y - 10.0 - 34.0 * m.len() as f32), m, ui.i.now), "kinds".into()));
             }
             a.cut_right(10.0);
         }
-        if w.mode == WishKind::Save {
-            ui.c.fill(a, 9.0, ui.p.well);
-            ui.c.stroke(a, 9.0, 1.0, ui.p.line);
-            let typed = ui.field(id(SAVE_NAME), a.inset(10.0, 0.0), "File name", 13.0);
-            if typed.enter {
-                let submit_files = self.answer();
-                if !submit_files.is_empty() {
-                    self.hand_over(submit_files, &mut ui.out.cmds);
-                }
+        let files = if w.mode == WishKind::Save {
+            if let Some(b) = self.mem.boxes.remove(&id(SAVE_NAME)) {
+                ui.m.boxes.insert(id(SAVE_NAME), b);
             }
+            let in_folder = matches!(self.t().place, Place::Folder(_));
+            if !in_folder && a.w > 260.0 {
+                let hint_txt = "Open a folder to save here";
+                let hw = (ui.width(hint_txt, 12.0, 500) + 12.0).min(a.w * 0.45);
+                ui.say_right(hint_txt, a.cut_right(hw), 12.0, 500, ui.p.dim);
+                a.cut_right(8.0);
+            }
+            ui.c.fill(a, 9.0, ui.p.well);
+            let typed = ui.field(id(SAVE_NAME), a.inset(10.0, 0.0), "File name", 13.0);
+            let current_name = ui.typed(id(SAVE_NAME)).to_string();
+            self.save_name = current_name.clone();
+            let trimmed = current_name.trim();
+            let bad_err = (!trimmed.is_empty()).then(|| words::bad_name(trimmed)).flatten();
+            let stroke_col = if bad_err.is_some() {
+                ui.p.bad
+            } else if ui.m.focus == Some(id(SAVE_NAME)) {
+                ui.p.accent
+            } else {
+                ui.p.line
+            };
+            ui.c.stroke(a, 9.0, if bad_err.is_some() { 1.5 } else { 1.0 }, stroke_col);
+            if let Some(err) = bad_err {
+                ui.tip(id(SAVE_NAME), a, ui.over(a), err);
+            } else if !in_folder {
+                ui.tip(id(SAVE_NAME), a, ui.over(a), "Open a folder to save here");
+            }
+            if typed.escape {
+                ui.m.focus = None;
+            }
+            let files = self.answer_with(&current_name);
+            if typed.enter && !files.is_empty() {
+                self.hand_over(files, &mut ui.out.cmds);
+                return;
+            }
+            files
         } else {
+            let files = self.answer_with("");
             let (s, col) = match (w.mode, files.as_slice()) {
                 (WishKind::Folder, [one]) => (one.clone(), ui.p.text),
                 (WishKind::Folder, _) => ("Open a folder or choose one".to_string(), ui.p.dim),
@@ -4403,6 +4513,26 @@ impl Files {
                 (_, v) => (format!("{} files, {}", v.len(), bytes(self.t().chosen().iter().filter(|e| !e.dir).map(|e| e.size).sum())), ui.p.text),
             };
             ui.say(&s, a, 13.0, 500, col);
+            files
+        };
+        let one_dir = matches!(w.mode, WishKind::Open | WishKind::Save) && files.is_empty() && self.t().place != Place::Bin && self.t().chosen().len() == 1 && self.t().chosen()[0].dir;
+        let action_label = match w.mode {
+            WishKind::Save if one_dir => "Open folder",
+            WishKind::Save => "Save",
+            WishKind::Folder => "Choose folder",
+            WishKind::Open if one_dir => "Open folder",
+            WishKind::Open => "Choose",
+        };
+        let can_submit = !files.is_empty() || one_dir;
+        if ui.button("answer", btn_r, action_label, true, can_submit) {
+            if one_dir {
+                self.act(Do::Open, ui);
+            } else {
+                match w.mode {
+                    WishKind::Save | WishKind::Folder => self.hand_over(files, &mut ui.out.cmds),
+                    WishKind::Open => self.act(Do::Open, ui),
+                }
+            }
         }
     }
     fn draw_status(&mut self, ui: &mut Ui, r: Rect) {
@@ -5529,6 +5659,17 @@ impl Files {
         } else {
             self.dup_modal = Some(modal);
         }
+    }
+}
+
+fn norm_folder(p: &str) -> String {
+    let p = raw::display_path(p);
+    if p.len() == 2 && p.ends_with(':') {
+        format!("{p}\\")
+    } else if p.len() > 3 {
+        p.trim_end_matches('\\').to_string()
+    } else {
+        p
     }
 }
 

@@ -8,6 +8,7 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Common File Dialog control IDs (`ComboBoxEx32` filename/folder edit, filter kinds, `stc3` label, `SHBrowseForFolder` edit).
@@ -51,7 +52,7 @@ fn class(h: HWND) -> String {
     String::from_utf16_lossy(&b[..n.max(0) as usize])
 }
 fn win_text(h: HWND) -> String {
-    let mut b = [0u16; 256];
+    let mut b = [0u16; 1024];
     let n = unsafe { GetWindowTextW(h, &mut b) };
     String::from_utf16_lossy(&b[..n.max(0) as usize])
 }
@@ -66,17 +67,100 @@ fn edit_text(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..got])
 }
 
-/// Extracts a directory path from Explorer's breadcrumb toolbar text (e.g. `"Address: C:\Users\..."`
-/// or localized `"Adres: C:\Users\..."`).
-fn parse_address_folder(text: &str) -> Option<String> {
+fn resolve_known_folder_display(label: &str) -> Option<String> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let _com = CoInitGuard::sta();
+    let known: &[(&GUID, &[&str])] = &[
+        (&FOLDERID_Downloads, &["downloads"]),
+        (&FOLDERID_Documents, &["documents", "my documents"]),
+        (&FOLDERID_Desktop, &["desktop"]),
+        (&FOLDERID_Pictures, &["pictures", "my pictures"]),
+        (&FOLDERID_Music, &["music", "my music"]),
+        (&FOLDERID_Videos, &["videos", "my videos"]),
+        (&FOLDERID_Profile, &[]),
+    ];
+    for &(fid, aliases) in known {
+        let Ok(item) = (unsafe { SHGetKnownFolderItem::<IShellItem>(fid, KF_FLAG_DEFAULT, None) }) else {
+            continue;
+        };
+        let display = unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }.ok().map(crate::util::take).unwrap_or_default();
+        let matched = (!display.is_empty() && display.eq_ignore_ascii_case(trimmed)) || aliases.iter().any(|a| a.eq_ignore_ascii_case(trimmed));
+        if matched {
+            if let Ok(pw_fs) = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) } {
+                let fs_path = crate::util::take(pw_fs);
+                if !fs_path.is_empty() && std::path::Path::new(&fs_path).is_dir() {
+                    return Some(fs_path);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_address_folder_with(text: &str, resolve_known: impl FnOnce(&str) -> Option<String>) -> Option<String> {
     let (_, rest) = text.split_once(": ")?;
     let trimmed = rest.trim();
     if trimmed.is_empty() {
         return None;
     }
-    // Require a drive-letter or UNC path (avoid virtual names like "Quick access" or "Desktop").
-    let is_fs = (trimmed.len() >= 3 && trimmed.as_bytes()[1] == b':' && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/')) || trimmed.starts_with("\\\\");
-    is_fs.then(|| trimmed.to_string())
+    let b = trimmed.as_bytes();
+    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return Some(format!("{trimmed}\\"));
+    }
+    let is_fs = (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')) || trimmed.starts_with("\\\\");
+    if is_fs {
+        return Some(trimmed.to_string());
+    }
+    resolve_known(trimmed)
+}
+
+/// Extracts a directory path from Explorer's breadcrumb toolbar text (e.g. `"Address: C:\Users\..."`,
+/// localized `"Adres: C:\Users\..."`, or known-folder display names like `"Address: Downloads"`).
+fn parse_address_folder(text: &str) -> Option<String> {
+    parse_address_folder_with(text, resolve_known_folder_display)
+}
+
+fn is_abs_dir(p: &str) -> bool {
+    let path = std::path::Path::new(p);
+    path.is_absolute() && path.is_dir()
+}
+
+/// Sanitizes the raw text read from a Save dialog's filename edit control.
+/// Strips surrounding quotes, extracts a leaf filename (and valid parent directory fallback),
+/// and rejects empty/wildcard/invalid filenames so legacy patterns like `"*.txt"` or `"*.*"`
+/// never poison `SAVE_NAME`.
+fn sanitize_save_edit(raw: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    let unquoted = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(trimmed).trim();
+    if unquoted.is_empty() {
+        return (None, None);
+    }
+    if is_abs_dir(unquoted) {
+        return (None, Some(unquoted.to_string()));
+    }
+    let (leaf, fallback_folder) = if let Some(sep) = unquoted.rfind(['\\', '/']) {
+        let raw_dir = &unquoted[..sep];
+        let b = raw_dir.as_bytes();
+        let dir_str = if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            format!("{raw_dir}\\")
+        } else if raw_dir.is_empty() {
+            "\\".into()
+        } else {
+            raw_dir.to_string()
+        };
+        if is_abs_dir(&dir_str) {
+            (unquoted[sep + 1..].trim(), Some(dir_str))
+        } else {
+            (unquoted, None)
+        }
+    } else {
+        (unquoted, None)
+    };
+    let valid_leaf = !leaf.is_empty() && leaf != "." && leaf != ".." && !leaf.ends_with('.') && !leaf.contains(['*', '?', '<', '>', '|', ':', '/', '\\', '"']) && !leaf.chars().any(char::is_control);
+    (valid_leaf.then(|| leaf.to_string()), fallback_folder)
 }
 
 #[derive(Default)]
@@ -291,7 +375,7 @@ pub fn follow(h: isize, front: impl Fn() + 'static, gone: impl Fn() + 'static) {
             if let Some((w, front, gone, quitting)) = c.as_mut().filter(|c| c.0 == id(h)) {
                 match ev {
                     EVENT_SYSTEM_FOREGROUND if !*quitting => front(),
-                    _ if !*quitting && !there(*w) => {
+                    _ if !*quitting && (ev == EVENT_OBJECT_DESTROY || !there(*w)) => {
                         *quitting = true;
                         gone();
                         unsafe { PostQuitMessage(0) };
@@ -349,7 +433,15 @@ pub fn there(h: isize) -> bool {
 
 fn resolve_name_edit(w: HWND, probe: &ChildProbe) -> Option<HWND> {
     if let Some(name) = child(w, NAME) {
-        return Some(send(name, WM_USER + 7, 0, 0).filter(|e| *e != 0).map_or(name, hwnd));
+        if let Some(edit) = send(name, WM_USER + 7, 0, 0).filter(|e| *e != 0).map(hwnd) {
+            return Some(edit);
+        }
+        if class(name) != "Edit" {
+            if let Some(edit) = find_direct_child_edit(name) {
+                return Some(edit);
+            }
+        }
+        return Some(name);
     }
     if let Some(edit) = probe.float_name_edit {
         return Some(edit);
@@ -412,10 +504,14 @@ pub fn read(h: isize) -> Option<Asked> {
     let mut out = Asked { many: mode == DialogKind::Open && many(h), mode, folder: probe.address_folder.clone().unwrap_or_default(), ..Default::default() };
     if mode == DialogKind::Save {
         if let Some(edit) = resolve_name_edit(w, &probe) {
-            let raw = edit_text(edit);
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && !trimmed.contains(['\\', '/', '"']) {
-                out.name = trimmed.to_string();
+            let (clean_name, fallback_folder) = sanitize_save_edit(&edit_text(edit));
+            if out.folder.is_empty() {
+                if let Some(dir) = fallback_folder {
+                    out.folder = dir;
+                }
+            }
+            if let Some(name) = clean_name {
+                out.name = name;
             }
         }
     }
@@ -699,7 +795,37 @@ mod tests {
         assert_eq!(parse_address_folder("Address: C:\\Users\\Demo\\Downloads"), Some("C:\\Users\\Demo\\Downloads".into()));
         assert_eq!(parse_address_folder("Adres: E:\\apps\\Sheen"), Some("E:\\apps\\Sheen".into()));
         assert_eq!(parse_address_folder("Address: \\\\server\\share"), Some("\\\\server\\share".into()));
+        assert_eq!(parse_address_folder("Address: C:"), Some("C:\\".into()));
         assert_eq!(parse_address_folder("Address: Quick access"), None);
         assert_eq!(parse_address_folder("Navigation buttons"), None);
+        assert_eq!(parse_address_folder_with("Address: Downloads", |name| (name == "Downloads").then(|| "C:\\Users\\Demo\\Downloads".into())), Some("C:\\Users\\Demo\\Downloads".into()));
+    }
+
+    #[test]
+    fn sanitize_save_edit_strips_quotes_rejects_wildcards_and_extracts_leaf() {
+        assert_eq!(sanitize_save_edit("draft.txt"), (Some("draft.txt".into()), None));
+        assert_eq!(sanitize_save_edit("  \"report final.md\"  "), (Some("report final.md".into()), None));
+        assert_eq!(sanitize_save_edit(""), (None, None));
+        assert_eq!(sanitize_save_edit("   "), (None, None));
+        assert_eq!(sanitize_save_edit("*.txt"), (None, None));
+        assert_eq!(sanitize_save_edit("*.*"), (None, None));
+        assert_eq!(sanitize_save_edit("\"*.png\""), (None, None));
+        assert_eq!(sanitize_save_edit("a?b.txt"), (None, None));
+        assert_eq!(sanitize_save_edit("foo:bar"), (None, None));
+        assert_eq!(sanitize_save_edit("foo<bar>"), (None, None));
+        assert_eq!(sanitize_save_edit("foo|bar"), (None, None));
+        assert_eq!(sanitize_save_edit("bad\nname.txt"), (None, None));
+        assert_eq!(sanitize_save_edit("."), (None, None));
+        assert_eq!(sanitize_save_edit(".."), (None, None));
+        assert_eq!(sanitize_save_edit("trailing."), (None, None));
+        assert_eq!(sanitize_save_edit("nonexistent/dir/file.txt"), (None, None));
+
+        let temp = std::env::temp_dir();
+        let temp_str = temp.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+        assert_eq!(sanitize_save_edit(&temp_str), (None, Some(temp_str.clone())));
+        let with_leaf = format!("{temp_str}\\output.json");
+        assert_eq!(sanitize_save_edit(&format!("\"{with_leaf}\"")), (Some("output.json".into()), Some(temp_str.clone())));
+        let with_wild = format!("{temp_str}\\*.json");
+        assert_eq!(sanitize_save_edit(&with_wild), (None, Some(temp_str)));
     }
 }

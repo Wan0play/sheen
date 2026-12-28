@@ -30,6 +30,8 @@ impl Rect {
         x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
     }
     pub fn inset(&self, dx: f32, dy: f32) -> Rect {
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dy = if dy.is_finite() { dy } else { 0.0 };
         rect(self.x + dx, self.y + dy, (self.w - 2.0 * dx).max(0.0), (self.h - 2.0 * dy).max(0.0))
     }
     pub fn offset(&self, dx: f32, dy: f32) -> Rect {
@@ -68,7 +70,7 @@ impl Rect {
         if n == 0 {
             return vec![];
         }
-        let gap = gap.max(0.0);
+        let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
         let w = ((self.w - gap * (n as f32 - 1.0)) / n as f32).max(0.0);
         (0..n).map(|i| rect(self.x + i as f32 * (w + gap), self.y, w, self.h)).collect()
     }
@@ -162,6 +164,11 @@ mod tests {
         let narrow = rect(0.0, 0.0, 10.0, 20.0).columns(4, 10.0);
         assert_eq!(narrow.len(), 4);
         assert!(narrow.iter().all(|c| c.w == 0.0));
+        let inf_gap = rect(0.0, 0.0, 100.0, 20.0).columns(3, f32::INFINITY);
+        assert_eq!(inf_gap.len(), 3);
+        assert!(inf_gap.iter().all(|c| c.x.is_finite() && c.w >= 0.0));
+        let nan_inset = rect(5.0, 5.0, 20.0, 20.0).inset(f32::NAN, f32::INFINITY);
+        assert!(nan_inset.x.is_finite() && nan_inset.y.is_finite() && nan_inset.w >= 0.0 && nan_inset.h >= 0.0);
     }
 
     #[test]

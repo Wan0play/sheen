@@ -89,9 +89,18 @@ pub fn move_item<T>(v: &mut Vec<T>, from: usize, to: usize) {
 /// Where a window of that size goes when it is dropped at a point: around it, but never over the
 /// edges of `work`, and no larger than that.
 pub fn land(size: (f32, f32), at: (f32, f32), work: Rect) -> Rect {
-    let (w, h) = (size.0.min(work.w), size.1.min(work.h));
+    if !work.x.is_finite() || !work.y.is_finite() || !work.w.is_finite() || !work.h.is_finite() {
+        return rect(0.0, 0.0, 0.0, 0.0);
+    }
+    let work_w = work.w.max(0.0);
+    let work_h = work.h.max(0.0);
+    let sw = if size.0.is_finite() { size.0.max(0.0) } else { 0.0 };
+    let sh = if size.1.is_finite() { size.1.max(0.0) } else { 0.0 };
+    let ax = if at.0.is_finite() { at.0 } else { work.x };
+    let ay = if at.1.is_finite() { at.1 } else { work.y };
+    let (w, h) = (sw.min(work_w), sh.min(work_h));
     let within = |v: f32, a: f32, b: f32| v.clamp(a, b.max(a)).round();
-    rect(within(at.0 - w / 2.0, work.x, work.right() - w), within(at.1 - h / 2.0, work.y, work.bottom() - h), w, h)
+    rect(within(ax - w / 2.0, work.x, work.x + work_w - w), within(ay - h / 2.0, work.y, work.y + work_h - h), w, h)
 }
 
 /// All 14 built-in window tiling/snapping zones.
@@ -153,28 +162,38 @@ impl SnapZone {
 
 /// Computes the snapped window rectangle inside `work` with `gap` spacing.
 pub fn snap_rect(work: Rect, zone: SnapZone, gap: f32) -> Rect {
+    if !work.x.is_finite() || !work.y.is_finite() || !work.w.is_finite() || !work.h.is_finite() {
+        return rect(0.0, 0.0, 0.0, 0.0);
+    }
+    let work_w = work.w.max(0.0);
+    let work_h = work.h.max(0.0);
     let g = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
-    let wx = work.x + g;
-    let wy = work.y + g;
-    let ww = (work.w - 2.0 * g).max(0.0);
-    let wh = (work.h - 2.0 * g).max(0.0);
-    let half_w = ((ww - g) / 2.0).max(0.0);
-    let half_h = ((wh - g) / 2.0).max(0.0);
-    let third_w = ((ww - 2.0 * g) / 3.0).max(0.0);
+    let gx = g.min(work_w / 2.0);
+    let gy = g.min(work_h / 2.0);
+    let wx = work.x + gx;
+    let wy = work.y + gy;
+    let ww = (work_w - 2.0 * gx).max(0.0);
+    let wh = (work_h - 2.0 * gy).max(0.0);
+    let igx = g.min(ww);
+    let igy = g.min(wh);
+    let third_g = g.min(ww / 2.0);
+    let half_w = ((ww - igx) / 2.0).max(0.0);
+    let half_h = ((wh - igy) / 2.0).max(0.0);
+    let third_w = ((ww - 2.0 * third_g) / 3.0).max(0.0);
     let r = match zone {
         SnapZone::HalfLeft => rect(wx, wy, half_w, wh),
-        SnapZone::HalfRight => rect(wx + half_w + g, wy, ww - half_w - g, wh),
+        SnapZone::HalfRight => rect(wx + half_w + igx, wy, (ww - half_w - igx).max(0.0), wh),
         SnapZone::TopHalf => rect(wx, wy, ww, half_h),
-        SnapZone::BottomHalf => rect(wx, wy + half_h + g, ww, wh - half_h - g),
+        SnapZone::BottomHalf => rect(wx, wy + half_h + igy, ww, (wh - half_h - igy).max(0.0)),
         SnapZone::QuarterTL => rect(wx, wy, half_w, half_h),
-        SnapZone::QuarterTR => rect(wx + half_w + g, wy, ww - half_w - g, half_h),
-        SnapZone::QuarterBL => rect(wx, wy + half_h + g, half_w, wh - half_h - g),
-        SnapZone::QuarterBR => rect(wx + half_w + g, wy + half_h + g, ww - half_w - g, wh - half_h - g),
+        SnapZone::QuarterTR => rect(wx + half_w + igx, wy, (ww - half_w - igx).max(0.0), half_h),
+        SnapZone::QuarterBL => rect(wx, wy + half_h + igy, half_w, (wh - half_h - igy).max(0.0)),
+        SnapZone::QuarterBR => rect(wx + half_w + igx, wy + half_h + igy, (ww - half_w - igx).max(0.0), (wh - half_h - igy).max(0.0)),
         SnapZone::ThirdLeft => rect(wx, wy, third_w, wh),
-        SnapZone::ThirdCenter => rect(wx + third_w + g, wy, third_w, wh),
-        SnapZone::ThirdRight => rect(wx + 2.0 * (third_w + g), wy, (ww - 2.0 * (third_w + g)).max(0.0), wh),
-        SnapZone::TwoThirdsLeft => rect(wx, wy, (2.0 * third_w + g).min(ww), wh),
-        SnapZone::TwoThirdsRight => rect(wx + third_w + g, wy, (ww - third_w - g).max(0.0), wh),
+        SnapZone::ThirdCenter => rect(wx + third_w + third_g, wy, third_w, wh),
+        SnapZone::ThirdRight => rect(wx + 2.0 * (third_w + third_g), wy, (ww - 2.0 * (third_w + third_g)).max(0.0), wh),
+        SnapZone::TwoThirdsLeft => rect(wx, wy, (2.0 * third_w + third_g).min(ww), wh),
+        SnapZone::TwoThirdsRight => rect(wx + third_w + third_g, wy, (ww - third_w - third_g).max(0.0), wh),
         SnapZone::CenterFocus => {
             let cw = (ww * 0.72).round();
             let ch = (wh * 0.86).round();
@@ -259,5 +278,13 @@ mod tests {
         let r = snap_rect(work, SnapZone::HalfRight, 0.0);
         assert_eq!(l.w + r.w, 1920.0);
         assert_eq!(l.right(), r.x);
+
+        // Large gap on tiny work rect stays clamped inside work.
+        let tiny = rect(10.0, 20.0, 12.0, 12.0);
+        for zone in SnapZone::ALL {
+            let sr = snap_rect(tiny, zone, 40.0);
+            assert!(sr.x >= tiny.x && sr.y >= tiny.y && sr.right() <= tiny.right() && sr.bottom() <= tiny.bottom(), "{zone:?}: {sr:?}");
+            assert!(sr.w >= 0.0 && sr.h >= 0.0);
+        }
     }
 }

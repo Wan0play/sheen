@@ -921,13 +921,15 @@ impl App {
             Act::ActionPaletteClose => {
                 self.st.action_palette = None;
                 self.st.drafts.remove(&Field::ActionFilter);
-                self.set_field(self.home_field());
+                let restore = if self.panel() == Some(&What::Clips) { Some(Field::Clips) } else { self.home_field() };
+                self.set_field(restore);
                 self.dirty |= topic::SEARCH | topic::LISTS | topic::VIEW | topic::EDIT;
             }
             Act::ActionPaletteRun(kind) => {
                 let target = self.st.action_palette.take().map(|(t, _, _)| t);
                 self.st.drafts.remove(&Field::ActionFilter);
-                self.set_field(self.home_field());
+                let restore = if self.panel() == Some(&What::Clips) { Some(Field::Clips) } else { self.home_field() };
+                self.set_field(restore);
                 self.dirty |= topic::SEARCH | topic::LISTS | topic::VIEW | topic::EDIT;
                 if let Some(target) = target {
                     self.run_action_palette(target, kind, at);
@@ -1692,9 +1694,7 @@ impl App {
             }
             Field::Calendar => {
                 let url = text.replacen("webcal://", "https://", 1);
-                if url.starts_with("http://") {
-                    self.say(tr("Only addresses that start with https:// work"), "");
-                } else if url.starts_with("https://") {
+                if url.starts_with("https://") {
                     clear(self);
                     self.set_field(None);
                     self.set(|c| {
@@ -1702,6 +1702,8 @@ impl App {
                             c.feeds.calendars.push(url)
                         }
                     });
+                } else if !url.is_empty() {
+                    self.say(tr("Only addresses that start with https:// work"), "");
                 }
             }
             Field::Limits => {
@@ -1750,6 +1752,7 @@ impl App {
             self.copy(&hex);
             self.keep(StashKind::Text(hex.clone()));
             self.say(tr("Copied"), &hex);
+            self.play_cue(Cue::Done);
         } else {
             self.cursor_tip(hex, x, y);
         }

@@ -97,7 +97,7 @@ fn find(list: &IShellWindows, h: isize) -> Result<Option<Shown>> {
             let mut b = [0u16; 2084];
             let mut n = b.len() as u32;
             PathCreateFromUrlW(PCWSTR(url.as_ptr()), PWSTR(b.as_mut_ptr()), &mut n, 0)?;
-            let folder = String::from_utf16_lossy(&b[..n as usize]);
+            let folder = crate::util::text(&b[..(n as usize).min(b.len())]);
             let selected = || -> Result<String> {
                 let items = browser.Document()?.cast::<IShellFolderViewDual>()?.SelectedItems()?;
                 Ok(items.Item(&VARIANT::from(0))?.Path()?.to_string())

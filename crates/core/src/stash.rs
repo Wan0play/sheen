@@ -221,6 +221,9 @@ fn decode_jwt(input: &str) -> Option<String> {
     let pay_bytes = decode_base64_bytes(pay_b64)?;
     let header: serde_json::Value = serde_json::from_slice(&hdr_bytes).ok()?;
     let payload: serde_json::Value = serde_json::from_slice(&pay_bytes).ok()?;
+    if !header.is_object() || !payload.is_object() {
+        return None;
+    }
     let mut root = serde_json::Map::new();
     root.insert("header".into(), header);
     if let Some(exp) = payload.get("exp").and_then(serde_json::Value::as_i64) {
@@ -773,7 +776,7 @@ impl Stash {
             }
         };
         new.at = at;
-        if is_sensitive {
+        if is_sensitive || new.sensitive {
             new.sensitive = true;
             new.expires_at = Some(at + Self::SENSITIVE_TTL_SECS);
             new.pinned = false;
@@ -1114,6 +1117,8 @@ mod tests {
         assert_eq!(transform_text("just.two", Transform::DecodeJwt), "just.two");
         assert_eq!(transform_text("not_a_jwt", Transform::DecodeJwt), "not_a_jwt");
         assert_eq!(transform_text("a.b.c.d", Transform::DecodeJwt), "a.b.c.d");
+        // Valid base64 JSON scalars (not objects) must not decode as JWT
+        assert_eq!(transform_text("MTIz.NDU2.Nzg5", Transform::DecodeJwt), "MTIz.NDU2.Nzg5");
     }
 
     #[test]

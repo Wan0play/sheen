@@ -671,3 +671,123 @@ fn runaway_banner_actions_dismissal_and_vital_protection() {
     click_at(&mut t, &mut i, dismiss_r.cx(), dismiss_r.cy());
     assert!(t.runaway.is_none());
 }
+
+#[test]
+fn frame_scaled_applies_dpi_scale_to_top_sheen() {
+    #[derive(Default)]
+    struct StrokeRec {
+        strokes: Vec<(Rect, f32, f32, Color)>,
+    }
+    impl Canvas for StrokeRec {
+        fn fill(&mut self, _: Rect, _: f32, _: Color) {}
+        fn gradient(&mut self, _: Rect, _: f32, _: &[(f32, Color)], _: bool) {}
+        fn stroke(&mut self, r: Rect, rad: f32, w: f32, c: Color) {
+            self.strokes.push((r, rad, w, c));
+        }
+        fn rim(&mut self, _: Rect, _: f32, _: f32, _: &[(f32, Color)]) {}
+        fn light(&mut self, _: Rect, _: f32, _: (f32, f32), _: f32, _: Color, _: f32) {}
+        fn circle(&mut self, _: f32, _: f32, _: f32, _: Color) {}
+        fn arc(&mut self, _: f32, _: f32, _: f32, _: f32, _: (f32, f32), _: Color) {}
+        fn chart(&mut self, _: Rect, _: &[f32], _: f32, _: Color, _: bool) {}
+        fn text(&mut self, _: &str, _: Rect, _: crate::canvas::Text) {}
+        fn paragraph(&mut self, _: &str, _: Rect, _: crate::canvas::Text) {}
+        fn measure(&self, s: &str, size: f32, w: u16) -> f32 {
+            Nothing.measure(s, size, w)
+        }
+        fn char_at(&self, s: &str, size: f32, w: u16, x: f32) -> usize {
+            Nothing.char_at(s, size, w, x)
+        }
+        fn icon(&mut self, _: char, _: Rect, _: f32, _: Color) {}
+        fn picture(&mut self, _: &Arc<Picture>, _: Rect, _: f32, _: f32, _: bool) {}
+        fn clip(&mut self, _: Rect) {}
+        fn unclip(&mut self) {}
+        fn layer(&mut self, _: f32) {}
+        fn unlayer(&mut self) {}
+    }
+
+    let mut t = some();
+    let i = input();
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let mut rec = StrokeRec::default();
+    t.frame_scaled(&mut rec, &i, &pal, SIZE, 1.5);
+    let px = 1.0 / 1.5;
+    assert!(rec.strokes.iter().any(|(_, _, w, c)| (*w - px).abs() < 1e-5 && (c.a - 0.085).abs() < 1e-4 && c.r == 1.0), "expected 1/1.5 physical px top_sheen stroke, got {:?}", rec.strokes);
+}
+
+#[test]
+fn draw_locks_refreshes_after_end_clears_loading_on_fail_and_jump_clears_find_filter() {
+    let mut t = Tasks::default();
+    let v = vec![proc(103, "web", 0.02, 100, false), proc(104, "edit", 0.1, 50, true), Proc { pid: 4, name: "System".into(), vital: true, ..Default::default() }];
+    t.hear(Msg::Now(Box::new(Now { procs: v, memory: 1, memory_total: 2, ..Default::default() })), 1.0);
+    let mut i = input();
+    // Type a filter in FIND that excludes pid 103 ("web")
+    i.ctrl = true;
+    i.keys = vec![Key::Char('F')];
+    frame(&mut t, &mut i);
+    i.ctrl = false;
+    i.text = "edit".into();
+    frame(&mut t, &mut i);
+    assert_eq!(t.groups.len(), 1);
+
+    t.find_locks(r"C:\work\locked.db", 1.5);
+    i.now = 2.0;
+    t.asks();
+    // Msg::Failed resets lock_loading cleanly so the view is not wedged.
+    t.hear(Msg::Failed("Access denied".into()), 1.55);
+    assert!(!t.lock_loading);
+
+    t.hear(Msg::Locks(r"C:\work\locked.db".into(), vec![LockInfo { pid: 103, name: "web".into(), exe: r"C:\web.exe".into(), kind: "Other".into(), vital: false }]), 1.6);
+    frame(&mut t, &mut i);
+    t.asks();
+
+    // Exact button rects for row 0 in draw_locks at SIZE (1100, 700):
+    // card x=208, y=56, w=882, h=634; inset(16, 14) -> a.x=224, a.y=70, a.w=850
+    // head(38) + gap(6) + bar(38) + gap(12) + line(0) + gap(8) = +102 -> list a.y = 172
+    // row 0 inset(0,2) -> y=174..228, cy=201; inset(12,0) -> right=224+850-14-12 = 1048
+    // end_btn is [952..1048], jump_btn is [832..944]
+    click_at(&mut t, &mut i, 1000.0, 201.0);
+    let asks = t.asks();
+    assert_eq!(asks, [Ask::End(vec![103]), Ask::FindLocks(r"C:\work\locked.db".into())]);
+    assert!(t.lock_loading);
+
+    // Simulate race: FindLocks arrived before End completed (pid 103 still in Locks), then Msg::Now reports pid 103 exited.
+    t.hear(Msg::Locks(r"C:\work\locked.db".into(), vec![LockInfo { pid: 103, name: "web".into(), exe: r"C:\web.exe".into(), kind: "Other".into(), vital: false }]), 1.7);
+    assert!(!t.lock_loading);
+    t.asks();
+    let mut n = Now::clone(&t.now);
+    n.procs.retain(|p| p.pid != 103);
+    t.hear(Msg::Now(Box::new(n)), 1.8);
+    assert_eq!(t.asks(), [Ask::FindLocks(r"C:\work\locked.db".into())]);
+
+    // Clicking "Show process" (jump_btn) clears active FIND filter and selects pid 103
+    let restore = vec![proc(103, "web", 0.02, 100, false), proc(104, "edit", 0.1, 50, true)];
+    t.hear(Msg::Now(Box::new(Now { procs: restore, memory: 1, memory_total: 2, ..Default::default() })), 1.9);
+    t.hear(Msg::Locks(r"C:\work\locked.db".into(), vec![LockInfo { pid: 103, name: "web".into(), exe: r"C:\web.exe".into(), kind: "Other".into(), vital: false }]), 1.95);
+    frame(&mut t, &mut i);
+    click_at(&mut t, &mut i, 888.0, 201.0);
+    assert_eq!(t.page, Page::Procs);
+    assert_eq!(t.pids(), [103]);
+}
+
+#[test]
+fn altgr_does_not_trigger_ctrl_shortcuts_while_real_ctrl_f_focuses_find() {
+    let (mut t, mut i) = (some(), input());
+    assert!(!t.typing());
+    assert!(t.running.is_none());
+
+    // AltGr sets ctrl=true && alt=true; Key::Char('F') / ('N') / ('2') must NOT hijack focus, open Run, or switch tabs.
+    i.ctrl = true;
+    i.alt = true;
+    i.keys = vec![Key::Char('F'), Key::Char('N'), Key::Char('2')];
+    frame(&mut t, &mut i);
+    assert!(!t.typing(), "AltGr+F must not focus FIND");
+    assert!(t.running.is_none(), "AltGr+N must not open Run new task");
+    assert_eq!(t.page, Page::Procs, "AltGr+2 must not switch page");
+
+    // Genuine Ctrl+F (ctrl=true, alt=false) focuses FIND.
+    i.ctrl = true;
+    i.alt = false;
+    i.keys = vec![Key::Char('F')];
+    frame(&mut t, &mut i);
+    assert!(t.typing(), "Ctrl+F must focus FIND");
+}

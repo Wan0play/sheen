@@ -91,6 +91,8 @@ impl TextBox {
         self.before_str(at).to_string()
     }
     fn replace(&mut self, a: usize, b: usize, with: &str) {
+        let len = self.len();
+        let (a, b) = (a.min(b).min(len), a.max(b).min(len));
         let (ba, bb) = (self.byte_of(a), self.byte_of(b));
         if ba == bb && with.is_empty() {
             return;

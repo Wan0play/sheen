@@ -987,6 +987,9 @@ impl App {
                 }
                 self.dirty |= topic::SEARCH | topic::LISTS | topic::VIEW;
             }
+            Field::SettingsSearch => {
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
             Field::NotifySearch => {
                 self.dirty |= topic::NOTES | topic::VIEW;
             }
@@ -1000,8 +1003,11 @@ impl App {
     // The keyboard.
 
     fn key_down(&mut self, k: u16) {
+        self.key_down_mods(k, win::held(VK_CONTROL), win::held(VK_SHIFT), win::held(VK_MENU), win::held(VK_LWIN) || win::held(VK_RWIN));
+    }
+
+    pub(crate) fn key_down_mods(&mut self, k: u16, raw_ctrl: bool, shift: bool, alt: bool, win_held: bool) {
         let k = VIRTUAL_KEY(k);
-        let (ctrl, shift) = (win::held(VK_CONTROL), win::held(VK_SHIFT));
         if let Some(slot_name) = self.st.recording_hotkey.clone() {
             if k == VK_ESCAPE {
                 self.st.recording_hotkey = None;
@@ -1009,7 +1015,7 @@ impl App {
                 return;
             }
             if !matches!(k, VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN) {
-                if let Some(combo) = format_hotkey(k, ctrl, shift, win::held(VK_MENU), win::held(VK_LWIN) || win::held(VK_RWIN)) {
+                if let Some(combo) = format_hotkey(k, raw_ctrl, shift, alt, win_held) {
                     self.st.recording_hotkey = None;
                     self.set(move |c| {
                         let hk = &mut c.hotkeys;
@@ -1044,6 +1050,7 @@ impl App {
             }
             return;
         }
+        let ctrl = raw_ctrl && !alt;
         if self.shown.panel.is_none() && self.shown.menu.is_none() {
             return;
         }
@@ -1107,7 +1114,7 @@ impl App {
             VK_ESCAPE if menu => return self.close_menu(),
             VK_ESCAPE => {
                 match self.st.field {
-                    Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips) => {
+                    Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips | Field::SettingsSearch | Field::NotifySearch) => {
                         self.st.drafts.insert(f, TextBox::default());
                         self.dirty |= topic::EDIT;
                         self.edited(f);

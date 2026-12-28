@@ -25,7 +25,7 @@ pub struct Oklch {
 
 #[inline]
 pub fn srgb_to_linear(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
+    let c = clamp01(c);
     if c <= 0.04045 {
         c / 12.92
     } else {
@@ -35,7 +35,7 @@ pub fn srgb_to_linear(c: f32) -> f32 {
 
 #[inline]
 pub fn linear_to_srgb(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
+    let c = clamp01(c);
     if c <= 0.0031308 {
         12.92 * c
     } else {
@@ -92,6 +92,9 @@ impl Color {
         }
     }
     pub fn from_oklab(lab: Oklab) -> Color {
+        if !lab.l.is_finite() || !lab.a.is_finite() || !lab.b.is_finite() {
+            return Color::BLACK;
+        }
         let l = lab.l.clamp(0.0, 1.0);
         let (mut r, mut g, mut b) = oklab_to_linear_srgb(Oklab { l, ..lab });
         if !in_srgb_gamut(r, g, b) {
@@ -118,6 +121,9 @@ impl Color {
         Oklch { l: lab.l, c, h }
     }
     pub fn from_oklch(lch: Oklch) -> Color {
+        if !lch.l.is_finite() || !lch.c.is_finite() || !lch.h.is_finite() {
+            return Color::BLACK;
+        }
         let rad = lch.h.to_radians();
         let c = lch.c.max(0.0);
         Self::from_oklab(Oklab { l: lch.l, a: c * rad.cos(), b: c * rad.sin() })
@@ -223,8 +229,11 @@ impl Color {
         (h * 60.0, s.min(1.0), l)
     }
     pub fn from_hsl(h: f32, s: f32, l: f32) -> Color {
+        let h = if h.is_finite() { h.rem_euclid(360.0) } else { 0.0 };
+        let s = clamp01(s);
+        let l = clamp01(l);
         let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-        let hp = h.rem_euclid(360.0) / 60.0;
+        let hp = h / 60.0;
         let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
         let (r, g, b) = match hp as u32 {
             0 => (c, x, 0.0),
@@ -440,7 +449,7 @@ impl Palette {
     }
     pub fn through(&self, x: f32) -> f32 {
         let (most, bend, least) = self.curve();
-        most * x.powf(bend) + least
+        most * clamp01(x).powf(bend) + least
     }
     /// The light at the pointer: white, with a breath of the accent.
     pub fn spark(&self) -> Color {
@@ -872,5 +881,19 @@ mod tests {
         // Non-finite backdrop luminance stays finite and safe.
         let safe = dark_clear.for_backdrop_luminance(f32::NAN);
         assert!(safe.tint.0.a.is_finite() && safe.text.r.is_finite());
+    }
+
+    #[test]
+    fn color_math_sanitizes_non_finite_and_out_of_range_inputs() {
+        assert_eq!(srgb_to_linear(f32::NAN), 0.0);
+        assert_eq!(linear_to_srgb(f32::NAN), 0.0);
+        let c1 = Color::from_oklab(Oklab { l: 0.5, a: f32::INFINITY, b: 0.1 });
+        assert!(c1.r.is_finite() && c1.g.is_finite() && c1.b.is_finite());
+        let c2 = Color::from_oklch(Oklch { l: 0.5, c: 0.2, h: f32::NAN });
+        assert!(c2.r.is_finite() && c2.g.is_finite() && c2.b.is_finite());
+        let c3 = Color::from_hsl(f32::INFINITY, f32::NAN, 0.5);
+        assert!(c3.r.is_finite() && c3.g.is_finite() && c3.b.is_finite());
+        let p = Palette::new(true, rgb(0x3b82f6), 0.5);
+        assert!(p.through(-0.5).is_finite() && p.through(f32::NAN).is_finite());
     }
 }

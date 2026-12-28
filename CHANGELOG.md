@@ -3,6 +3,17 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.0.1
+
+### Fixed
+
+- **Save As & file picker in Files:** Fixed the Save button staying permanently greyed out and `Enter` not submitting (the active filename field was being read from a moved-out state buffer), enabled creating and renaming new folders during Save As and picker flows (`New folder` button, context menu, and `Ctrl+Shift+N`), fixed opening and navigating folders in picker mode, and improved Windows 11 Save As initial folder breadcrumb resolution and filename sanitization.
+- **Full 7-crate stability & edge-case audit:**
+  - Masked `AltGr` (`Ctrl+Alt`) across Files, Task Manager, text fields, and Shell shortcuts so international characters never trigger shortcuts or steal focus.
+  - Fixed Unicode case-expansion slice panics when renaming archive entries, rejected Windows reserved device names (`CON`, `NUL`, `PRN`, `COM1..9`, `LPT1..9`) in batch rename, and added `\\?\` long-path support for folder size scanning.
+  - Fixed Task Manager file-lock refresh after ending a process, cleared stuck loading state on failure, cleared search filters when jumping to a locking process, and scaled HiDPI specular sheens accurately.
+  - Hardened geometry, color conversion (`OKLab`/`OKLCH`/`HSL`), spring physics (overdamped cancellation), compositor rendering, Win32 path/image buffer bounds, JWT decoding, sensitive-clip TTL refresh, calculator/timezone separators, AI usage tail bounds, and Settings/Clips Escape & Calendar URL error feedback.
+
 ## 2.0.0
 
 ### Master UI Engine 2.0

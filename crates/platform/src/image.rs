@@ -52,7 +52,8 @@ impl Pixels {
     /// Three box passes: close to a Gaussian and fast.
     pub fn blur(&mut self, radius: usize) {
         let (w, h) = (self.w as usize, self.h as usize);
-        if w == 0 || h == 0 || radius == 0 {
+        let expected = w.saturating_mul(h).saturating_mul(4);
+        if w == 0 || h == 0 || radius == 0 || self.bgra.len() < expected {
             return;
         }
         let mut tmp = vec![0u8; self.bgra.len()];
@@ -167,7 +168,9 @@ pub fn from_hbitmap(b: HBITMAP) -> Option<Pixels> {
         let mut bgra = vec![0u8; w as usize * h as usize * 4];
         let dc = GetDC(None);
         let n = GetDIBits(dc, b, 0, h as u32, Some(bgra.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS);
-        ReleaseDC(None, dc);
+        if !dc.is_invalid() {
+            ReleaseDC(None, dc);
+        }
         (n != 0).then_some(Pixels { w: w as u32, h: h as u32, bgra })
     }
 }
@@ -380,6 +383,9 @@ mod tests {
         p.blur(6);
         assert!(p.bgra.iter().all(|v| *v == 100));
         assert_eq!(p.shrink(4, 4).bgra, vec![100; 64]);
+
+        let mut truncated = Pixels { w: 10, h: 10, bgra: vec![0; 4] };
+        truncated.blur(2);
     }
 
     #[test]

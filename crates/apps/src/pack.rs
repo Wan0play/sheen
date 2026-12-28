@@ -579,8 +579,19 @@ pub fn rename_entry_with(archive: &Path, old_inner: &str, new_name: &str) -> Res
                     continue;
                 }
                 if rl.starts_with(&old_slash_low) {
-                    let suffix = &rel[old.len()..];
-                    let renamed = if is_dir { format!("{new_inner}{suffix}/") } else { format!("{new_inner}{suffix}") };
+                    let old_segs = old.split('/').count();
+                    let suffix_segs: Vec<&str> = rel.split('/').skip(old_segs).collect();
+                    let renamed = if suffix_segs.is_empty() {
+                        if is_dir {
+                            format!("{new_inner}/")
+                        } else {
+                            new_inner.clone()
+                        }
+                    } else if is_dir {
+                        format!("{new_inner}/{}/", suffix_segs.join("/"))
+                    } else {
+                        format!("{new_inner}/{}", suffix_segs.join("/"))
+                    };
                     dst.raw_copy_file_rename(entry, renamed).map_err(text)?;
                     continue;
                 }
@@ -1733,6 +1744,29 @@ mod tests {
         assert_eq!(fs::read_to_string(out_ok.join("ok.txt")).unwrap(), "safe content");
         assert!(!out_ok.join("evil").exists());
 
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn rename_entry_with_handles_unicode_case_expansion_without_panicking() {
+        let d = std::env::temp_dir().join(format!("sheen-zip-unicode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let z = d.join("u.zip");
+        {
+            let mut zw = ZipWriter::new(File::create(&z).unwrap());
+            let o = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            // U+212A KELVIN SIGN ('K') is 3 bytes in UTF-8, while lowercase 'k' is 1 byte.
+            zw.add_directory("\u{212A}/", o).unwrap();
+            zw.start_file("\u{212A}/child.txt", o).unwrap();
+            std::io::Write::write_all(&mut zw, b"hi").unwrap();
+            zw.finish().unwrap();
+        }
+        let renamed = rename_entry_with(&z, "k", "renamed").unwrap();
+        assert_eq!(renamed, "renamed");
+        let items = list_dir(&z, "renamed").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "child.txt");
         fs::remove_dir_all(&d).unwrap();
     }
 }

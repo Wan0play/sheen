@@ -60,6 +60,8 @@ impl GlassStyle {
     }
 
     pub fn new_styled(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32, shadow_tint: Color, top_edge: bool) -> Result<GlassStyle> {
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        let strength = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 1.0 };
         let (reach, corner) = ((34.0 * scale).round(), (20.0 * scale).round());
         let inset = reach + corner;
         let n = (inset * 2.0) as u32 + 2;
@@ -597,6 +599,7 @@ impl Glass {
         if time.is_zero() || r.w < 1.0 {
             return Ok(());
         }
+        let k = if k.is_finite() && k > 0.0 { k } else { 1.0 };
         let c = &self.gfx.compositor;
         // Leaning, it has to be longer than the glass is high.
         let (w, h) = ((r.w * 0.34).clamp(90.0 * k, 260.0 * k), r.h * 1.2 + 240.0 * k);
@@ -718,6 +721,9 @@ impl Glass {
 
     /// Head for a shape. `None` jumps there.
     pub fn move_to(&self, s: Shape, spring: Option<Spring>) -> Result<()> {
+        if !s.rect.x.is_finite() || !s.rect.y.is_finite() || !s.rect.w.is_finite() || !s.rect.h.is_finite() || !s.radius.is_finite() {
+            return Ok(());
+        }
         let now = Instant::now();
         let target = self.numbers(s);
         let mut vals = self.values.borrow_mut();

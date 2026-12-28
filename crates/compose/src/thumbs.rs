@@ -335,7 +335,7 @@ impl Pic {
                 (|| -> Result<()> {
                     clip.SetRight2(w)?;
                     clip.SetBottom2(h)?;
-                    let r = if k > 0.0 { radius / k } else { 0.0 };
+                    let r = if k > 0.0 && radius.is_finite() { (radius / k).max(0.0) } else { 0.0 };
                     clip.SetTopLeftRadiusX2(r)?;
                     clip.SetTopLeftRadiusY2(r)?;
                     clip.SetTopRightRadiusX2(r)?;
@@ -389,7 +389,7 @@ fn place(t: &Tree, v: &IUnknown, at: Rect, k: f32, size: (f32, f32), radius: f32
         clip.SetTop2(0.0)?;
         clip.SetRight2(size.0)?;
         clip.SetBottom2(size.1)?;
-        let q = if k > 0.0 { radius / k } else { 0.0 };
+        let q = if k > 0.0 && radius.is_finite() { (radius / k).max(0.0) } else { 0.0 };
         clip.SetTopLeftRadiusX2(q)?;
         clip.SetTopLeftRadiusY2(q)?;
         clip.SetTopRightRadiusX2(q)?;

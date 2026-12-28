@@ -57,13 +57,13 @@ impl Window {
     }
     /// How much of its time has gone by, 0–1.
     pub fn gone(&self, now: i64) -> Option<f32> {
-        let left = self.resets_at - now;
+        let left = self.resets_at.saturating_sub(now);
         (self.length > 0 && left > 0 && left <= self.length).then_some(1.0 - left as f32 / self.length as f32)
     }
     /// In how many seconds it will be used up, if things go on like this and that is before the reset.
     pub fn runs_out(&self, now: i64) -> Option<i64> {
-        let left = self.resets_at - now;
-        let gone = self.length - left;
+        let left = self.resets_at.saturating_sub(now);
+        let gone = self.length.saturating_sub(left);
         // The first moments of a window say little about the rest.
         if !self.used.is_finite() || left <= 0 || gone <= self.length / 20 || self.used <= 1.0 {
             return None;
@@ -81,9 +81,9 @@ impl Plan {
         let from = if whole.is_empty() { self.windows.iter().collect() } else { whole };
         let from = from.into_iter().map(|w| w.current(now));
         match which {
-            Number::Fullest => from.max_by(|a, b| a.used.total_cmp(&b.used)),
+            Number::Fullest => from.max_by(|a, b| (a.used.is_finite(), a.used).0.cmp(&(b.used.is_finite(), b.used).0).then_with(|| a.used.total_cmp(&b.used))),
             Number::Session => from.min_by_key(|w| (w.length <= 0, w.length)),
-            Number::Week => from.min_by_key(|w| (w.length - 7 * DAY).abs()),
+            Number::Week => from.min_by_key(|w| w.length.saturating_sub(7 * DAY).saturating_abs()),
         }
     }
 }
@@ -237,7 +237,8 @@ impl CodexTail {
             return self.last.as_ref();
         }
 
-        if self.offset == 0 {
+        if self.offset == 0 || len - self.offset > Self::MAX_INITIAL_SCAN {
+            self.partial.clear();
             self.scan_tail(&mut file, len, seen);
         } else {
             self.read_appended(&mut file, len, seen);
@@ -573,6 +574,11 @@ mod tests {
 
         assert_eq!(moment(&Value::String("2026-12-26T25:99:00Z".into())), None);
         assert_eq!(moment(&Value::String("1970-01-02 ".into())), Some(DAY));
+
+        // Finite windows beat NaN in Number::Fullest, and Week handles extreme lengths without overflow.
+        let nan_mix = Plan { windows: vec![win(f32::NAN, 1000, i64::MIN), win(42.0, 1000, 7 * DAY)], ..Default::default() };
+        assert_eq!(nan_mix.main(Number::Fullest, 0).unwrap().used, 42.0);
+        assert_eq!(nan_mix.main(Number::Week, 0).unwrap().length, 7 * DAY);
     }
 
     #[test]

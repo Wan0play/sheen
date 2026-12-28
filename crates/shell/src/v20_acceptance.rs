@@ -568,6 +568,83 @@ fn stage3_app_runtime_handlers_and_prior_invariants() {
         app.input(Ev::Move(app.screens[0].input, 10, 10));
         app.input(Ev::Release(app.screens[0].input, Button::Left, 10, 10));
         app.close(false);
+
+        // 10. M4 regressions: ActionPaletteClose restores Field::Clips, picked() emits Cue::Done,
+        // Calendar validates https/webcal URLs, Escape clears SettingsSearch/NotifySearch before closing,
+        // and AltGr (Ctrl+Alt) never triggers Ctrl+A / Ctrl+K shortcuts in Start search.
+        {
+            use sheen_core::color::rgb;
+            use sheen_core::stash::StashKind;
+            use windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_ESCAPE, VK_K};
+
+            // ActionPaletteClose from What::Clips restores Field::Clips
+            app.keep(StashKind::Text("#3b82f6".into()));
+            app.open(What::Clips, Some(mon), None);
+            assert_eq!(app.panel(), Some(&What::Clips));
+            app.act(Act::ActionPaletteOpen(ActionTarget::Color("#3b82f6".into())), at);
+            assert_eq!(app.st.field, Some(Field::ActionFilter));
+            app.act(Act::ActionPaletteClose, at);
+            assert!(app.st.action_palette.is_none());
+            assert_eq!(app.st.field, Some(Field::Clips));
+            app.close(false);
+
+            // picked() emits Cue::Done when sound_fx is enabled and taken = true
+            app.st.cfg.look.sound_fx = true;
+            app.cues_triggered.borrow_mut().clear();
+            app.picked(Some((rgb(0x3b82f6), 100, 100, true)));
+            assert!(app.cues_triggered.borrow().contains(&Cue::Done), "picked color copy must emit Cue::Done");
+            app.st.cfg.look.sound_fx = false;
+
+            // Field::Calendar surfaces error toast for non-https URLs (both http:// and schemeless)
+            app.st.cfg.feeds.calendars.clear();
+            for bad in ["http://cal.example/a.ics", "cal.example/a.ics"] {
+                app.st.toast = None;
+                app.st.drafts.insert(Field::Calendar, TextBox::new(bad));
+                app.submit(Field::Calendar);
+                assert_eq!(app.st.toast.as_ref().map(|t| t.note.title.as_str()), Some(tr("Only addresses that start with https:// work")), "expected Calendar URL error toast for `{bad}`");
+                assert!(app.st.cfg.feeds.calendars.is_empty());
+            }
+            app.st.drafts.insert(Field::Calendar, TextBox::new("webcal://cal.example/team.ics"));
+            app.submit(Field::Calendar);
+            assert_eq!(app.st.cfg.feeds.calendars, vec!["https://cal.example/team.ics".to_string()]);
+            app.st.cfg.feeds.calendars.clear();
+
+            // VK_ESCAPE clears SettingsSearch before closing Settings on second Escape
+            app.open(What::Settings(Page::General), Some(mon), None);
+            app.st.drafts.insert(Field::SettingsSearch, TextBox::new("tint"));
+            app.set_field(Some(Field::SettingsSearch));
+            app.key_down_mods(VK_ESCAPE.0, false, false, false, false);
+            assert_eq!(app.panel(), Some(&What::Settings(Page::General)), "first Escape must clear SettingsSearch without closing");
+            assert!(app.st.draft(Field::SettingsSearch).is_empty());
+            app.key_down_mods(VK_ESCAPE.0, false, false, false, false);
+            assert!(app.panel().is_none(), "second Escape closes Settings");
+
+            // VK_ESCAPE clears NotifySearch before closing Home on second Escape
+            app.open(What::Home, Some(mon), None);
+            app.st.tab = Tab::Notes;
+            app.st.notify_log_open = true;
+            app.st.drafts.insert(Field::NotifySearch, TextBox::new("deploy"));
+            app.set_field(Some(Field::NotifySearch));
+            app.key_down_mods(VK_ESCAPE.0, false, false, false, false);
+            assert_eq!(app.panel(), Some(&What::Home), "first Escape must clear NotifySearch without closing");
+            assert!(app.st.draft(Field::NotifySearch).is_empty());
+            app.key_down_mods(VK_ESCAPE.0, false, false, false, false);
+            assert!(app.panel().is_none(), "second Escape closes Home");
+
+            // AltGr (raw_ctrl = true, alt = true) must NOT trigger Ctrl+K palette or Ctrl+A select-all
+            app.open(What::Start, Some(mon), None);
+            app.st.drafts.insert(Field::Search, TextBox::new("alpha"));
+            app.set_field(Some(Field::Search));
+            app.key_down_mods(VK_K.0, true, false, true, false);
+            assert!(app.st.action_palette.is_none(), "AltGr+K must not open Action Palette");
+            app.key_down_mods(VK_A.0, true, false, true, false);
+            assert!(app.st.drafts.get(&Field::Search).is_some_and(|tb| tb.caret == tb.anchor), "AltGr+A must not select all text");
+            // Genuine Ctrl+A selects all text cleanly
+            app.key_down_mods(VK_A.0, true, false, false, false);
+            assert!(app.st.drafts.get(&Field::Search).is_some_and(|tb| tb.caret != tb.anchor), "Ctrl+A must select all text");
+            app.close(false);
+        }
+
         app.look_around();
         app.step_in();
         app.save();
@@ -603,8 +680,9 @@ fn stage3_app_runtime_handlers_and_prior_invariants() {
 
 #[test]
 fn version_is_2_0_0_and_changelog_documents_release() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.1");
     let changelog = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../CHANGELOG.md")).expect("CHANGELOG.md");
+    assert!(changelog.contains("## 2.0.1"), "CHANGELOG.md must contain ## 2.0.1 section");
     assert!(changelog.contains("## 2.0.0"), "CHANGELOG.md must contain ## 2.0.0 section");
     assert!(changelog.contains("Master UI Engine 2.0"));
     assert!(changelog.contains("Universal Archive Manager"));
