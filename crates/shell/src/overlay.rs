@@ -143,6 +143,8 @@ pub struct Overlay {
     touch: Touch,
     style: GlassStyle,
     wall: Option<Layer>,
+    /// Sampled relative luminance (`0.0..=1.0`) of the wallpaper band behind the bar.
+    wall_luma: Option<f32>,
     /// Nothing but the wallpaper is behind the islands.
     calm: bool,
     /// When to see whether an island that was moving can have it too.
@@ -213,6 +215,7 @@ impl Overlay {
             touch,
             style: GlassStyle::new_styled(gfx, Backdrop::Solid, scale, Self::shadow(st), Self::shadow_tint(st), st.cfg.bar.edge == Edge::Top)?,
             wall: None,
+            wall_luma: None,
             calm: false,
             calm_at: None,
             lens: Lens::new(gfx)?,
@@ -277,6 +280,7 @@ impl Overlay {
         if self.gfx.needs_recover() {
             let _ = self.gfx.recover();
         }
+        self.wall_luma = wall.and_then(|b| sample_bitmap_luma(b, st.cfg.bar.edge == Edge::Top));
         let backdrop = match wall {
             _ if solid => Backdrop::Solid,
             Some(b) => {
@@ -308,6 +312,7 @@ impl Overlay {
         for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
             s.redo(&cx, &self.style)?;
         }
+        self.sync_scrim_boost(st);
         if let Some(t) = self.target.take() {
             let kids = self.panels.Children()?;
             for f in t {
@@ -325,8 +330,31 @@ impl Overlay {
             s.glass.recover(&self.style, &st.pal)?;
             s.redo(&cx, &self.style)?;
         }
+        self.sync_scrim_boost(st);
         self.sync_thumbs();
         Ok(())
+    }
+
+    /// Resolves the active backdrop luminance (`0.0..=1.0`) for this monitor from live samples
+    /// (`st.backdrop_luma`) or the wallpaper band behind the bar.
+    pub fn backdrop_luma(&self, st: &State) -> Option<f32> {
+        st.backdrop_luma.get(&self.m.id).copied().filter(|v| v.is_finite()).or(self.wall_luma)
+    }
+
+    /// Applies adaptive APCA scrim contrast protection across every live glass surface on this screen.
+    pub fn sync_scrim_boost(&self, st: &State) {
+        let boost = if matches!(self.style.backdrop, Backdrop::Solid) { 0.0 } else { compute_scrim_boost(st, self.backdrop_luma(st)) };
+        for s in self.bar.iter().map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu, &self.tip, &self.cargo].into_iter().flatten()) {
+            let _ = s.glass.set_scrim_boost(boost);
+        }
+    }
+
+    /// Returns `true` when `pt` lies inside the diagonal safe-hover corridor from `anchor` to the
+    /// open menu or popover on this monitor (all in overlay DIP coordinates).
+    #[allow(dead_code)]
+    pub fn pointer_gliding_to_panel(&self, pt: (f32, f32), anchor: (f32, f32)) -> bool {
+        let target = self.menu.as_ref().or(self.pop.as_ref()).map(|s| s.rect);
+        target.is_some_and(|r| pointer_in_safe_corridor(pt, anchor, r))
     }
     /// Whether anything but the wallpaper is behind the islands.
     pub fn calm(&mut self, on: bool, motion: Motion) {
@@ -517,6 +545,7 @@ impl Overlay {
             }
         }
         self.settle(motion.popover())?;
+        self.sync_scrim_boost(st);
         self.haul(st, motion, shown.cargo.as_ref(), dirty)?;
         if self.cargo.is_none() {
             self.pictures(motion);
@@ -992,6 +1021,57 @@ fn icon_rect(r: Rect, scale: f32, x: i32, y: i32) -> Option<[i16; 4]> {
     (rect[0] < rect[2] && rect[1] < rect[3]).then_some(rect)
 }
 
+/// Samples average relative luminance (`0.0..=1.0`) across the 20% wallpaper strip behind the bar.
+pub fn sample_bitmap_luma(b: &Bitmap, top_edge: bool) -> Option<f32> {
+    let expected = (b.w as usize).checked_mul(b.h as usize)?.checked_mul(4)?;
+    if b.w == 0 || b.h == 0 || b.bgra.len() < expected {
+        return None;
+    }
+    let band_h = ((b.h as f32) * 0.20).ceil().clamp(1.0, b.h as f32) as usize;
+    let (y0, y1) = if top_edge { (0, band_h) } else { ((b.h as usize).saturating_sub(band_h), b.h as usize) };
+    let w = b.w as usize;
+    let step_x = (w / 32).max(1);
+    let step_y = ((y1 - y0) / 16).max(1);
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    let mut y = y0;
+    while y < y1 {
+        let mut x = 0;
+        while x < w {
+            let i = (y * w + x) * 4;
+            let a = b.bgra[i + 3];
+            if a > 0 {
+                let denom = a as f32;
+                let col = Color { r: (b.bgra[i + 2] as f32 / denom).clamp(0.0, 1.0), g: (b.bgra[i + 1] as f32 / denom).clamp(0.0, 1.0), b: (b.bgra[i] as f32 / denom).clamp(0.0, 1.0), a: 1.0 };
+                sum += col.luminance() as f64;
+                count += 1;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    (count > 0).then(|| (sum / count as f64).clamp(0.0, 1.0) as f32)
+}
+
+/// Computes the adaptive APCA scrim alpha boost for a monitor's backdrop luminance.
+pub fn compute_scrim_boost(st: &State, luma: Option<f32>) -> f32 {
+    if !st.cfg.look.adaptive_contrast {
+        return 0.0;
+    }
+    let Some(luma) = luma.filter(|v| v.is_finite()) else {
+        return 0.0;
+    };
+    let adapted = st.pal.for_backdrop_luminance(luma);
+    let base_a = st.pal.tint.0.a.clamp(0.05, 0.95);
+    let target_a = adapted.tint.0.a.clamp(0.05, 0.95);
+    (target_a - base_a).clamp(0.0, 0.90)
+}
+
+/// Pure diagonal safe-triangle hover corridor check delegating to `sheen_shapes::geom::in_safe_triangle`.
+pub fn pointer_in_safe_corridor(pt: (f32, f32), anchor: (f32, f32), target: Rect) -> bool {
+    sheen_core::geom::in_safe_triangle(pt, anchor, target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1026,5 +1106,34 @@ mod tests {
         assert_eq!(Side::of(Scene { news: true, middle: true, ..away }), Side::Pill);
         assert_eq!(Side::of(Scene { middle: true, ..away }), Side::Panel);
         assert!(Side::Pill.shows(Island::Pill) && !Side::Pill.shows(Island::Apps));
+    }
+    #[test]
+    fn adaptive_contrast_guard_and_dark_shadow_tint_invariants() {
+        let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        assert_eq!(Overlay::shadow_tint(&st), Color::BLACK, "dark shadow tint must remain pure Color::BLACK");
+
+        // Dark wallpaper produces ~0 scrim boost; bright white wallpaper boosts dark scrim cleanly.
+        let white_wall = Bitmap::new(16, 16, [255, 255, 255, 255].repeat(256));
+        let black_wall = Bitmap::new(16, 16, [0, 0, 0, 255].repeat(256));
+        let bright_luma = sample_bitmap_luma(&white_wall, false).expect("bright luma");
+        let dark_luma = sample_bitmap_luma(&black_wall, false).expect("dark luma");
+        assert!(bright_luma > 0.95);
+        assert!(dark_luma < 0.05);
+
+        st.cfg.look.adaptive_contrast = true;
+        let boost_bright = compute_scrim_boost(&st, Some(bright_luma));
+        let boost_dark = compute_scrim_boost(&st, Some(dark_luma));
+        assert!(boost_bright > 0.15, "bright backdrop should boost dark glass scrim: {boost_bright}");
+        assert_eq!(boost_dark, 0.0, "dark backdrop needs zero extra scrim");
+
+        st.cfg.look.adaptive_contrast = false;
+        assert_eq!(compute_scrim_boost(&st, Some(bright_luma)), 0.0);
+
+        // Diagonal safe-triangle corridor checks
+        let panel = rect(100.0, 200.0, 300.0, 180.0);
+        let anchor = (250.0, 420.0);
+        assert!(pointer_in_safe_corridor((220.0, 395.0), anchor, panel));
+        assert!(!pointer_in_safe_corridor((250.0, 440.0), anchor, panel));
     }
 }

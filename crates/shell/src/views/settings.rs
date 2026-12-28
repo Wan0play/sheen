@@ -189,6 +189,9 @@ fn search_index() -> Vec<(Page, &'static str, &'static str, &'static str)> {
         (Page::Look, tr_ctx("Light|glass", "Light"), "", "light reflection sheen"),
         (Page::Look, tr("Accent"), "", "accent color swatch"),
         (Page::Look, tr("Typeface"), "", "font typeface segoe"),
+        (Page::Look, tr("UI density"), "", "density compact balanced spacious spacing"),
+        (Page::Look, tr("Adaptive contrast guard"), "", "apca contrast scrim luminance readability"),
+        (Page::Look, tr("Tactile sound effects"), "", "sound fx audio click tactile volume"),
         (Page::Look, tr("Character"), "", "motion springy calm animation"),
         (Page::Look, tr("Speed"), "", "motion speed relaxed snappy"),
         (Page::Look, tr("Colour from the album cover"), "", "album cover music tint"),
@@ -203,6 +206,11 @@ fn search_index() -> Vec<(Page, &'static str, &'static str, &'static str)> {
         (Page::Bar, tr("Scroll & middle-click gestures on the bar"), "", "scroll wheel middle click gestures volume brightness"),
         (Page::Bar, tr("App icon size"), "", "icon size pixels"),
         (Page::Bar, tr("Magnify icons"), "", "magnify zoom dock"),
+        (Page::Bar, tr("Drag-to-snap glass zones"), "", "snap drag zones glass tiling"),
+        (Page::Bar, tr("Default tiling mode"), "", "tiling floating master stack scroll strip"),
+        (Page::Bar, tr("Focus spotlight dim"), "", "focus dim spotlight backdrop"),
+        (Page::Bar, tr("Performance HUD"), "", "hud fps cpu gpu stats overlay corner"),
+        (Page::Bar, tr("Workspace sessions"), "", "workspace session save restore layout"),
         (Page::Home, tr("Music"), "", "media player home"),
         (Page::Home, tr("Timer and focus"), "", "timer focus countdown"),
         (Page::Home, tr("Stash"), "", "clipboard stash home"),
@@ -212,12 +220,19 @@ fn search_index() -> Vec<(Page, &'static str, &'static str, &'static str)> {
         (Page::Home, tr("Length"), "", "focus minutes duration"),
         (Page::Search, tr("Search the web with"), "", "search engine google duckduckgo bing brave"),
         (Page::Search, tr("Find files"), "", "search files index"),
+        (Page::Search, tr("Instant NTFS search"), "", "ntfs mft instant file index"),
+        (Page::Search, tr("Global text snippets"), "", "snippets trigger text expansion template"),
+        (Page::Search, tr("TOML extensions"), "", "extensions scripts plugins toml"),
         (Page::Search, tr("Show recent files"), "", "recent files start"),
         (Page::Search, tr("Show all apps"), "", "all apps start"),
         (Page::Alerts, tr("Do not disturb"), "", "dnd quiet alerts notifications"),
         (Page::Alerts, tr("Show in the pill"), "", "pill toast alerts"),
+        (Page::Alerts, tr("Live downloads in the pill"), "", "downloads browser progress pill"),
         (Page::Alerts, tr("Offer login codes"), "", "2fa otp codes"),
         (Page::Alerts, tr("Screenshots"), "", "screenshot pill drag"),
+        (Page::Alerts, tr("Runaway process guard"), "", "runaway cpu ram guard alert eco"),
+        (Page::Alerts, tr("Foreground balance"), "", "foreground balance priority trim"),
+        (Page::Alerts, tr("VIP and mute rules"), "", "notification rules vip mute keyword"),
         (Page::Alerts, tr("Agents"), "", "t3 code agents"),
         (Page::Keys, tr("Windows key"), "", "win key start shortcut"),
         (Page::Keys, "Alt+Tab", "", "alt tab switcher"),
@@ -387,7 +402,7 @@ impl<'a, 'p: 'a> Sink<'a, 'p> for List<'_, 'a, 'p> {
         self.a.cut_top(8.0);
         let r = self.a.cut_top(28.0);
         if self.ui.p.sees(r) {
-            self.ui.text(s, r.inset(4.0, 0.0), 12.5, 600, self.ui.c.dim);
+            self.ui.micro_cap(s, r.inset(4.0, 0.0), 12.5, 600, self.ui.c.dim);
         }
     }
     fn block(&mut self, h: f32, paint: impl FnOnce(&mut Ui, Rect)) {
@@ -619,6 +634,8 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             });
             accent(l);
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
+            l.pick(tr("UI density"), "", picks!(cfg.look.density, look.density; tr("Compact") => Density::Compact, tr("Balanced") => Density::Balanced, tr("Spacious") => Density::Spacious));
+            l.toggle(tr("Adaptive contrast guard"), tr("Boosts glass contrast automatically over bright or dark backdrops"), cfg.look.adaptive_contrast, |c| c.look.adaptive_contrast ^= true);
             l.section(tr("Motion"));
             l.pick(tr("Character"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm));
             l.pick(tr("Speed"), "", picks!(cfg.look.speed, look.speed; tr("Relaxed") => MotionSpeed::Relaxed, tr("Normal") => MotionSpeed::Normal, tr("Snappy") => MotionSpeed::Snappy));
@@ -627,9 +644,41 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             if !l.st().look.animations {
                 l.note(tr("Animation effects are switched off in Windows, so everything appears at once here too."));
             }
+            l.section(tr("Sound effects"));
+            l.toggle(tr("Tactile sound effects"), tr("Subtle clicks on toggles, snaps and alerts"), cfg.look.sound_fx, |c| c.look.sound_fx ^= true);
+            let sound_vol = cfg.look.sound_volume.clamp(0.0, 1.0);
+            let sound_on = cfg.look.sound_fx;
+            l.row(tr("Sound volume"), "", 224.0, move |ui, q| {
+                let pct_w = 42.0;
+                let bar_w = (q.w - pct_w - 110.0).clamp(112.0, 168.0);
+                let bar = rect(q.right() - pct_w - 8.0 - bar_w, q.cy() - 13.0, bar_w, 26.0);
+                let rad = bar.h * 0.5;
+                ui.p.fill(bar, rad, ui.c.track);
+                let fill_w = (bar.h + (bar.w - bar.h) * sound_vol).max(bar.h);
+                let fill_col = if sound_on { ui.c.accent } else { ui.c.dim.alpha(0.45) };
+                ui.p.fill(rect(bar.x, bar.y, fill_w, bar.h), rad, fill_col);
+                let steps: [f32; 8] = [0.05, 0.15, 0.25, 0.35, 0.50, 0.65, 0.80, 1.0];
+                let cols = bar.columns(steps.len(), 0.0);
+                for (val, cell) in steps.into_iter().zip(cols) {
+                    let lbl = format!("{} {}%", tr("Sound volume"), (val * 100.0).round() as u32);
+                    let s = ui.spot(
+                        cell,
+                        &lbl,
+                        rad,
+                        Act::Set(Rc::new(move |c| {
+                            c.look.sound_fx = true;
+                            c.look.sound_volume = val;
+                        })),
+                    );
+                    s.glow = None;
+                }
+                let pct = format!("{}%", (sound_vol * 100.0).round() as u32);
+                let col = if sound_on { ui.c.text } else { ui.c.dim };
+                ui.tabular(&pct, rect(q.right() - pct_w, q.y, pct_w, q.h), 12.5, 500, col);
+            });
         }
         Page::Bar => {
-            l.ui().read(topic::ICONS | topic::CUSTOMIZE);
+            l.ui().read(topic::ICONS | topic::CUSTOMIZE | topic::TILING | topic::HUD | topic::EDIT);
             l.section(tr("Position"));
             l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top));
             l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
@@ -679,6 +728,43 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 let k = id.clone();
                 l.button(&name, tr("Hidden from the bar"), tr("Show again"), move || Act::Set(Rc::new(move |c| c.bar.hidden_apps.retain(|x| *x != k))));
             }
+            l.section(tr("Window management"));
+            l.toggle(tr("Drag-to-snap glass zones"), tr("Show translucent snap zones while dragging a window"), cfg.general.drag_snap_zones, |c| c.general.drag_snap_zones ^= true);
+            l.pick(
+                tr("Default tiling mode"),
+                "",
+                picks!(cfg.tiling.mode, tiling.mode; tr("Floating") => TileMode::Floating, tr("Master-Stack") => TileMode::MasterStack, tr("Scroll Strip") => TileMode::ScrollStrip),
+            );
+            let focus_dim_on = cfg.general.focus_dim || l.st().focus_dim_active;
+            l.switch(tr("Focus spotlight dim"), tr("Softly dims inactive monitors and background windows"), focus_dim_on, || Act::FocusDimToggle);
+            let hud_on = cfg.hud.enabled || l.st().hud_open;
+            l.switch(tr("Performance HUD"), tr("Click-through glass stats overlay on screen"), hud_on, || Act::HudToggle);
+            l.pick(
+                tr("HUD corner"),
+                "",
+                picks!(cfg.hud.corner, hud.corner; tr("Top left") => HudCorner::TopLeft, tr("Top right") => HudCorner::TopRight, tr("Bottom left") => HudCorner::BottomLeft, tr("Bottom right") => HudCorner::BottomRight),
+            );
+            l.section(tr("Workspace sessions"));
+            l.row(tr("Save session"), tr("Snapshot open windows and positions"), 280.0, |ui, q| {
+                let ctl_w = 280.0f32.min((q.w * 0.60).max(176.0));
+                let mut r = rect(q.right() - ctl_w, q.cy() - 16.0, ctl_w, 32.0);
+                let save_w = (ui.p.measure(tr("Save session"), 12.5, 600) + 22.0).clamp(84.0, 128.0);
+                ui.button(r.cut_right(save_w), None, tr("Save session"), Kind::Primary, Act::WorkspaceSave);
+                r.cut_right(6.0);
+                ui.field(r, Field::WorkspaceName, tr("Session name"), None, 12.5);
+            });
+            for ws in &cfg.workspaces {
+                let name = ws.name.clone();
+                let sub = plural(ws.windows.len() as u64, "window", "windows", ["okno", "okna", "okien"]);
+                let name_restore = name.clone();
+                let name_del = name.clone();
+                l.row(&name, &sub, 180.0, move |ui, q| {
+                    let del_w = (ui.p.measure(tr("Delete"), 12.0, 600) + 20.0).clamp(64.0, 96.0);
+                    ui.button(rect(q.right() - del_w, q.cy() - 15.0, del_w, 30.0), None, tr("Delete"), Kind::Normal, Act::WorkspaceDelete(name_del.clone()));
+                    let rest_w = (ui.p.measure(tr("Restore"), 12.0, 600) + 20.0).clamp(68.0, 102.0);
+                    ui.button(rect(q.right() - del_w - 6.0 - rest_w, q.cy() - 15.0, rest_w, 30.0), None, tr("Restore"), Kind::Primary, Act::WorkspaceRestore(name_restore.clone()));
+                });
+            }
         }
         Page::Home => {
             l.section(tr("What the pill opens"));
@@ -692,6 +778,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.pick(tr("Length"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));
         }
         Page::Search => {
+            l.ui().read(topic::EDIT | topic::SNIPPETS | topic::EXT | topic::SEARCH);
             l.section(tr("Search"));
             l.pick(
                 tr("Search the web with"),
@@ -699,6 +786,56 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 picks!(cfg.search.engine, search.engine; "Google" => Engine::Google, "DuckDuckGo" => Engine::DuckDuckGo, "Bing" => Engine::Bing, "Brave" => Engine::Brave),
             );
             l.toggle(tr("Find files"), tr("Uses the index Windows already keeps"), cfg.search.files, |c| c.search.files ^= true);
+            let mft_on = cfg.general.mft_search;
+            let mft_ready = l.st().mft_ready;
+            let mft_count = l.st().mft_count;
+            let mft_badge = if mft_on && mft_ready { format!("{mft_count} {}", tr("indexed")) } else { tr("Uses Windows Search").to_string() };
+            let mft_ok = mft_on && mft_ready;
+            l.row(tr("Instant NTFS search"), tr("Direct MFT file index when running as administrator"), 220.0, move |ui, q| {
+                let bw = (ui.p.measure(&mft_badge, 11.5, 600) + 16.0).clamp(76.0, 164.0);
+                let br = rect(q.right() - 52.0 - bw, q.cy() - 12.0, bw, 24.0);
+                ui.p.fill(br, 8.0, if mft_ok { ui.c.good.alpha(0.2) } else { ui.c.track });
+                ui.center(&mft_badge, br.inset(6.0, 0.0), 11.5, 600, if mft_ok { ui.c.good } else { ui.c.dim });
+                let tr_r = rect(q.right() - 46.0, q.y, 46.0, q.h);
+                ui.toggle(tr_r, 0.0, 12.0, mft_on, tr("Instant NTFS search"), Act::Set(Rc::new(|c| c.general.mft_search ^= true)));
+            });
+            l.section(tr("Snippets"));
+            l.toggle(tr("Global text snippets"), tr("Type triggers like ;email anywhere to expand"), cfg.general.snippets, |c| c.general.snippets ^= true);
+            l.row(tr("Add snippet"), tr("Trigger and expansion text"), 340.0, |ui, q| {
+                let ctl_w = 340.0f32.min((q.w * 0.66).max(196.0));
+                let mut r = rect(q.right() - ctl_w, q.cy() - 16.0, ctl_w, 32.0);
+                let add_w = (ui.p.measure(tr("Add"), 12.5, 600) + 20.0).clamp(52.0, 76.0);
+                ui.button(r.cut_right(add_w), None, tr("Add"), Kind::Primary, Act::SnippetAdd);
+                r.cut_right(6.0);
+                let trig_w = (r.w * 0.36).clamp(62.0, 108.0);
+                let trig_r = r.cut_left(trig_w);
+                r.cut_left(6.0);
+                ui.field(trig_r, Field::SnippetTrigger, ";sig", None, 12.5);
+                ui.field(r, Field::SnippetBody, tr("Expansion text"), None, 12.5);
+            });
+            let snippets = l.st().snippets.items.clone();
+            for snip in snippets {
+                let trig = snip.trigger.clone();
+                let preview = snip.body.replace(['\r', '\n'], " ");
+                let enabled = snip.enabled;
+                let trig_tog = trig.clone();
+                let trig_del = trig.clone();
+                l.row(&trig, &preview, 136.0, move |ui, q| {
+                    let del_w = (ui.p.measure(tr("Delete"), 12.0, 600) + 18.0).clamp(60.0, 88.0);
+                    ui.button(rect(q.right() - del_w, q.cy() - 15.0, del_w, 30.0), None, tr("Delete"), Kind::Normal, Act::SnippetDelete(trig_del.clone()));
+                    let tog_r = rect(q.right() - del_w - 50.0, q.y, 44.0, q.h);
+                    ui.toggle(tog_r, 0.0, 12.0, enabled, &trig_tog, Act::SnippetToggle(trig_tog.clone()));
+                });
+            }
+            l.section(tr("Extensions"));
+            let ext_sub = plural(l.st().ext_manifests.len() as u64, "extension loaded", "extensions loaded", ["rozszerzenie załadowane", "rozszerzenia załadowane", "rozszerzeń załadowanych"]);
+            l.toggle(tr("TOML extensions"), &ext_sub, cfg.general.extensions, |c| c.general.extensions ^= true);
+            l.row(tr("Extension scripts"), tr("Reload manifests or open the extensions folder"), 230.0, |ui, q| {
+                let open_w = (ui.p.measure(tr("Open folder"), 12.5, 600) + 22.0).clamp(90.0, 132.0);
+                ui.button(rect(q.right() - open_w, q.cy() - 15.0, open_w, 30.0), None, tr("Open folder"), Kind::Normal, Act::ExtOpenFolder);
+                let rel_w = (ui.p.measure(tr("Reload"), 12.5, 600) + 22.0).clamp(68.0, 102.0);
+                ui.button(rect(q.right() - open_w - 6.0 - rel_w, q.cy() - 15.0, rel_w, 30.0), None, tr("Reload"), Kind::Normal, Act::ExtReload);
+            });
             l.section(tr("Start"));
             l.toggle(tr("Show recent files"), "", cfg.search.recent, |c| c.search.recent ^= true);
             l.toggle(tr("Show all apps"), tr("Without them only the pinned ones; search still finds everything"), cfg.search.all_apps, |c| c.search.all_apps ^= true);
@@ -706,13 +843,78 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.note(tr("Type a sum to calculate it, “timer 10” to start a timer, “yt”, “gh”, “wiki” or “maps” and a few words to search there."));
         }
         Page::Alerts => {
-            l.ui().read(topic::LIMITS | topic::NOTES | topic::ICONS);
+            l.ui().read(topic::LIMITS | topic::NOTES | topic::ICONS | topic::EDIT | topic::LIVE_OPS | topic::GUARD);
             l.section(tr("Notifications"));
             l.toggle(tr("Do not disturb"), tr("New ones wait quietly in the home panel"), cfg.alerts.do_not_disturb, |c| c.alerts.do_not_disturb ^= true);
             l.toggle(tr("Show in the pill"), "", cfg.alerts.in_pill, |c| c.alerts.in_pill ^= true);
+            l.toggle(tr("Live downloads in the pill"), tr("Shows active browser download progress in the pill"), cfg.general.live_downloads, |c| c.general.live_downloads ^= true);
             l.pick(tr("For how long"), "", picks!(cfg.alerts.seconds, alerts.seconds; "4 s" => 4, "6 s" => 6, "10 s" => 10, "20 s" => 20));
             l.toggle(tr("Offer login codes"), tr("A code from a message is one click from the clipboard"), cfg.alerts.codes, |c| c.alerts.codes ^= true);
             l.toggle(tr("Screenshots"), tr("They wait in the pill for a moment, to be dragged where you need them"), cfg.alerts.shots, |c| c.alerts.shots ^= true);
+            l.section(tr("System guard"));
+            l.toggle(tr("Runaway process guard"), tr("Alerts when a background app spikes CPU or RAM"), cfg.general.runaway_guard, |c| c.general.runaway_guard ^= true);
+            let cur_ram = cfg.general.runaway_ram_gb;
+            l.pick(tr("RAM threshold"), "", move || {
+                [4.0f32, 6.0, 8.0, 12.0, 16.0]
+                    .into_iter()
+                    .map(|gb| (format!("{} GB", gb as u32), (cur_ram - gb).abs() < 0.25, Rc::new(move |c: &mut Config| c.general.runaway_ram_gb = gb) as Change))
+                    .collect()
+            });
+            let cur_cpu = cfg.general.runaway_cpu_pct;
+            l.pick(tr("CPU threshold"), "", move || {
+                [70.0f32, 80.0, 85.0, 90.0, 95.0]
+                    .into_iter()
+                    .map(|pct| (format!("{}%", pct as u32), (cur_cpu - pct).abs() < 1.0, Rc::new(move |c: &mut Config| c.general.runaway_cpu_pct = pct) as Change))
+                    .collect()
+            });
+            l.toggle(tr("Foreground balance"), tr("Gently trims noisy background processes while you work"), cfg.general.foreground_balance, |c| c.general.foreground_balance ^= true);
+            l.section(tr("VIP and mute rules"));
+            l.row(tr("Add notification rule"), tr("Filter by app name or keyword"), 340.0, |ui, q| {
+                let ctl_w = 340.0f32.min((q.w * 0.66).max(196.0));
+                let mut r = rect(q.right() - ctl_w, q.cy() - 16.0, ctl_w, 32.0);
+                let add_w = (ui.p.measure(tr("Add"), 12.5, 600) + 20.0).clamp(52.0, 76.0);
+                ui.button(r.cut_right(add_w), None, tr("Add"), Kind::Primary, Act::NotifyRuleAdd);
+                r.cut_right(6.0);
+                let app_w = (r.w * 0.44).clamp(70.0, 124.0);
+                let app_r = r.cut_left(app_w);
+                r.cut_left(6.0);
+                ui.field(app_r, Field::NotifyRuleApp, tr("App"), None, 12.5);
+                ui.field(r, Field::NotifyRuleKw, tr("Keyword"), None, 12.5);
+            });
+            for (idx, rule) in cfg.notify_rules.iter().enumerate() {
+                let title = match (rule.app.trim(), rule.keyword.trim()) {
+                    ("", "") => tr("Rule").to_string(),
+                    (a, "") => a.to_string(),
+                    ("", k) => k.to_string(),
+                    (a, k) => format!("{a} · {k}"),
+                };
+                let sub = if rule.vip {
+                    tr("VIP (breaks Do not disturb)")
+                } else if rule.mute {
+                    tr("Muted")
+                } else {
+                    tr("Allow")
+                };
+                let is_vip = rule.vip;
+                let mode_lbl = if is_vip { tr("VIP") } else { tr("Mute") };
+                l.row(&title, sub, 160.0, move |ui, q| {
+                    let del_w = (ui.p.measure(tr("Delete"), 12.0, 600) + 18.0).clamp(60.0, 88.0);
+                    ui.button(rect(q.right() - del_w, q.cy() - 15.0, del_w, 30.0), None, tr("Delete"), Kind::Normal, Act::NotifyRuleDelete(idx));
+                    let mode_w = (ui.p.measure(mode_lbl, 12.0, 600) + 20.0).clamp(56.0, 84.0);
+                    ui.button(
+                        rect(q.right() - del_w - 6.0 - mode_w, q.cy() - 15.0, mode_w, 30.0),
+                        None,
+                        mode_lbl,
+                        if is_vip { Kind::Primary } else { Kind::Normal },
+                        Act::Set(Rc::new(move |c| {
+                            if let Some(r) = c.notify_rules.get_mut(idx) {
+                                r.vip = !is_vip;
+                                r.mute = is_vip;
+                            }
+                        })),
+                    );
+                });
+            }
             l.section("T3 Code");
             let t3_sub = if l.st().found.t3.is_some() { tr("The pill tells, a click opens the thread") } else { tr("T3 Code is not on this computer") };
             l.pick(tr("Agents"), t3_sub, picks!(cfg.alerts.agents, alerts.agents; tr("Off") => Agents::Off, tr("When needed") => Agents::Needed, tr("Also when done") => Agents::All));
@@ -770,6 +972,15 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 ("snap_right", tr("Right half")),
                 ("snap_up", tr("Top half")),
                 ("snap_down", tr("Bottom half")),
+                ("ocr", tr("Screen OCR")),
+                ("eyedropper", tr("Eyedropper")),
+                ("paste_plain", tr("Paste plain text")),
+                ("pin_top", tr("Always on top")),
+                ("pip", tr("Picture-in-Picture")),
+                ("hud", tr("Performance HUD")),
+                ("tile_toggle", tr("Toggle tiling mode")),
+                ("tile_scroll_left", tr("Scroll strip left")),
+                ("tile_scroll_right", tr("Scroll strip right")),
             ];
             for (slot, val) in cfg.hotkeys.entries() {
                 let title = labels.iter().find(|x| x.0 == slot).map_or(slot, |x| x.1);
@@ -1009,4 +1220,87 @@ fn accent<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>) {
 fn short_url(u: &str) -> String {
     let host = u.split("//").nth(1).unwrap_or(u).split('/').next().unwrap_or(u);
     format!("{host}/…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_settings_pages_emit_all_expected_controls_and_fields() {
+        std::thread::spawn(|| {
+            use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+            let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dispatcher queue");
+            let gfx = sheen_compose::Gfx::new().expect("gfx");
+            let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+            let mut st = State::new(Default::default(), look);
+            st.cfg.workspaces.push(WorkspaceSessionCfg { name: "Focus".into(), ..Default::default() });
+            st.snippets.items.push(sheen_core::snippets::Snippet { trigger: ";sig".into(), title: "Sig".into(), body: "Best".into(), enabled: true });
+            st.cfg.notify_rules.push(NotifyRuleCfg { app: "Discord".into(), keyword: "urgent".into(), vip: true, mute: false });
+            st.mft_ready = true;
+            st.mft_count = 42_000;
+            let ctx = Ctx { apps: 4, monitor: 1, w: 1280.0, h: 800.0 };
+            let body_w = W - NAV - 52.0;
+
+            let render_page = |pg: Page| -> Out {
+                let mut out = Out::default();
+                gfx.offscreen(body_w.ceil() as u32, 2400, 1.0, |p| {
+                    let mut ui = Ui::new(p, &st, ctx);
+                    body(&mut ui, pg);
+                    out = ui.out;
+                })
+                .expect("offscreen");
+                out
+            };
+
+            let look_out = render_page(Page::Look);
+            assert!(look_out.spots.iter().any(|s| s.label == tr("Compact")));
+            assert!(look_out.spots.iter().any(|s| s.label == tr("Spacious")));
+            assert!(look_out.spots.iter().any(|s| s.label == tr("Adaptive contrast guard")));
+            assert!(look_out.spots.iter().any(|s| s.label == tr("Tactile sound effects")));
+            assert!(look_out.spots.iter().any(|s| s.label.starts_with(tr("Sound volume"))));
+
+            let bar_out = render_page(Page::Bar);
+            assert!(bar_out.spots.iter().any(|s| s.label == tr("Keep space for the bar")));
+            assert!(bar_out.spots.iter().any(|s| s.label == tr("Drag-to-snap glass zones")));
+            assert!(bar_out.spots.iter().any(|s| s.label == tr("Scroll Strip")));
+            assert!(bar_out.spots.iter().any(|s| matches!(s.act, Act::FocusDimToggle)));
+            assert!(bar_out.spots.iter().any(|s| matches!(s.act, Act::HudToggle)));
+            assert!(bar_out.spots.iter().any(|s| s.label == tr("Top right")));
+            assert!(bar_out.spots.iter().any(|s| matches!(s.act, Act::WorkspaceSave)));
+            assert!(bar_out.spots.iter().any(|s| matches!(&s.act, Act::WorkspaceRestore(n) if n == "Focus")));
+            assert!(bar_out.spots.iter().any(|s| matches!(&s.act, Act::WorkspaceDelete(n) if n == "Focus")));
+            assert!(bar_out.edits.iter().any(|(f, _, _)| *f == Field::WorkspaceName));
+
+            let search_out = render_page(Page::Search);
+            assert!(search_out.spots.iter().any(|s| s.label == tr("Instant NTFS search")));
+            assert!(search_out.spots.iter().any(|s| s.label == tr("Global text snippets")));
+            assert!(search_out.spots.iter().any(|s| matches!(s.act, Act::SnippetAdd)));
+            assert!(search_out.spots.iter().any(|s| matches!(&s.act, Act::SnippetToggle(t) if t == ";sig")));
+            assert!(search_out.spots.iter().any(|s| matches!(&s.act, Act::SnippetDelete(t) if t == ";sig")));
+            assert!(search_out.edits.iter().any(|(f, _, _)| *f == Field::SnippetTrigger));
+            assert!(search_out.edits.iter().any(|(f, _, _)| *f == Field::SnippetBody));
+            assert!(search_out.spots.iter().any(|s| matches!(s.act, Act::ExtReload)));
+            assert!(search_out.spots.iter().any(|s| matches!(s.act, Act::ExtOpenFolder)));
+
+            let alerts_out = render_page(Page::Alerts);
+            assert!(alerts_out.spots.iter().any(|s| s.label == tr("Live downloads in the pill")));
+            assert!(alerts_out.spots.iter().any(|s| s.label == tr("Runaway process guard")));
+            assert!(alerts_out.spots.iter().any(|s| s.label == tr("Foreground balance")));
+            assert!(alerts_out.spots.iter().any(|s| s.label == "6 GB"));
+            assert!(alerts_out.spots.iter().any(|s| s.label == "85%"));
+            assert!(alerts_out.spots.iter().any(|s| matches!(s.act, Act::NotifyRuleAdd)));
+            assert!(alerts_out.spots.iter().any(|s| matches!(s.act, Act::NotifyRuleDelete(0))));
+            assert!(alerts_out.edits.iter().any(|(f, _, _)| *f == Field::NotifyRuleApp));
+            assert!(alerts_out.edits.iter().any(|(f, _, _)| *f == Field::NotifyRuleKw));
+
+            let keys_out = render_page(Page::Keys);
+            for slot in ["ocr", "eyedropper", "paste_plain", "pin_top", "pip", "hud", "tile_toggle", "tile_scroll_left", "tile_scroll_right"] {
+                assert!(keys_out.spots.iter().any(|s| matches!(&s.act, Act::RecordHotkey(Some(k)) if k == slot) && s.label != slot), "missing localized hotkey label for slot `{slot}`");
+            }
+        })
+        .join()
+        .expect("settings test panicked");
+    }
 }
