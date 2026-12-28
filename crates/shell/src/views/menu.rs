@@ -4,6 +4,7 @@ use crate::search;
 use crate::state::*;
 use crate::ui::*;
 use sheen_compose::painter::Shared;
+use sheen_core::actions::ActionTarget;
 use sheen_core::i18n::tr;
 use sheen_core::layout::SnapZone;
 use sheen_core::rect;
@@ -67,6 +68,11 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             v.push(i(g::HIDE, tr("Hide from the bar"), Act::HideApp(id.clone())));
             if open {
                 v.push(None);
+                if let Some(ra) = st.runaway.as_ref().filter(|ra| st.windows_on(id, monitor).iter().any(|w| w.pid == ra.pid)) {
+                    v.push(i(g::LEAF, &format!("{}: {}", tr("Eco"), ra.name), Act::RunawayEco(ra.pid)));
+                    v.push(i(g::SPEED, &format!("{}: {}", tr("Inspect"), ra.name), Act::RunawayInspect(ra.pid)));
+                    v.push(None);
+                }
                 v.push(i(g::CLOSE, if windows > 1 { tr("Close all windows") } else { tr("Close") }, Act::CloseApp(id.clone())));
                 // Explorer is also the desktop.
                 if !id.eq_ignore_ascii_case(sheen_core::tasks::EXPLORER) {
@@ -93,12 +99,28 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             vec![Some(first), None, bad(g::DELETE, tr("Uninstall"), Act::Uninstall(id.clone())), i(g::CLOSE, tr("Cancel"), Act::None)]
         }
         Menu::File(path) => {
-            vec![i(g::WINDOW, tr("Open"), Act::Url(path.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(path.clone())), i(g::COPY, tr("Copy the path"), Act::Copy(path.clone()))]
+            let target = search::file_action_target(path, std::path::Path::new(path).is_dir());
+            vec![
+                i(g::WINDOW, tr("Open"), Act::Url(path.clone())),
+                i(g::FOLDER, tr("Show in folder"), Act::Reveal(path.clone())),
+                i(g::COPY, tr("Copy the path"), Act::Copy(path.clone())),
+                None,
+                i(g::BOLT, tr("Actions"), Act::ActionPaletteOpen(target)),
+            ]
         }
         Menu::Bar => {
             let mut v = vec![];
             if st.update.newer().is_some() {
                 v = vec![i(g::DOWNLOAD, tr("Update Sheen"), Act::Open(What::Update)), None];
+            }
+            if let Some(ra) = &st.runaway {
+                v.extend([
+                    i(g::SPEED, &format!("{}: {}", tr("Inspect"), ra.name), Act::RunawayInspect(ra.pid)),
+                    i(g::LEAF, &format!("{}: {}", tr("Eco"), ra.name), Act::RunawayEco(ra.pid)),
+                    i(g::CLOSE, &format!("{}: {}", tr("Dismiss"), ra.name), Act::RunawayDismiss(ra.pid)),
+                    bad(g::STOP, &format!("{}: {}", tr("End task"), ra.name), Act::RunawayEnd(ra.pid)),
+                    None,
+                ]);
             }
             v.extend([
                 i(g::EDIT, tr("Customize Bar"), Act::Open(What::Customize)),
@@ -147,11 +169,16 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                     if let Some(f) = f.first() {
                         v.push(i(g::WINDOW, tr("Open"), Act::Url(f.clone())));
                         v.push(i(g::FOLDER, tr("Show in folder"), Act::Reveal(f.clone())));
+                        let target = search::file_action_target(f, std::path::Path::new(f).is_dir());
+                        v.push(i(g::BOLT, tr("Actions"), Act::ActionPaletteOpen(target)));
                     }
                 }
                 StashKind::Text(_) | StashKind::Code { .. } => {
                     if let Some(l) = x.link() {
                         v.push(i(g::GLOBE, tr("Open link"), Act::Url(l.into())));
+                    }
+                    if !x.sensitive || x.revealed {
+                        v.push(i(g::BOLT, tr("Actions"), Act::ActionPaletteOpen(ActionTarget::ClipText(*id))));
                     }
                     for (t, lbl) in [
                         (Transform::PlainText, tr("Plain text")),
@@ -164,7 +191,13 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                     }
                 }
                 StashKind::Image(p) => {
-                    v.extend([i(g::WINDOW, tr("Open"), Act::Url(p.clone())), i(g::EDIT, tr("Draw on it"), Act::Edit(p.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone()))])
+                    v.extend([
+                        i(g::TEXT, tr("OCR text"), Act::OcrClip(*id)),
+                        i(g::WINDOW, tr("Open"), Act::Url(p.clone())),
+                        i(g::EDIT, tr("Draw on it"), Act::Edit(p.clone())),
+                        i(g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone())),
+                        i(g::BOLT, tr("Actions"), Act::ActionPaletteOpen(ActionTarget::ClipImage(*id, p.clone()))),
+                    ]);
                 }
             }
             if !x.sensitive {
@@ -199,9 +232,9 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> (f32, f32) {
 
 pub fn draw(ui: &mut Ui, m: &Menu) {
     ui.read(match m {
-        Menu::App(_) => topic::APPS | topic::ICONS | topic::VIEW | topic::DESKTOPS,
+        Menu::App(_) => topic::APPS | topic::ICONS | topic::VIEW | topic::DESKTOPS | topic::GUARD,
         Menu::StartApp(_) => topic::SEARCH | topic::APPS | topic::ICONS | topic::VIEW,
-        Menu::Bar => topic::UPDATE | topic::VIEW | topic::CUSTOMIZE,
+        Menu::Bar => topic::UPDATE | topic::VIEW | topic::CUSTOMIZE | topic::GUARD,
         Menu::Tray(_, _) => topic::TRAY | topic::VIEW,
         Menu::Stash(_) => topic::LISTS | topic::VIEW,
         _ => topic::VIEW | topic::APPS,
@@ -225,5 +258,33 @@ pub fn draw(ui: &mut Ui, m: &Menu) {
         ui.p.icon(i.glyph, q.cut_left(16.0), 14.0, if i.bad { c.bad } else { c.dim });
         q.cut_left(12.0);
         ui.text(&i.label, q, 13.0, 400, col);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheen_core::rules::{RunawayAlert, RunawayReason};
+    use sheen_platform::util::SystemLook;
+
+    #[test]
+    fn menus_expose_ocr_action_palette_and_runaway_entries() {
+        let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.stash.push(StashKind::Image(r"C:\tmp\img.png".into()), 100, None);
+        let img_id = st.stash.items[0].id;
+        let stash_img = items(&st, 1, &Menu::Stash(img_id));
+        assert!(stash_img.iter().flatten().any(|it| matches!(it.act, Act::OcrClip(id) if id == img_id)));
+        assert!(stash_img.iter().flatten().any(|it| matches!(&it.act, Act::ActionPaletteOpen(ActionTarget::ClipImage(id, _)) if *id == img_id)));
+
+        let file_menu = items(&st, 1, &Menu::File(r"C:\tmp\pack.zip".into()));
+        assert!(file_menu.iter().flatten().any(|it| matches!(&it.act, Act::ActionPaletteOpen(ActionTarget::Archive(p)) if p.ends_with("pack.zip"))));
+
+        st.runaway = Some(RunawayAlert { pid: 555, exe: "hog.exe".into(), name: "Hog".into(), ram_bytes: 8 * 1_073_741_824, cpu_pct: 95.0, sustained_secs: 45, reason: RunawayReason::Both });
+        let bar_menu = items(&st, 1, &Menu::Bar);
+        assert!(bar_menu.iter().flatten().any(|it| matches!(it.act, Act::RunawayInspect(555))));
+        assert!(bar_menu.iter().flatten().any(|it| matches!(it.act, Act::RunawayEco(555))));
+        assert!(bar_menu.iter().flatten().any(|it| matches!(it.act, Act::RunawayDismiss(555))));
+        assert!(bar_menu.iter().flatten().any(|it| matches!(it.act, Act::RunawayEnd(555))));
     }
 }

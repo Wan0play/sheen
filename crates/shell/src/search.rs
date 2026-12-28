@@ -1,8 +1,11 @@
 //! What typing in Start finds.
 use crate::state::*;
 use crate::ui::g;
+use sheen_core::actions::ActionTarget;
+use sheen_core::extensions::{self, ExtAction};
 use sheen_core::i18n::tr;
 use sheen_core::removal::Remove;
+use sheen_core::stash::{is_picture, StashKind};
 use sheen_core::{calc, quickadd, search, tz};
 
 /// Pages of Windows settings people look for, with words they might type.
@@ -94,6 +97,63 @@ pub fn file_hit(f: &sheen_platform::files::Hit) -> Hit {
     h
 }
 
+/// Archive file extensions recognized for contextual actions.
+const ARCHIVE_EXTS: &[&str] = &["zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst"];
+
+fn is_archive_path(path: &str) -> bool {
+    let ext = path.rsplit(['\\', '/']).next().and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase());
+    ext.as_deref().is_some_and(|e| ARCHIVE_EXTS.contains(&e))
+}
+
+/// Classifies a filesystem path into a contextual [`ActionTarget`].
+pub fn file_action_target(path: &str, is_folder: bool) -> ActionTarget {
+    if is_folder {
+        ActionTarget::Folder(path.to_string())
+    } else if is_archive_path(path) {
+        ActionTarget::Archive(path.to_string())
+    } else if is_picture(path) {
+        ActionTarget::Image(path.to_string())
+    } else {
+        ActionTarget::File(path.to_string())
+    }
+}
+
+/// Maps a search [`Hit`] to its Universal Contextual Action Palette [`ActionTarget`].
+#[allow(dead_code)] // Also invoked by Stage 3 Tab/Ctrl+K keyboard routing
+pub fn action_target_of(hit: &Hit) -> Option<ActionTarget> {
+    match (&hit.icon, &hit.act) {
+        (IconRef::Swatch(_), _) => Some(ActionTarget::Color(hit.title.clone())),
+        (IconRef::File(path), _) => {
+            let is_folder = hit.kind == tr("Folder") || std::path::Path::new(path).is_dir();
+            Some(file_action_target(path, is_folder))
+        }
+        (_, Act::Launch(id)) => Some(ActionTarget::App(id.clone())),
+        (IconRef::App(id), Act::Window(_)) if !id.is_empty() => Some(ActionTarget::App(id.clone())),
+        _ => None,
+    }
+}
+
+fn latest_clip_text(st: &State) -> &str {
+    st.stash
+        .items
+        .iter()
+        .find_map(|i| match &i.kind {
+            StashKind::Text(t) if !i.sensitive => Some(t.as_str()),
+            _ => None,
+        })
+        .unwrap_or("")
+}
+
+fn snippet_hit(snip: &sheen_core::snippets::Snippet, clip: &str, now: i64, score: i32) -> Hit {
+    let expanded = snip.expand(clip, now);
+    let title = if snip.title.is_empty() { snip.trigger.as_str() } else { snip.title.as_str() };
+    let preview: String = expanded.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+    let sub = if snip.title.is_empty() { preview } else { format!("{} · {}", snip.trigger, preview) };
+    let mut h = hit(title, &sub, IconRef::Glyph(g::TEXT), tr("Snippet"), Act::ExtRun(ExtAction::Copy(expanded.text.clone())), score);
+    h.more = vec![(g::COPY, tr("Copy"), Act::Copy(expanded.text))];
+    h
+}
+
 /// Everything that can be answered at once. Files arrive later, from `file_hit`.
 pub fn results(st: &State, query: &str) -> Vec<Hit> {
     let q = query.trim();
@@ -101,6 +161,39 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         return vec![];
     }
     let mut v = vec![];
+    if let Some((ext, arg)) = extensions::match_prefix(&st.ext_manifests, q) {
+        if !st.ext_results.is_empty() {
+            for (idx, item) in st.ext_results.iter().enumerate() {
+                let sub = match (item.subtitle.is_empty(), item.badge.is_empty()) {
+                    (false, false) => format!("{} · {}", item.subtitle, item.badge),
+                    (false, true) => item.subtitle.clone(),
+                    (true, false) => format!("{} · {}", ext.name, item.badge),
+                    (true, true) => ext.name.clone(),
+                };
+                let glyph = match &item.action {
+                    ExtAction::Copy(_) => g::COPY,
+                    ExtAction::Open(_) => g::GLOBE,
+                    ExtAction::Run(_) => g::BOLT,
+                };
+                v.push(hit(&item.title, &sub, IconRef::Glyph(glyph), tr("Extension"), Act::ExtRun(item.action.clone()), 1200 - (idx as i32).min(100)));
+            }
+        } else {
+            let sub = if arg.is_empty() { ext.prefix.clone() } else { arg.to_string() };
+            v.push(hit(&ext.name, &sub, IconRef::Glyph(g::CODE), tr("Extension"), Act::None, 1150));
+        }
+        sort(&mut v);
+        return v;
+    }
+    if q.starts_with(';') {
+        let clip = latest_clip_text(st);
+        for (idx, snip) in st.snippets.search(q).into_iter().enumerate() {
+            v.push(snippet_hit(snip, clip, st.now, 1100 - (idx as i32).min(100)));
+        }
+        if !v.is_empty() || q == ";" {
+            sort(&mut v);
+            return v;
+        }
+    }
     if let Some(cmd_raw) = q.strip_prefix('>') {
         let cmd = cmd_raw.trim();
         let low = cmd.to_lowercase();
@@ -200,6 +293,16 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             // Something already open or pinned is more likely to be meant.
             let known = st.tasks.iter().any(|t| t.id == a.id) as i32 * 25;
             v.push(app_hit(st, &a.id, s + known));
+        }
+    }
+    if !st.snippets.items.is_empty() {
+        let clip = latest_clip_text(st);
+        for snip in st.snippets.search(q).into_iter().take(4) {
+            let exact = snip.trigger.eq_ignore_ascii_case(q) || snip.trigger.trim_start_matches(';').eq_ignore_ascii_case(q);
+            let sc = if exact { Some(920) } else { search::score(q, &snip.trigger).max(search::score(q, &snip.title)).map(|s| s - 25) };
+            if let Some(score) = sc {
+                v.push(snippet_hit(snip, clip, st.now, score));
+            }
         }
     }
     let commands: [(&'static str, char, Act); 13] = [
@@ -352,5 +455,75 @@ mod tests {
         let after = refresh(&st, "notep", &prev);
         assert!(!after.iter().any(|h| matches!(&h.act, Act::Launch(id) if id == "notepad")));
         assert!(after.iter().any(|h| matches!(&h.icon, IconRef::File(p) if p == r"C:\notes.txt")));
+    }
+
+    #[test]
+    fn snippets_match_semicolon_prefix_and_triggers_or_titles() {
+        let mut st = state();
+        st.now = sheen_core::date::Date::new(2026, 12, 28).at(9 * 60 + 30);
+        st.stash.push(StashKind::Text("https://sheen.dev".into()), 100, None);
+        st.snippets.upsert(sheen_core::snippets::Snippet { trigger: ";email".into(), title: "Work Email".into(), body: "alex@sheen.dev".into(), enabled: true });
+        st.snippets.upsert(sheen_core::snippets::Snippet { trigger: ";link".into(), title: "Link Note".into(), body: "{date} {clip}".into(), enabled: true });
+
+        let all = results(&st, ";");
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|h| matches!(&h.act, Act::ExtRun(ExtAction::Copy(_)))));
+
+        let by_prefix = results(&st, ";link");
+        assert_eq!(by_prefix[0].title, "Link Note");
+        assert!(matches!(&by_prefix[0].act, Act::ExtRun(ExtAction::Copy(t)) if t == "2026-12-28 https://sheen.dev"));
+
+        let by_title = results(&st, "Work Email");
+        assert!(by_title.iter().any(|h| h.title == "Work Email" && matches!(&h.act, Act::ExtRun(ExtAction::Copy(t)) if t == "alex@sheen.dev")));
+    }
+
+    #[test]
+    fn extensions_match_prefix_and_render_live_ext_results() {
+        let mut st = state();
+        st.ext_manifests.push(sheen_core::extensions::ExtensionManifest {
+            id: "docker".into(),
+            name: "Docker".into(),
+            prefix: ">dk".into(),
+            command: "docker".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        st.ext_results = vec![
+            sheen_core::extensions::ExtItem { title: "nginx".into(), subtitle: "Up 2h".into(), badge: "running".into(), action: ExtAction::Copy("docker logs nginx".into()) },
+            sheen_core::extensions::ExtItem { title: "docs".into(), subtitle: String::new(), badge: "web".into(), action: ExtAction::Open("https://docs.docker.com".into()) },
+        ];
+
+        let hits = results(&st, ">dk nginx");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "nginx");
+        assert_eq!(hits[0].sub, "Up 2h · running");
+        assert!(matches!(&hits[0].act, Act::ExtRun(ExtAction::Copy(s)) if s == "docker logs nginx"));
+        assert!(matches!(&hits[1].act, Act::ExtRun(ExtAction::Open(s)) if s == "https://docs.docker.com"));
+    }
+
+    #[test]
+    fn action_target_of_classifies_files_folders_archives_images_apps_and_colors() {
+        let st = state();
+        let file = file_hit(&sheen_platform::files::Hit { name: "notes.txt".into(), path: r"C:\docs\notes.txt".into(), folder: false });
+        assert_eq!(action_target_of(&file), Some(ActionTarget::File(r"C:\docs\notes.txt".into())));
+
+        let folder = file_hit(&sheen_platform::files::Hit { name: "Projects".into(), path: r"C:\Projects".into(), folder: true });
+        assert_eq!(action_target_of(&folder), Some(ActionTarget::Folder(r"C:\Projects".into())));
+
+        let archive = file_hit(&sheen_platform::files::Hit { name: "bundle.zip".into(), path: r"C:\tmp\bundle.zip".into(), folder: false });
+        assert_eq!(action_target_of(&archive), Some(ActionTarget::Archive(r"C:\tmp\bundle.zip".into())));
+
+        let img = file_hit(&sheen_platform::files::Hit { name: "shot.PNG".into(), path: r"C:\pic\shot.PNG".into(), folder: false });
+        assert_eq!(action_target_of(&img), Some(ActionTarget::Image(r"C:\pic\shot.PNG".into())));
+
+        let app = app_hit(&st, "notepad", 500);
+        assert_eq!(action_target_of(&app), Some(ActionTarget::App("notepad".into())));
+
+        let color_hits = results(&st, "#3b82f6");
+        let swatch = color_hits.iter().find(|h| matches!(h.icon, IconRef::Swatch(_))).unwrap();
+        assert_eq!(action_target_of(swatch), Some(ActionTarget::Color("#3b82f6".into())));
+
+        let web_hit = hit("query", "Search with", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url("https://example.com".into()), 40);
+        assert_eq!(action_target_of(&web_hit), None);
     }
 }
