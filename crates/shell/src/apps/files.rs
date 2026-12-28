@@ -465,14 +465,21 @@ pub fn ask(dialog: isize) -> windows::core::Result<()> {
         return Ok(());
     }
     let owner = asking::owner(dialog);
-    // Upfront `Wish` resolution before/as the picker opens so mode (Open / Save / Folder) and filters are active from frame 0.
-    let asked = asking::read(dialog);
+    // Upfront `Wish` resolution before/as the picker opens so mode (Open / Save / Folder),
+    // suggested filename, initial folder, and filters are active from frame 0.
+    let Some(asked) = asking::read(dialog) else {
+        if asking::there(dialog) {
+            asking::give_back(dialog);
+        }
+        return Ok(());
+    };
     let mode = match asked.mode {
         asking::DialogKind::Open => WishKind::Open,
         asking::DialogKind::Save => WishKind::Save,
         asking::DialogKind::Folder => WishKind::Folder,
     };
-    let wish = Wish { many: asked.many, kinds: asked.kinds, kind: asked.kind, mode };
+    let initial_folder = asked.folder;
+    let wish = Wish { many: asked.many, kinds: asked.kinds, kind: asked.kind, mode, name: asked.name };
     let title = match mode {
         WishKind::Save => "Save file",
         WishKind::Folder => "Choose a folder",
@@ -487,9 +494,20 @@ pub fn ask(dialog: isize) -> windows::core::Result<()> {
     let kind = Kind { class: w!("SheenAsk"), app_id: ID, icon: 2, name: title, size: (1040.0, 680.0), least: (560.0, 380.0), over: Some(owner.unwrap_or(dialog)) };
     let done = window::run(kind, move |win| {
         let make = |kept: &str| {
-            let last = raw::display_path(&serde_json::from_str::<Kept>(kept).unwrap_or_default().asked);
-            let lp = raw::long_path(&last);
-            Files::asking_wish(kept, if !last.is_empty() && std::path::Path::new(&lp).is_dir() { Place::Folder(last) } else { Place::Home }, wish)
+            let start_dir = if !initial_folder.is_empty() && std::path::Path::new(&raw::long_path(&initial_folder)).is_dir() {
+                Some(raw::display_path(&initial_folder))
+            } else {
+                let last = raw::display_path(&serde_json::from_str::<Kept>(kept).unwrap_or_default().asked);
+                let lp = raw::long_path(&last);
+                if !last.is_empty() && std::path::Path::new(&lp).is_dir() {
+                    Some(last)
+                } else if mode == WishKind::Save {
+                    sheen_platform::live_ops::downloads_dir().map(|p| raw::display_path(&p.to_string_lossy()))
+                } else {
+                    None
+                }
+            };
+            Files::asking_wish(kept, start_dir.map_or(Place::Home, Place::Folder), wish)
         };
         app(win, make, |_| {
             // A click on the program that waits brings its dialog forward, and nobody can see that one.

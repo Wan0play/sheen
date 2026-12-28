@@ -169,7 +169,7 @@ fn files_malformed_wish_and_undo_non_ping_pong() {
     let mut i = Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() };
 
     for malformed in ["Files ) (*.txt", "Backup (old) ("] {
-        f.hear(Msg::Wish(Wish { many: true, kinds: vec![malformed.into()], kind: 0, mode: WishKind::Open }), 1.1);
+        f.hear(Msg::Wish(Wish { many: true, kinds: vec![malformed.into()], kind: 0, mode: WishKind::Open, ..Default::default() }), 1.1);
         f.frame(&mut MockCanvas, &i, &p, (1000.0, 650.0), 1.0, 0);
         f.asks();
         // Malformed filter pattern falls back to showing all files; Ctrl+A + Enter returns both.
@@ -307,7 +307,7 @@ fn long_paths_end_to_end_across_raw_and_text() {
 
 #[test]
 fn files_progress_cancel_conflict_and_save_folder_picker_gating() {
-    let mut f = Files::asking_wish("", Place::Folder("E:\\work".into()), Wish { mode: WishKind::Save, kinds: vec!["Markdown (*.md)".into()], kind: 0, many: false });
+    let mut f = Files::asking_wish("", Place::Folder("E:\\work".into()), Wish { mode: WishKind::Save, kinds: vec!["Markdown (*.md)".into()], kind: 0, many: false, ..Default::default() });
     let asks = f.asks();
     let Some(Ask::List { tab, gen, .. }) = asks.iter().find(|a| matches!(a, Ask::List { .. })) else { panic!() };
     f.hear(Msg::Listed { tab: *tab, gen: *gen, result: Ok(vec![Entry { name: "readme.md".into(), path: "E:\\work\\readme.md".into(), ..Default::default() }]) }, 1.0);

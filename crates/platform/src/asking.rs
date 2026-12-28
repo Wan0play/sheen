@@ -24,13 +24,16 @@ pub enum DialogKind {
     Folder,
 }
 
-/// What a dialog asks for: mode (Open / Save / Folder), the choices in its list of kinds, which one is on, and whether several files will do.
+/// What a dialog asks for: mode (Open / Save / Folder), the choices in its list of kinds, which one is on,
+/// whether several files will do, and (for Save) the app's suggested filename and initial folder.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Asked {
     pub kinds: Vec<String>,
     pub kind: usize,
     pub many: bool,
     pub mode: DialogKind,
+    pub name: String,
+    pub folder: String,
 }
 
 fn child(h: HWND, n: i32) -> Option<HWND> {
@@ -52,26 +55,112 @@ fn win_text(h: HWND) -> String {
     let n = unsafe { GetWindowTextW(h, &mut b) };
     String::from_utf16_lossy(&b[..n.max(0) as usize])
 }
+/// Reads text from another process's `Edit` / `ComboBox` safely via `WM_GETTEXT`.
+fn edit_text(h: HWND) -> String {
+    let len = send(h, WM_GETTEXTLENGTH, 0, 0).unwrap_or(0).clamp(0, 4096) as usize;
+    if len == 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len + 2];
+    let got = send(h, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize).unwrap_or(0).clamp(0, len as isize) as usize;
+    String::from_utf16_lossy(&buf[..got])
+}
+
+/// Extracts a directory path from Explorer's breadcrumb toolbar text (e.g. `"Address: C:\Users\..."`
+/// or localized `"Adres: C:\Users\..."`).
+fn parse_address_folder(text: &str) -> Option<String> {
+    let (_, rest) = text.split_once(": ")?;
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Require a drive-letter or UNC path (avoid virtual names like "Quick access" or "Desktop").
+    let is_fs = (trimmed.len() >= 3 && trimmed.as_bytes()[1] == b':' && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/')) || trimmed.starts_with("\\\\");
+    is_fs.then(|| trimmed.to_string())
+}
 
 #[derive(Default)]
 struct ChildProbe {
-    has_more: bool,
+    has_nested_dialog: bool,
     has_dui: bool,
     has_browse_tree: bool,
+    /// Built-in Windows 11 `IFileSaveDialog` filename `Edit` inside `FloatNotifySink -> ComboBox -> Edit`.
+    float_name_edit: Option<HWND>,
+    /// Built-in Windows 11 `IFileSaveDialog` filter dropdown inside `FloatNotifySink -> ComboBox` (no `Edit`).
+    float_kinds_combo: Option<HWND>,
+    /// Any additional visible `FloatNotifySink` beyond the standard Save filename + type combos
+    /// (e.g. Notepad's Encoding dropdown or `IFileDialogCustomize` checkboxes/combos).
+    extra_visible_floats: usize,
+    /// Total count of visible `FloatNotifySink` children (used to reject customized `IFileOpenDialog`s).
+    visible_floats: usize,
+    /// Initial folder from Explorer's breadcrumb address toolbar, if it is a filesystem path.
+    address_folder: Option<String>,
+}
+
+fn find_direct_child_edit(combo: HWND) -> Option<HWND> {
+    unsafe extern "system" fn each(h: HWND, state: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(state.0 as *mut Option<HWND>) };
+        if class(h) == "Edit" {
+            *out = Some(h);
+            return false.into();
+        }
+        true.into()
+    }
+    let mut out = None;
+    unsafe {
+        let _ = EnumChildWindows(Some(combo), Some(each), LPARAM(&mut out as *mut Option<HWND> as isize));
+    }
+    out
+}
+
+fn direct_first_child(parent: HWND) -> Option<HWND> {
+    unsafe { GetWindow(parent, GW_CHILD).ok().filter(|c| !c.is_invalid()) }
 }
 
 fn probe_children(h: HWND) -> ChildProbe {
-    unsafe extern "system" fn each(h: HWND, state: LPARAM) -> BOOL {
+    unsafe extern "system" fn each(c: HWND, state: LPARAM) -> BOOL {
         let st = unsafe { &mut *(state.0 as *mut ChildProbe) };
-        let c = class(h);
-        match c.as_str() {
-            // What newer programs add sits in the first, what older ones add in the second.
-            "FloatNotifySink" | "#32770" => {
-                st.has_more = true;
-                return false.into();
+        let cls = class(c);
+        match cls.as_str() {
+            // Legacy OFN_ENABLETEMPLATE custom child dialog.
+            "#32770" => {
+                if unsafe { IsWindowVisible(c).as_bool() } {
+                    st.has_nested_dialog = true;
+                }
             }
             "DUIViewWndClassName" => st.has_dui = true,
             "SHBrowseForFolder ShellNameSpace Control" => st.has_browse_tree = true,
+            "FloatNotifySink" => {
+                if unsafe { IsWindowVisible(c).as_bool() } {
+                    st.visible_floats += 1;
+                    // On Windows 11, standard `IFileSaveDialog` hosts its built-in File name ComboBox
+                    // (which contains an `Edit` child) and Save as type ComboBox (dropdown list, no `Edit`)
+                    // inside `DUIViewWndClassName -> DirectUIHWND -> FloatNotifySink`.
+                    let first = direct_first_child(c);
+                    if let Some(ctrl) = first.filter(|k| class(*k) == "ComboBox") {
+                        if let Some(edit) = find_direct_child_edit(ctrl) {
+                            if st.float_name_edit.is_none() {
+                                st.float_name_edit = Some(edit);
+                            } else {
+                                st.extra_visible_floats += 1;
+                            }
+                        } else if st.float_kinds_combo.is_none() {
+                            st.float_kinds_combo = Some(ctrl);
+                        } else {
+                            st.extra_visible_floats += 1;
+                        }
+                    } else {
+                        st.extra_visible_floats += 1;
+                    }
+                }
+            }
+            "ToolbarWindow32" if st.address_folder.is_none() && unsafe { IsWindowVisible(c).as_bool() } => {
+                if let Some(dir) = parse_address_folder(&win_text(c)) {
+                    if std::path::Path::new(&dir).is_dir() {
+                        st.address_folder = Some(dir);
+                    }
+                }
+            }
             _ => {}
         }
         true.into()
@@ -84,9 +173,12 @@ fn probe_children(h: HWND) -> ChildProbe {
 }
 
 struct DialogProbe<'a> {
-    has_name_box: bool,
+    has_direct_name_box: bool,
+    has_float_name_box: bool,
     has_ok: bool,
-    has_more: bool,
+    has_nested_dialog: bool,
+    visible_floats: usize,
+    extra_visible_floats: usize,
     has_dui: bool,
     has_browse_tree: bool,
     has_kinds_visible: bool,
@@ -96,21 +188,32 @@ struct DialogProbe<'a> {
 }
 
 fn classify_dialog(p: &DialogProbe<'_>) -> Option<DialogKind> {
-    if !p.has_ok || p.has_more {
+    if !p.has_ok || p.has_nested_dialog {
         return None;
     }
     if p.has_browse_tree {
-        return Some(DialogKind::Folder);
+        return (p.visible_floats == 0).then_some(DialogKind::Folder);
     }
-    if !p.has_name_box && !p.has_dui {
+    if !p.has_direct_name_box && !p.has_float_name_box && !p.has_dui {
         return None;
     }
     let ok = p.ok_text.replace('&', "").trim().to_lowercase();
     let ttl = p.title.trim().to_lowercase();
     let lbl = p.label_text.replace('&', "").trim().to_lowercase();
 
-    if matches!(ok.as_str(), "save" | "save as" | "zapisz" | "zapisz jako") || (ttl.starts_with("save") || ttl.starts_with("zapisz")) && !ok.contains("open") && !ok.contains("otwórz") {
+    let is_save = matches!(ok.as_str(), "save" | "save as" | "zapisz" | "zapisz jako") || (ttl.starts_with("save") || ttl.starts_with("zapisz")) && !ok.contains("open") && !ok.contains("otwórz");
+    if is_save {
+        // Standard `IFileSaveDialog` uses up to two visible `FloatNotifySink`s (filename + filter).
+        // Any extra visible `FloatNotifySink` (e.g. Notepad's Encoding selector) means a customized dialog.
+        if p.extra_visible_floats > 0 {
+            return None;
+        }
         return Some(DialogKind::Save);
+    }
+    // `IFileOpenDialog` keeps its filename (`0x47C`) and filter (`0x470`) directly under `#32770`,
+    // so any visible `FloatNotifySink` on an Open/Folder dialog indicates app-added `IFileDialogCustomize` controls.
+    if p.visible_floats > 0 {
+        return None;
     }
     if matches!(ok.as_str(), "select folder" | "choose folder" | "wybierz folder" | "select")
         || (!p.has_kinds_visible && (ok.contains("folder") || ttl.contains("folder") || lbl.contains("folder") || lbl.contains("katalog")))
@@ -127,17 +230,20 @@ pub fn dialog_kind(h: isize) -> Option<DialogKind> {
         return None;
     }
     let probe = probe_children(w);
-    let has_name_box = child(w, NAME).is_some_and(|c| matches!(class(c).as_str(), "ComboBoxEx32" | "Edit"));
+    let has_direct_name_box = child(w, NAME).is_some_and(|c| matches!(class(c).as_str(), "ComboBoxEx32" | "Edit"));
     let ok_btn = child(w, IDOK.0);
     let has_ok = ok_btn.is_some();
-    let has_kinds_visible = child(w, KINDS).is_some_and(|k| unsafe { IsWindowVisible(k).as_bool() });
+    let has_kinds_visible = child(w, KINDS).is_some_and(|k| unsafe { IsWindowVisible(k).as_bool() }) || probe.float_kinds_combo.is_some();
     let ok_text = ok_btn.map(win_text).unwrap_or_default();
     let title = win_text(w);
     let label_text = child(w, LABEL).map(win_text).unwrap_or_default();
     classify_dialog(&DialogProbe {
-        has_name_box,
+        has_direct_name_box,
+        has_float_name_box: probe.float_name_edit.is_some(),
         has_ok,
-        has_more: probe.has_more,
+        has_nested_dialog: probe.has_nested_dialog,
+        visible_floats: probe.visible_floats,
+        extra_visible_floats: probe.extra_visible_floats,
         has_dui: probe.has_dui,
         has_browse_tree: probe.has_browse_tree,
         has_kinds_visible,
@@ -241,11 +347,79 @@ pub fn there(h: isize) -> bool {
     unsafe { IsWindow(Some(hwnd(h))).as_bool() && IsWindowVisible(hwnd(h)).as_bool() }
 }
 
-/// What it asks for. This waits for the dialog to be ready: not for the interface.
-pub fn read(h: isize) -> Asked {
-    let mode = dialog_kind(h).unwrap_or_default();
-    let mut out = Asked { many: mode == DialogKind::Open && many(h), mode, ..Default::default() };
-    if let Some(c) = child(hwnd(h), KINDS) {
+fn resolve_name_edit(w: HWND, probe: &ChildProbe) -> Option<HWND> {
+    if let Some(name) = child(w, NAME) {
+        return Some(send(name, WM_USER + 7, 0, 0).filter(|e| *e != 0).map_or(name, hwnd));
+    }
+    if let Some(edit) = probe.float_name_edit {
+        return Some(edit);
+    }
+    child(w, BROWSE_EDIT)
+}
+
+/// Waits (event-driven, zero spin-polling) for `DirectUIHWND` inside `IFileSaveDialog` to finish
+/// materializing its filename/filter `FloatNotifySink` children after `EVENT_OBJECT_SHOW`.
+fn wait_for_controls(h: isize) {
+    let w = hwnd(h);
+    let ready = || {
+        if !there(h) {
+            return true;
+        }
+        if child(w, NAME).is_some() || child(w, BROWSE_EDIT).is_some() {
+            return true;
+        }
+        let p = probe_children(w);
+        p.float_name_edit.is_some() || p.has_browse_tree || p.extra_visible_floats > 0 || p.has_nested_dialog
+    };
+    if ready() {
+        return;
+    }
+    let Ok(wake) = Event::new_auto(None) else { return };
+    thread_local! {
+        static CTL_WAKE: Cell<isize> = const { Cell::new(0) };
+    }
+    unsafe extern "system" fn hook(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+        let h = CTL_WAKE.get();
+        if h != 0 {
+            let _ = unsafe { windows::Win32::System::Threading::SetEvent(HANDLE(h as _)) };
+        }
+    }
+    CTL_WAKE.set(wake.handle().0 as isize);
+    let mut p = 0;
+    let t = unsafe { GetWindowThreadProcessId(w, Some(&mut p)) };
+    let _guards = if t != 0 {
+        [
+            WinEventGuard::install(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, Some(hook), p, t, WINEVENT_OUTOFCONTEXT),
+            WinEventGuard::install(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, Some(hook), p, t, WINEVENT_OUTOFCONTEXT),
+        ]
+    } else {
+        [None, None]
+    };
+    wait_until(Instant::now() + Duration::from_millis(1500), &wake, ready);
+    CTL_WAKE.set(0);
+}
+
+/// What it asks for. Waits for the dialog's controls to materialize and returns `None` if the
+/// dialog closed or turned out to contain custom app-added controls (`IFileDialogCustomize`).
+pub fn read(h: isize) -> Option<Asked> {
+    wait_for_controls(h);
+    if !there(h) {
+        return None;
+    }
+    let mode = dialog_kind(h)?;
+    let w = hwnd(h);
+    let probe = probe_children(w);
+    let mut out = Asked { many: mode == DialogKind::Open && many(h), mode, folder: probe.address_folder.clone().unwrap_or_default(), ..Default::default() };
+    if mode == DialogKind::Save {
+        if let Some(edit) = resolve_name_edit(w, &probe) {
+            let raw = edit_text(edit);
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.contains(['\\', '/', '"']) {
+                out.name = trimmed.to_string();
+            }
+        }
+    }
+    if let Some(c) = child(w, KINDS).or(probe.float_kinds_combo) {
         let n = send(c, CB_GETCOUNT, 0, 0).unwrap_or(0).clamp(0, 200) as usize;
         for i in 0..n {
             let len = send(c, CB_GETLBTEXTLEN, i, 0).unwrap_or(0).clamp(0, 1 << 16) as usize;
@@ -255,7 +429,7 @@ pub fn read(h: isize) -> Asked {
         }
         out.kind = send(c, CB_GETCURSEL, 0, 0).unwrap_or(0).max(0) as usize;
     }
-    out
+    Some(out)
 }
 
 /// Wait on Windows messages and an event handle up to `deadline` without spin-polling.
@@ -356,17 +530,35 @@ fn line(files: &[String]) -> String {
         v => v.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(" "),
     }
 }
+/// Checks whether `dialog` currently owns a visible modal child popup (e.g. `"Confirm Save As"`).
+fn has_owned_popup(dialog: HWND) -> bool {
+    struct State {
+        owner: HWND,
+        found: bool,
+    }
+    unsafe extern "system" fn each(h: HWND, state: LPARAM) -> BOOL {
+        let st = unsafe { &mut *(state.0 as *mut State) };
+        if h != st.owner && unsafe { IsWindowVisible(h).as_bool() } && unsafe { GetWindow(h, GW_OWNER).ok() == Some(st.owner) } {
+            st.found = true;
+            return false.into();
+        }
+        true.into()
+    }
+    let mut st = State { owner: dialog, found: false };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut st as *mut State as isize));
+    }
+    st.found
+}
+
 /// Hand the files or folder over. `false` if the dialog did not take them; it is still open then.
 pub fn answer(h: isize, files: &[String]) -> bool {
     if files.is_empty() {
         return false;
     }
     let w = hwnd(h);
-    let edit = if let Some(name) = child(w, NAME) {
-        send(name, WM_USER + 7, 0, 0).filter(|e| *e != 0).map_or(name, hwnd)
-    } else if let Some(browse_edit) = child(w, BROWSE_EDIT) {
-        browse_edit
-    } else {
+    let probe = probe_children(w);
+    let Some(edit) = resolve_name_edit(w, &probe) else {
         return false;
     };
     let text = HSTRING::from(line(files));
@@ -377,13 +569,51 @@ pub fn answer(h: isize, files: &[String]) -> bool {
     unsafe {
         let _ = PostMessageW(Some(w), WM_COMMAND, WPARAM(IDOK.0 as usize), LPARAM(id(ok)));
     }
-    gone(h, Duration::from_secs(3))
+    gone_or_popup(h, Duration::from_secs(3))
 }
 pub fn cancel(h: isize) -> bool {
     unsafe {
         let _ = PostMessageW(Some(hwnd(h)), WM_COMMAND, WPARAM(IDCANCEL.0 as usize), LPARAM(0));
     }
     gone(h, Duration::from_secs(3))
+}
+/// Waits for `h` to close after submitting an answer. If Windows displays an owned confirmation
+/// popup (such as `"Confirm Save As"` when overwriting an existing file), waits calmly until
+/// the user responds instead of timing out and flashing the hidden Save dialog behind it.
+fn gone_or_popup(h: isize, wait: Duration) -> bool {
+    if gone(h, wait) {
+        return true;
+    }
+    let w = hwnd(h);
+    if !has_owned_popup(w) {
+        return false;
+    }
+    let Ok(wake) = Event::new_auto(None) else {
+        return !there(h);
+    };
+    thread_local! {
+        static POPUP_WAKE: Cell<isize> = const { Cell::new(0) };
+    }
+    unsafe extern "system" fn hook(_: HWINEVENTHOOK, _: u32, _: HWND, obj: i32, child: i32, _: u32, _: u32) {
+        if obj != OBJID_WINDOW.0 || child != 0 {
+            return;
+        }
+        let evt = POPUP_WAKE.get();
+        if evt != 0 {
+            let _ = unsafe { windows::Win32::System::Threading::SetEvent(HANDLE(evt as _)) };
+        }
+    }
+    POPUP_WAKE.set(wake.handle().0 as isize);
+    let mut p = 0;
+    let t = unsafe { GetWindowThreadProcessId(w, Some(&mut p)) };
+    let _g = (t != 0).then(|| WinEventGuard::install(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, Some(hook), p, t, WINEVENT_OUTOFCONTEXT));
+    // Wait up to 2 minutes for user interaction with the confirmation popup.
+    wait_until(Instant::now() + Duration::from_secs(120), &wake, || !there(h) || !has_owned_popup(w));
+    POPUP_WAKE.set(0);
+    if !there(h) {
+        return true;
+    }
+    gone(h, Duration::from_secs(2))
 }
 fn gone(h: isize, wait: Duration) -> bool {
     if !there(h) {
@@ -424,22 +654,52 @@ mod tests {
 
     #[test]
     fn classifies_open_save_folder_and_customized_dialogs() {
-        let p = |has_name_box, has_ok, has_more, has_dui, has_browse_tree, has_kinds_visible, ok_text, title, label_text| DialogProbe {
-            has_name_box,
-            has_ok,
-            has_more,
-            has_dui,
-            has_browse_tree,
-            has_kinds_visible,
+        let base = |ok_text: &'static str, title: &'static str, label_text: &'static str| DialogProbe {
+            has_direct_name_box: true,
+            has_float_name_box: false,
+            has_ok: true,
+            has_nested_dialog: false,
+            visible_floats: 0,
+            extra_visible_floats: 0,
+            has_dui: true,
+            has_browse_tree: false,
+            has_kinds_visible: true,
             ok_text,
             title,
             label_text,
         };
-        assert_eq!(classify_dialog(&p(true, true, false, true, false, true, "&Open", "Open", "File &name:")), Some(DialogKind::Open));
-        assert_eq!(classify_dialog(&p(true, true, false, true, false, true, "&Save", "Save As", "File &name:")), Some(DialogKind::Save));
-        assert_eq!(classify_dialog(&p(true, true, false, true, false, true, "&Zapisz", "Zapisz jako", "Nazwa pliku:")), Some(DialogKind::Save));
-        assert_eq!(classify_dialog(&p(true, true, false, true, false, false, "Select Folder", "Select Folder", "Folder:")), Some(DialogKind::Folder));
-        assert_eq!(classify_dialog(&p(false, true, false, false, true, false, "OK", "Browse For Folder", "")), Some(DialogKind::Folder));
-        assert_eq!(classify_dialog(&p(true, true, true, true, false, true, "&Open", "Open", "File &name:")), None);
+        // Standard IFileOpenDialog
+        assert_eq!(classify_dialog(&base("&Open", "Open", "File &name:")), Some(DialogKind::Open));
+        // Legacy direct-child Save As
+        assert_eq!(classify_dialog(&base("&Save", "Save As", "File &name:")), Some(DialogKind::Save));
+        assert_eq!(classify_dialog(&base("&Zapisz", "Zapisz jako", "Nazwa pliku:")), Some(DialogKind::Save));
+        // Modern Windows 11 IFileSaveDialog (FloatNotifySink hosts filename + filter combos, direct 0x47C absent!)
+        let win11_save = DialogProbe { has_direct_name_box: false, has_float_name_box: true, visible_floats: 2, extra_visible_floats: 0, ..base("&Save", "Save As", "") };
+        assert_eq!(classify_dialog(&win11_save), Some(DialogKind::Save));
+        // Same Save dialog at EVENT_OBJECT_SHOW before FloatNotifySink children finish showing
+        let win11_save_early =
+            DialogProbe { has_direct_name_box: false, has_float_name_box: false, visible_floats: 0, extra_visible_floats: 0, has_kinds_visible: false, ..base("&Save", "Save As", "") };
+        assert_eq!(classify_dialog(&win11_save_early), Some(DialogKind::Save));
+        // Customized IFileSaveDialog (e.g. Notepad's extra visible "Encoding" FloatNotifySink) -> rejected!
+        let customized_save = DialogProbe { has_direct_name_box: false, has_float_name_box: true, visible_floats: 3, extra_visible_floats: 1, ..base("&Save", "Save As", "") };
+        assert_eq!(classify_dialog(&customized_save), None);
+        // Customized IFileOpenDialog with any visible FloatNotifySink -> rejected!
+        let customized_open = DialogProbe { visible_floats: 1, extra_visible_floats: 1, ..base("&Open", "Open", "File &name:") };
+        assert_eq!(classify_dialog(&customized_open), None);
+        // Legacy nested #32770 custom template -> rejected!
+        let nested = DialogProbe { has_nested_dialog: true, ..base("&Open", "Open", "File &name:") };
+        assert_eq!(classify_dialog(&nested), None);
+        // Folder pickers
+        let folder = DialogProbe { has_kinds_visible: false, ..base("Select Folder", "Select Folder", "Folder:") };
+        assert_eq!(classify_dialog(&folder), Some(DialogKind::Folder));
+        let browse = DialogProbe { has_direct_name_box: false, has_dui: false, has_browse_tree: true, has_kinds_visible: false, ..base("OK", "Browse For Folder", "") };
+        assert_eq!(classify_dialog(&browse), Some(DialogKind::Folder));
+
+        // Breadcrumb address parser
+        assert_eq!(parse_address_folder("Address: C:\\Users\\Demo\\Downloads"), Some("C:\\Users\\Demo\\Downloads".into()));
+        assert_eq!(parse_address_folder("Adres: E:\\apps\\Sheen"), Some("E:\\apps\\Sheen".into()));
+        assert_eq!(parse_address_folder("Address: \\\\server\\share"), Some("\\\\server\\share".into()));
+        assert_eq!(parse_address_folder("Address: Quick access"), None);
+        assert_eq!(parse_address_folder("Navigation buttons"), None);
     }
 }

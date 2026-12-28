@@ -351,6 +351,8 @@ pub struct Wish {
     pub kinds: Vec<String>,
     pub kind: usize,
     pub mode: WishKind,
+    /// Suggested file name pre-filled by the calling app in `WishKind::Save` dialogs.
+    pub name: String,
 }
 impl Wish {
     /// How the names of the kind that is on may end. `None` if anything goes, or if Windows does not tell.
@@ -933,8 +935,11 @@ impl Files {
             asks: vec![Ask::Sides],
             wish,
         };
-        if f.wish.as_ref().is_some_and(|w| w.mode == WishKind::Save) {
-            f.mem.boxes.entry(id(SAVE_NAME)).or_default();
+        if let Some(w) = f.wish.as_ref().filter(|w| w.mode == WishKind::Save) {
+            let entry = f.mem.boxes.entry(id(SAVE_NAME)).or_default();
+            if !w.name.is_empty() {
+                *entry = TextBox::new(&w.name);
+            }
         }
         f.add_tab(place.clone(), 0.0);
         f.tabs[0].want.extend(choose.map(|c| raw::display_path(&c)));
@@ -1699,7 +1704,10 @@ impl Files {
             }
             Msg::Wish(w) => {
                 if w.mode == WishKind::Save {
-                    self.mem.boxes.entry(id(SAVE_NAME)).or_default();
+                    let entry = self.mem.boxes.entry(id(SAVE_NAME)).or_default();
+                    if entry.text.is_empty() && !w.name.is_empty() {
+                        *entry = TextBox::new(&w.name);
+                    }
                 }
                 self.wish = Some(w);
                 self.arrange();

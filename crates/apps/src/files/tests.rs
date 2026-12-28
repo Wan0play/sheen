@@ -337,7 +337,7 @@ fn what_is_kept_comes_back() {
 
 fn asked(many: bool, kinds: &[&str]) -> Rig {
     let mut r = Rig::new();
-    r.f.hear(Msg::Wish(Wish { many, kinds: kinds.iter().map(|k| k.to_string()).collect(), kind: 0, mode: WishKind::Open }), 1.0);
+    r.f.hear(Msg::Wish(Wish { many, kinds: kinds.iter().map(|k| k.to_string()).collect(), kind: 0, mode: WishKind::Open, ..Default::default() }), 1.0);
     r.frame();
     r
 }
@@ -524,7 +524,7 @@ fn op_progress_cancel_and_conflict_resolution() {
 #[test]
 fn save_and_folder_pickers_and_destructive_action_gating() {
     // Save picker with filename field and destructive actions disabled
-    let mut f = Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { mode: WishKind::Save, kinds: vec!["Text (*.txt)".into()], kind: 0, many: false });
+    let mut f = Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { mode: WishKind::Save, kinds: vec!["Text (*.txt)".into()], kind: 0, many: false, name: "draft.txt".into() });
     let asks = f.asks();
     let Some(Ask::List { tab, gen, .. }) = asks.iter().find(|a| matches!(a, Ask::List { .. })) else { panic!() };
     f.hear(Msg::Listed { tab: *tab, gen: *gen, result: Ok(vec![entry("E:\\a", "sub", true, 0), entry("E:\\a", "notes.txt", false, 10)]) }, 1.0);
@@ -532,6 +532,8 @@ fn save_and_folder_pickers_and_destructive_action_gating() {
     let mut i = Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() };
     f.frame(&mut Nothing, &i, &p, SIZE, 1.0, 0);
     f.asks();
+    // Pre-filled suggested filename from the Save As dialog is immediately ready to submit.
+    assert_eq!(f.answer(), vec!["E:\\a\\draft.txt"]);
 
     // Select all files and try every destructive action while wish.is_some(): none should emit Ask::Op / Ask::EmptyBin / Cut
     i.keys = vec![Key::Down, Key::Delete, Key::F(2)];
@@ -845,7 +847,7 @@ fn zip_archive_browse_navigate_and_picker_preservation() {
 
     // In file-picker mode (wish.is_some()), double-clicking pack.zip selects it instead of browsing inside.
     let mut picker = Rig {
-        f: Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { many: false, kinds: vec![], kind: 0, mode: WishKind::Open }),
+        f: Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { many: false, kinds: vec![], kind: 0, mode: WishKind::Open, ..Default::default() }),
         i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() },
         out: Out::default(),
     };
@@ -1229,7 +1231,7 @@ fn foreign_archive_read_only_gating_picker_preservation_and_encrypted_banner() {
 
     // Picker mode returns foreign archive file as selection instead of browsing inside.
     let mut picker = Rig {
-        f: Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { many: false, kinds: vec![], kind: 0, mode: WishKind::Open }),
+        f: Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { many: false, kinds: vec![], kind: 0, mode: WishKind::Open, ..Default::default() }),
         i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() },
         out: Out::default(),
     };
