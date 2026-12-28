@@ -594,6 +594,130 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
                 }
             }
         }
+        Op::ZipExtract { archive, entries, into } => {
+            if entries.is_empty() {
+                let base = name_of(&archive);
+                let stem = base.rfind('.').filter(|i| *i > 0).map_or(base, |i| &base[..i]);
+                let dir = join(&into, &raw::free_name(stem, true, there(&into)));
+                let lp_dir = raw::long_path(&dir);
+                if let Err(e) = std::fs::create_dir_all(&lp_dir) {
+                    return bad(e.to_string());
+                }
+                let res = pack::unpack_with(
+                    Path::new(&archive),
+                    Path::new(&dir),
+                    |done, total, cur| {
+                        if let Some(l) = &link {
+                            l.send(Msg::Progress { id, done, total, current: cur.to_string() });
+                        }
+                    },
+                    || ctrl.as_ref().is_some_and(|c| c.is_cancelled()),
+                );
+                match res {
+                    Ok(()) => {
+                        changed(&dir);
+                        fine(vec![dir.clone()], Some(Op::Delete { paths: vec![dir], forever: false }))
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&lp_dir);
+                        if e == "Cancelled" {
+                            cancelled()
+                        } else {
+                            bad(e)
+                        }
+                    }
+                }
+            } else {
+                let res = pack::extract_selected_with(
+                    Path::new(&archive),
+                    &entries,
+                    Path::new(&into),
+                    |done, total, cur| {
+                        if let Some(l) = &link {
+                            l.send(Msg::Progress { id, done, total, current: cur.to_string() });
+                        }
+                    },
+                    || ctrl.as_ref().is_some_and(|c| c.is_cancelled()),
+                );
+                match res {
+                    Ok(paths) => {
+                        let made: Vec<String> = paths.into_iter().map(|p| raw::display_path(&p.to_string_lossy())).collect();
+                        if let Some(first) = made.first() {
+                            changed(first);
+                        }
+                        let undo = (!made.is_empty()).then(|| Op::Delete { paths: made.clone(), forever: false });
+                        fine(made, undo)
+                    }
+                    Err(e) if e == "Cancelled" => cancelled(),
+                    Err(e) => bad(e),
+                }
+            }
+        }
+        Op::ZipAdd { archive, inner, paths } => {
+            let input_paths: Vec<std::path::PathBuf> = paths.iter().map(Into::into).collect();
+            let res = pack::add_entries_with(
+                Path::new(&archive),
+                &inner,
+                &input_paths,
+                |done, total, cur| {
+                    if let Some(l) = &link {
+                        l.send(Msg::Progress { id, done, total, current: cur.to_string() });
+                    }
+                },
+                || ctrl.as_ref().is_some_and(|c| c.is_cancelled()),
+            );
+            match res {
+                Ok(added) => {
+                    changed(&archive);
+                    let made: Vec<String> = added.iter().map(|rel| pack::entry_path(&archive, rel)).collect();
+                    fine(made, None)
+                }
+                Err(e) if e == "Cancelled" => cancelled(),
+                Err(e) => bad(e),
+            }
+        }
+        Op::ZipDelete { archive, entries } => {
+            let res = pack::delete_entries_with(
+                Path::new(&archive),
+                &entries,
+                |done, total, cur| {
+                    if let Some(l) = &link {
+                        l.send(Msg::Progress { id, done, total, current: cur.to_string() });
+                    }
+                },
+                || ctrl.as_ref().is_some_and(|c| c.is_cancelled()),
+            );
+            match res {
+                Ok(()) => {
+                    changed(&archive);
+                    fine(vec![], None)
+                }
+                Err(e) if e == "Cancelled" => cancelled(),
+                Err(e) => bad(e),
+            }
+        }
+        Op::ZipRename { archive, entry, name } => {
+            let norm_old = pack::norm_inner(&entry);
+            let old_leaf = norm_old.rsplit('/').next().unwrap_or("").to_string();
+            match pack::rename_entry_with(Path::new(&archive), &entry, &name) {
+                Ok(new_inner) => {
+                    changed(&archive);
+                    let made = vec![pack::entry_path(&archive, &new_inner)];
+                    let undo = (!old_leaf.is_empty() && new_inner != norm_old).then_some(Op::ZipRename { archive, entry: new_inner, name: old_leaf });
+                    fine(made, undo)
+                }
+                Err(e) => bad(e),
+            }
+        }
+        Op::ZipNewFolder { archive, inner } => match pack::create_dir_entry(Path::new(&archive), &inner, "New folder") {
+            Ok(created) => {
+                changed(&archive);
+                let made = vec![pack::entry_path(&archive, &created)];
+                let undo = Some(Op::ZipDelete { archive, entries: vec![created] });
+                fine(made, undo)
+            }
+            Err(e) => bad(e),
+        },
         Op::Back { pairs } => {
             let total = pairs.len() as u64;
             let mut made = vec![];

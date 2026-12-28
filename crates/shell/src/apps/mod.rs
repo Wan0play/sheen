@@ -125,7 +125,7 @@ pub fn takes(what: &str, own: (bool, bool)) -> bool {
         open_tasks();
     } else if own.0 && what == "shell:RecycleBinFolder" {
         open_files("bin");
-    } else if own.0 && std::path::Path::new(what).is_absolute() && std::path::Path::new(what).is_dir() {
+    } else if own.0 && std::path::Path::new(what).is_absolute() && (std::path::Path::new(what).is_dir() || sheen_apps::pack::split_archive_path(what).is_some()) {
         open_files(what);
     } else {
         return false;

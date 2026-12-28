@@ -1,9 +1,9 @@
 //! The file manager. It asks for things (`Ask`) and is told about them (`Msg`); it never touches a file itself.
 use crate::canvas::{Align, Picture, Text};
-use crate::raw;
 use crate::text::{self as words, bytes, ext_of, items, join, name_of, natural, parent_of, when};
 use crate::ui::{ease, g, id, nth, Cmd, Cursor, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
 pub use crate::LockInfo as LockerInfo;
+use crate::{pack, raw};
 use crate::{rect, Canvas, Color, Palette, Rect};
 use serde::{Deserialize, Serialize};
 use sheen_core::edit::TextBox;
@@ -32,11 +32,58 @@ pub enum Place {
     Pc,
     Bin,
     Folder(String),
+    /// Virtual browsing & management inside a `.zip` archive (`inner` is `""` at archive root or `"a/b"`).
+    Archive {
+        archive: String,
+        inner: String,
+    },
 }
 impl Place {
+    pub fn archive(archive: impl Into<String>, inner: impl Into<String>) -> Place {
+        Place::Archive { archive: raw::display_path(&archive.into()), inner: pack::norm_inner(&inner.into()) }
+    }
     pub fn path(&self) -> Option<&str> {
         match self {
             Place::Folder(p) => Some(p),
+            _ => None,
+        }
+    }
+    pub fn is_archive(&self) -> bool {
+        matches!(self, Place::Archive { .. })
+    }
+    pub fn archive_parts(&self) -> Option<(&str, &str)> {
+        match self {
+            Place::Archive { archive, inner } => Some((archive, inner)),
+            _ => None,
+        }
+    }
+    /// Path shown in the address bar, tooltips, and split-pane headers.
+    pub fn display_path(&self) -> Option<String> {
+        match self {
+            Place::Folder(p) => Some(p.clone()),
+            Place::Archive { archive, inner } => {
+                if inner.is_empty() {
+                    Some(archive.clone())
+                } else {
+                    Some(format!("{archive}\\{}", inner.replace('/', "\\")))
+                }
+            }
+            _ => None,
+        }
+    }
+    /// Real folder to watch on disk for external changes.
+    fn watch_dir(&self) -> Option<String> {
+        match self {
+            Place::Folder(p) => Some(p.clone()),
+            Place::Archive { archive, .. } => parent_of(archive),
+            _ => None,
+        }
+    }
+    /// Target encoded for drag-drop / paste (real folder path, or `archive.zip::inner`).
+    fn drop_target(&self) -> Option<String> {
+        match self {
+            Place::Folder(p) => Some(p.clone()),
+            Place::Archive { archive, inner } => Some(pack::archive_target(archive, inner)),
             _ => None,
         }
     }
@@ -46,6 +93,13 @@ impl Place {
             Place::Pc => "This PC".into(),
             Place::Bin => "Recycle Bin".into(),
             Place::Folder(p) => name_of(p).into(),
+            Place::Archive { archive, inner } => {
+                if inner.is_empty() {
+                    name_of(archive).into()
+                } else {
+                    inner.rsplit('/').next().unwrap_or(inner).into()
+                }
+            }
         }
     }
     fn glyph(&self) -> char {
@@ -54,6 +108,7 @@ impl Place {
             Place::Pc => g::PC,
             Place::Bin => g::DELETE,
             Place::Folder(_) => g::FOLDER,
+            Place::Archive { .. } => g::ZIP,
         }
     }
 }
@@ -117,6 +172,34 @@ pub enum Op {
     Unzip {
         path: String,
         into: String,
+    },
+    /// Extract selected entries/folders from `archive` into `into` (or all if `entries` is empty).
+    ZipExtract {
+        archive: String,
+        entries: Vec<String>,
+        into: String,
+    },
+    /// Atomically add files/folders from disk into `inner` inside `archive`.
+    ZipAdd {
+        archive: String,
+        inner: String,
+        paths: Vec<String>,
+    },
+    /// Atomically remove entries/subtrees from `archive`.
+    ZipDelete {
+        archive: String,
+        entries: Vec<String>,
+    },
+    /// Atomically rename an entry or folder subtree inside `archive`.
+    ZipRename {
+        archive: String,
+        entry: String,
+        name: String,
+    },
+    /// Atomically create a new folder inside `archive`.
+    ZipNewFolder {
+        archive: String,
+        inner: String,
     },
     /// Each thing to a place and a name of its own: undoing, and coming back from the bin.
     Back {
@@ -374,6 +457,9 @@ enum Do {
     NewFile(&'static str),
     Zip,
     Unzip,
+    ArchiveExtractAll,
+    ArchiveExtractSelected,
+    ArchiveOpenFolder,
     CopyPath,
     Pin(String),
     Unpin(String),
@@ -660,6 +746,7 @@ impl Files {
     fn new_inner(keep: &str, place: Place, choose: Option<String>, wish: Option<Wish>) -> Files {
         let place = match place {
             Place::Folder(p) => Place::Folder(raw::display_path(&p)),
+            Place::Archive { archive, inner } => Place::archive(archive, inner),
             other => other,
         };
         let mut f = Files {
@@ -738,6 +825,9 @@ impl Files {
             Op::Delete { paths, .. } => paths.clone(),
             Op::Move { from, .. } => from.clone(),
             Op::Rename { path, .. } | Op::Unzip { path, .. } => vec![path.clone()],
+            Op::ZipAdd { archive, .. } | Op::ZipDelete { archive, .. } | Op::ZipRename { archive, .. } | Op::ZipNewFolder { archive, .. } | Op::ZipExtract { archive, .. } => {
+                vec![archive.clone()]
+            }
             Op::RenameBatch { pairs } => pairs.iter().map(|(p, _)| p.clone()).collect(),
             _ => vec![],
         };
@@ -843,8 +933,15 @@ impl Files {
         let r = self.right.as_ref()?;
         Some(if self.active_pane == 0 { r } else { &self.tabs[self.on] })
     }
+    fn other_tab_mut(&mut self) -> Option<&mut Tab> {
+        let r = self.right.as_mut()?;
+        Some(if self.active_pane == 0 { r } else { &mut self.tabs[self.on] })
+    }
     fn other_dir(&self) -> Option<String> {
         self.other_tab()?.place.path().map(str::to_string)
+    }
+    fn other_archive(&self) -> Option<(String, String)> {
+        self.other_tab()?.place.archive_parts().map(|(a, i)| (a.to_string(), i.to_string()))
     }
     fn make_tab(&mut self, place: Place, now: f64) -> Tab {
         self.ids += 1;
@@ -912,6 +1009,7 @@ impl Files {
         match p {
             Place::Bin => View { by: By::Date, down: true, look: Look::Details, ..self.kept.view },
             Place::Folder(p) => self.kept.views.get(&p.to_lowercase()).copied().unwrap_or(self.kept.view),
+            Place::Archive { .. } => View { look: Look::Details, ..self.kept.view },
             _ => self.kept.view,
         }
     }
@@ -948,7 +1046,7 @@ impl Files {
         self.mem.boxes.insert(id(SEARCH), TextBox::default());
         self.pics.retain(|_, p| p.1);
         self.asks.push(Ask::Forget);
-        self.asks.push(Ask::Watch(place.path().map(str::to_string)));
+        self.asks.push(Ask::Watch(place.watch_dir()));
         match place {
             Place::Home | Place::Pc => {
                 self.tab().loading = false;
@@ -965,7 +1063,7 @@ impl Files {
         }
         let q = self.t().query.clone();
         self.mem.boxes.insert(id(SEARCH), TextBox::new(&q));
-        self.asks.push(Ask::Watch(self.t().place.path().map(str::to_string)));
+        self.asks.push(Ask::Watch(self.t().place.watch_dir()));
         if q.is_empty() {
             self.refresh();
         }
@@ -1009,13 +1107,14 @@ impl Files {
             t.gen += 1;
             (t.id, t.gen, t.place.clone())
         };
-        if let Place::Folder(_) | Place::Bin = place {
+        if let Place::Folder(_) | Place::Bin | Place::Archive { .. } = place {
             self.asks.push(Ask::List { tab, gen, place });
         }
     }
     pub fn go(&mut self, to: Place, now: f64) {
         let to = match to {
             Place::Folder(p) => Place::Folder(raw::display_path(&p)),
+            Place::Archive { archive, inner } => Place::archive(archive, inner),
             other => other,
         };
         if self.t().place == to {
@@ -1023,8 +1122,17 @@ impl Files {
         }
         let view = self.view_of(&to);
         let t = self.tab();
-        // Coming up from a folder, it is the one that is chosen.
-        let from = t.place.path().filter(|p| parent_of(p).as_deref() == to.path()).map(str::to_string);
+        // Coming up from a folder or archive, select the child we came from.
+        let from = match (&t.place, &to) {
+            (Place::Folder(p), Place::Folder(dst)) if parent_of(p).as_deref() == Some(dst.as_str()) => Some(p.clone()),
+            (Place::Archive { archive, inner }, Place::Folder(dst)) if inner.is_empty() && parent_of(archive).as_deref() == Some(dst.as_str()) => Some(archive.clone()),
+            (Place::Archive { archive, inner }, Place::Archive { archive: dst_a, inner: dst_i })
+                if archive.eq_ignore_ascii_case(dst_a) && pack::inner_parent(inner).as_deref() == Some(dst_i.as_str()) =>
+            {
+                Some(pack::entry_path(archive, inner))
+            }
+            _ => None,
+        };
         let was = std::mem::replace(&mut t.place, to);
         t.back.push((was, t.scroll.at));
         t.forward.clear();
@@ -1065,6 +1173,10 @@ impl Files {
     fn up(&mut self, now: f64) {
         let to = match &self.t().place {
             Place::Folder(p) => parent_of(p).map_or(Place::Pc, Place::Folder),
+            Place::Archive { archive, inner } => match pack::inner_parent(inner) {
+                Some(parent_inner) => Place::archive(archive.clone(), parent_inner),
+                None => parent_of(archive).map_or(Place::Pc, Place::Folder),
+            },
             Place::Pc | Place::Bin => Place::Home,
             Place::Home => return,
         };
@@ -1074,6 +1186,7 @@ impl Files {
     fn search(&mut self) {
         let root = match &self.t().place {
             Place::Folder(p) => p.clone(),
+            Place::Archive { archive, inner } => pack::archive_target(archive, inner),
             // Everywhere: the host knows what that is.
             Place::Home | Place::Pc => String::new(),
             Place::Bin => return self.arrange(),
@@ -1213,10 +1326,10 @@ impl Files {
             Msg::Changed(p) => {
                 self.texts.clear();
                 self.text_use.clear();
-                if self.t().place.path().is_some_and(|x| x.eq_ignore_ascii_case(&p)) && self.t().query.is_empty() {
+                if self.t().place.watch_dir().is_some_and(|x| x.eq_ignore_ascii_case(&p)) && self.t().query.is_empty() {
                     self.refresh();
                 }
-                if self.other_tab().is_some_and(|t| t.place.path().is_some_and(|x| x.eq_ignore_ascii_case(&p)) && t.query.is_empty()) {
+                if self.other_tab().is_some_and(|t| t.place.watch_dir().is_some_and(|x| x.eq_ignore_ascii_case(&p)) && t.query.is_empty()) {
                     self.refresh_inactive();
                 }
             }
@@ -1268,9 +1381,18 @@ impl Files {
                         }
                     }
                     self.say = Some((e, now, true));
+                } else if !made.is_empty() && self.t().place.is_archive() && made.iter().all(|m| pack::parse_entry_path(m).is_none()) {
+                    let msg = if made.len() == 1 { format!("Extracted to {}", name_of(&made[0])) } else { format!("Extracted {} items", made.len()) };
+                    self.say = Some((msg, now, false));
                 }
                 if !made.is_empty() {
-                    self.tab().want = made;
+                    if self.t().place.is_archive() && made.iter().all(|m| pack::parse_entry_path(m).is_none()) {
+                        if let Some(other) = self.other_tab_mut() {
+                            other.want = made;
+                        }
+                    } else {
+                        self.tab().want = made;
+                    }
                 }
                 self.refresh();
                 self.refresh_inactive();
@@ -1383,7 +1505,7 @@ impl Files {
             self.bring(first);
         }
     }
-    /// Where a drop at this point would go: a folder.
+    /// Where a drop at this point would go: a real folder, or an archive target (`archive.zip::inner`).
     pub fn target(&self, x: f32, y: f32, size: (f32, f32)) -> Option<String> {
         let l = self.layout(size);
         if l.side.contains(x, y) {
@@ -1392,26 +1514,39 @@ impl Files {
                 _ => None,
             });
         }
+        let item_drop = |tab: &Tab, n: usize| -> Option<String> {
+            let e = tab.entry(n).filter(|e| !tab.chosen.contains(&e.path))?;
+            if e.dir {
+                if let Some((a, inner)) = pack::parse_entry_path(&e.path) {
+                    return Some(pack::archive_target(a, inner));
+                }
+                return Some(e.path.clone());
+            }
+            if !tab.place.is_archive() && pack::is_zip_ext(&e.name) {
+                return Some(pack::archive_target(&e.path, ""));
+            }
+            None
+        };
         if let Some(right_tab) = &self.right {
             let (left_tab, right_list, left_list) = (&self.tabs[self.on], l.right_list, l.left_list);
             for (tab, list) in [(left_tab, left_list), (right_tab, right_list)] {
                 if list.contains(x, y) {
                     if let Some(n) = self.item_at_in(list, tab, x, y) {
-                        if let Some(e) = tab.entry(n).filter(|e| e.dir && !tab.chosen.contains(&e.path)) {
-                            return Some(e.path.clone());
+                        if let Some(t) = item_drop(tab, n) {
+                            return Some(t);
                         }
                     }
-                    return tab.place.path().map(str::to_string);
+                    return tab.place.drop_target();
                 }
             }
             return None;
         }
         if let Some(n) = self.item_at(&l, x, y) {
-            if let Some(e) = self.t().entry(n).filter(|e| e.dir && !self.t().chosen.contains(&e.path)) {
-                return Some(e.path.clone());
+            if let Some(t) = item_drop(self.t(), n) {
+                return Some(t);
             }
         }
-        l.list.contains(x, y).then(|| self.t().place.path().map(str::to_string)).flatten()
+        l.list.contains(x, y).then(|| self.t().place.drop_target()).flatten()
     }
     pub fn drop_over(&mut self, target: Option<String>) {
         if target.is_none() {
@@ -1424,7 +1559,24 @@ impl Files {
 
     fn act(&mut self, d: Do, ui: &mut Ui) {
         if self.wish.is_some()
-            && matches!(d, Do::Delete | Do::Forever | Do::Cut | Do::Rename | Do::NewFolder | Do::NewFile(_) | Do::Zip | Do::Unzip | Do::Restore | Do::EmptyBin | Do::Paste | Do::Undo | Do::Redo)
+            && matches!(
+                d,
+                Do::Delete
+                    | Do::Forever
+                    | Do::Cut
+                    | Do::Rename
+                    | Do::NewFolder
+                    | Do::NewFile(_)
+                    | Do::Zip
+                    | Do::Unzip
+                    | Do::ArchiveExtractAll
+                    | Do::ArchiveExtractSelected
+                    | Do::Restore
+                    | Do::EmptyBin
+                    | Do::Paste
+                    | Do::Undo
+                    | Do::Redo
+            )
         {
             return;
         }
@@ -1432,6 +1584,7 @@ impl Files {
         let paths = self.t().paths();
         let dir = self.t().place.path().map(str::to_string);
         let place = self.t().place.clone();
+        let arch = place.archive_parts().map(|(a, i)| (a.to_string(), i.to_string()));
         match d {
             Do::Open => self.open(false, now, &mut ui.out.cmds),
             Do::OpenTab => self.open(true, now, &mut ui.out.cmds),
@@ -1442,23 +1595,39 @@ impl Files {
                 self.arrange();
             }
             Do::OpenWindow => {
-                for e in self.t().chosen().into_iter().filter(|e| e.dir).map(|e| e.path.clone()).collect::<Vec<_>>() {
-                    self.asks.push(Ask::Window(Place::Folder(e)));
+                for e in self.t().chosen().into_iter().cloned().collect::<Vec<_>>() {
+                    if let Some((a, inner)) = pack::parse_entry_path(&e.path) {
+                        if e.dir {
+                            self.asks.push(Ask::Window(Place::archive(a, inner)));
+                        }
+                    } else if e.dir {
+                        self.asks.push(Ask::Window(Place::Folder(e.path)));
+                    } else if pack::is_zip_ext(&e.name) {
+                        self.asks.push(Ask::Window(Place::archive(e.path, "")));
+                    }
                 }
             }
-            Do::Cut | Do::Copy if !paths.is_empty() && place != Place::Bin => {
+            Do::Cut | Do::Copy if !paths.is_empty() && place != Place::Bin && !place.is_archive() => {
                 let cut = d == Do::Cut;
                 self.cut = if cut { paths.iter().cloned().collect() } else { HashSet::new() };
                 self.can_paste = true;
                 self.asks.push(Ask::Clip { paths, cut });
             }
             Do::Paste => {
-                if let Some(into) = dir {
-                    self.cut_paste = !self.cut.is_empty();
+                if let Some(into) = place.drop_target() {
+                    self.cut_paste = !self.cut.is_empty() && !place.is_archive();
                     self.asks.push(Ask::Paste { into });
                 }
             }
             Do::Rename => self.start_rename(),
+            Do::Delete | Do::Forever if arch.is_some() && !paths.is_empty() => {
+                let (archive, _) = arch.unwrap();
+                let entries: Vec<String> = paths.iter().filter_map(|p| pack::parse_entry_path(p).map(|(_, i)| i.to_string())).collect();
+                if !entries.is_empty() {
+                    self.cut_paste = false;
+                    self.emit_op(Op::ZipDelete { archive, entries }, OpMode::Normal { cut_paste: false }, "Removing from archive…", now);
+                }
+            }
             Do::Delete if !paths.is_empty() => {
                 self.cut_paste = false;
                 self.emit_op(Op::Delete { paths, forever: place == Place::Bin }, OpMode::Normal { cut_paste: false }, "Deleting…", now);
@@ -1474,7 +1643,11 @@ impl Files {
             }
             Do::EmptyBin => self.asks.push(Ask::EmptyBin),
             Do::NewFolder => {
-                if let Some(into) = dir {
+                if let Some((archive, inner)) = arch {
+                    self.tab().rename = true;
+                    self.cut_paste = false;
+                    self.emit_op(Op::ZipNewFolder { archive, inner }, OpMode::Normal { cut_paste: false }, "Creating folder…", now);
+                } else if let Some(into) = dir {
                     self.tab().rename = true;
                     self.cut_paste = false;
                     self.emit_op(Op::NewFolder { into }, OpMode::Normal { cut_paste: false }, "Creating…", now);
@@ -1501,8 +1674,35 @@ impl Files {
                     }
                 }
             }
+            Do::ArchiveExtractAll => {
+                if let Some((archive, _)) = arch {
+                    let into = self.other_dir().or_else(|| parent_of(&archive));
+                    if let Some(into) = into {
+                        self.cut_paste = false;
+                        self.emit_op(Op::ZipExtract { archive, entries: vec![], into }, OpMode::Normal { cut_paste: false }, "Extracting…", now);
+                    }
+                }
+            }
+            Do::ArchiveExtractSelected => {
+                if let Some((archive, _)) = arch {
+                    let entries: Vec<String> = paths.iter().filter_map(|p| pack::parse_entry_path(p).map(|(_, i)| i.to_string())).collect();
+                    let into = self.other_dir().or_else(|| parent_of(&archive));
+                    if let (Some(into), false) = (into, entries.is_empty()) {
+                        self.cut_paste = false;
+                        self.emit_op(Op::ZipExtract { archive, entries, into }, OpMode::Normal { cut_paste: false }, "Extracting…", now);
+                    }
+                }
+            }
+            Do::ArchiveOpenFolder => {
+                if let Some((archive, _)) = arch {
+                    if let Some(up) = parent_of(&archive) {
+                        self.go(Place::Folder(up), now);
+                        self.tab().want = vec![archive];
+                    }
+                }
+            }
             Do::CopyPath => {
-                let list = if paths.is_empty() { dir.into_iter().collect() } else { paths };
+                let list = if paths.is_empty() { place.display_path().into_iter().collect() } else { paths };
                 self.asks.push(Ask::Say(list.iter().map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join("\r\n")));
             }
             Do::Pin(p) => {
@@ -1557,7 +1757,11 @@ impl Files {
             }
             Do::Show => {
                 if let Some(e) = self.t().chosen().first().map(|e| e.path.clone()) {
-                    if let Some(up) = parent_of(&e) {
+                    if let Some((a, inner)) = pack::parse_entry_path(&e) {
+                        let parent = pack::inner_parent(inner).unwrap_or_default();
+                        self.go(Place::archive(a, parent), now);
+                        self.tab().want = vec![e];
+                    } else if let Some(up) = parent_of(&e) {
                         self.go(Place::Folder(up), now);
                         self.tab().want = vec![e];
                     }
@@ -1567,7 +1771,20 @@ impl Files {
             Do::TabOf(p) => self.add_tab(p, now),
             Do::ToggleSplit => self.toggle_split(now),
             Do::CopyToOther => {
-                if let Some(into) = self.other_dir() {
+                if let Some((archive, _)) = arch {
+                    if let Some(into) = self.other_dir() {
+                        let entries: Vec<String> = paths.iter().filter_map(|p| pack::parse_entry_path(p).map(|(_, i)| i.to_string())).collect();
+                        if !entries.is_empty() {
+                            self.cut_paste = false;
+                            self.emit_op(Op::ZipExtract { archive, entries, into }, OpMode::Normal { cut_paste: false }, "Extracting…", now);
+                        }
+                    }
+                } else if let Some((dst_archive, dst_inner)) = self.other_archive() {
+                    if !paths.is_empty() && place != Place::Bin {
+                        self.cut_paste = false;
+                        self.emit_op(Op::ZipAdd { archive: dst_archive, inner: dst_inner, paths }, OpMode::Normal { cut_paste: false }, "Adding to archive…", now);
+                    }
+                } else if let Some(into) = self.other_dir() {
                     if !paths.is_empty() && place != Place::Bin {
                         self.cut_paste = false;
                         self.emit_op(Op::Copy { from: paths, into }, OpMode::Normal { cut_paste: false }, "Copying…", now);
@@ -1576,7 +1793,7 @@ impl Files {
             }
             Do::MoveToOther => {
                 if let Some(into) = self.other_dir() {
-                    if !paths.is_empty() && place != Place::Bin {
+                    if !paths.is_empty() && place != Place::Bin && !place.is_archive() {
                         self.cut_paste = false;
                         self.emit_op(Op::Move { from: paths, into }, OpMode::Normal { cut_paste: false }, "Moving…", now);
                     }
@@ -1613,24 +1830,44 @@ impl Files {
     fn open(&mut self, tab: bool, now: f64, cmds: &mut Vec<Cmd>) {
         let v: Vec<Entry> = self.t().chosen().into_iter().cloned().collect();
         let bin = self.t().place == Place::Bin;
-        let dirs: Vec<_> = v.iter().filter(|e| e.dir).map(|e| e.path.clone()).collect();
+        let in_archive = self.t().place.is_archive();
         if bin {
             return self.asks.push(Ask::Properties(v.into_iter().map(|e| e.path).take(1).collect()));
         }
-        if v.len() == 1 && dirs.len() == 1 && !tab {
-            return self.go(Place::Folder(dirs[0].clone()), now);
-        }
         if self.wish.is_some() && !tab {
+            if v.len() == 1 && v[0].dir {
+                return self.go(Place::Folder(v[0].path.clone()), now);
+            }
             let files = self.answer();
             if !files.is_empty() {
                 self.hand_over(files, cmds);
             }
             return;
         }
-        for d in dirs {
-            self.add_tab(Place::Folder(d), now);
+        let open_place = |e: &Entry| -> Option<Place> {
+            if let Some((a, inner)) = pack::parse_entry_path(&e.path) {
+                e.dir.then(|| Place::archive(a, inner))
+            } else if e.dir {
+                Some(Place::Folder(e.path.clone()))
+            } else if !in_archive && pack::is_zip_ext(&e.name) {
+                Some(Place::archive(e.path.clone(), ""))
+            } else {
+                None
+            }
+        };
+        if v.len() == 1 && !tab {
+            if let Some(next_place) = open_place(&v[0]) {
+                return self.go(next_place, now);
+            }
         }
-        let files: Vec<String> = v.into_iter().filter(|e| !e.dir).map(|e| e.path).collect();
+        let mut files: Vec<String> = Vec::new();
+        for e in v {
+            if let Some(p) = open_place(&e) {
+                self.add_tab(p, now);
+            } else {
+                files.push(e.path);
+            }
+        }
         if !files.is_empty() {
             self.asks.push(Ask::Open(files));
         }
@@ -1640,7 +1877,7 @@ impl Files {
             return;
         }
         let chosen: Vec<Entry> = self.t().chosen().into_iter().cloned().collect();
-        if chosen.len() > 1 {
+        if chosen.len() > 1 && !self.t().place.is_archive() {
             let selected_set: HashSet<&str> = chosen.iter().map(|e| e.path.as_str()).collect();
             let other_existing: Vec<String> = self.t().all.iter().filter(|e| !selected_set.contains(e.path.as_str())).map(|e| e.name.clone()).collect();
             let names: Vec<String> = chosen.iter().map(|e| e.name.clone()).collect();
@@ -1666,6 +1903,18 @@ impl Files {
             self.mem.focus = None;
         }
         let name = self.mem.boxes.get(&id(NAME)).map_or(String::new(), |b| b.text.trim().to_string());
+        if let Some((archive, entry)) = pack::parse_entry_path(&path) {
+            let old_name = entry.rsplit('/').next().unwrap_or(entry);
+            if keep && !name.is_empty() && name != old_name {
+                if let Some(e) = words::bad_name(&name) {
+                    self.say = Some((e.into(), now, true));
+                } else {
+                    self.cut_paste = false;
+                    self.emit_op(Op::ZipRename { archive: archive.to_string(), entry: entry.to_string(), name }, OpMode::Normal { cut_paste: false }, "Renaming…", now);
+                }
+            }
+            return;
+        }
         if keep && name != name_of(&path) {
             if let Some(e) = words::bad_name(&name) {
                 self.say = Some((e.into(), now, true));
@@ -1679,6 +1928,7 @@ impl Files {
         let v = self.t().chosen();
         let (n, one) = (v.len(), v.first().map(|e| (*e).clone()));
         let bin = self.t().place == Place::Bin;
+        let in_archive = self.t().place.is_archive();
         let found = !self.t().query.is_empty();
         let dir = self.t().place.path().map(str::to_string);
         let picker = self.wish.is_some();
@@ -1692,9 +1942,48 @@ impl Files {
                 m.push(Item::new(g::DELETE, "Empty the Recycle Bin", Do::EmptyBin).when(!picker && !self.t().all.is_empty()).alarm());
                 m.push(Item::new(g::REFRESH, "Refresh", Do::Refresh).keys("F5"));
             }
+        } else if in_archive {
+            if let Some(e) = one {
+                m.push(Item::new(if e.dir { g::FOLDER } else { g::WINDOW }, "Open", Do::Open).keys("Enter"));
+                if e.dir {
+                    m.push(Item::new(g::ADD, "Open in a new tab", Do::OpenTab));
+                }
+                if found {
+                    m.push(Item::new(g::FOLDER, "Open file location", Do::Show));
+                }
+                m.push(Item::new(g::ZIP, if self.right.is_some() && self.other_dir().is_some() { "Extract to other pane" } else { "Extract selected" }, Do::ArchiveExtractSelected).apart());
+                m.push(Item::new(g::ZIP, "Extract all", Do::ArchiveExtractAll));
+                if !picker {
+                    m.push(Item::new(g::RENAME, "Rename", Do::Rename).keys("F2").apart());
+                    m.push(Item::new(g::DELETE, "Delete from archive", Do::Delete).keys("Del").alarm());
+                }
+                m.push(Item::new(g::FOLDER, "Show archive in folder", Do::ArchiveOpenFolder).apart());
+            } else {
+                m.push(Item::new(g::ZIP, "Extract all", Do::ArchiveExtractAll));
+                if !picker {
+                    m.push(Item::new(g::NEW_FOLDER, "New folder", Do::NewFolder).keys("Ctrl+Shift+N").apart());
+                    m.push(Item::new(g::PASTE, "Add copied files to archive", Do::Paste).keys("Ctrl+V").when(self.can_paste));
+                }
+                m.push(Item::new(g::REFRESH, "Refresh", Do::Refresh).keys("F5").apart());
+                m.push(Item::new(g::FOLDER, "Show archive in folder", Do::ArchiveOpenFolder));
+            }
         } else if let Some(e) = one {
-            m.push(Item::new(if e.dir { g::FOLDER } else { g::WINDOW }, if picker && !e.dir { "Choose" } else { "Open" }, Do::Open).keys("Enter"));
-            if e.dir {
+            let is_zip = !e.dir && pack::is_zip_ext(&e.name);
+            m.push(
+                Item::new(
+                    if e.dir {
+                        g::FOLDER
+                    } else if is_zip {
+                        g::ZIP
+                    } else {
+                        g::WINDOW
+                    },
+                    if picker && !e.dir { "Choose" } else { "Open" },
+                    Do::Open,
+                )
+                .keys("Enter"),
+            );
+            if e.dir || (is_zip && !picker) {
                 m.push(Item::new(g::ADD, "Open in a new tab", Do::OpenTab));
                 if !picker {
                     m.push(Item::new(g::WINDOW, "Open in a new window", Do::OpenWindow));
@@ -1711,9 +2000,11 @@ impl Files {
             if !picker {
                 m.push(Item::new(g::RENAME, if n > 1 { "Batch rename…" } else { "Rename" }, Do::Rename).keys("F2").apart());
                 m.push(Item::new(g::DELETE, "Delete", Do::Delete).keys("Del").alarm());
-                if self.right.is_some() && self.other_dir().is_some() {
-                    m.push(Item::new(g::COPY, "Copy to other pane", Do::CopyToOther).apart());
-                    m.push(Item::new(g::FORWARD, "Move to other pane", Do::MoveToOther));
+                if self.right.is_some() && (self.other_dir().is_some() || self.other_archive().is_some()) {
+                    m.push(Item::new(g::COPY, if self.other_archive().is_some() { "Add to archive in other pane" } else { "Copy to other pane" }, Do::CopyToOther).apart());
+                    if self.other_dir().is_some() {
+                        m.push(Item::new(g::FORWARD, "Move to other pane", Do::MoveToOther));
+                    }
                 }
                 if !e.dir && n == 1 && PACKED.contains(&ext_of(&e.name).as_str()) {
                     m.push(Item::new(g::ZIP, "Extract here", Do::Unzip).apart());
@@ -2196,7 +2487,8 @@ impl Files {
         }
     }
     fn edit_path(&mut self, ui: &mut Ui) {
-        let mut b = TextBox::new(self.t().place.path().unwrap_or(""));
+        let current = self.t().place.display_path().unwrap_or_default();
+        let mut b = TextBox::new(&current);
         b.select_all();
         ui.m.boxes.insert(id(PATH), b);
         ui.m.focus = Some(id(PATH));
@@ -2289,7 +2581,7 @@ impl Files {
                 ];
                 self.menu = Some((Menu::new(ui.i.mouse, m, ui.i.now), "tab".into()));
             }
-            ui.tip(i, t, h.over && self.held == Held::No, self.tabs[k].place.path().unwrap_or(""));
+            ui.tip(i, t, h.over && self.held == Held::No, &self.tabs[k].place.display_path().unwrap_or_default());
         }
         if let Held::Tab { n, from } = self.held {
             let d = ui.i.mouse.0 - from;
@@ -2370,7 +2662,13 @@ impl Files {
                     "" => {}
                     "cmd" | "powershell" | "pwsh" | "wt" => self.asks.extend(dir.map(|dir| Ask::Terminal { dir, admin: false })),
                     _ if s.starts_with("shell:") || s.contains("://") => self.asks.push(Ask::Foreign(s)),
-                    _ => self.go(Place::Folder(if s.ends_with(':') { s + "\\" } else { s }), now),
+                    _ => {
+                        if let Some((archive, inner)) = pack::split_archive_path(&s) {
+                            self.go(Place::archive(archive, inner), now);
+                        } else {
+                            self.go(Place::Folder(if s.ends_with(':') { s + "\\" } else { s }), now);
+                        }
+                    }
                 }
             } else if t.escape || ui.m.focus != Some(i) {
                 self.editing = false;
@@ -2426,9 +2724,26 @@ impl Files {
         let place = self.t().place.clone();
         let mut v: Vec<(String, Place)> = match &place {
             Place::Folder(p) => words::crumbs(p).into_iter().map(|(n, p)| (n, Place::Folder(p))).collect(),
+            Place::Archive { archive, inner } => {
+                let mut parts: Vec<(String, Place)> = parent_of(archive).map(|p| words::crumbs(&p).into_iter().map(|(n, p)| (n, Place::Folder(p))).collect()).unwrap_or_default();
+                parts.push((name_of(archive).into(), Place::archive(archive.clone(), "")));
+                if !inner.is_empty() {
+                    let mut acc = String::new();
+                    for seg in inner.split('/').filter(|s| !s.is_empty()) {
+                        acc = if acc.is_empty() { seg.to_string() } else { format!("{acc}/{seg}") };
+                        parts.push((seg.to_string(), Place::archive(archive.clone(), acc.clone())));
+                    }
+                }
+                parts
+            }
             p => vec![(p.name(), p.clone())],
         };
-        if let Place::Folder(p) = &place {
+        let disk_prefix = match &place {
+            Place::Folder(p) => Some(p.as_str()),
+            Place::Archive { archive, .. } => Some(archive.as_str()),
+            _ => None,
+        };
+        if let Some(p) = disk_prefix {
             if let Some(d) = self.drives.iter().find(|d| p.to_lowercase().starts_with(&d.path.to_lowercase())) {
                 if let Some(f) = v.first_mut() {
                     f.0 = d.name.clone();
@@ -2461,7 +2776,7 @@ impl Files {
             let h = ui.hit(i, r);
             on_one |= h.over;
             ui.glow(i, r, 8.0, h, false);
-            let over = p.path().is_some_and(|p| self.over.as_deref() == Some(p));
+            let over = p.drop_target().is_some_and(|t| self.over.as_deref() == Some(t.as_str()));
             if over {
                 ui.c.fill(r, 8.0, ui.p.accent.alpha(0.3));
             }
@@ -2489,10 +2804,11 @@ impl Files {
             Some((p, true)) => self.add_tab(p, ui.i.now),
             Some((p, _)) if p != place => {
                 let from = place.path().map(str::to_string);
+                let arch_file = place.archive_parts().map(|(a, _)| a.to_string());
                 self.go(p.clone(), ui.i.now);
                 self.tab().side = -1.0;
                 // The part of the way that was left is what is chosen.
-                if let (Some(f), Some(p)) = (from, p.path()) {
+                if let (Some(f), Some(p)) = (from.or(arch_file), p.path()) {
                     let next = words::crumbs(&f).into_iter().map(|c| c.1).find(|c| parent_of(c).as_deref() == Some(p));
                     self.tab().want.extend(next);
                 }
@@ -2624,6 +2940,7 @@ impl Files {
 
     fn draw_tools(&mut self, ui: &mut Ui, r: Rect) {
         let bin = self.t().place == Place::Bin;
+        let in_archive = self.t().place.is_archive();
         let dir = self.t().place.path().is_some();
         let some = !self.t().chosen.is_empty();
         let picker = self.wish.is_some();
@@ -2642,6 +2959,36 @@ impl Files {
             let (_, c) = ui.chip("empty", x, y, Some(g::DELETE), "Empty the bin", false, false);
             if c && !picker {
                 act = Some(Do::EmptyBin);
+            }
+        } else if in_archive {
+            let (w, c) = ui.chip("extract_all", x, y, Some(g::ZIP), "Extract all", false, true);
+            if c && !picker {
+                act = Some(Do::ArchiveExtractAll);
+            }
+            x += w + 6.0;
+            if some {
+                let (w, c) = ui.chip("extract_sel", x, y, Some(g::ZIP), "Extract selected", false, false);
+                if c && !picker {
+                    act = Some(Do::ArchiveExtractSelected);
+                }
+                x += w + 6.0;
+            }
+            for (name, gl, tip, d, on) in [
+                ("arch_mkdir", g::NEW_FOLDER, "New folder (Ctrl+Shift+N)", Do::NewFolder, !picker),
+                ("arch_paste", g::PASTE, "Add copied files (Ctrl+V)", Do::Paste, self.can_paste && !picker),
+                ("arch_rename", g::RENAME, "Rename (F2)", Do::Rename, some && !picker),
+                ("arch_del", g::DELETE, "Delete from archive (Del)", Do::Delete, some && !picker),
+            ] {
+                if ui.icon_button(name, rect(x, y, 34.0, 32.0), gl, tip, on) {
+                    act = Some(d);
+                }
+                x += 35.0;
+            }
+            if self.right.is_some() && some && !picker && self.other_dir().is_some() {
+                if ui.icon_button("extract_other", rect(x, y, 34.0, 32.0), g::RIGHT, "Extract to other pane", true) {
+                    act = Some(Do::CopyToOther);
+                }
+                x += 35.0;
             }
         } else {
             let (w, c) = ui.chip("new", x, y, Some(g::ADD), "New", true, false);
@@ -2666,15 +3013,18 @@ impl Files {
                 }
                 x += 35.0;
             }
-            if self.right.is_some() && some && !picker && self.other_dir().is_some() {
-                if ui.icon_button("copy_other", rect(x, y, 34.0, 32.0), g::RIGHT, "Copy to other pane", true) {
+            if self.right.is_some() && some && !picker && (self.other_dir().is_some() || self.other_archive().is_some()) {
+                let tip = if self.other_archive().is_some() { "Add to archive in other pane" } else { "Copy to other pane" };
+                if ui.icon_button("copy_other", rect(x, y, 34.0, 32.0), g::RIGHT, tip, true) {
                     act = Some(Do::CopyToOther);
                 }
                 x += 35.0;
-                if ui.icon_button("move_other", rect(x, y, 34.0, 32.0), g::FORWARD, "Move to other pane", true) {
-                    act = Some(Do::MoveToOther);
+                if self.other_dir().is_some() {
+                    if ui.icon_button("move_other", rect(x, y, 34.0, 32.0), g::FORWARD, "Move to other pane", true) {
+                        act = Some(Do::MoveToOther);
+                    }
+                    x += 35.0;
                 }
-                x += 35.0;
             }
         }
         let v = self.t().view;
@@ -2749,8 +3099,10 @@ impl Files {
             s if s <= 256.0 => 256,
             _ => 1024,
         };
-        let of = if SEEN.contains(&ext.as_str()) { e.path.clone() } else { format!("*.{ext}") };
-        self.ask_picture(Pic { of, px: if SEEN.contains(&ext.as_str()) { px } else { px.min(256) } })
+        let in_archive = pack::parse_entry_path(&e.path).is_some();
+        let use_real = if in_archive { size > 64.0 && PICTURES.contains(&ext.as_str()) } else { SEEN.contains(&ext.as_str()) };
+        let of = if use_real { e.path.clone() } else { format!("*.{ext}") };
+        self.ask_picture(Pic { of, px: if use_real { px } else { px.min(256) } })
     }
     fn ask_picture(&mut self, k: Pic) -> Option<Arc<Picture>> {
         if let Some((Some(p), _)) = self.pics.get(&k) {
@@ -2819,7 +3171,7 @@ impl Files {
         if active {
             ui.c.stroke(hdr, 7.0, 1.0, ui.p.accent.alpha(0.45));
         }
-        let label = self.t().place.path().map_or_else(|| self.t().place.name(), str::to_string);
+        let label = self.t().place.display_path().unwrap_or_else(|| self.t().place.name());
         ui.say(&label, hdr.inset(10.0, 0.0), 11.5, if active { 600 } else { 400 }, if active { ui.p.text } else { ui.p.dim });
         let (list_adj, sizes_r) = self.split_sizes_rect(list_r, self.t());
         let l_slot = Layout { head: head_r, list: list_adj, ..*l };
@@ -2892,7 +3244,7 @@ impl Files {
                 ui.c.stroke(b, 6.0, 1.0, ui.p.accent.alpha(0.75));
             }
         }
-        if self.over.is_some() && self.over.as_deref() == self.t().place.path() {
+        if self.over.is_some() && self.over == self.t().place.drop_target() {
             ui.c.stroke(list.inset(5.0, 4.0), 12.0, 2.0, ui.p.accent);
         }
         let mut s = self.t().scroll;
@@ -3004,7 +3356,12 @@ impl Files {
         if at && !on {
             ui.c.stroke(b, q, 1.0, ui.p.faint);
         }
-        if self.over.as_deref() == Some(e.path.as_str()) {
+        let over_drop = self.over.as_deref().is_some_and(|ov| {
+            ov == e.path.as_str()
+                || pack::parse_entry_path(&e.path).is_some_and(|(a, i)| e.dir && ov == pack::archive_target(a, i))
+                || (!self.t().place.is_archive() && !e.dir && pack::is_zip_ext(&e.name) && ov == pack::archive_target(&e.path, ""))
+        });
+        if over_drop {
             ui.c.fill(b, q, ui.p.accent.alpha(0.25));
             ui.c.stroke(b, q, 1.5, ui.p.accent);
         }
@@ -3103,12 +3460,14 @@ impl Files {
     fn draw_nothing(&mut self, ui: &mut Ui, r: Rect, t: f32) {
         let tab = self.t();
         let (gl, one, two) = match (&tab.error, tab.loading || tab.searching, tab.query.is_empty(), &tab.place) {
+            (Some(e), .., Place::Archive { .. }) => (g::WARN, "This archive cannot be opened".to_string(), e.clone()),
             (Some(e), ..) => (g::WARN, "This folder cannot be opened".to_string(), e.clone()),
             (_, true, true, _) => return,
             (_, true, false, _) => (g::SEARCH, "Searching…".into(), String::new()),
             (_, _, false, _) => (g::SEARCH, format!("Nothing is called “{}”", tab.query), "Only names are searched".into()),
             _ if self.wish.is_some() && !tab.all.is_empty() => (g::FILE, "Nothing here is of the kind that was asked for".into(), "The list below shows other kinds".into()),
             (_, _, _, Place::Bin) => (g::DELETE, "The Recycle Bin is empty".into(), String::new()),
+            (_, _, _, Place::Archive { .. }) => (g::ZIP, "This archive is empty".into(), "Drop files here or paste to add them".into()),
             _ => (g::FOLDER, "This folder is empty".into(), "Drop files here, or press Ctrl+Shift+N for a folder".into()),
         };
         let y = r.cy() - 46.0;
@@ -3156,7 +3515,7 @@ impl Files {
             Held::Thing { n, from, was } => {
                 if ui.i.down[0] && (x - from.0).hypot(y - from.1) > 6.0 {
                     self.held = Held::No;
-                    if self.t().place != Place::Bin {
+                    if self.t().place != Place::Bin && !self.t().place.is_archive() {
                         let p = self.t().paths();
                         self.asks.push(Ask::Drag(p));
                     }
@@ -3222,8 +3581,16 @@ impl Files {
             }
         }
         if inside && ui.i.release[2] {
-            if let Some(e) = over.and_then(|n| self.t().entry(n)).filter(|e| e.dir).map(|e| e.path.clone()) {
-                self.add_tab(Place::Folder(e), ui.i.now);
+            if let Some(e) = over.and_then(|n| self.t().entry(n)).cloned() {
+                if let Some((a, inner)) = pack::parse_entry_path(&e.path) {
+                    if e.dir {
+                        self.add_tab(Place::archive(a, inner), ui.i.now);
+                    }
+                } else if e.dir {
+                    self.add_tab(Place::Folder(e.path), ui.i.now);
+                } else if !self.t().place.is_archive() && pack::is_zip_ext(&e.name) {
+                    self.add_tab(Place::archive(e.path, ""), ui.i.now);
+                }
             }
         }
     }
@@ -3294,6 +3661,7 @@ impl Files {
         }
         match open {
             Some(p) if self.wish.is_some() => self.hand_over(vec![p], &mut ui.out.cmds),
+            Some(p) if pack::is_zip_ext(&p) => self.go(Place::archive(p, ""), ui.i.now),
             Some(p) => self.asks.push(Ask::Open(vec![p])),
             None => {}
         }
@@ -3406,7 +3774,14 @@ impl Files {
                 }
                 rows.push(("Modified", words::long_date(e.modified)));
                 rows.push(("Created", words::long_date(e.created)));
-                rows.push(("Folder", if e.from.is_empty() { parent_of(&e.path).unwrap_or_default() } else { e.from.clone() }));
+                let loc = if let Some((a, inner)) = pack::parse_entry_path(&e.path) {
+                    pack::inner_parent(inner).filter(|p| !p.is_empty()).map_or_else(|| name_of(a).to_string(), |p| format!("{}\\{}", name_of(a), p.replace('/', "\\")))
+                } else if e.from.is_empty() {
+                    parent_of(&e.path).unwrap_or_default()
+                } else {
+                    e.from.clone()
+                };
+                rows.push((if pack::parse_entry_path(&e.path).is_some() { "Archive" } else { "Folder" }, loc));
                 for (k, s) in rows {
                     if a.h < 40.0 {
                         break;
@@ -3415,7 +3790,7 @@ impl Files {
                     ui.say(&s, a.cut_top(20.0), 12.5, 400, ui.p.text);
                     a.cut_top(6.0);
                 }
-                if !e.dir && a.h >= 72.0 {
+                if !e.dir && pack::parse_entry_path(&e.path).is_none() && a.h >= 72.0 {
                     a.cut_top(6.0);
                     self.draw_checksums_block(ui, a, &e.path);
                 }
@@ -3523,6 +3898,8 @@ impl Files {
         ui.say(&s, a, 12.0, 400, ui.p.dim);
         if let Some(d) = t.place.path().and_then(|p| self.drives.iter().filter(|d| d.total > 0).find(|d| p.to_lowercase().starts_with(&d.path.to_lowercase()))) {
             ui.say_right(&format!("{} free", bytes(d.free)), a, 12.0, 400, ui.p.faint);
+        } else if t.place.is_archive() {
+            ui.say_right("ZIP archive", a, 12.0, 400, ui.p.faint);
         }
     }
     /// What is being done, and what came of it.
@@ -3692,7 +4069,7 @@ impl Files {
             self.glance = None;
         }
         a.cut_top(8.0);
-        let checksum_bar = if !e.dir && a.h > 220.0 { Some(a.cut_bottom(76.0)) } else { None };
+        let checksum_bar = if !e.dir && pack::parse_entry_path(&path).is_none() && a.h > 220.0 { Some(a.cut_bottom(76.0)) } else { None };
         a.cut_bottom(6.0);
         let text = self.texts.get(&path).cloned().flatten();
         if let Some(s) = text {

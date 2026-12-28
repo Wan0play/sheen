@@ -767,3 +767,258 @@ fn inline_checksums_folder_sizes_and_locker_sharing_violation() {
     assert!(r.f.locker_modal.is_some());
     r.frame();
 }
+
+#[test]
+fn zip_archive_browse_navigate_and_picker_preservation() {
+    let mut r = Rig { f: Files::new("", Place::Folder("E:\\a".into()), None), i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() }, out: Out::default() };
+    r.list(&[("pack.zip", false, 2048), ("notes.txt", false, 10)]);
+    r.frame();
+
+    // Double-click pack.zip in normal Files mode enters Place::Archive instead of launching Explorer.
+    let idx = r.names().iter().position(|n| n == "pack.zip").unwrap();
+    let (x, y) = r.row(idx);
+    r.i.double = true;
+    r.click(x, y);
+    assert_eq!(r.f.t().place, Place::Archive { archive: "E:\\a\\pack.zip".into(), inner: String::new() });
+
+    // Confirm Ask::List for the archive and Ask::Watch for its parent directory.
+    let asks = r.f.asks();
+    let list_ask = asks.iter().find_map(|a| match a {
+        Ask::List { tab, gen, place } if place == &Place::Archive { archive: "E:\\a\\pack.zip".into(), inner: String::new() } => Some((*tab, *gen)),
+        _ => None,
+    });
+    assert!(list_ask.is_some(), "expected archive Ask::List, got {asks:?}");
+    assert!(asks.contains(&Ask::Watch(Some("E:\\a".into()))), "expected parent dir Watch, got {asks:?}");
+
+    let (tab, gen) = list_ask.unwrap();
+    r.f.hear(
+        Msg::Listed {
+            tab,
+            gen,
+            result: Ok(vec![
+                Entry { name: "docs".into(), path: pack::entry_path("E:\\a\\pack.zip", "docs"), dir: true, kind: "ZIP folder".into(), ..Default::default() },
+                Entry { name: "readme.txt".into(), path: pack::entry_path("E:\\a\\pack.zip", "readme.txt"), dir: false, size: 12, ..Default::default() },
+            ]),
+        },
+        r.i.now,
+    );
+    r.frame();
+    assert_eq!(r.names(), ["docs", "readme.txt"]);
+
+    // Double-click inner folder "docs" -> navigates deeper inside archive.
+    let (dx, dy) = r.row(0);
+    r.i.double = true;
+    r.click(dx, dy);
+    assert_eq!(r.f.t().place, Place::Archive { archive: "E:\\a\\pack.zip".into(), inner: "docs".into() });
+    let asks = r.f.asks();
+    let (tab, gen) = asks
+        .iter()
+        .find_map(|a| match a {
+            Ask::List { tab, gen, place } if place == &Place::Archive { archive: "E:\\a\\pack.zip".into(), inner: "docs".into() } => Some((*tab, *gen)),
+            _ => None,
+        })
+        .expect("expected nested archive Ask::List");
+    r.f.hear(
+        Msg::Listed { tab, gen, result: Ok(vec![Entry { name: "guide.md".into(), path: pack::entry_path("E:\\a\\pack.zip", "docs/guide.md"), dir: false, size: 55, ..Default::default() }]) },
+        r.i.now,
+    );
+    r.frame();
+
+    // Double-click a file inside the archive emits Ask::Open with virtual entry path.
+    let (fx, fy) = r.row(0);
+    r.i.double = true;
+    r.click(fx, fy);
+    let open_asks = r.f.asks();
+    assert!(open_asks.contains(&Ask::Open(vec![pack::entry_path("E:\\a\\pack.zip", "docs/guide.md")])), "got {open_asks:?}");
+
+    // Alt+Up goes from docs -> archive root -> parent disk folder selecting pack.zip.
+    r.i.alt = true;
+    r.key(Key::Up);
+    r.i.alt = false;
+    assert_eq!(r.f.t().place, Place::Archive { archive: "E:\\a\\pack.zip".into(), inner: String::new() });
+    assert_eq!(r.f.t().want, vec![pack::entry_path("E:\\a\\pack.zip", "docs")]);
+    r.i.alt = true;
+    r.key(Key::Up);
+    r.i.alt = false;
+    assert_eq!(r.f.t().place, Place::Folder("E:\\a".into()));
+    assert_eq!(r.f.t().want, vec!["E:\\a\\pack.zip".to_string()]);
+
+    // In file-picker mode (wish.is_some()), double-clicking pack.zip selects it instead of browsing inside.
+    let mut picker = Rig {
+        f: Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { many: false, kinds: vec![], kind: 0, mode: WishKind::Open }),
+        i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() },
+        out: Out::default(),
+    };
+    picker.list(&[("pack.zip", false, 2048)]);
+    picker.frame();
+    let (px, py) = picker.row(0);
+    picker.i.double = true;
+    picker.click(px, py);
+    assert_eq!(picker.f.t().place, Place::Folder("E:\\a".into()));
+    assert_eq!(answer(&mut picker), Some(Answer::Files(vec!["E:\\a\\pack.zip".into()])));
+}
+
+#[test]
+fn zip_archive_operations_search_glance_split_pane_and_drop() {
+    let arch_place = Place::archive("E:\\a\\pack.zip", "docs");
+    let mut r = Rig { f: Files::new("", arch_place.clone(), None), i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() }, out: Out::default() };
+    let asks = r.f.asks();
+    let (tab, gen) = asks
+        .iter()
+        .find_map(|a| match a {
+            Ask::List { tab, gen, .. } => Some((*tab, *gen)),
+            _ => None,
+        })
+        .unwrap();
+    r.f.hear(
+        Msg::Listed {
+            tab,
+            gen,
+            result: Ok(vec![
+                Entry { name: "sub".into(), path: pack::entry_path("E:\\a\\pack.zip", "docs/sub"), dir: true, kind: "ZIP folder".into(), ..Default::default() },
+                Entry { name: "notes.txt".into(), path: pack::entry_path("E:\\a\\pack.zip", "docs/notes.txt"), dir: false, size: 42, ..Default::default() },
+            ]),
+        },
+        r.i.now,
+    );
+    r.frame();
+
+    // Drag-drop over empty archive pane targets archive_target("E:\\a\\pack.zip", "docs").
+    let l = r.f.layout(SIZE);
+    assert_eq!(r.f.target(l.list.cx(), l.list.bottom() - 20.0, SIZE), Some(pack::archive_target("E:\\a\\pack.zip", "docs")));
+
+    // Quick Glance on an archive file emits Ask::Glance with its virtual entry path.
+    r.f.pick(1, false, false);
+    r.f.asks();
+    r.key(Key::Space);
+    assert!(r.f.asks().contains(&Ask::Glance(pack::entry_path("E:\\a\\pack.zip", "docs/notes.txt"))));
+    r.key(Key::Space); // close glance
+
+    // New folder inside archive -> Op::ZipNewFolder.
+    r.f.asks();
+    r.i.shift = true;
+    r.ctrl(Key::Char('N'));
+    r.i.shift = false;
+    assert!(r.f.asks().iter().any(|a| matches!(a, Ask::Op(_, Op::ZipNewFolder { archive, inner }) if archive == "E:\\a\\pack.zip" && inner == "docs")));
+
+    // Paste into archive -> Ask::Paste with archive_target.
+    r.f.asks();
+    r.ctrl(Key::Char('V'));
+    assert!(r.f.asks().contains(&Ask::Paste { into: pack::archive_target("E:\\a\\pack.zip", "docs") }));
+
+    // Rename inside archive -> Op::ZipRename.
+    r.f.pick(1, false, false);
+    r.f.asks();
+    r.key(Key::F(2));
+    assert!(r.f.rename.is_some());
+    r.f.mem.boxes.insert(id(NAME), TextBox::new("renamed.txt"));
+    r.f.end_rename(true, r.i.now);
+    assert!(r.f.asks().iter().any(|a| matches!(
+        a,
+        Ask::Op(_, Op::ZipRename { archive, entry, name }) if archive == "E:\\a\\pack.zip" && entry == "docs/notes.txt" && name == "renamed.txt"
+    )));
+
+    // Delete inside archive -> Op::ZipDelete.
+    r.f.pick(1, false, false);
+    r.f.asks();
+    r.key(Key::Delete);
+    assert!(r.f.asks().iter().any(|a| matches!(
+        a,
+        Ask::Op(_, Op::ZipDelete { archive, entries }) if archive == "E:\\a\\pack.zip" && entries == &vec!["docs/notes.txt".to_string()]
+    )));
+
+    // Extract selected & Extract all -> Op::ZipExtract + success info toast.
+    r.f.pick(1, false, false);
+    r.f.asks();
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let mut mem = Memory::default();
+    let mut nothing = Nothing;
+    {
+        let mut ui = Ui::new(&mut nothing, &r.i, &mut mem, &pal, SIZE);
+        r.f.act(Do::ArchiveExtractSelected, &mut ui);
+    }
+    assert!(r.f.asks().iter().any(|a| matches!(
+        a,
+        Ask::Op(_, Op::ZipExtract { archive, entries, into })
+            if archive == "E:\\a\\pack.zip" && entries == &vec!["docs/notes.txt".to_string()] && into == "E:\\a"
+    )));
+    {
+        let mut ui = Ui::new(&mut nothing, &r.i, &mut mem, &pal, SIZE);
+        r.f.act(Do::ArchiveExtractAll, &mut ui);
+    }
+    let ext_asks = r.f.asks();
+    let ext_id = ext_asks
+        .iter()
+        .find_map(|a| match a {
+            Ask::Op(id, Op::ZipExtract { archive, entries, into }) if archive == "E:\\a\\pack.zip" && entries.is_empty() && into == "E:\\a" => Some(*id),
+            _ => None,
+        })
+        .expect("expected Extract All Op::ZipExtract");
+    r.f.hear(Msg::Done { id: ext_id, made: vec!["E:\\a\\pack".into()], undo: None, error: None }, r.i.now);
+    assert!(matches!(&r.f.say, Some((msg, _, false)) if msg == "Extracted to pack"), "got {:?}", r.f.say);
+
+    // Search inside archive emits Ask::Search with archive_target root, then refresh restores entries.
+    r.f.asks();
+    r.f.tab().query = "note".into();
+    r.f.search();
+    assert!(r.f.asks().iter().any(|a| matches!(a, Ask::Search { root, query, .. } if root == &pack::archive_target("E:\\a\\pack.zip", "docs") && query == "note")));
+    r.f.tab().query.clear();
+    r.f.refresh();
+    let (rtab, rgen) =
+        r.f.asks()
+            .iter()
+            .find_map(|a| match a {
+                Ask::List { tab, gen, .. } => Some((*tab, *gen)),
+                _ => None,
+            })
+            .unwrap();
+    r.f.hear(
+        Msg::Listed {
+            tab: rtab,
+            gen: rgen,
+            result: Ok(vec![
+                Entry { name: "sub".into(), path: pack::entry_path("E:\\a\\pack.zip", "docs/sub"), dir: true, kind: "ZIP folder".into(), ..Default::default() },
+                Entry { name: "notes.txt".into(), path: pack::entry_path("E:\\a\\pack.zip", "docs/notes.txt"), dir: false, size: 42, ..Default::default() },
+            ]),
+        },
+        r.i.now,
+    );
+
+    // Split view: extract from archive pane -> folder pane, and add from folder pane -> archive pane.
+    r.f.toggle_split(r.i.now);
+    r.f.right.as_mut().unwrap().place = Place::Folder("E:\\dest".into());
+    r.f.right.as_mut().unwrap().all = vec![entry("E:\\dest", "add.txt", false, 99)];
+    r.f.right.as_mut().unwrap().shown = vec![0];
+    r.f.active_pane = 0;
+    r.f.pick(1, false, false);
+    r.f.asks();
+    {
+        let mut ui = Ui::new(&mut nothing, &r.i, &mut mem, &pal, SIZE);
+        r.f.act(Do::CopyToOther, &mut ui);
+    }
+    assert!(r.f.asks().iter().any(|a| matches!(
+        a,
+        Ask::Op(_, Op::ZipExtract { archive, entries, into })
+            if archive == "E:\\a\\pack.zip" && entries == &vec!["docs/notes.txt".to_string()] && into == "E:\\dest"
+    )));
+
+    r.f.active_pane = 1;
+    r.f.pick(0, false, false);
+    r.f.asks();
+    {
+        let mut ui = Ui::new(&mut nothing, &r.i, &mut mem, &pal, SIZE);
+        r.f.act(Do::CopyToOther, &mut ui);
+    }
+    assert!(r.f.asks().iter().any(|a| matches!(
+        a,
+        Ask::Op(_, Op::ZipAdd { archive, inner, paths })
+            if archive == "E:\\a\\pack.zip" && inner == "docs" && paths == &vec!["E:\\dest\\add.txt".to_string()]
+    )));
+
+    // Dropping onto a .zip file item in a normal folder targets that archive's root.
+    let mut disk_rig = Rig { f: Files::new("", Place::Folder("E:\\a".into()), None), i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() }, out: Out::default() };
+    disk_rig.list(&[("pack.zip", false, 2048)]);
+    disk_rig.frame();
+    let (zx, zy) = disk_rig.row(0);
+    assert_eq!(disk_rig.f.target(zx, zy, SIZE), Some(pack::archive_target("E:\\a\\pack.zip", "")));
+}

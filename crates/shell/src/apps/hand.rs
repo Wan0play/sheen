@@ -2,7 +2,8 @@
 //! the window, and never while the window draws.
 use super::window::{self, MENU};
 use sheen_apps::files::Op;
-use sheen_apps::raw::{same_disk, within};
+use sheen_apps::pack;
+use sheen_apps::raw::{display_path, same_disk, within};
 use sheen_apps::text::parent_of;
 use sheen_platform::clipboard;
 use sheen_platform::util::{self, hwnd};
@@ -93,6 +94,12 @@ pub fn round_trip(v: &[String]) -> Vec<String> {
 }
 /// What pasting here means. Things that are no files yet, such as those in a letter, are left to Windows.
 pub fn paste(h: isize, into: &str) -> Option<Op> {
+    if let Some((archive, inner)) = pack::parse_entry_path(into) {
+        let (from, _) = clip();
+        let arch_clean = display_path(archive);
+        let paths: Vec<String> = from.into_iter().filter(|f| pack::parse_entry_path(f).is_none() && !display_path(f).eq_ignore_ascii_case(&arch_clean) && !within(&arch_clean, f)).collect();
+        return (!paths.is_empty()).then(|| Op::ZipAdd { archive: archive.to_string(), inner: inner.to_string(), paths });
+    }
     let (from, cut) = clip();
     if from.is_empty() {
         unsafe {
@@ -158,6 +165,14 @@ impl Target {
         }
         let Some(to) = window::dragged(Some((pt.x, pt.y))) else { return (None, DROPEFFECT_NONE) };
         let from = self.from.borrow();
+        if let Some((archive, _)) = pack::parse_entry_path(&to) {
+            if from.is_empty() {
+                return (None, DROPEFFECT_NONE);
+            }
+            let arch_clean = display_path(archive);
+            let ok = from.iter().any(|f| pack::parse_entry_path(f).is_none() && !display_path(f).eq_ignore_ascii_case(&arch_clean) && !within(&arch_clean, f));
+            return if ok { (Some(to), DROPEFFECT_COPY) } else { (None, DROPEFFECT_NONE) };
+        }
         let e = match from.first() {
             None => DROPEFFECT_COPY,
             _ if keys.contains(MK_CONTROL) => DROPEFFECT_COPY,
@@ -225,6 +240,16 @@ impl IDropTarget_Impl for Target_Impl {
         }
         let from = self.from.take();
         match to {
+            Some(into) if e == DROPEFFECT_COPY && pack::parse_entry_path(&into).is_some() => {
+                if let Some((archive, inner)) = pack::parse_entry_path(&into) {
+                    let arch_clean = display_path(archive);
+                    let paths: Vec<String> =
+                        from.into_iter().filter(|f| pack::parse_entry_path(f).is_none() && !display_path(f).eq_ignore_ascii_case(&arch_clean) && !within(&arch_clean, f)).collect();
+                    if !paths.is_empty() {
+                        (self.post)(Op::ZipAdd { archive: archive.to_string(), inner: inner.to_string(), paths });
+                    }
+                }
+            }
             Some(into) if e == DROPEFFECT_MOVE => moved(from, &into).into_iter().for_each(|o| (self.post)(o)),
             Some(into) if e == DROPEFFECT_COPY && from.is_empty() => unsafe {
                 let _ = hand_over(self.win, d, &into, keys);
@@ -335,8 +360,16 @@ pub fn empty_bin(h: isize) {
 /// Open files with the programs they belong to; ask which one where there is none.
 pub fn open(h: isize, v: &[String]) -> Option<String> {
     for f in v {
-        let file = HSTRING::from(f);
-        let dir = HSTRING::from(parent_of(f).unwrap_or_default());
+        let actual = if let Some((archive, inner)) = pack::parse_entry_path(f) {
+            match pack::extract_one(std::path::Path::new(archive), inner, &super::disk::zip_temp_dir(archive)) {
+                Ok(p) => p.to_string_lossy().into_owned(),
+                Err(e) => return Some(e),
+            }
+        } else {
+            f.clone()
+        };
+        let file = HSTRING::from(&actual);
+        let dir = HSTRING::from(parent_of(&actual).unwrap_or_default());
         let mut i = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,

@@ -1,12 +1,13 @@
 //! Looking at folders, drives and the bin. Everything here may take its time and runs on threads of its own.
 use sheen_apps::files::{Drive, Entry, Glance, Place, Spot};
+use sheen_apps::pack;
 use sheen_apps::raw::{self, Binned};
 use sheen_apps::text::{ext_of, join, name_of};
 use sheen_apps::ui::g;
 use sheen_platform::util::{self, take};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::windows::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 use windows::core::*;
@@ -213,9 +214,51 @@ pub fn one(path: &str) -> Option<Entry> {
     Some(entry(name_of(&disp).into(), disp, &std::fs::metadata(&lp).ok()?))
 }
 
+/// Deterministic temp directory for extracting individual files from `archive` (for Open / Quick Glance preview).
+/// Incorporates archive path, mtime, and byte size so edited archives never serve stale previews.
+pub fn zip_temp_dir(archive: &str) -> PathBuf {
+    let clean = raw::display_path(archive);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in clean.to_lowercase().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    if let Ok(m) = std::fs::metadata(raw::long_path(&clean)) {
+        let stamp = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        let len = m.file_size();
+        for v in [stamp, len] {
+            for b in v.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    std::env::temp_dir().join("SheenZip").join(format!("{h:016x}"))
+}
+
+fn zip_item_to_entry(archive: &str, item: pack::ZipItem) -> Entry {
+    let kind = if item.dir { "ZIP folder".into() } else { kind(&ext_of(&item.name), false) };
+    Entry {
+        path: pack::entry_path(archive, &item.inner),
+        name: item.name,
+        dir: item.dir,
+        size: item.size,
+        modified: if item.modified > 0 { util::to_local(item.modified) } else { 0 },
+        created: 0,
+        hidden: false,
+        kind,
+        from: String::new(),
+    }
+}
+
 pub fn list(p: &Place) -> std::result::Result<Vec<Entry>, String> {
     match p {
         Place::Bin => Ok(bin().into_iter().map(|b| b.entry()).collect()),
+        Place::Archive { archive, inner } => {
+            let clean = raw::display_path(archive);
+            let items = pack::list_dir(Path::new(&clean), inner)?;
+            Ok(items.into_iter().map(|it| zip_item_to_entry(&clean, it)).collect())
+        }
         Place::Folder(dir) => {
             let clean = raw::display_path(dir);
             // `\\computer` has no files of its own, only what it shares. The shell knows how to ask.
@@ -393,6 +436,19 @@ pub fn recent() -> Vec<Entry> {
 
 /// Everything below a folder that has these words in its name. `go` says whether anybody still wants to know.
 pub fn search(root: &str, query: &str, go: impl Fn() -> bool, mut found: impl FnMut(Vec<Entry>)) {
+    if let Some((archive, inner)) = pack::parse_entry_path(root) {
+        if !go() {
+            return;
+        }
+        let clean = raw::display_path(archive);
+        if let Ok(items) = pack::search(Path::new(&clean), inner, query) {
+            if go() && !items.is_empty() {
+                let entries: Vec<Entry> = items.into_iter().map(|it| zip_item_to_entry(&clean, it)).collect();
+                found(entries);
+            }
+        }
+        return;
+    }
     let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
     let mut seen = HashSet::new();
     let mut visited_dirs: HashSet<(u64, [u8; 16])> = HashSet::new();
@@ -456,8 +512,13 @@ pub fn search(root: &str, query: &str, go: impl Fn() -> bool, mut found: impl Fn
 /// The beginning of a file as text, if it is text.
 pub fn glance(path: &str) -> Glance {
     use std::io::Read;
-    let mut b = vec![];
-    std::fs::File::open(raw::long_path(path)).ok()?.take(48 << 10).read_to_end(&mut b).ok()?;
+    let b = if let Some((archive, inner)) = pack::parse_entry_path(path) {
+        pack::read_preview(Path::new(archive), inner, 48 << 10).ok()?
+    } else {
+        let mut b = vec![];
+        std::fs::File::open(raw::long_path(path)).ok()?.take(48 << 10).read_to_end(&mut b).ok()?;
+        b
+    };
     let wide = |b: &[u8], f: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| f(*c)).collect::<Vec<_>>());
     let s = match b.as_slice() {
         [0xFF, 0xFE, r @ ..] => wide(r, u16::from_le_bytes),
@@ -537,7 +598,14 @@ pub fn picture(of: &str, px: u32) -> Option<sheen_platform::image::Pixels> {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(icon);
             p.map(image::trim)
         },
-        None => sheen_platform::apps::preview(of, px as i32),
+        None => {
+            if let Some((archive, inner)) = pack::parse_entry_path(of) {
+                let extracted = pack::extract_one(Path::new(archive), inner, &zip_temp_dir(archive)).ok()?;
+                sheen_platform::apps::preview(&extracted.to_string_lossy(), px as i32)
+            } else {
+                sheen_platform::apps::preview(of, px as i32)
+            }
+        }
     }
 }
 
@@ -571,7 +639,9 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// Compute SHA-256 and SHA-512 checksums in a single streaming pass using Windows BCrypt.
 pub fn checksums(path: &str) -> std::result::Result<(String, String), String> {
     use std::io::Read;
-    let mut file = std::fs::File::open(raw::long_path(path)).map_err(|e| e.to_string())?;
+    let disk_path =
+        if let Some((archive, inner)) = pack::parse_entry_path(path) { pack::extract_one(Path::new(archive), inner, &zip_temp_dir(archive))?.to_string_lossy().into_owned() } else { path.to_string() };
+    let mut file = std::fs::File::open(raw::long_path(&disk_path)).map_err(|e| e.to_string())?;
     unsafe {
         let mut a256 = BCRYPT_ALG_HANDLE::default();
         let mut a512 = BCRYPT_ALG_HANDLE::default();

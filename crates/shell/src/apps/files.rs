@@ -172,6 +172,7 @@ impl FilesApp {
             Ask::Window(p) => {
                 super::open_files(&match p {
                     Place::Folder(p) => p,
+                    Place::Archive { archive, inner } => sheen_apps::pack::entry_path(&archive, &inner),
                     Place::Home => "home".into(),
                     Place::Pc => "pc".into(),
                     Place::Bin => "bin".into(),
@@ -289,8 +290,8 @@ impl App for FilesApp {
     }
 }
 
-/// `what`: a folder, or `home`, `pc`, `bin`. `choose`: something to be selected in it.
-pub fn run(what: &str, choose: Option<String>) -> windows::core::Result<()> {
+/// `what`: a folder, a `.zip` archive (or inner path), or `home`, `pc`, `bin`. `choose`: something to be selected in it.
+pub fn run(what: &str, mut choose: Option<String>) -> windows::core::Result<()> {
     let place = match what {
         "" | "home" => Place::Home,
         "pc" => Place::Pc,
@@ -298,10 +299,25 @@ pub fn run(what: &str, choose: Option<String>) -> windows::core::Result<()> {
         p => {
             // Windows hands folders over in several ways.
             let p = raw::display_path(p.trim().trim_matches('"'));
-            let p = if p.len() == 2 && p.ends_with(':') { format!("{p}\\") } else { p };
-            Place::Folder(if p.len() > 3 { p.trim_end_matches('\\').into() } else { p })
+            if let Some((archive, inner)) = sheen_apps::pack::split_archive_path(&p) {
+                Place::archive(archive, inner)
+            } else {
+                let p = if p.len() == 2 && p.ends_with(':') { format!("{p}\\") } else { p };
+                Place::Folder(if p.len() > 3 { p.trim_end_matches('\\').into() } else { p })
+            }
         }
     };
+    if place.is_archive() {
+        if let Some(c) = choose.take() {
+            if let Some((a, inner)) = sheen_apps::pack::split_archive_path(&c) {
+                if !inner.is_empty() {
+                    choose = Some(sheen_apps::pack::entry_path(&a, &inner));
+                }
+            } else {
+                choose = Some(c);
+            }
+        }
+    }
     let kind = Kind { class: w!("SheenFiles"), app_id: ID, icon: 2, name: "Files", size: (1180.0, 760.0), least: (460.0, 320.0), over: None };
     window::run(kind, move |win| app(win, |kept| Files::new(kept, place, choose), |_| {}))
 }

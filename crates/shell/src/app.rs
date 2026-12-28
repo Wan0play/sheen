@@ -1618,8 +1618,14 @@ impl App {
         util::thread("folder", move || {
             use sheen_platform::foldered;
             static LAST: std::sync::Mutex<Option<(foldered::Shown, Instant)>> = std::sync::Mutex::new(None);
-            // Not a folder (the settings of a printer, a phone): Explorer shows that itself.
+            // Not a folder (the settings of a printer, a phone, or an unsupported archive): Explorer shows that itself.
             let Some(s) = foldered::shown(h) else { return foldered::give_back(h) };
+            let clean = sheen_apps::raw::display_path(&s.folder);
+            let is_unc_server = clean.strip_prefix("\\\\").is_some_and(|r| !r.trim_end_matches('\\').contains('\\'));
+            let supported = is_unc_server || std::path::Path::new(&sheen_apps::raw::long_path(&clean)).is_dir() || sheen_apps::pack::split_archive_path(&clean).is_some();
+            if !supported {
+                return foldered::give_back(h);
+            }
             foldered::close(h);
             let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
             // A second click because the first one took a moment.
