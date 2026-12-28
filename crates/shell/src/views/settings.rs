@@ -534,9 +534,10 @@ fn trigger_label(t: Option<&ProfileTrigger>) -> String {
 fn ai_badge(s: AiProviderStatus) -> (&'static str, bool) {
     match s {
         AiProviderStatus::Connected => (tr("Connected"), true),
+        AiProviderStatus::Waiting => (tr("Waiting for data"), false),
         AiProviderStatus::NeedsSignIn => (tr("Needs sign-in"), false),
         AiProviderStatus::NotInstalled => (tr("Not installed"), false),
-        AiProviderStatus::Offline => (tr("Offline"), false),
+        AiProviderStatus::Offline => (tr("Off"), false),
     }
 }
 
@@ -1062,6 +1063,12 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 };
                 if l.st().found.t3.is_some() {
                     l.toggle("T3 Code", &sub, cfg.ai.t3, |c| c.ai.t3 ^= true);
+                } else if ai_st.t3 == AiProviderStatus::NeedsSignIn {
+                    let t3_id = l.st().t3().map(|a| a.id.clone());
+                    l.button("T3 Code", &sub, tr("Open"), move || match t3_id {
+                        Some(id) => Act::Launch(id),
+                        None => Act::Open(What::Widget(Island::Ai)),
+                    });
                 } else {
                     let bw = (l.ui().p.measure(badge, 11.5, 600) + 16.0).min(160.0);
                     l.row("T3 Code", &sub, bw, move |ui, q| {
@@ -1074,14 +1081,16 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             }
             {
                 let (badge, ok) = ai_badge(ai_st.claude);
-                if l.st().claude_ready {
+                if l.st().claude_ready && ok {
                     let bw = (l.ui().p.measure(badge, 11.5, 600) + 16.0).min(160.0);
                     l.row("Claude Code", &format!("{badge} · {}", tr("Connected: limits update while you use it")), bw, move |ui, q| {
                         let w = bw.min(q.w);
                         let br = rect(q.right() - w, q.cy() - 12.0, w, 24.0);
-                        ui.p.fill(br, 8.0, if ok { ui.c.good.alpha(0.2) } else { ui.c.warn.alpha(0.2) });
-                        ui.center(badge, br.inset(6.0, 0.0), 11.5, 600, if ok { ui.c.good } else { ui.c.warn });
+                        ui.p.fill(br, 8.0, ui.c.good.alpha(0.2));
+                        ui.center(badge, br.inset(6.0, 0.0), 11.5, 600, ui.c.good);
                     });
+                } else if l.st().claude_ready {
+                    l.button("Claude Code", &format!("{} · {}", tr("Hook ready"), tr("Limits appear after a turn in Claude Code CLI")), tr("Open Claude"), || Act::ClaudeSetup);
                 } else {
                     l.button("Claude Code", &format!("{badge} · {}", tr("Reads your limits from its status line, never your account")), tr("Connect"), || Act::ClaudeSetup);
                 }
@@ -1290,10 +1299,10 @@ mod tests {
             let ctx = Ctx { apps: 4, monitor: 1, w: 1280.0, h: 800.0 };
             let body_w = W - NAV - 52.0;
 
-            let render_page = |pg: Page| -> Out {
+            let render_page = |st: &State, pg: Page| -> Out {
                 let mut out = Out::default();
                 gfx.offscreen(body_w.ceil() as u32, 2400, 1.0, |p| {
-                    let mut ui = Ui::new(p, &st, ctx);
+                    let mut ui = Ui::new(p, st, ctx);
                     body(&mut ui, pg);
                     out = ui.out;
                 })
@@ -1301,7 +1310,7 @@ mod tests {
                 out
             };
 
-            let look_out = render_page(Page::Look);
+            let look_out = render_page(&st, Page::Look);
             assert!(look_out.spots.iter().any(|s| s.label == tr("Compact")));
             assert!(look_out.spots.iter().any(|s| s.label == tr("Spacious")));
             assert!(look_out.spots.iter().any(|s| s.label == tr("Adaptive contrast guard")));
@@ -1317,7 +1326,7 @@ mod tests {
             assert!(card_h(&st_compact, "") < balanced_h);
             assert!(card_h(&st_spacious, "") > balanced_h);
 
-            let bar_out = render_page(Page::Bar);
+            let bar_out = render_page(&st, Page::Bar);
             assert!(bar_out.spots.iter().any(|s| s.label == tr("Keep space for the bar")));
             assert!(bar_out.spots.iter().any(|s| s.label == tr("Drag-to-snap glass zones")));
             assert!(bar_out.spots.iter().any(|s| s.label == tr("Scroll Strip")));
@@ -1329,7 +1338,7 @@ mod tests {
             assert!(bar_out.spots.iter().any(|s| matches!(&s.act, Act::WorkspaceDelete(n) if n == "Focus")));
             assert!(bar_out.edits.iter().any(|(f, _, _)| *f == Field::WorkspaceName));
 
-            let search_out = render_page(Page::Search);
+            let search_out = render_page(&st, Page::Search);
             assert!(search_out.spots.iter().any(|s| s.label == tr("Instant NTFS search")));
             assert!(search_out.spots.iter().any(|s| s.label == tr("Global text snippets")));
             assert!(search_out.spots.iter().any(|s| matches!(s.act, Act::SnippetAdd)));
@@ -1340,7 +1349,7 @@ mod tests {
             assert!(search_out.spots.iter().any(|s| matches!(s.act, Act::ExtReload)));
             assert!(search_out.spots.iter().any(|s| matches!(s.act, Act::ExtOpenFolder)));
 
-            let alerts_out = render_page(Page::Alerts);
+            let alerts_out = render_page(&st, Page::Alerts);
             assert!(alerts_out.spots.iter().any(|s| s.label == tr("Live downloads in the pill")));
             assert!(alerts_out.spots.iter().any(|s| s.label == tr("Runaway process guard")));
             assert!(alerts_out.spots.iter().any(|s| s.label == tr("Foreground balance")));
@@ -1351,10 +1360,23 @@ mod tests {
             assert!(alerts_out.edits.iter().any(|(f, _, _)| *f == Field::NotifyRuleApp));
             assert!(alerts_out.edits.iter().any(|(f, _, _)| *f == Field::NotifyRuleKw));
 
-            let keys_out = render_page(Page::Keys);
+            let keys_out = render_page(&st, Page::Keys);
             for slot in ["ocr", "eyedropper", "paste_plain", "pin_top", "pip", "hud", "tile_toggle", "tile_scroll_left", "tile_scroll_right"] {
                 assert!(keys_out.spots.iter().any(|s| matches!(&s.act, Act::RecordHotkey(Some(k)) if k == slot) && s.label != slot), "missing localized hotkey label for slot `{slot}`");
             }
+
+            // Page::Ai must expose a clickable Claude action both before connect and while waiting for CLI data.
+            st.claude_ready = false;
+            st.ai_status.claude = AiProviderStatus::NeedsSignIn;
+            st.ai_status.t3 = AiProviderStatus::NeedsSignIn;
+            let ai_before = render_page(&st, Page::Ai);
+            assert!(ai_before.spots.iter().any(|s| matches!(s.act, Act::ClaudeSetup) && s.label == tr("Connect")));
+            assert!(ai_before.spots.iter().any(|s| s.label == tr("Open")), "T3 Code NeedsSignIn must be clickable");
+
+            st.claude_ready = true;
+            st.ai_status.claude = AiProviderStatus::Waiting;
+            let ai_waiting = render_page(&st, Page::Ai);
+            assert!(ai_waiting.spots.iter().any(|s| matches!(s.act, Act::ClaudeSetup) && s.label == tr("Open Claude")), "Claude hook-ready waiting state must expose clickable Open Claude button");
         })
         .join()
         .expect("settings test panicked");

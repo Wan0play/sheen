@@ -685,26 +685,34 @@ pub fn limits(link: &Link, cfg: &sheen_core::config::Ai) {
         let ai_status = crate::state::AiStatus {
             claude: if claude_plan.is_some() {
                 S::Connected
-            } else if claude_dir || crate::install::claude_ready() {
+            } else if crate::install::claude_ready() {
+                S::Waiting
+            } else if claude_dir {
                 S::NeedsSignIn
             } else {
                 S::NotInstalled
             },
-            codex: if codex_plan.is_some() {
+            codex: if !cfg.codex {
+                S::Offline
+            } else if codex_plan.is_some() {
                 S::Connected
             } else if codex_dir {
                 S::NeedsSignIn
             } else {
                 S::NotInstalled
             },
-            antigravity: if agy.as_ref().is_some_and(|a| !a.is_empty()) {
+            antigravity: if !cfg.antigravity {
+                S::Offline
+            } else if agy.as_ref().is_some_and(|a| !a.is_empty()) {
                 S::Connected
             } else if agy_exe.is_some() {
                 S::NeedsSignIn
             } else {
                 S::NotInstalled
             },
-            t3: if t3_len > 0 {
+            t3: if !cfg.t3 && files.is_some() {
+                S::Offline
+            } else if t3_len > 0 {
                 S::Connected
             } else if os::agents::root().is_some() {
                 S::NeedsSignIn

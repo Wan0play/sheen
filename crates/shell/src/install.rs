@@ -426,6 +426,39 @@ fn line_of(m: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
 pub fn claude_ready() -> bool {
     read_settings().is_ok_and(|m| line_of(&m).is_some_and(|c| c.contains(FLAG)))
 }
+/// Finds an installed Claude Code CLI executable, if present.
+pub fn claude_cli() -> Option<PathBuf> {
+    let mut places = Vec::new();
+    if let Some(u) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        places.push(u.join(r".local\bin\claude.exe"));
+        places.push(u.join(r".claude\local\claude.exe"));
+    }
+    if let Some(a) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        places.push(a.join(r"npm\claude.cmd"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for d in std::env::split_paths(&path).filter(|d| d.is_absolute()) {
+            places.push(d.join("claude.exe"));
+            places.push(d.join("claude.cmd"));
+        }
+    }
+    places.into_iter().find(|p| p.is_file())
+}
+/// Opens Claude Code CLI in a terminal if installed, or Claude's usage settings page in the browser.
+pub fn open_claude() {
+    if let Some(cli) = claude_cli() {
+        let cli_s = cli.to_string_lossy().into_owned();
+        util::thread("open-claude", move || {
+            if !util::run_unelevated("wt.exe", &format!("\"{cli_s}\"")) {
+                let _ = util::run_unelevated("cmd.exe", &format!("/k \"\"{cli_s}\"\""));
+            }
+        });
+    } else {
+        util::thread("open-claude-web", || {
+            util::open("https://claude.ai/settings/usage");
+        });
+    }
+}
 /// Called only when the user asks for it.
 pub fn claude_setup() -> Result<(), String> {
     let mut m = read_settings()?;

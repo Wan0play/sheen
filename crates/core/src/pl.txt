@@ -761,3 +761,7 @@ Pin to bar = Przypnij do paska
 Paste as plain text = Wklej jako zwykły tekst
 Copy HEX = Kopiuj HEX
 Copy color = Kopiuj kolor
+Waiting for data = Oczekiwanie na dane
+Hook ready = Integracja gotowa
+Limits appear after a turn in Claude Code CLI = Limity pojawią się po wiadomości w Claude Code CLI
+Open Claude = Otwórz Claude

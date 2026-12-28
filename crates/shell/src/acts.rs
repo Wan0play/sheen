@@ -463,12 +463,31 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Act::ClaudeSetup => {
+                let already_ready = self.st.claude_ready;
                 match crate::install::claude_setup() {
-                    Ok(()) => self.say("Claude Code", tr("Connected. The limits appear after its next answer.")),
-                    Err(e) => self.say(tr("That did not work"), &e),
+                    Ok(()) => {
+                        self.st.claude_ready = crate::install::claude_ready();
+                        self.after(Tick::Limits, 0);
+                        if already_ready {
+                            if !self.run.hands_off {
+                                crate::install::open_claude();
+                            }
+                            self.say("Claude Code", tr("Limits appear after a turn in Claude Code CLI"));
+                        } else {
+                            self.say("Claude Code", tr("Connected. The limits appear after its next answer."));
+                        }
+                        self.play_cue(Cue::Done);
+                    }
+                    Err(e) => {
+                        self.say(tr("That did not work"), &e);
+                        if !self.run.hands_off {
+                            crate::install::open_claude();
+                        }
+                        self.play_cue(Cue::Alert);
+                    }
                 }
                 self.st.claude_ready = crate::install::claude_ready();
-                self.dirty |= topic::VIEW | topic::LIMITS;
+                self.dirty |= topic::VIEW | topic::LIMITS | topic::HEALTH;
             }
             Act::LookForUpdate => self.look_for_update(),
             Act::Update => {

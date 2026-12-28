@@ -415,6 +415,7 @@ pub struct PendingRevert {
 #[allow(dead_code)] // Variants read/constructed by M5 views
 pub enum AiProviderStatus {
     Connected,
+    Waiting,
     NeedsSignIn,
     #[default]
     NotInstalled,

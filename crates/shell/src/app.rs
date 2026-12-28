@@ -2602,6 +2602,9 @@ impl App {
                     link.send(crate::jobs::Msg::ElevatedMode(crate::install::elevated_task()));
                 });
                 jobs::display_rates(&self.link);
+                if *page == Page::Ai {
+                    self.after(Tick::Limits, 0);
+                }
                 if *page == Page::Bar {
                     self.st.maybe_show_tip("customize_bar", tr("Tip: choose Customize Bar to drag or add islands"));
                 }
