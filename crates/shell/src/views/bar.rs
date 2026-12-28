@@ -2,7 +2,7 @@
 use super::topic;
 use crate::state::*;
 use crate::ui::*;
-use sheen_compose::painter::Shared;
+use sheen_compose::painter::{Shared, TextOpts};
 use sheen_compose::Align;
 use sheen_core::agents::Phase;
 use sheen_core::color::{Color, Palette};
@@ -10,6 +10,7 @@ use sheen_core::config::{Ai, Count, Detail, DiskShows, Island};
 use sheen_core::date::{countdown, minutes, span, Date};
 use sheen_core::feeds::Sky;
 use sheen_core::i18n::{plural, tr, weekday_short};
+use sheen_core::rules::RunawayAlert;
 use sheen_core::{rect, Rect};
 
 pub const H: f32 = 40.0;
@@ -45,10 +46,14 @@ impl<'a, 'p> Flow<'_, 'a, 'p> {
     fn text(&mut self, s: &str, size: f32, weight: u16, col: Color) {
         self.sized(s, s, size, weight, col);
     }
-    /// Text in the space `like` would take, so that the island does not twitch with every digit.
+    /// Text in the space `like` would take, with explicit tabular figures so islands never jitter.
     fn sized(&mut self, s: &str, like: &str, size: f32, weight: u16, col: Color) {
-        let w = self.sh.measure(s, size, weight, None).0.max(self.sh.measure(like, size, weight, None).0).ceil() + 1.0;
-        self.add(w, |ui, r| ui.text(s, r, size, weight, col));
+        let w = self.sh.measure_styled(s, size, weight, None, TextOpts::TABULAR).0.max(self.sh.measure_styled(like, size, weight, None, TextOpts::TABULAR).0).ceil() + 1.0;
+        self.add(w, |ui, r| ui.p.text_styled(s, r, Ui::style(size, weight, col, Align::Left), TextOpts::TABULAR));
+    }
+    /// Single tabular numeric readout measured and painted with `TextOpts::TABULAR`.
+    fn tabular(&mut self, s: &str, size: f32, weight: u16, col: Color) {
+        self.sized(s, s, size, weight, col);
     }
     fn icon(&mut self, glyph: char, size: f32, col: Color) {
         self.add(size + 2.0, |ui, r| ui.p.icon(glyph, r, size, col));
@@ -87,8 +92,9 @@ pub fn draw(ui: &mut Ui, i: Island) {
                 | topic::HEALTH
                 | topic::LIVE_OPS
                 | topic::GUARD
+                | topic::EXT
         }
-        Island::Status => topic::CLOCK | topic::NET | topic::SOUND | topic::POWER | topic::WEATHER | topic::PRIVACY | topic::VIEW | topic::CUSTOMIZE | topic::HEALTH,
+        Island::Status => topic::CLOCK | topic::NET | topic::SOUND | topic::POWER | topic::WEATHER | topic::PRIVACY | topic::VIEW | topic::CUSTOMIZE | topic::HEALTH | topic::EXT,
         Island::Tray => topic::TRAY | topic::ICONS | topic::VIEW | topic::CUSTOMIZE,
         Island::Apps => topic::APPS | topic::ICONS | topic::VIEW | topic::CUSTOMIZE,
         Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network => topic::STATS | topic::VIEW | topic::CUSTOMIZE,
@@ -163,6 +169,15 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
             },
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
+            Pill::Runaway => {
+                let ra = st.runaway.as_ref()?;
+                (format!("{} · {}", ra.name, runaway_metrics(ra)), Act::RunawayInspect(ra.pid))
+            }
+            Pill::LiveOp => {
+                let dl = st.live_downloads.iter().find(|d| !d.finished).or_else(|| st.live_downloads.first())?;
+                let act = if dl.finished && !dl.path.is_empty() { Act::Reveal(dl.path.clone()) } else { Act::Toggle(What::Home) };
+                (dl.name.clone(), act)
+            }
             Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Home)),
             _ => (tr("Home").to_string(), Act::Toggle(What::Home)),
         }),
@@ -333,11 +348,28 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     s.detail = detail;
                 }
             };
+            for ext_w in st.ext_widgets.iter().filter(|w| !w.label.is_empty()).take(3) {
+                let label = ext_w.label.clone();
+                let detail = ext_w.detail.clone();
+                chunk(f, &label, detail.clone(), Act::ExtReload, &mut |f| {
+                    f.icon(g::CODE, 12.5, c.accent);
+                    f.gap(5.0);
+                    let w = f.sh.measure_styled(&label, 12.5, 600, None, TextOpts::TABULAR).0.min(140.0).ceil() + 1.0;
+                    f.add(w, |ui, r| ui.p.text_styled(&label, r, Ui::style(12.5, 600, c.text, Align::Left), TextOpts::TABULAR));
+                });
+                if !detail.is_empty() {
+                    if let Some(ui) = &mut f.ui {
+                        if let Some(s) = ui.out.spots.last_mut() {
+                            s.tip = Some(detail);
+                        }
+                    }
+                }
+            }
             if let Some(w) = &st.weather {
                 chunk(f, tr("Weather"), degrees(st, w.temp), Act::Toggle(What::Weather), &mut |f| {
                     f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
                     f.gap(5.0);
-                    f.text(&degrees(st, w.temp), 13.0, 600, c.text);
+                    f.tabular(&degrees(st, w.temp), 13.0, 600, c.text);
                 });
             }
             let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
@@ -371,7 +403,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     };
                     f.icon(g::SUN, 13.0, c.warn);
                     f.gap(3.0);
-                    f.text(&txt, 11.5, 600, c.warn);
+                    f.tabular(&txt, 11.5, 600, c.warn);
                     f.gap(7.0);
                 }
                 f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
@@ -432,7 +464,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     let v = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
                     gauge(f, v, g::DISK);
                     f.gap(8.0);
-                    f.text(&bytes(d.free), 13.0, 600, c.text);
+                    f.tabular(&bytes(d.free), 13.0, 600, c.text);
                     f.gap(5.0);
                     f.text(tr("free"), 12.5, 400, c.dim);
                 }
@@ -489,7 +521,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             let today = st.github.iter().find(|d| d.0 == day).map_or(0, |d| d.2);
             f.icon(g::CODE, 14.0, c.dim);
             f.gap(8.0);
-            f.text(&today.to_string(), 13.0, 600, c.text);
+            f.tabular(&today.to_string(), 13.0, 600, c.text);
             f.gap(5.0);
             f.text(tr("today"), 12.5, 400, c.dim);
             f.gap(9.0);
@@ -505,7 +537,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 f.gap(3.0);
             }
             f.gap(5.0);
-            f.text(&span(st.screen.total(day)), 13.0, 600, c.text);
+            f.tabular(&span(st.screen.total(day)), 13.0, 600, c.text);
         }
         Island::Wallpaper => {
             f.x = 5.0;
@@ -638,7 +670,7 @@ fn pill(f: &mut Flow, st: &State) {
         f.gap(14.0);
         f.icon(g::INFO, 14.0, c.warn);
         f.gap(8.0);
-        f.text(&format!("{} ({secs}s)", tr("Keep these changes?")), 12.5, 600, c.text);
+        f.tabular(&format!("{} ({secs}s)", tr("Keep these changes?")), 12.5, 600, c.text);
         f.gap(10.0);
         let kw = (f.sh.measure(tr("Keep"), 12.0, 600, None).0 + 20.0).max(56.0);
         f.add(kw, |ui, r| {
@@ -876,22 +908,80 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(16.0);
         }
         Pill::LiveOp => {
-            let Some(dl) = st.live_downloads.iter().find(|d| !d.finished) else { return };
-            f.gap(14.0);
-            f.icon(g::DOWNLOAD, 15.0, c.accent);
-            f.gap(8.0);
-            let w = f.sh.measure(&dl.name, 13.0, 600, None).0.clamp(60.0, 180.0).ceil() + 2.0;
-            f.add(w, |ui, r| ui.text(&dl.name, r, 13.0, 600, c.text));
-            f.gap(14.0);
+            let Some(dl) = st.live_downloads.iter().find(|d| !d.finished).or_else(|| st.live_downloads.first()) else { return };
+            f.gap(12.0);
+            if dl.finished {
+                f.icon(g::CHECK, 15.0, c.good);
+                f.gap(8.0);
+                let name_w = f.sh.measure(&dl.name, 13.0, 600, None).0.clamp(60.0, 170.0).ceil() + 2.0;
+                let sub = format!("{} · {}", tr("Finished"), bytes(dl.bytes));
+                let sub_w = f.sh.measure_styled(&sub, 11.0, 400, None, TextOpts::TABULAR).0.ceil() + 2.0;
+                let col_w = name_w.max(sub_w).clamp(80.0, 190.0);
+                f.add(col_w, |ui, r| {
+                    ui.text(&dl.name, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
+                    ui.p.text_styled(&sub, rect(r.x, 23.0, r.w, 16.0), Ui::style(11.0, 400, c.good, Align::Left), TextOpts::TABULAR);
+                });
+                if !dl.path.is_empty() {
+                    f.gap(6.0);
+                    let path = dl.path.clone();
+                    f.add(28.0, |ui, r| {
+                        ui.icon_button(r.center(26.0, 26.0), g::FOLDER, tr("Show in folder"), Act::Reveal(path)).tip = Some(tr("Show in folder").into());
+                    });
+                }
+                f.gap(10.0);
+            } else {
+                f.icon(g::DOWNLOAD, 15.0, c.accent);
+                f.gap(8.0);
+                let name_w = f.sh.measure(&dl.name, 12.5, 600, None).0.clamp(72.0, 165.0).ceil() + 2.0;
+                let progress = download_progress_fraction(dl.bytes, dl.bytes_per_sec);
+                let size_str = bytes(dl.bytes);
+                f.add(name_w, |ui, r| {
+                    ui.text(&dl.name, rect(r.x, 5.0, r.w, 17.0), 12.5, 600, c.text);
+                    ui.p.text_styled(&size_str, rect(r.x, 21.0, r.w, 14.0), Ui::style(10.5, 400, c.dim, Align::Left), TextOpts::TABULAR);
+                    let bar = rect(r.x, r.bottom() - 6.0, r.w, 2.5);
+                    ui.p.fill(bar, 1.25, c.track);
+                    ui.p.fill(rect(bar.x, bar.y, (bar.w * progress).max(6.0), bar.h), 1.25, c.accent);
+                });
+                f.gap(8.0);
+                let rate = speed(dl.bytes_per_sec.max(0.0));
+                f.sized(&rate, "88.8 MB/s", 12.0, 600, c.accent);
+                f.gap(12.0);
+            }
         }
         Pill::Runaway => {
             let Some(ra) = &st.runaway else { return };
-            f.gap(14.0);
+            if let Some(ui) = &mut f.ui {
+                let a = ui.p.area();
+                ui.p.fill(a, a.h / 2.0, c.warn.alpha(0.14));
+                ui.p.stroke(a, a.h / 2.0, 1.0, c.warn.alpha(0.35));
+            }
+            let pid = ra.pid;
+            let metrics = runaway_metrics(ra);
+            f.gap(12.0);
             f.icon(g::BOLT, 15.0, c.warn);
             f.gap(8.0);
-            let w = f.sh.measure(&ra.name, 13.0, 600, None).0.clamp(60.0, 180.0).ceil() + 2.0;
-            f.add(w, |ui, r| ui.text(&ra.name, r, 13.0, 600, c.warn));
-            f.gap(14.0);
+            let nw = f.sh.measure(&ra.name, 12.5, 600, None).0;
+            let mw = f.sh.measure_styled(&metrics, 11.0, 600, None, TextOpts::TABULAR).0;
+            let col_w = nw.max(mw).clamp(84.0, 185.0).ceil() + 2.0;
+            f.add(col_w, |ui, r| {
+                ui.text(&ra.name, rect(r.x, 6.0, r.w, 18.0), 12.5, 600, c.text);
+                ui.p.text_styled(&metrics, rect(r.x, 23.0, r.w, 16.0), Ui::style(11.0, 600, c.warn, Align::Left), TextOpts::TABULAR);
+            });
+            f.gap(8.0);
+            let eco_lbl = tr("Eco");
+            let eco_w = (f.sh.measure(eco_lbl, 11.5, 600, None).0 + 30.0).max(58.0);
+            f.add(eco_w, |ui, r| {
+                ui.button(r.center(eco_w, 26.0), Some(g::LEAF), eco_lbl, Kind::Normal, Act::RunawayEco(pid));
+            });
+            f.gap(4.0);
+            f.add(26.0, |ui, r| {
+                ui.icon_button(r.center(26.0, 26.0), g::SPEED, tr("Inspect"), Act::RunawayInspect(pid)).tip = Some(tr("Inspect").into());
+            });
+            f.gap(2.0);
+            f.add(26.0, |ui, r| {
+                ui.icon_button(r.center(26.0, 26.0), g::CLOSE, tr("Dismiss"), Act::RunawayDismiss(pid)).tip = Some(tr("Dismiss").into());
+            });
+            f.gap(10.0);
         }
         Pill::Next(i) => {
             let e = &st.events[i];
@@ -913,6 +1003,24 @@ fn pill(f: &mut Flow, st: &State) {
                 });
             }
             f.gap(16.0);
+        }
+    }
+    if st.pill() != Pill::LiveOp {
+        if let Some(done) = st.live_downloads.iter().find(|d| d.finished && !d.path.is_empty()) {
+            let chip_txt = done.name.clone();
+            let path = done.path.clone();
+            let cw = (f.sh.measure(&chip_txt, 11.5, 600, None).0 + 32.0).clamp(64.0, 148.0);
+            f.add(cw, |ui, r| {
+                let b = r.center(cw, 26.0);
+                ui.p.fill(b, 13.0, c.good.alpha(0.18));
+                let mut q = b.inset(7.0, 0.0);
+                ui.p.icon(g::CHECK, q.cut_left(13.0), 11.5, c.good);
+                q.cut_left(4.0);
+                ui.text(&chip_txt, q, 11.5, 600, c.good);
+                let s = ui.spot(b, &format!("{}: {chip_txt}", tr("Show in folder")), 13.0, Act::Reveal(path));
+                s.tip = Some(tr("Show in folder").into());
+            });
+            f.gap(8.0);
         }
     }
     if !st.shelf.is_empty() {
@@ -949,6 +1057,24 @@ fn pill_tip(f: &mut Flow, id: &str, text: &str) {
         ui.icon_button(r.center(24.0, 24.0), g::CLOSE, tr("Dismiss"), Act::DismissTip(tip_id));
     });
     f.gap(12.0);
+}
+
+fn runaway_metrics(ra: &RunawayAlert) -> String {
+    let gb = ra.ram_bytes as f64 / 1_073_741_824.0;
+    let cpu = if ra.cpu_pct.is_finite() { ra.cpu_pct.max(0.0) } else { 0.0 };
+    format!("{gb:.1} GB · {cpu:.0}% CPU")
+}
+
+fn download_progress_fraction(bytes: u64, bytes_per_sec: f64) -> f32 {
+    if bytes_per_sec.is_finite() && bytes_per_sec > 0.0 {
+        let rate_mb = bytes_per_sec / 1_048_576.0;
+        // Logarithmic throughput feel (smoothly fills 22%..92% across 0.1..100 MB/s).
+        (0.22 + ((rate_mb + 1.0).log10() as f32 / 2.2) * 0.70).clamp(0.18, 0.94)
+    } else if bytes > 0 {
+        0.35
+    } else {
+        0.18
+    }
 }
 
 /// `482913` → `482 913`.
@@ -991,10 +1117,101 @@ pub fn code(ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use sheen_core::extensions::ExtWidget;
+    use sheen_core::rules::{RunawayAlert, RunawayReason};
+    use sheen_platform::live_ops::DownloadActivity;
+    use sheen_platform::util::SystemLook;
+
+    fn render_island<R: Send + 'static>(island: Island, st_fn: impl FnOnce(&mut State) + Send + 'static, check: impl FnOnce(f32, f32, &[Spot]) -> R + Send + 'static) -> R {
+        std::thread::spawn(move || {
+            use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+            let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dq");
+            let gfx = sheen_compose::Gfx::new().expect("gfx");
+            let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+            let mut st = State::new(Default::default(), look);
+            st_fn(&mut st);
+            let ctx = Ctx { apps: 4, monitor: 1, w: 1280.0, h: 900.0 };
+            let mut out = None;
+            gfx.offscreen(ctx.w as u32, ctx.h as u32, 1.0, |p| {
+                let sz = size(&st, p.shared(), ctx, island);
+                p.inner(rect(0.0, 0.0, sz.0.max(1.0), sz.1.max(1.0)), |ip| {
+                    let mut ui = Ui::new(ip, &st, ctx);
+                    draw(&mut ui, island);
+                    out = Some(check(sz.0, sz.1, &ui.out.spots));
+                });
+            })
+            .expect("offscreen");
+            out.unwrap()
+        })
+        .join()
+        .expect("bar test panicked")
+    }
+
     #[test]
     fn codes_are_split_in_half() {
         assert_eq!(super::spaced("482913"), "482 913");
         assert_eq!(super::spaced("1234"), "1234");
         assert_eq!(super::spaced("AB-12-CD"), "AB-12-CD");
+    }
+
+    #[test]
+    fn runaway_metrics_and_download_progress_stay_bounded() {
+        let ra = RunawayAlert { pid: 99, exe: "hog.exe".into(), name: "Hog".into(), ram_bytes: 7 * 1_073_741_824, cpu_pct: 88.4, sustained_secs: 40, reason: RunawayReason::Both };
+        assert_eq!(super::runaway_metrics(&ra), "7.0 GB · 88% CPU");
+        let p0 = super::download_progress_fraction(0, 0.0);
+        let p1 = super::download_progress_fraction(5_000_000, 12.0 * 1_048_576.0);
+        assert!((0.1..=1.0).contains(&p0));
+        assert!((0.1..=1.0).contains(&p1) && p1 > p0);
+    }
+
+    #[test]
+    fn pill_renders_live_op_runaway_and_status_renders_ext_widgets() {
+        render_island(
+            Island::Pill,
+            |st| {
+                st.live_downloads.push(DownloadActivity { name: "ubuntu.iso".into(), path: r"C:\Downloads\ubuntu.iso".into(), bytes: 50_000_000, bytes_per_sec: 14_500_000.0, finished: false });
+            },
+            |lw, lh, lspots| {
+                assert!(lw > 120.0 && lh == PILL_H);
+                assert!(!lspots.is_empty());
+            },
+        );
+
+        render_island(
+            Island::Pill,
+            |st| {
+                st.live_downloads.push(DownloadActivity { name: "report.pdf".into(), path: r"C:\Downloads\report.pdf".into(), bytes: 1_200_000, bytes_per_sec: 0.0, finished: true });
+            },
+            |_, _, done_spots| {
+                assert!(done_spots.iter().any(|s| matches!(&s.act, Act::Reveal(p) if p.ends_with("report.pdf"))));
+            },
+        );
+
+        render_island(
+            Island::Pill,
+            |st| {
+                st.runaway = Some(RunawayAlert { pid: 777, exe: "leak.exe".into(), name: "Leak".into(), ram_bytes: 8 * 1_073_741_824, cpu_pct: 91.0, sustained_secs: 35, reason: RunawayReason::Both });
+            },
+            |_, _, rspots| {
+                assert!(rspots.iter().any(|s| matches!(s.act, Act::RunawayInspect(777))));
+                assert!(rspots.iter().any(|s| matches!(s.act, Act::RunawayEco(777))));
+                assert!(rspots.iter().any(|s| matches!(s.act, Act::RunawayDismiss(777))));
+            },
+        );
+
+        let base_w = render_island(Island::Status, |_| {}, |w, _, _| w);
+        let ext_w = render_island(
+            Island::Status,
+            |st| {
+                st.ext_widgets.push(ExtWidget { id: "dk".into(), label: "3 up".into(), detail: "Docker containers".into() });
+            },
+            |w, _, ext_spots| {
+                assert!(ext_spots.iter().any(|s| matches!(s.act, Act::ExtReload)));
+                w
+            },
+        );
+        assert!(ext_w > base_w);
     }
 }

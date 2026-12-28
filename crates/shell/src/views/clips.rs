@@ -3,9 +3,11 @@
 use super::home::ago;
 use super::topic;
 use crate::icons::BIG;
+use crate::search;
 use crate::state::*;
 use crate::ui::*;
 use sheen_compose::{Align, TextStyle};
+use sheen_core::actions::ActionTarget;
 use sheen_core::i18n::{plural, tr};
 use sheen_core::stash::{Sort, StashItem, StashKind, Transform};
 use sheen_core::{rect, Rect};
@@ -68,7 +70,7 @@ pub fn draw(ui: &mut Ui) {
     let n = plural(st.clips.len() as u64, "item", "items", ["rzecz", "rzeczy", "rzeczy"]);
     let w = ui.p.measure(&n, 11.5, 400) + 4.0;
     ui.right(&n, foot.cut_right(w), 11.5, 400, c.faint);
-    for (key, what) in [("Enter", tr("Paste")), ("Ctrl + Enter", tr("Only copy")), ("Ctrl + P", tr("Keep")), ("Del", tr("Delete")), ("Esc", tr("Close"))] {
+    for (key, what) in [("Enter", tr("Paste")), ("Tab", tr("Actions")), ("Ctrl + Enter", tr("Only copy")), ("Ctrl + P", tr("Keep")), ("Del", tr("Delete")), ("Esc", tr("Close"))] {
         let kw = ui.p.measure(key, 11.0, 600) + 12.0;
         let lw = ui.p.measure(what, 11.5, 400) + 18.0;
         if foot.w < kw + 7.0 + lw {
@@ -199,6 +201,12 @@ fn cell(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
         ui.p.fill(b, 10.0, c.accent);
         ui.p.icon(g::PIN, b, 10.0, c.on_accent);
     }
+    if matches!(i.kind, StashKind::Image(_)) {
+        let ob = rect(a.right() - 27.0, a.bottom() - 27.0, 22.0, 22.0);
+        ui.p.fill(ob, 7.0, c.raised.alpha(0.88));
+        ui.p.icon(g::TEXT, ob, 11.5, c.text);
+        ui.spot(ob, tr("OCR text"), 7.0, Act::OcrClip(i.id)).tip = Some(tr("OCR text").into());
+    }
     let when = ago(st, i.at);
     let w = ui.p.measure(&when, 11.0, 400) + 3.0;
     let mut line = line.inset(4.0, 0.0);
@@ -282,6 +290,32 @@ pub fn tile(ui: &Ui, i: &StashItem, r: Rect, radius: f32) {
     ui.p.icon(sign, r, (r.h * 0.4).min(22.0), c.dim);
 }
 
+fn transform_label(t: Transform) -> &'static str {
+    match t {
+        Transform::PlainText => tr("Plain text"),
+        Transform::TrimFlatten => tr("Trim & flatten"),
+        Transform::PrettyJson => tr("Pretty JSON"),
+        Transform::ExtractUrls => tr("Extract URLs"),
+        Transform::UpperLower => tr("Toggle case"),
+        Transform::MinifyJson => tr("Minify JSON"),
+        Transform::DecodeJwt => tr("Decode JWT"),
+        Transform::Base64Decode => tr("Base64 decode"),
+        Transform::CleanUrlTracking => tr("Clean URL tracking"),
+        Transform::CaseCycle => tr("Cycle case"),
+    }
+}
+
+fn clip_action_target(i: &StashItem) -> Option<ActionTarget> {
+    if i.sensitive && !i.revealed {
+        return None;
+    }
+    match &i.kind {
+        StashKind::Text(_) | StashKind::Code { .. } => Some(ActionTarget::ClipText(i.id)),
+        StashKind::Image(p) => Some(ActionTarget::ClipImage(i.id, p.clone())),
+        StashKind::Files(f) => f.first().map(|p| search::file_action_target(p, std::path::Path::new(p).is_dir())),
+    }
+}
+
 /// A closer look at what is selected, and all that can be done with it.
 fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     let (st, c) = (ui.st, ui.c);
@@ -308,27 +342,64 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     }
     row.cut_right(6.0);
     ui.button(row, None, tr("Paste"), Kind::Primary, Act::Paste(i.id));
-    a.cut_bottom(8.0);
+    a.cut_bottom(6.0);
+
+    let is_image = matches!(i.kind, StashKind::Image(_));
+    let target = clip_action_target(i);
+    if is_image || target.is_some() {
+        let mut qrow = a.cut_bottom(26.0);
+        a.cut_bottom(6.0);
+        if is_image {
+            let ocr_lbl = tr("OCR text");
+            let ow = (ui.p.measure(ocr_lbl, 11.5, 600) + 32.0).clamp(84.0, qrow.w * 0.52);
+            let or = qrow.cut_left(ow);
+            qrow.cut_left(6.0);
+            ui.button(or, Some(g::TEXT), ocr_lbl, Kind::Normal, Act::OcrClip(i.id));
+        }
+        if let Some(target) = target {
+            let act_lbl = format!("Tab · {}", tr("Actions"));
+            let aw = (ui.p.measure(&act_lbl, 11.5, 600) + 20.0).clamp(88.0, qrow.w);
+            let ar = qrow.cut_left(aw);
+            ui.p.fill(ar, 8.0, c.track);
+            ui.center(&act_lbl, ar.inset(6.0, 0.0), 11.5, 600, c.dim);
+            ui.spot(ar, &act_lbl, 8.0, Act::ActionPaletteOpen(target));
+        }
+    }
 
     if matches!(i.kind, StashKind::Text(_) | StashKind::Code { .. }) && (!i.sensitive || i.revealed) {
-        let mut trow = a.cut_bottom(28.0);
-        a.cut_bottom(6.0);
-        for (t, lbl) in [
-            (Transform::PlainText, tr("Plain text")),
-            (Transform::TrimFlatten, tr("Trim & flatten")),
-            (Transform::PrettyJson, tr("Pretty JSON")),
-            (Transform::ExtractUrls, tr("Extract URLs")),
-            (Transform::UpperLower, tr("Toggle case")),
-        ] {
-            let bw = (ui.p.measure(lbl, 11.0, 600) + 14.0).min(108.0);
-            if trow.w < bw {
-                break;
+        const PILL_H: f32 = 22.0;
+        const GAP_X: f32 = 4.0;
+        const GAP_Y: f32 = 4.0;
+        let max_w = a.w.max(60.0);
+        let mut wrapped: Vec<Vec<(Transform, &'static str, f32)>> = vec![vec![]];
+        let mut cur_w = 0.0f32;
+        for t in Transform::ALL {
+            let lbl = transform_label(t);
+            let bw = (ui.p.measure(lbl, 10.5, 600) + 12.0).min(max_w);
+            let need = if wrapped.last().is_some_and(|r| !r.is_empty()) { GAP_X + bw } else { bw };
+            if cur_w + need > max_w && wrapped.last().is_some_and(|r| !r.is_empty()) {
+                wrapped.push(vec![(t, lbl, bw)]);
+                cur_w = bw;
+            } else {
+                wrapped.last_mut().unwrap().push((t, lbl, bw));
+                cur_w += need;
             }
-            let br = trow.cut_left(bw);
-            trow.cut_left(4.0);
-            ui.p.fill(br, 8.0, c.track);
-            ui.center(lbl, br.inset(4.0, 0.0), 11.0, 600, c.dim);
-            ui.spot(br, lbl, 8.0, Act::PasteTransform(i.id, t));
+        }
+        let total_h = wrapped.len() as f32 * PILL_H + wrapped.len().saturating_sub(1) as f32 * GAP_Y;
+        let mut block = a.cut_bottom(total_h);
+        a.cut_bottom(6.0);
+        for (ri, pills) in wrapped.into_iter().enumerate() {
+            if ri > 0 {
+                block.cut_top(GAP_Y);
+            }
+            let mut trow = block.cut_top(PILL_H);
+            for (t, lbl, bw) in pills {
+                let br = trow.cut_left(bw.min(trow.w));
+                trow.cut_left(GAP_X);
+                ui.p.fill(br, 7.0, c.track);
+                ui.center(lbl, br.inset(4.0, 0.0), 10.5, 600, c.dim);
+                ui.spot(br, lbl, 7.0, Act::PasteTransform(i.id, t));
+            }
         }
     }
 
@@ -467,12 +538,64 @@ pub fn shot(ui: &mut Ui) {
         (g::DELETE, tr("Delete"), Act::StashDelete(i.id)),
         (keep.0, keep.1, Act::StashPin(i.id)),
         (g::FOLDER, tr("Show in folder"), Act::Reveal(p.into())),
+        (g::TEXT, tr("OCR text"), Act::OcrClip(i.id)),
         (g::EDIT, tr("Draw on it"), Act::Edit(p.into())),
     ] {
-        ui.icon_button(foot.cut_right(36.0).center(34.0, 34.0), glyph, label, act);
+        ui.icon_button(foot.cut_right(36.0).center(34.0, 34.0), glyph, label, act).tip = Some(label.into());
     }
     foot.cut_left(8.0);
     foot.cut_right(4.0);
     ui.text(tr("Drag it anywhere"), rect(foot.x, foot.y + 3.0, foot.w, 19.0), 13.0, 600, c.text);
     ui.text(&about(i), rect(foot.x, foot.y + 21.0, foot.w, 16.0), 11.5, 400, c.dim);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheen_platform::util::SystemLook;
+
+    #[test]
+    fn clips_exposes_all_10_transforms_ocr_and_action_palette() {
+        std::thread::spawn(|| {
+            use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+            let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dq");
+            let gfx = sheen_compose::Gfx::new().expect("gfx");
+            let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+            let ctx = Ctx { apps: 0, monitor: 1, w: 1280.0, h: 900.0 };
+            let sz = size(ctx);
+
+            // Text clip exposes all 10 Transform pills + Tab Actions without clipping.
+            let mut st = State::new(Default::default(), look);
+            st.stash.push(StashKind::Text("hello_world".into()), 100, None);
+            let tid = st.stash.items[0].id;
+            st.clips = vec![tid];
+            gfx.offscreen(sz.0.ceil() as u32, sz.1.ceil() as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui);
+                for t in Transform::ALL {
+                    let sp = ui.out.spots.iter().find(|s| matches!(s.act, Act::PasteTransform(id, tr_t) if id == tid && tr_t == t));
+                    assert!(sp.is_some(), "missing transform pill {t:?}");
+                    let r = sp.unwrap().r;
+                    assert!(r.right() <= sz.0 && r.bottom() <= sz.1, "transform pill {t:?} clipped: {r:?}");
+                }
+                assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::ActionPaletteOpen(ActionTarget::ClipText(id)) if id == tid)));
+            })
+            .expect("offscreen");
+
+            // Image clip exposes OCR text button and ActionPaletteOpen(ClipImage).
+            st.stash.push(StashKind::Image(r"C:\tmp\cap.png".into()), 200, None);
+            let iid = st.stash.items[0].id;
+            st.clips = vec![iid];
+            gfx.offscreen(sz.0.ceil() as u32, sz.1.ceil() as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui);
+                assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::OcrClip(id) if id == iid)));
+                assert!(ui.out.spots.iter().any(|s| matches!(&s.act, Act::ActionPaletteOpen(ActionTarget::ClipImage(id, p)) if *id == iid && p.ends_with("cap.png"))));
+            })
+            .expect("offscreen");
+        })
+        .join()
+        .expect("clips test panicked");
+    }
 }

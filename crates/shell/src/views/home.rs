@@ -3,9 +3,9 @@ use super::bar::{greeting, music_color};
 use super::topic;
 use crate::state::*;
 use crate::ui::*;
-use sheen_compose::Align;
 use sheen_core::date::{clock, countdown, minutes};
 use sheen_core::i18n::{capital, long_date, month, tr, weekday_short};
+use sheen_core::notify_rules::{group_stacks, AppStack, NoteEntry};
 use sheen_core::quickadd;
 use sheen_core::stash::StashKind;
 use sheen_core::{rect, Rect};
@@ -14,6 +14,10 @@ const W: f32 = 456.0;
 const PAD: f32 = 18.0;
 const LIST: f32 = 186.0;
 const TIMER_BASE: f32 = 68.0;
+const NOTES_BAR_H: f32 = 30.0;
+const STACK_HEAD_H: f32 = 30.0;
+const NOTE_ROW_H: f32 = 74.0;
+const HISTORY_ROW_H: f32 = 58.0;
 
 fn timer_section_height(st: &State) -> f32 {
     let now_m = st.now.rem_euclid(86400) / 60;
@@ -75,6 +79,10 @@ fn overflows(st: &State, ctx: Ctx) -> bool {
 }
 
 fn list_natural_height(st: &State, on: Tab) -> f32 {
+    if on == Tab::Notes {
+        let body_h = notes_body_height(st);
+        return (NOTES_BAR_H + 6.0 + body_h.max(76.0)).max(110.0);
+    }
     let rows = rows(st, on);
     let extra = if on == Tab::Todo { 42.0 } else { 34.0 };
     if rows == 0 {
@@ -202,13 +210,26 @@ pub fn draw(ui: &mut Ui) {
         if on == Tab::Todo {
             ui.field(list.cut_bottom(36.0), Field::Todo, tr("Add a to-do"), Some(g::ADD), 13.0);
             list.cut_bottom(6.0);
+        } else if on == Tab::Notes {
+            let bar = list.cut_top(NOTES_BAR_H);
+            list.cut_top(6.0);
+            draw_notes_toolbar(ui, bar);
         }
-        let rows = rows(st, on);
-        if rows == 0 {
-            draw_empty_tab(ui, list, on);
+        if on == Tab::Notes {
+            let content_h = notes_body_height(st);
+            if content_h <= 0.0 {
+                draw_empty_tab(ui, list, on);
+            } else {
+                ui.out.body = Some((list, content_h));
+            }
         } else {
-            let extra = if on == Tab::Todo { 0.0 } else { 34.0 };
-            ui.out.body = Some((list, rows as f32 * row_height(on) + extra));
+            let rows = rows(st, on);
+            if rows == 0 {
+                draw_empty_tab(ui, list, on);
+            } else {
+                let extra = if on == Tab::Todo { 0.0 } else { 34.0 };
+                ui.out.body = Some((list, rows as f32 * row_height(on) + extra));
+            }
         }
     }
     if h.calendar {
@@ -234,6 +255,10 @@ fn draw_empty_tab(ui: &mut Ui, list: Rect, on: Tab) {
     match on {
         Tab::Stash => ui.empty(list, g::STASH, tr("Nothing here yet"), tr("What you copy waits here for you")),
         Tab::Todo => ui.empty(list, g::TODO, tr("All done"), tr("Write down what you must not forget")),
+        Tab::Notes if ui.st.notify_log_open => {
+            let sub = if ui.st.draft(Field::NotifySearch).trim().is_empty() { tr("No notifications in the last 24 hours") } else { ui.st.draft(Field::NotifySearch) };
+            ui.empty(list, g::CLOCK, tr("Nothing found"), sub);
+        }
         Tab::Notes if ui.st.notes_denied => {
             ui.empty(rect(list.x, list.y, list.w, list.h - 40.0), g::BELL, tr("Windows is not sharing notifications"), tr("Allow access in Windows settings"));
             let b = rect(list.cx() - 80.0, list.bottom() - 44.0, 160.0, 32.0);
@@ -241,6 +266,62 @@ fn draw_empty_tab(ui: &mut Ui, list: Rect, on: Tab) {
         }
         Tab::Notes => ui.empty(list, g::BELL, tr("No notifications"), tr("Enjoy the quiet")),
     }
+}
+
+fn draw_notes_toolbar(ui: &mut Ui, mut bar: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let hist_lbl = if st.notify_history.items.is_empty() { tr("24h history").to_string() } else { format!("{} ({})", tr("24h history"), st.notify_history.items.len()) };
+    let hw = (ui.p.measure(&hist_lbl, 11.5, 600) + 28.0).clamp(92.0, 160.0);
+    let hr = bar.cut_right(hw);
+    ui.p.fill(hr, 9.0, if st.notify_log_open { c.accent.alpha(0.24) } else { c.track });
+    if st.notify_log_open {
+        ui.p.stroke(hr, 9.0, 1.0, c.accent);
+    }
+    let mut hq = hr.inset(8.0, 0.0);
+    ui.p.icon(g::CLOCK, hq.cut_left(14.0), 12.0, if st.notify_log_open { c.accent } else { c.dim });
+    hq.cut_left(4.0);
+    ui.text(&hist_lbl, hq, 11.5, 600, if st.notify_log_open { c.text } else { c.dim });
+    ui.spot(hr, &hist_lbl, 9.0, Act::NoteHistoryToggle).role = Role::Toggle(st.notify_log_open);
+
+    bar.cut_right(8.0);
+    if st.notify_log_open {
+        ui.field(bar, Field::NotifySearch, tr("Search 24h log…"), Some(g::SEARCH), 12.0);
+    } else if !st.notify_history.snoozed.is_empty() {
+        let info = format!("{}: {}", tr("Snooze"), st.notify_history.snoozed.len());
+        ui.text(&info, bar.inset(4.0, 0.0), 11.5, 400, c.dim);
+    }
+}
+
+fn note_stacks(st: &State) -> Vec<AppStack> {
+    let entries: Vec<NoteEntry> = st
+        .notes
+        .iter()
+        .map(|n| NoteEntry { id: n.id, app: if n.app.is_empty() { tr("Notifications").to_string() } else { n.app.clone() }, title: n.title.clone(), body: n.body.clone(), at_unix: n.at })
+        .collect();
+    group_stacks(&entries)
+}
+
+fn stack_collapsed(st: &State, app: &str) -> bool {
+    st.collapsed_stacks.contains(app) || st.collapsed_stacks.iter().any(|s| s.eq_ignore_ascii_case(app))
+}
+
+fn notes_body_height(st: &State) -> f32 {
+    if st.notify_log_open {
+        let hits = st.notify_history.search(st.draft(Field::NotifySearch));
+        return hits.len() as f32 * HISTORY_ROW_H;
+    }
+    if st.notes.is_empty() {
+        return 0.0;
+    }
+    let stacks = note_stacks(st);
+    let mut total = 0.0f32;
+    for stack in &stacks {
+        total += STACK_HEAD_H;
+        if !stack_collapsed(st, &stack.app) {
+            total += stack.ids.len() as f32 * NOTE_ROW_H;
+        }
+    }
+    total + 34.0
 }
 
 fn media(ui: &mut Ui, r: Rect) {
@@ -433,7 +514,7 @@ fn row_height(t: Tab) -> f32 {
     match t {
         Tab::Stash => 46.0,
         Tab::Todo => 36.0,
-        Tab::Notes => 62.0,
+        Tab::Notes => NOTE_ROW_H,
     }
 }
 pub fn ago(st: &State, utc: i64) -> String {
@@ -469,8 +550,13 @@ pub fn body(ui: &mut Ui) {
             if on == Tab::Todo {
                 ui.field(list.cut_bottom(36.0), Field::Todo, tr("Add a to-do"), Some(g::ADD), 13.0);
                 list.cut_bottom(6.0);
+            } else if on == Tab::Notes {
+                let bar = list.cut_top(NOTES_BAR_H);
+                list.cut_top(6.0);
+                draw_notes_toolbar(ui, bar);
             }
-            if rows(st, on) == 0 {
+            let empty = if on == Tab::Notes { notes_body_height(st) <= 0.0 } else { rows(st, on) == 0 };
+            if empty {
                 draw_empty_tab(ui, list, on);
             } else {
                 draw_list_rows(ui, list, on);
@@ -538,19 +624,83 @@ fn draw_list_rows(ui: &mut Ui, mut a: Rect, t: Tab) {
             }
         }
         Tab::Notes => {
-            for n in &st.notes {
-                let mut r = a.cut_top(h);
-                let hit = rect(r.x, r.y + 1.0, r.w, h - 2.0);
-                let title = if n.title.is_empty() { &n.app } else { &n.title };
-                ui.spot(hit, &format!("{}: {}. {}", n.app, title, n.body), 12.0, Act::NoteOpen(n.id));
-                r.cut_left(8.0);
-                ui.sender(n, r.cut_left(34.0).center(32.0, 32.0));
-                r.cut_left(10.0);
-                ui.icon_button(r.cut_right(30.0).center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.id));
-                ui.right(&ago(st, n.at), rect(r.right() - 60.0, r.y + 8.0, 56.0, 16.0), 11.5, 400, c.faint);
-                ui.text(title, rect(r.x, r.y + 6.0, r.w - 64.0, 20.0), 13.0, 600, c.text);
-                let body = if n.body.is_empty() { n.app.clone() } else { n.body.replace('\n', " ") };
-                ui.p.text(&body, rect(r.x, r.y + 25.0, r.w, 32.0), sheen_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: true });
+            if st.notify_log_open {
+                let hits = st.notify_history.search(st.draft(Field::NotifySearch));
+                for entry in hits {
+                    let r = a.cut_top(HISTORY_ROW_H).inset(0.0, 2.0);
+                    ui.p.fill(r, 10.0, c.card);
+                    let mut q = r.inset(10.0, 4.0);
+                    let mut top = q.cut_top(18.0);
+                    ui.right(&ago(st, entry.at_unix), top.cut_right(56.0), 11.0, 400, c.faint);
+                    top.cut_right(6.0);
+                    let app_w = (ui.p.measure(&entry.app, 10.5, 600) + 12.0).min(110.0);
+                    let app_r = top.cut_left(app_w).center(app_w, 16.0);
+                    ui.p.fill(app_r, 5.0, c.track);
+                    ui.center(&entry.app, app_r.inset(4.0, 0.0), 10.5, 600, c.dim);
+                    top.cut_left(6.0);
+                    let title = if entry.title.is_empty() { &entry.app } else { &entry.title };
+                    ui.text(title, top, 12.5, 600, c.text);
+                    let body = if entry.body.is_empty() { entry.app.clone() } else { entry.body.replace('\n', " ") };
+                    ui.text(&body, q, 11.5, 400, c.dim);
+                }
+                return;
+            }
+            for stack in note_stacks(st) {
+                let collapsed = stack_collapsed(st, &stack.app);
+                let hdr = a.cut_top(STACK_HEAD_H).inset(0.0, 2.0);
+                ui.p.fill(hdr, 8.0, c.well);
+                let s = ui.spot(hdr, &format!("{} ({})", stack.app, stack.ids.len()), 8.0, Act::NoteStackToggle(stack.app.clone()));
+                s.role = Role::Toggle(!collapsed);
+                let mut hq = hdr.inset(8.0, 0.0);
+                ui.p.icon(if collapsed { g::RIGHT } else { g::DOWN }, hq.cut_left(14.0), 10.0, c.dim);
+                hq.cut_left(6.0);
+                if let Some(first) = stack.ids.first().and_then(|id| st.notes.iter().find(|n| n.id == *id)) {
+                    ui.sender(first, hq.cut_left(18.0).center(18.0, 18.0));
+                    hq.cut_left(6.0);
+                }
+                let when = ago(st, stack.latest_at);
+                let ww = ui.p.measure(&when, 11.0, 400) + 6.0;
+                ui.right(&when, hq.cut_right(ww), 11.0, 400, c.faint);
+                hq.cut_right(6.0);
+                let cnt = format!("{}", stack.ids.len());
+                let cw = (ui.p.measure(&cnt, 10.5, 600) + 12.0).max(20.0);
+                let cr = hq.cut_right(cw).center(cw, 18.0);
+                ui.p.fill(cr, 9.0, c.accent.alpha(0.22));
+                ui.center(&cnt, cr, 10.5, 600, c.accent);
+                hq.cut_right(6.0);
+                ui.text(&stack.app, hq, 12.0, 600, c.text);
+
+                if collapsed {
+                    continue;
+                }
+                for id in &stack.ids {
+                    let Some(n) = st.notes.iter().find(|x| x.id == *id) else {
+                        continue;
+                    };
+                    let mut r = a.cut_top(NOTE_ROW_H);
+                    let hit = rect(r.x, r.y + 1.0, r.w, NOTE_ROW_H - 2.0);
+                    let title = if n.title.is_empty() { &n.app } else { &n.title };
+                    ui.spot(hit, &format!("{}: {}. {}", n.app, title, n.body), 12.0, Act::NoteOpen(n.id));
+                    r.cut_left(8.0);
+                    ui.sender(n, r.cut_left(34.0).center(32.0, 32.0));
+                    r.cut_left(10.0);
+                    ui.icon_button(r.cut_right(30.0).center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.id));
+                    ui.right(&ago(st, n.at), rect(r.right() - 56.0, r.y + 6.0, 52.0, 16.0), 11.5, 400, c.faint);
+                    ui.text(title, rect(r.x, r.y + 5.0, r.w - 60.0, 19.0), 13.0, 600, c.text);
+                    let body = if n.body.is_empty() { n.app.clone() } else { n.body.replace('\n', " ") };
+                    ui.text(&body, rect(r.x, r.y + 24.0, r.w, 18.0), 12.0, 400, c.dim);
+                    let mut srow = rect(r.x, r.y + 46.0, r.w, 20.0);
+                    ui.p.icon(g::CLOCK, srow.cut_left(14.0), 10.5, c.faint);
+                    srow.cut_left(4.0);
+                    for (txt, secs) in [("15m", 15 * 60i64), ("1h", 60 * 60i64)] {
+                        let bw = (ui.p.measure(txt, 10.5, 600) + 12.0).max(32.0);
+                        let br = srow.cut_left(bw);
+                        srow.cut_left(5.0);
+                        ui.p.fill(br, 6.0, c.track);
+                        ui.center(txt, br, 10.5, 600, c.dim);
+                        ui.spot(br, &format!("{} {txt}", tr("Snooze")), 6.0, Act::NoteSnooze(n.id, secs));
+                    }
+                }
             }
             ui.button(a.center(170.0, 28.0), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
         }
@@ -643,4 +793,79 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
     a.cut_top(8.0f32.min((a.h - 40.0).max(0.0)));
     let hint = if st.day == today { tr("Add to today: lunch 13:00") } else { tr("Add to this day: lunch 13:00") };
     ui.field(a.cut_top(40.0f32.min(a.h)), Field::Agenda, hint, Some(g::ADD), 13.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheen_core::edit::TextBox;
+    use sheen_core::notify_rules::NoteEntry;
+    use sheen_platform::notify::Note;
+    use sheen_platform::util::SystemLook;
+
+    fn run_home(st_fn: impl FnOnce(&mut State) + Send + 'static, check: impl FnOnce(&State, &Out, &Out) + Send + 'static) {
+        std::thread::spawn(move || {
+            use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+            let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dq");
+            let gfx = sheen_compose::Gfx::new().expect("gfx");
+            let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+            let mut st = State::new(Default::default(), look);
+            st.tab = Tab::Notes;
+            st_fn(&mut st);
+            let ctx = Ctx { apps: 0, monitor: 1, w: 1280.0, h: 900.0 };
+            let sz = size(&st, ctx);
+            gfx.offscreen(sz.0.ceil() as u32, sz.1.ceil() as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui);
+                let chrome_out = ui.out.clone();
+                let (br, bh) = chrome_out.body.unwrap_or((rect(0.0, 0.0, sz.0, 260.0), 260.0));
+                let mut body_out = Out::default();
+                ui.p.inner(rect(0.0, 0.0, br.w, bh.max(br.h)), |bp| {
+                    let mut b_ui = Ui::new(bp, &st, ctx);
+                    body(&mut b_ui);
+                    body_out = b_ui.out;
+                });
+                check(&st, &chrome_out, &body_out);
+            })
+            .expect("offscreen");
+        })
+        .join()
+        .expect("home test panicked");
+    }
+
+    #[test]
+    fn notes_tab_groups_stacks_snoozes_and_toggles_24h_history() {
+        run_home(
+            |st| {
+                st.notes.push(Note { id: 1, app: "Slack".into(), aumid: String::new(), title: "Ping".into(), body: "hello".into(), at: 200, face: None, link: None });
+                st.notes.push(Note { id: 2, app: "Slack".into(), aumid: String::new(), title: "Reply".into(), body: "world".into(), at: 300, face: None, link: None });
+                st.notes.push(Note { id: 3, app: "Mail".into(), aumid: String::new(), title: "Receipt".into(), body: "paid".into(), at: 150, face: None, link: None });
+                st.collapsed_stacks.insert("Mail".into());
+            },
+            |_st, chrome, body| {
+                assert!(chrome.spots.iter().any(|s| matches!(s.act, Act::NoteHistoryToggle)));
+                assert!(body.spots.iter().any(|s| matches!(&s.act, Act::NoteStackToggle(a) if a == "Slack")));
+                assert!(body.spots.iter().any(|s| matches!(&s.act, Act::NoteStackToggle(a) if a == "Mail")));
+                // Expanded Slack stack exposes snooze 15m (900s) and 1h (3600s); collapsed Mail hides note 3.
+                assert!(body.spots.iter().any(|s| matches!(s.act, Act::NoteSnooze(2, 900))));
+                assert!(body.spots.iter().any(|s| matches!(s.act, Act::NoteSnooze(2, 3600))));
+                assert!(!body.spots.iter().any(|s| matches!(s.act, Act::NoteOpen(3))));
+            },
+        );
+
+        run_home(
+            |st| {
+                st.notify_log_open = true;
+                st.notify_history.push(NoteEntry { id: 10, app: "Discord".into(), title: "Deploy".into(), body: "v2.0 live".into(), at_unix: 1000 });
+                st.notify_history.push(NoteEntry { id: 11, app: "Mail".into(), title: "Invoice".into(), body: "paid".into(), at_unix: 1005 });
+                st.drafts.insert(Field::NotifySearch, TextBox::new("deploy"));
+            },
+            |_st, chrome, _body| {
+                assert!(chrome.spots.iter().any(|s| matches!(s.act, Act::NoteHistoryToggle)));
+                assert!(chrome.spots.iter().any(|s| matches!(s.act, Act::Field(Field::NotifySearch))));
+                assert!(chrome.body.is_some());
+            },
+        );
+    }
 }
