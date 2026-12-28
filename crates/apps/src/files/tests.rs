@@ -1022,3 +1022,451 @@ fn zip_archive_operations_search_glance_split_pane_and_drop() {
     let (zx, zy) = disk_rig.row(0);
     assert_eq!(disk_rig.f.target(zx, zy, SIZE), Some(pack::archive_target("E:\\a\\pack.zip", "")));
 }
+
+#[derive(Default)]
+struct SpyCanvas {
+    fills: Vec<(Rect, f32, Color)>,
+    circles: Vec<(f32, f32, f32, Color)>,
+    texts: Vec<(String, Color)>,
+    pictures: usize,
+}
+impl Canvas for SpyCanvas {
+    fn fill(&mut self, r: Rect, rad: f32, c: Color) {
+        assert!([r.x, r.y, r.w, r.h, c.a].iter().all(|v| v.is_finite()), "{r:?} {c:?}");
+        self.fills.push((r, rad, c));
+    }
+    fn gradient(&mut self, _: Rect, _: f32, _: &[(f32, Color)], _: bool) {}
+    fn stroke(&mut self, _: Rect, _: f32, _: f32, _: Color) {}
+    fn rim(&mut self, _: Rect, _: f32, _: f32, _: &[(f32, Color)]) {}
+    fn light(&mut self, _: Rect, _: f32, _: (f32, f32), _: f32, _: Color, _: f32) {}
+    fn circle(&mut self, x: f32, y: f32, radius: f32, c: Color) {
+        self.circles.push((x, y, radius, c));
+    }
+    fn arc(&mut self, _: f32, _: f32, _: f32, _: f32, _: (f32, f32), _: Color) {}
+    fn chart(&mut self, _: Rect, v: &[f32], _: f32, _: Color, _: bool) {
+        assert!(v.iter().all(|x| x.is_finite()));
+    }
+    fn text(&mut self, s: &str, _: Rect, t: Text) {
+        self.texts.push((s.to_string(), t.color));
+    }
+    fn paragraph(&mut self, s: &str, _: Rect, t: Text) {
+        self.texts.push((s.to_string(), t.color));
+    }
+    fn measure(&self, s: &str, size: f32, _: u16) -> f32 {
+        s.chars().count() as f32 * size * 0.5
+    }
+    fn char_at(&self, s: &str, size: f32, _: u16, x: f32) -> usize {
+        ((x / size * 2.0).round().max(0.0) as usize).min(s.chars().count())
+    }
+    fn icon(&mut self, _: char, _: Rect, _: f32, _: Color) {}
+    fn picture(&mut self, _: &Arc<Picture>, _: Rect, _: f32, _: f32, _: bool) {
+        self.pictures += 1;
+    }
+    fn clip(&mut self, _: Rect) {}
+    fn unclip(&mut self) {}
+    fn layer(&mut self, _: f32) {}
+    fn unlayer(&mut self) {}
+}
+
+#[test]
+fn foreign_archive_read_only_gating_picker_preservation_and_encrypted_banner() {
+    // Normal mode: double-clicking a foreign archive (.7z / .tar.gz) enters Place::Archive.
+    let mut r = Rig { f: Files::new("", Place::Folder("E:\\a".into()), None), i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() }, out: Out::default() };
+    r.list(&[("bundle.7z", false, 4096), ("backup.tar.gz", false, 8192)]);
+    r.frame();
+
+    // Drag-drop target onto foreign archive file in disk folder must NOT target archive_target; falls back to folder.
+    let (fx, fy) = r.row(1); // bundle.7z
+    assert_eq!(r.f.target(fx, fy, SIZE), Some("E:\\a".into()));
+
+    r.i.double = true;
+    r.click(fx, fy);
+    assert_eq!(r.f.t().place, Place::Archive { archive: "E:\\a\\bundle.7z".into(), inner: String::new() });
+    assert!(!r.f.t().place.is_writable_archive());
+
+    let asks = r.f.asks();
+    let (tab, gen) = asks
+        .iter()
+        .find_map(|a| match a {
+            Ask::List { tab, gen, place } if place == &Place::Archive { archive: "E:\\a\\bundle.7z".into(), inner: String::new() } => Some((*tab, *gen)),
+            _ => None,
+        })
+        .expect("expected foreign archive Ask::List");
+    r.f.hear(
+        Msg::Listed {
+            tab,
+            gen,
+            result: Ok(vec![
+                Entry { name: "src".into(), path: pack::entry_path("E:\\a\\bundle.7z", "src"), dir: true, kind: "Archive folder".into(), ..Default::default() },
+                Entry { name: "readme.md".into(), path: pack::entry_path("E:\\a\\bundle.7z", "readme.md"), dir: false, size: 120, ..Default::default() },
+            ]),
+        },
+        r.i.now,
+    );
+    r.frame();
+
+    // Drop target inside a read-only foreign archive is None.
+    let l = r.f.layout(SIZE);
+    assert_eq!(r.f.target(l.list.cx(), l.list.bottom() - 20.0, SIZE), None);
+
+    // Mutating keyboard shortcuts & actions (New folder, Paste, Rename, Delete) are gated on read-only foreign archives.
+    r.f.pick(1, false, false);
+    r.f.can_paste = true;
+    r.f.asks();
+    r.i.shift = true;
+    r.ctrl(Key::Char('N'));
+    r.i.shift = false;
+    r.ctrl(Key::Char('V'));
+    r.key(Key::F(2));
+    r.key(Key::Delete);
+    let gated = r.f.asks();
+    assert!(
+        !gated.iter().any(|a| matches!(a, Ask::Op(_, Op::ZipNewFolder { .. } | Op::ZipRename { .. } | Op::ZipDelete { .. } | Op::Delete { .. }) | Ask::Paste { .. })),
+        "mutating ops must be blocked on read-only foreign archive: {gated:?}"
+    );
+    assert!(r.f.rename.is_none());
+
+    // Context menu disables Rename / Delete while keeping Extract selected & Extract all enabled.
+    r.f.menu_here((400.0, 260.0), r.i.now);
+    let (menu, _) = r.f.menu.as_ref().expect("archive context menu");
+    let item_on = |label: &str| menu.items.iter().find(|it| it.label == label).map(|it| it.on);
+    assert_eq!(item_on("Extract all"), Some(true));
+    assert_eq!(item_on("Extract selected"), Some(true));
+    assert_eq!(item_on("Rename"), Some(false));
+    assert_eq!(item_on("Delete from archive"), Some(false));
+    r.f.menu = None;
+
+    // Extract selected, Extract all, Extract to other pane, Search, and Quick Glance remain fully active.
+    r.f.asks();
+    r.key(Key::Space);
+    assert!(r.f.asks().contains(&Ask::Glance(pack::entry_path("E:\\a\\bundle.7z", "readme.md"))));
+    r.key(Key::Space);
+
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let mut mem = Memory::default();
+    let mut spy = SpyCanvas::default();
+    {
+        let mut ui = Ui::new(&mut spy, &r.i, &mut mem, &pal, SIZE);
+        r.f.act(Do::ArchiveExtractSelected, &mut ui);
+        r.f.act(Do::ArchiveExtractAll, &mut ui);
+    }
+    let ext_asks = r.f.asks();
+    assert!(ext_asks
+        .iter()
+        .any(|a| matches!(a, Ask::Op(_, Op::ZipExtract { archive, entries, into }) if archive == "E:\\a\\bundle.7z" && entries == &vec!["readme.md".to_string()] && into == "E:\\a")));
+    assert!(ext_asks.iter().any(|a| matches!(a, Ask::Op(_, Op::ZipExtract { archive, entries, into }) if archive == "E:\\a\\bundle.7z" && entries.is_empty() && into == "E:\\a")));
+
+    r.f.tab().query = "read".into();
+    r.f.search();
+    assert!(r.f.asks().iter().any(|a| matches!(a, Ask::Search { root, query, .. } if root == &pack::archive_target("E:\\a\\bundle.7z", "") && query == "read")));
+    r.f.tab().query.clear();
+    r.f.refresh();
+    let (rtab, rgen) =
+        r.f.asks()
+            .iter()
+            .find_map(|a| match a {
+                Ask::List { tab, gen, .. } => Some((*tab, *gen)),
+                _ => None,
+            })
+            .unwrap();
+    r.f.hear(
+        Msg::Listed {
+            tab: rtab,
+            gen: rgen,
+            result: Ok(vec![
+                Entry { name: "src".into(), path: pack::entry_path("E:\\a\\bundle.7z", "src"), dir: true, kind: "Archive folder".into(), ..Default::default() },
+                Entry { name: "readme.md".into(), path: pack::entry_path("E:\\a\\bundle.7z", "readme.md"), dir: false, size: 120, ..Default::default() },
+            ]),
+        },
+        r.i.now,
+    );
+    // Confirm read-only badge renders on toolbar for foreign archives, while writable .zip shows none.
+    let mut spy_ro = SpyCanvas::default();
+    r.f.frame(&mut spy_ro, &r.i, &pal, SIZE, 1.0, 1_700_000_000);
+    assert!(spy_ro.texts.iter().any(|(t, _)| t == "Read-only"), "expected Read-only toolbar chip on foreign archive");
+    assert!(spy_ro.texts.iter().any(|(t, _)| t == "Archive (read-only)"), "expected read-only status label");
+
+    // Split view: Extract to other pane works, but adding from folder pane into read-only foreign archive is blocked.
+    r.f.toggle_split(r.i.now);
+    r.f.right.as_mut().unwrap().place = Place::Folder("E:\\dest".into());
+    r.f.right.as_mut().unwrap().all = vec![entry("E:\\dest", "extra.txt", false, 10)];
+    r.f.right.as_mut().unwrap().shown = vec![0];
+    r.f.active_pane = 0;
+    r.f.pick(1, false, false);
+    r.f.asks();
+    {
+        let mut ui = Ui::new(&mut spy, &r.i, &mut mem, &pal, SIZE);
+        r.f.act(Do::CopyToOther, &mut ui);
+    }
+    assert!(r.f.asks().iter().any(|a| matches!(a, Ask::Op(_, Op::ZipExtract { archive, into, .. }) if archive == "E:\\a\\bundle.7z" && into == "E:\\dest")));
+    r.f.active_pane = 1;
+    r.f.pick(0, false, false);
+    r.f.asks();
+    {
+        let mut ui = Ui::new(&mut spy, &r.i, &mut mem, &pal, SIZE);
+        r.f.act(Do::CopyToOther, &mut ui);
+    }
+    assert!(!r.f.asks().iter().any(|a| matches!(a, Ask::Op(_, Op::ZipAdd { .. }))), "must not add into read-only foreign archive");
+
+    // Encrypted archive reports a clear friendly banner.
+    r.f.active_pane = 0;
+    r.f.toggle_split(r.i.now);
+    r.f.asks();
+    r.f.go(Place::archive("E:\\a\\secret.zip", ""), r.i.now);
+    let enc_asks = r.f.asks();
+    let (etab, egen) = enc_asks
+        .iter()
+        .find_map(|a| match a {
+            Ask::List { tab, gen, place } if place == &Place::archive("E:\\a\\secret.zip", "") => Some((*tab, *gen)),
+            _ => None,
+        })
+        .unwrap();
+    r.f.hear(Msg::Listed { tab: etab, gen: egen, result: Err("Password-protected archive: encrypted entries cannot be opened yet.".into()) }, r.i.now);
+    r.i.now += 0.3;
+    let mut spy2 = SpyCanvas::default();
+    r.f.frame(&mut spy2, &r.i, &pal, SIZE, 1.0, 1_700_000_000);
+    assert!(spy2.texts.iter().any(|(t, _)| t.contains("Password-protected archive")), "expected friendly encrypted banner: {:?}", spy2.texts);
+
+    // Picker mode returns foreign archive file as selection instead of browsing inside.
+    let mut picker = Rig {
+        f: Files::asking_wish("", Place::Folder("E:\\a".into()), Wish { many: false, kinds: vec![], kind: 0, mode: WishKind::Open }),
+        i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() },
+        out: Out::default(),
+    };
+    picker.list(&[("bundle.7z", false, 4096)]);
+    picker.frame();
+    let (px, py) = picker.row(0);
+    picker.i.double = true;
+    picker.click(px, py);
+    assert_eq!(picker.f.t().place, Place::Folder("E:\\a".into()));
+    assert_eq!(answer(&mut picker), Some(Answer::Files(vec!["E:\\a\\bundle.7z".into()])));
+}
+
+#[test]
+fn rich_quick_glance_diff_code_markdown_csv_and_pdf_navigation() {
+    let mut r = Rig { f: Files::new("", Place::Folder("E:\\a".into()), None), i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() }, out: Out::default() };
+    r.list(&[("a.rs", false, 64), ("b.rs", false, 72), ("data.csv", false, 50), ("manual.pdf", false, 4096)]);
+    r.frame();
+
+    // 1. 2-file visual diff trigger when 2 non-dir files are selected and Space is pressed.
+    r.f.pick(0, false, false);
+    r.f.pick(1, true, false);
+    assert_eq!(r.chosen(), ["a.rs", "b.rs"]);
+    r.f.asks();
+    r.key(Key::Space);
+    assert!(r.f.asks().contains(&Ask::Diff("E:\\a\\a.rs".into(), "E:\\a\\b.rs".into())));
+
+    let diff_lines = preview::diff_texts("fn main() {\n    let x = 1;\n}\n", "fn main() {\n    let x = 2;\n    println!(\"{x}\");\n}\n", 100);
+    r.f.hear(Msg::Diff(diff_lines), r.i.now);
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let mut spy = SpyCanvas::default();
+    r.i.now += 0.3;
+    r.f.frame(&mut spy, &r.i, &pal, SIZE, 1.0, 1_700_000_000);
+    r.i.settle();
+    assert!(spy.texts.iter().any(|(t, _)| t.contains("Diff: a.rs")), "expected diff header: {:?}", spy.texts);
+    assert!(spy.texts.iter().any(|(t, _)| t == "+") && spy.texts.iter().any(|(t, _)| t == "-"), "expected +/- diff markers");
+    r.key(Key::Escape);
+    assert!(r.f.glance.is_none());
+
+    // 2. Syntax-highlighted Rust code preview in Quick Glance.
+    r.f.pick(0, false, false);
+    r.f.asks();
+    r.key(Key::Space);
+    assert!(r.f.asks().contains(&Ask::Glance("E:\\a\\a.rs".into())));
+    r.f.hear(Msg::Glance("E:\\a\\a.rs".into(), Some("pub fn demo() -> u32 {\n    // comment\n    let s = \"hi\";\n    42\n}\n".into())), r.i.now);
+    let mut spy_code = SpyCanvas::default();
+    r.i.now += 0.3;
+    r.f.frame(&mut spy_code, &r.i, &pal, SIZE, 1.0, 1_700_000_000);
+    r.i.settle();
+    assert!(spy_code.texts.iter().any(|(t, col)| t == "pub" && *col == pal.accent), "expected keyword accent highlight");
+    assert!(spy_code.texts.iter().any(|(t, col)| t == "\"hi\"" && *col == pal.good), "expected string good highlight");
+    assert!(spy_code.texts.iter().any(|(t, col)| t == "42" && *col == pal.warn), "expected number warn highlight");
+    r.key(Key::Escape);
+
+    // 3. CSV formatted column grid preview in Quick Glance.
+    r.f.pick(2, false, false);
+    r.f.asks();
+    r.key(Key::Space);
+    r.f.hear(Msg::Glance("E:\\a\\data.csv".into(), Some("Name,Size,Status\nalpha,1024,OK\nbeta,2048,Done\n".into())), r.i.now);
+    let mut spy_csv = SpyCanvas::default();
+    r.i.now += 0.3;
+    r.f.frame(&mut spy_csv, &r.i, &pal, SIZE, 1.0, 1_700_000_000);
+    r.i.settle();
+    assert!(spy_csv.texts.iter().any(|(t, _)| t == "Name") && spy_csv.texts.iter().any(|(t, _)| t == "alpha") && spy_csv.texts.iter().any(|(t, _)| t == "Done"));
+    r.key(Key::Escape);
+
+    // 4. Native PDF multi-page Quick Glance request & Prev/Next page navigation.
+    r.f.pick(3, false, false);
+    r.f.asks();
+    r.key(Key::Space);
+    assert!(r.f.asks().contains(&Ask::PdfPage { path: "E:\\a\\manual.pdf".into(), page: 0 }));
+
+    let pic = Picture::new(100, 140, vec![200u8; 100 * 140 * 4]);
+    r.f.hear(Msg::PdfPage { path: "E:\\a\\manual.pdf".into(), page: 0, total: 3, picture: Some(pic.clone()) }, r.i.now);
+    let mut spy_pdf = SpyCanvas::default();
+    r.i.now += 0.3;
+    r.f.frame(&mut spy_pdf, &r.i, &pal, SIZE, 1.0, 1_700_000_000);
+    r.i.settle();
+    assert!(spy_pdf.pictures >= 1, "expected rendered PDF page picture");
+    assert!(spy_pdf.texts.iter().any(|(t, _)| t == "Page 1 / 3"), "expected Page 1 / 3 indicator: {:?}", spy_pdf.texts);
+
+    // PageDown flips to page 1 (emits Ask::PdfPage { page: 1 }), PageUp returns to page 0.
+    r.f.asks();
+    r.key(Key::PageDown);
+    assert!(r.f.asks().contains(&Ask::PdfPage { path: "E:\\a\\manual.pdf".into(), page: 1 }));
+    r.f.hear(Msg::PdfPage { path: "E:\\a\\manual.pdf".into(), page: 1, total: 3, picture: Some(pic) }, r.i.now);
+    let mut spy_pdf2 = SpyCanvas::default();
+    r.f.frame(&mut spy_pdf2, &r.i, &pal, SIZE, 1.0, 1_700_000_000);
+    assert!(spy_pdf2.texts.iter().any(|(t, _)| t == "Page 2 / 3"));
+
+    r.f.asks();
+    r.key(Key::PageUp);
+    assert!(r.f.asks().contains(&Ask::PdfPage { path: "E:\\a\\manual.pdf".into(), page: 0 }));
+}
+
+#[test]
+fn color_tags_persistence_smart_collections_and_git_badges() {
+    let mut r = Rig::new();
+    r.frame();
+
+    // Toggle "red" (Urgent) tag on a.png via right-click Tag submenu -> persists in Kept JSON and renders tag dot.
+    r.f.pick(1, false, false);
+    assert_eq!(r.chosen(), ["a.png"]);
+    r.f.menu_here((400.0, 260.0), r.i.now);
+    assert!(r.f.menu.as_ref().is_some_and(|(m, _)| m.items.iter().any(|it| it.label == "Tag…")), "expected Tag… submenu entry in context menu");
+    r.f.menu = None;
+    r.f.asks();
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let mut mem = Memory::default();
+    let mut nothing = Nothing;
+    {
+        let mut ui = Ui::new(&mut nothing, &r.i, &mut mem, &pal, SIZE);
+        r.f.act(Do::TagMenu((400.0, 260.0)), &mut ui);
+    }
+    assert!(r.f.menu.as_ref().is_some_and(|(m, tag)| tag == "tags" && m.items.len() == 8), "expected 8 color tag entries in Tag submenu");
+    r.f.menu = None;
+    {
+        let mut ui = Ui::new(&mut nothing, &r.i, &mut mem, &pal, SIZE);
+        r.f.act(Do::ToggleTag("red".into()), &mut ui);
+    }
+    assert!(r.f.kept.tags.has_tag("E:\\a\\a.png", "red"));
+    let saved_json = r.f.asks().into_iter().rev().find_map(|a| if let Ask::Save(s) = a { Some(s) } else { None }).expect("toggling tag must persist Kept");
+    let reloaded = Files::new(&saved_json, Place::Folder("E:\\a".into()), None);
+    assert!(reloaded.kept.tags.has_tag("E:\\a\\a.png", "red"), "tag must survive Kept JSON roundtrip");
+
+    // Git folder inspector: Ask::GitInfo emitted on folder navigation; Msg::GitInfo renders branch chip & file status dots.
+    r.f.go(Place::Folder("E:\\repo".into()), r.i.now);
+    let nav_asks = r.f.asks();
+    assert!(nav_asks.contains(&Ask::GitInfo("E:\\repo".into())), "expected Ask::GitInfo: {nav_asks:?}");
+    let (gtab, ggen) = nav_asks
+        .iter()
+        .find_map(|a| match a {
+            Ask::List { tab, gen, .. } => Some((*tab, *gen)),
+            _ => None,
+        })
+        .unwrap();
+    r.f.hear(Msg::Listed { tab: gtab, gen: ggen, result: Ok(vec![entry("E:\\repo", "main.rs", false, 100), entry("E:\\repo", "new.rs", false, 50)]) }, r.i.now);
+    let mut statuses = HashMap::new();
+    statuses.insert("main.rs".into(), tags::GitState::Modified);
+    statuses.insert("new.rs".into(), tags::GitState::Untracked);
+    r.f.hear(Msg::GitInfo("E:\\repo".into(), Some(tags::GitFolderInfo { root: "E:\\repo".into(), branch: "feat/sheen-2".into(), dirty_count: 2, statuses })), r.i.now);
+    let mut spy_git = SpyCanvas::default();
+    r.f.frame(&mut spy_git, &r.i, &pal, SIZE, 1.0, 1_700_000_000);
+    assert!(spy_git.texts.iter().any(|(t, _)| t == "feat/sheen-2 · 2"), "expected git branch chip with dirty count: {:?}", spy_git.texts);
+    assert!(spy_git.texts.iter().any(|(t, _)| t == "M") && spy_git.texts.iter().any(|(t, _)| t == "U"), "expected Modified/Untracked row badges");
+
+    // Smart Collections filtering (Archives + Tagged).
+    r.f.go(Place::Smart(tags::SmartQuery::Archives), r.i.now);
+    let s_asks = r.f.asks();
+    let (stab, sgen) = s_asks
+        .iter()
+        .find_map(|a| match a {
+            Ask::List { tab, gen, place: Place::Smart(tags::SmartQuery::Archives) } => Some((*tab, *gen)),
+            _ => None,
+        })
+        .expect("expected Smart Archives Ask::List");
+    r.f.hear(Msg::Listed { tab: stab, gen: sgen, result: Ok(vec![entry("E:\\a", "pack.7z", false, 500), entry("E:\\a", "photo.png", false, 200), entry("E:\\a", "a.png", false, 7)]) }, r.i.now);
+    assert_eq!(r.names(), ["pack.7z"], "SmartQuery::Archives must filter to archives only");
+
+    r.f.go(Place::Smart(tags::SmartQuery::Tagged("red".into())), r.i.now);
+    let t_asks = r.f.asks();
+    let (ttab, tgen) = t_asks
+        .iter()
+        .find_map(|a| match a {
+            Ask::List { tab, gen, place: Place::Smart(tags::SmartQuery::Tagged(id)) } if id == "red" => Some((*tab, *gen)),
+            _ => None,
+        })
+        .unwrap();
+    r.f.hear(Msg::Listed { tab: ttab, gen: tgen, result: Ok(vec![entry("E:\\a", "a.png", false, 7), entry("E:\\a", "b2.txt", false, 9)]) }, r.i.now);
+    assert_eq!(r.names(), ["a.png"], "SmartQuery::Tagged must show only tagged entries");
+    let mut spy_tag = SpyCanvas::default();
+    r.f.frame(&mut spy_tag, &r.i, &pal, SIZE, 1.0, 1_700_000_000);
+    let red_col = Color::parse("#E55353").unwrap();
+    assert!(spy_tag.circles.iter().any(|(_, _, _, c)| (c.r - red_col.r).abs() < 0.02 && (c.g - red_col.g).abs() < 0.02), "expected red tag dot circle");
+}
+
+#[test]
+fn treemap_storage_lens_and_duplicate_finder_recycle_bin_delete() {
+    let mut r = Rig::new();
+    r.frame();
+
+    // 1. Storage Treemap lens renders squarified blocks and clicking a subfolder tile opens it.
+    r.f.hear(Msg::FolderSizes { path: "E:\\a".into(), sizes: vec![("sub".into(), 900_000)] }, r.i.now);
+    assert!(r.f.sizes_treemap);
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let mut spy = SpyCanvas::default();
+    r.f.frame(&mut spy, &r.i, &pal, SIZE, 1.0, 1_700_000_000);
+    assert!(spy.texts.iter().any(|(t, _)| t == "Storage lens") && spy.texts.iter().any(|(t, _)| t == "Treemap") && spy.texts.iter().any(|(t, _)| t == "List"));
+
+    // Compute treemap area to click the largest tile ("sub" -> 900 KB) and confirm subfolder navigation.
+    let l = r.f.layout(SIZE);
+    let (_, sizes_rect) = r.f.split_sizes_rect(l.list, r.f.t());
+    let sr = sizes_rect.expect("treemap panel visible").inset(8.0, 4.0).inset(12.0, 8.0);
+    let mut map_a = sr;
+    map_a.cut_top(26.0 + 4.0);
+    r.click(map_a.x + 40.0, map_a.cy());
+    assert_eq!(r.f.t().place, Place::Folder("E:\\a\\sub".into()), "clicking subfolder treemap tile must open it");
+    r.list(&[("copy1.bin", false, 4096), ("copy2.bin", false, 4096), ("copy3.bin", false, 4096)]);
+
+    // 2. Duplicate Finder: Do::FindDuplicates -> Ask::FindDuplicates -> Msg::Duplicates -> Move duplicates to Recycle Bin.
+    r.f.asks();
+    let mut mem = Memory::default();
+    let mut nothing = Nothing;
+    {
+        let mut ui = Ui::new(&mut nothing, &r.i, &mut mem, &pal, SIZE);
+        r.f.act(Do::FindDuplicates, &mut ui);
+    }
+    assert!(r.f.asks().contains(&Ask::FindDuplicates("E:\\a\\sub".into())));
+    assert!(r.f.dup_modal.as_ref().is_some_and(|m| m.scanning));
+
+    let grp = space::DupGroup { size: 4096, hash: "deadbeef12345678".into(), paths: vec!["E:\\a\\sub\\copy1.bin".into(), "E:\\a\\sub\\copy2.bin".into(), "E:\\a\\sub\\copy3.bin".into()] };
+    r.f.hear(Msg::Duplicates { dir: "E:\\a\\sub".into(), groups: vec![grp] }, r.i.now);
+    let modal = r.f.dup_modal.as_ref().expect("dup modal open");
+    assert!(!modal.scanning);
+    assert!(!modal.checked.contains("E:\\a\\sub\\copy1.bin"), "newest/first copy must stay unchecked (kept) by default");
+    assert!(modal.checked.contains("E:\\a\\sub\\copy2.bin") && modal.checked.contains("E:\\a\\sub\\copy3.bin"));
+
+    r.i.now += 0.3;
+    r.frame();
+    r.f.asks();
+
+    // Click "Move duplicates to Recycle Bin" button in modal footer -> emits Op::Delete { forever: false }.
+    let (mw, mh) = ((SIZE.0 - 40.0).min(720.0), (SIZE.1 - 40.0).min(560.0));
+    let mr = rect((SIZE.0 - mw) / 2.0, (SIZE.1 - mh) / 2.0, mw, mh);
+    let mut ma = mr.inset(22.0, 18.0);
+    ma.cut_top(28.0 + 4.0 + 20.0 + 10.0);
+    let mut foot = ma.cut_bottom(36.0);
+    let recycle_btn = foot.cut_right(216.0);
+    r.click(recycle_btn.cx(), recycle_btn.cy());
+
+    assert!(r.f.dup_modal.is_none(), "modal closes after emitting Recycle Bin delete");
+    let del_asks = r.f.asks();
+    assert!(
+        del_asks.iter().any(|a| matches!(
+            a,
+            Ask::Op(_, Op::Delete { paths, forever: false })
+                if paths == &vec!["E:\\a\\sub\\copy2.bin".to_string(), "E:\\a\\sub\\copy3.bin".to_string()]
+        )),
+        "expected Recycle Bin Op::Delete for unchecked duplicates, got {del_asks:?}"
+    );
+}

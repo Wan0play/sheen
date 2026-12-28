@@ -2,13 +2,15 @@
 use sheen_apps::files::{Drive, Entry, Glance, Place, Spot};
 use sheen_apps::pack;
 use sheen_apps::raw::{self, Binned};
+use sheen_apps::tags;
 use sheen_apps::text::{ext_of, join, name_of};
 use sheen_apps::ui::g;
+use sheen_platform::mft::MftIndex;
 use sheen_platform::util::{self, take};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -236,8 +238,16 @@ pub fn zip_temp_dir(archive: &str) -> PathBuf {
     std::env::temp_dir().join("SheenZip").join(format!("{h:016x}"))
 }
 
-fn zip_item_to_entry(archive: &str, item: pack::ZipItem) -> Entry {
-    let kind = if item.dir { "ZIP folder".into() } else { kind(&ext_of(&item.name), false) };
+fn archive_item_to_entry(archive: &str, item: pack::ZipItem, is_zip: bool) -> Entry {
+    let kind = if item.dir {
+        if is_zip {
+            "ZIP folder".into()
+        } else {
+            "Archive folder".into()
+        }
+    } else {
+        kind(&ext_of(&item.name), false)
+    };
     Entry {
         path: pack::entry_path(archive, &item.inner),
         name: item.name,
@@ -251,13 +261,71 @@ fn zip_item_to_entry(archive: &str, item: pack::ZipItem) -> Entry {
     }
 }
 
+/// Extract a single file from either a `.zip` or foreign archive into a deterministic temp cache directory.
+pub fn extract_archive_entry(archive: &str, inner: &str) -> std::result::Result<PathBuf, String> {
+    let clean = raw::display_path(archive);
+    let arch_path = Path::new(&clean);
+    if pack::is_zip_ext(&clean) {
+        pack::extract_one(arch_path, inner, &zip_temp_dir(&clean)).map_err(|e| {
+            if pack::is_encrypted_zip(arch_path) || is_encrypted_msg(&e) {
+                "Password-protected archive: encrypted entries cannot be opened yet.".into()
+            } else {
+                e
+            }
+        })
+    } else {
+        let norm = pack::norm_inner(inner);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in norm.to_lowercase().as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let target_dir = zip_temp_dir(&clean).join(format!("{h:016x}"));
+        let made = pack::extract_foreign_selected(arch_path, &[norm], &target_dir).map_err(|e| {
+            if is_encrypted_msg(&e) {
+                "Password-protected archive: encrypted entries cannot be opened yet.".into()
+            } else {
+                e
+            }
+        })?;
+        made.into_iter().next().ok_or_else(|| "Item not found in archive".into())
+    }
+}
+
+fn is_encrypted_msg(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("password") || low.contains("encrypt") || low.contains("passphrase")
+}
+
 pub fn list(p: &Place) -> std::result::Result<Vec<Entry>, String> {
     match p {
         Place::Bin => Ok(bin().into_iter().map(|b| b.entry()).collect()),
         Place::Archive { archive, inner } => {
             let clean = raw::display_path(archive);
-            let items = pack::list_dir(Path::new(&clean), inner)?;
-            Ok(items.into_iter().map(|it| zip_item_to_entry(&clean, it)).collect())
+            let arch_path = Path::new(&clean);
+            let is_zip = pack::is_zip_ext(&clean);
+            let items = if is_zip {
+                match pack::list_dir(arch_path, inner) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if pack::is_encrypted_zip(arch_path) || is_encrypted_msg(&e) {
+                            return Err("Password-protected archive: encrypted entries cannot be opened yet.".into());
+                        }
+                        return Err(e);
+                    }
+                }
+            } else {
+                match pack::list_foreign_dir(arch_path, inner) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if is_encrypted_msg(&e) {
+                            return Err("Password-protected archive: encrypted entries cannot be opened yet.".into());
+                        }
+                        return Err(e);
+                    }
+                }
+            };
+            Ok(items.into_iter().map(|it| archive_item_to_entry(&clean, it, is_zip)).collect())
         }
         Place::Folder(dir) => {
             let clean = raw::display_path(dir);
@@ -278,6 +346,70 @@ pub fn list(p: &Place) -> std::result::Result<Vec<Entry>, String> {
         }
         _ => Ok(vec![]),
     }
+}
+
+/// Evaluate a Smart Collection or Color Tag query off the UI thread.
+pub fn list_smart(q: &tags::SmartQuery, scope_dir: Option<&str>, tagged_paths: &[String]) -> Vec<Entry> {
+    if matches!(q, tags::SmartQuery::Tagged(_)) {
+        return tagged_paths.iter().filter_map(|p| one(p)).collect();
+    }
+    let now_local = util::local_now();
+    let empty_tags = tags::TagStore::default();
+    let mut roots: Vec<String> = Vec::new();
+    if let Some(d) = scope_dir.filter(|s| !s.is_empty()) {
+        let clean = raw::display_path(d);
+        if Path::new(&raw::long_path(&clean)).is_dir() {
+            roots.push(clean);
+        }
+    }
+    for sp in spots() {
+        let clean = raw::display_path(&sp.path);
+        if !roots.iter().any(|r| r.eq_ignore_ascii_case(&clean)) {
+            roots.push(clean);
+        }
+    }
+    let mut visited_dirs: HashSet<(u64, [u8; 16])> = HashSet::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<(String, u8)> = VecDeque::new();
+    for r in roots {
+        if let Some(fid) = dir_file_id(&r) {
+            if visited_dirs.insert(fid) {
+                queue.push_back((r, 0));
+            }
+        } else {
+            queue.push_back((r, 0));
+        }
+    }
+    let mut out = Vec::new();
+    let mut scanned = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        if scanned >= 8_000 || out.len() >= 500 {
+            break;
+        }
+        let _ = find_entries(&dir, |name, data| {
+            if scanned >= 8_000 || out.len() >= 500 {
+                return false;
+            }
+            scanned += 1;
+            let path = join(&dir, &name);
+            let is_dir = data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            if is_dir {
+                if depth < 3 {
+                    let enter = if let Some(fid) = dir_file_id(&path) { visited_dirs.insert(fid) } else { data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 };
+                    if enter {
+                        queue.push_back((path, depth + 1));
+                    }
+                }
+                return true;
+            }
+            let e = entry_from_find(name, path, data);
+            if tags::matches_smart(&e, now_local, q, &empty_tags) && seen_paths.insert(e.path.to_lowercase()) {
+                out.push(e);
+            }
+            true
+        });
+    }
+    out
 }
 /// Name, address and whether it can be opened like a folder.
 fn shell_list(path: &str) -> Result<Vec<(String, String, bool)>> {
@@ -434,6 +566,37 @@ pub fn recent() -> Vec<Entry> {
     sheen_platform::apps::recent(14).into_iter().filter_map(|(_, p)| one(&p)).collect()
 }
 
+fn mft_index() -> Option<&'static MftIndex> {
+    static MFT: OnceLock<Option<MftIndex>> = OnceLock::new();
+    MFT.get_or_init(|| MftIndex::try_start().ok()).as_ref()
+}
+
+fn search_foreign(archive: &Path, inner: &str, query: &str, go: &dyn Fn() -> bool) -> Vec<pack::ZipItem> {
+    let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
+    let mut queue: VecDeque<String> = VecDeque::from([pack::norm_inner(inner)]);
+    let mut out = Vec::new();
+    let mut dirs_visited = 0usize;
+    while let Some(cur) = queue.pop_front() {
+        if !go() || dirs_visited >= 64 || out.len() >= 2_000 {
+            break;
+        }
+        dirs_visited += 1;
+        let Ok(items) = pack::list_foreign_dir(archive, &cur) else { continue };
+        for it in items {
+            if !go() {
+                break;
+            }
+            if it.dir {
+                queue.push_back(it.inner.clone());
+            }
+            if words.is_empty() || raw::matches(&it.name, &words) {
+                out.push(it);
+            }
+        }
+    }
+    out
+}
+
 /// Everything below a folder that has these words in its name. `go` says whether anybody still wants to know.
 pub fn search(root: &str, query: &str, go: impl Fn() -> bool, mut found: impl FnMut(Vec<Entry>)) {
     if let Some((archive, inner)) = pack::parse_entry_path(root) {
@@ -441,23 +604,40 @@ pub fn search(root: &str, query: &str, go: impl Fn() -> bool, mut found: impl Fn
             return;
         }
         let clean = raw::display_path(archive);
-        if let Ok(items) = pack::search(Path::new(&clean), inner, query) {
-            if go() && !items.is_empty() {
-                let entries: Vec<Entry> = items.into_iter().map(|it| zip_item_to_entry(&clean, it)).collect();
-                found(entries);
-            }
+        let is_zip = pack::is_zip_ext(&clean);
+        let items = if is_zip { pack::search(Path::new(&clean), inner, query).unwrap_or_default() } else { search_foreign(Path::new(&clean), inner, query, &go) };
+        if go() && !items.is_empty() {
+            let entries: Vec<Entry> = items.into_iter().map(|it| archive_item_to_entry(&clean, it, is_zip)).collect();
+            found(entries);
         }
         return;
     }
     let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
     let mut seen = HashSet::new();
     let mut visited_dirs: HashSet<(u64, [u8; 16])> = HashSet::new();
-    let mut roots = vec![raw::display_path(root)];
+    let clean_root = raw::display_path(root);
+    // Optional instant NTFS MFT acceleration (when elevated and index is ready).
+    if let Some(mft) = mft_index().filter(|m| m.is_ready()) {
+        let hits = if clean_root.is_empty() { mft.search(query, 400) } else { mft.search_in(&clean_root, query, 400) };
+        let entries: Vec<Entry> = hits.into_iter().filter_map(|h| one(&h.path)).collect();
+        if !entries.is_empty() && go() {
+            seen.extend(entries.iter().map(|e| e.path.to_lowercase()));
+            found(entries);
+        }
+    }
+    let mut roots = vec![clean_root];
     if root.is_empty() {
         // Everywhere: first what Windows has an index of, then the user's own folder.
-        let v: Vec<Entry> = sheen_platform::files::search(query, 200).unwrap_or_default().into_iter().chain(sheen_platform::files::elsewhere(query, 200)).filter_map(|h| one(&h.path)).collect();
-        seen.extend(v.iter().map(|e| e.path.to_lowercase()));
-        found(v);
+        let v: Vec<Entry> = sheen_platform::files::search(query, 200)
+            .unwrap_or_default()
+            .into_iter()
+            .chain(sheen_platform::files::elsewhere(query, 200))
+            .filter_map(|h| one(&h.path))
+            .filter(|e| seen.insert(e.path.to_lowercase()))
+            .collect();
+        if !v.is_empty() && go() {
+            found(v);
+        }
         roots = std::env::var("USERPROFILE").into_iter().collect();
     }
     let mut left: VecDeque<String> = VecDeque::new();
@@ -509,14 +689,20 @@ pub fn search(root: &str, query: &str, go: impl Fn() -> bool, mut found: impl Fn
     }
 }
 
-/// The beginning of a file as text, if it is text.
-pub fn glance(path: &str) -> Glance {
+fn read_text_capped(path: &str, limit: usize) -> Glance {
     use std::io::Read;
     let b = if let Some((archive, inner)) = pack::parse_entry_path(path) {
-        pack::read_preview(Path::new(archive), inner, 48 << 10).ok()?
+        if pack::is_zip_ext(archive) {
+            pack::read_preview(Path::new(archive), inner, limit).ok()?
+        } else {
+            let extracted = extract_archive_entry(archive, inner).ok()?;
+            let mut b = vec![];
+            std::fs::File::open(raw::long_path(&extracted.to_string_lossy())).ok()?.take(limit as u64).read_to_end(&mut b).ok()?;
+            b
+        }
     } else {
         let mut b = vec![];
-        std::fs::File::open(raw::long_path(path)).ok()?.take(48 << 10).read_to_end(&mut b).ok()?;
+        std::fs::File::open(raw::long_path(path)).ok()?.take(limit as u64).read_to_end(&mut b).ok()?;
         b
     };
     let wide = |b: &[u8], f: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| f(*c)).collect::<Vec<_>>());
@@ -527,6 +713,16 @@ pub fn glance(path: &str) -> Glance {
         b => String::from_utf8_lossy(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b)).into_owned(),
     };
     Some(s.replace('\t', "    "))
+}
+
+/// The beginning of a file as text, if it is text.
+pub fn glance(path: &str) -> Glance {
+    read_text_capped(path, 48 << 10)
+}
+
+/// Read up to 256 KB of a file as UTF-8/UTF-16 text for 2-file visual diff.
+pub fn read_text_for_diff(path: &str) -> Glance {
+    read_text_capped(path, 256 << 10)
 }
 
 /// Tells when something in a folder changes, until it is dropped.
@@ -600,7 +796,7 @@ pub fn picture(of: &str, px: u32) -> Option<sheen_platform::image::Pixels> {
         },
         None => {
             if let Some((archive, inner)) = pack::parse_entry_path(of) {
-                let extracted = pack::extract_one(Path::new(archive), inner, &zip_temp_dir(archive)).ok()?;
+                let extracted = extract_archive_entry(archive, inner).ok()?;
                 sheen_platform::apps::preview(&extracted.to_string_lossy(), px as i32)
             } else {
                 sheen_platform::apps::preview(of, px as i32)
@@ -639,8 +835,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// Compute SHA-256 and SHA-512 checksums in a single streaming pass using Windows BCrypt.
 pub fn checksums(path: &str) -> std::result::Result<(String, String), String> {
     use std::io::Read;
-    let disk_path =
-        if let Some((archive, inner)) = pack::parse_entry_path(path) { pack::extract_one(Path::new(archive), inner, &zip_temp_dir(archive))?.to_string_lossy().into_owned() } else { path.to_string() };
+    let disk_path = if let Some((archive, inner)) = pack::parse_entry_path(path) { extract_archive_entry(archive, inner)?.to_string_lossy().into_owned() } else { path.to_string() };
     let mut file = std::fs::File::open(raw::long_path(&disk_path)).map_err(|e| e.to_string())?;
     unsafe {
         let mut a256 = BCRYPT_ALG_HANDLE::default();
