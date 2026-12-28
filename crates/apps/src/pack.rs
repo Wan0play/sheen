@@ -1,9 +1,11 @@
 //! ZIP files, made and taken apart here: the one tool Windows brings along stumbles over names it has no letters for.
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
@@ -32,9 +34,23 @@ pub fn norm_inner(s: &str) -> String {
     s.replace('\\', "/").split('/').filter(|seg| !seg.is_empty() && *seg != ".").collect::<Vec<_>>().join("/")
 }
 
-/// Whether a filename or path has the `.zip` extension.
+/// All browsable archive extensions (read/extract; `.zip` also supports atomic in-place edits).
+pub const ARCHIVE_EXTS: &[&str] = &["zip", "7z", "rar", "tar", "gz", "tgz", "xz", "zst", "bz2", "iso"];
+
+/// Whether a filename or path has the `.zip` extension (supports atomic write/edit).
 pub fn is_zip_ext(name: &str) -> bool {
     crate::text::ext_of(crate::text::name_of(name)) == "zip"
+}
+
+/// Whether a filename or path has any browsable archive extension.
+pub fn is_archive_ext(name: &str) -> bool {
+    let ext = crate::text::ext_of(crate::text::name_of(name));
+    ARCHIVE_EXTS.contains(&ext.as_str())
+}
+
+/// Whether an archive path supports atomic in-place modifications (currently `.zip` only).
+pub fn is_writable_archive(path: &str) -> bool {
+    is_zip_ext(path)
 }
 
 /// Encode an archive entry as a virtual path (`C:\dir\a.zip::sub/file.txt`).
@@ -54,10 +70,10 @@ pub fn archive_target(archive: &str, inner: &str) -> String {
     format!("{clean_arch}{ARCHIVE_SEP}{}", norm_inner(inner))
 }
 
-/// Split an encoded virtual archive path or target (`C:\dir\a.zip::sub/file.txt` or `C:\dir\a.zip::`) into `(archive, inner)`.
+/// Split an encoded virtual archive path or target (`C:\dir\a.zip::sub/file.txt` or `C:\dir\a.tar.gz::`) into `(archive, inner)`.
 pub fn parse_entry_path(path: &str) -> Option<(&str, &str)> {
     let (arch, inner) = path.split_once(ARCHIVE_SEP)?;
-    is_zip_ext(arch).then_some((arch, inner))
+    is_archive_ext(arch).then_some((arch, inner))
 }
 
 /// Parent directory inside an archive (`"a/b/c"` -> `Some("a/b")`, `"a"` -> `Some("")`, `""` -> `None`).
@@ -86,7 +102,8 @@ pub fn inner_join(parent: &str, child: &str) -> String {
 }
 
 /// Resolve a user-supplied or Explorer path into `(archive_on_disk, normalized_inner_dir)` if it
-/// points to an existing `.zip` file or a subfolder inside one (e.g. `C:\a\b.zip` or `C:\a\b.zip\sub`).
+/// points to an existing browsable archive file or a subfolder inside one (e.g. `C:\a\b.zip`,
+/// `C:\a\b.zip\sub`, or `C:\a\b.tar.gz\src`).
 pub fn split_archive_path(path: &str) -> Option<(String, String)> {
     let trimmed = path.trim().trim_matches('"');
     if let Some((arch, inner)) = parse_entry_path(trimmed) {
@@ -97,22 +114,24 @@ pub fn split_archive_path(path: &str) -> Option<(String, String)> {
         return None;
     }
     let disp = crate::raw::display_path(trimmed);
-    let lower = disp.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut start = 0usize;
-    while let Some(rel) = lower[start..].find(".zip") {
-        let end = start + rel + 4;
-        let boundary = end == bytes.len() || matches!(bytes[end], b'\\' | b'/');
-        if boundary {
-            let candidate = &disp[..end];
-            if Path::new(&win_path(Path::new(candidate))).is_file() {
-                let rest = if end < disp.len() { &disp[end + 1..] } else { "" };
-                return Some((candidate.to_string(), norm_inner(rest)));
+    let bytes = disp.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\\' && idx > 0 {
+            let candidate = &disp[..idx];
+            if is_archive_ext(candidate) && Path::new(&win_path(Path::new(candidate))).is_file() {
+                return Some((candidate.to_string(), norm_inner(&disp[idx + 1..])));
             }
         }
-        start = end;
+    }
+    if !disp.is_empty() && is_archive_ext(&disp) && Path::new(&win_path(Path::new(&disp))).is_file() {
+        return Some((disp, String::new()));
     }
     None
+}
+
+/// Alias for `split_archive_path` supporting all browsable archive extensions.
+pub fn split_any_archive_path(path: &str) -> Option<(String, String)> {
+    split_archive_path(path)
 }
 
 fn dos_to_unix(dt: Option<DateTime>) -> i64 {
@@ -751,6 +770,670 @@ fn unpack_limited(from: &Path, into: &Path, max_entries: usize, max_bytes: u64, 
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Universal foreign archive browsing (Windows 11 System32\tar.exe / bsdtar)
+// & encrypted ZIP detection
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TarEntry {
+    raw_name: String,
+    dir: bool,
+    symlink: bool,
+    size: u64,
+    modified: i64,
+}
+
+fn tar_program() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let p = PathBuf::from(root).join("System32").join("tar.exe");
+            if p.is_file() {
+                return p;
+            }
+        }
+        PathBuf::from(r"C:\Windows\System32\tar.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("tar")
+    }
+}
+
+fn tar_command() -> Command {
+    let mut cmd = Command::new(tar_program());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Strictly normalize an archive member path, rejecting `..`, absolute roots, drive prefixes,
+/// alternate data streams (`:`), and NUL bytes.
+fn safe_tar_entry_norm(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains('\0') {
+        return None;
+    }
+    let normalized = name.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return None;
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains(':') {
+            return None;
+        }
+        parts.push(seg);
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn civil_to_unix(y: i64, m: i64, d: i64, hh: i64, mm: i64, ss: i64) -> i64 {
+    if !(1970..=2107).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return 0;
+    }
+    let y_adj = y - (m <= 2) as i64;
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    days * 86400 + hh.clamp(0, 23) * 3600 + mm.clamp(0, 59) * 60 + ss.clamp(0, 59)
+}
+
+fn parse_month(s: &str) -> Option<i64> {
+    let low = s.trim_end_matches('.').to_ascii_lowercase();
+    match low.as_str() {
+        "jan" | "sty" => Some(1),
+        "feb" | "lut" => Some(2),
+        "mar" => Some(3),
+        "apr" | "kwi" => Some(4),
+        "may" | "maj" => Some(5),
+        "jun" | "cze" => Some(6),
+        "jul" | "lip" => Some(7),
+        "aug" | "sie" => Some(8),
+        "sep" | "wrz" => Some(9),
+        "oct" | "paź" | "paz" => Some(10),
+        "nov" | "lis" => Some(11),
+        "dec" | "gru" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_hms(tok: &str) -> Option<(i64, i64, i64)> {
+    let mut it = tok.split(':');
+    let hh: i64 = it.next()?.parse().ok()?;
+    let mm: i64 = it.next()?.parse().ok()?;
+    let ss: i64 = match it.next() {
+        Some(s) => s.parse().ok()?,
+        None => 0,
+    };
+    if it.next().is_some() || !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=59).contains(&ss) {
+        return None;
+    }
+    Some((hh, mm, ss))
+}
+
+fn parse_iso_date(tok: &str) -> Option<(i64, i64, i64)> {
+    let b = tok.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let y: i64 = tok[0..4].parse().ok()?;
+    let m: i64 = tok[5..7].parse().ok()?;
+    let d: i64 = tok[8..10].parse().ok()?;
+    ((1970..=2107).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d)).then_some((y, m, d))
+}
+
+fn parse_year(tok: &str) -> Option<i64> {
+    if tok.len() != 4 || !tok.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let y: i64 = tok.parse().ok()?;
+    (1970..=2107).contains(&y).then_some(y)
+}
+
+fn is_mode_token(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    if b.len() < 9 || b.len() > 12 {
+        return false;
+    }
+    matches!(b[0], b'-' | b'd' | b'l' | b'h' | b'b' | b'c' | b'p' | b's' | b'?') && b[1..9].iter().all(|c| matches!(c, b'r' | b'w' | b'x' | b'-' | b's' | b'S' | b't' | b'T' | b'+' | b'@' | b'.'))
+}
+
+fn infer_year_for_md(month: i64, day: i64, hh: i64, mm: i64) -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let (cur_year, _, _, _, _) = crate::text::civil(now);
+    let cand = civil_to_unix(cur_year, month, day, hh, mm, 0);
+    if now > 0 && cand > now + 86_400 * 2 {
+        civil_to_unix(cur_year - 1, month, day, hh, mm, 0)
+    } else {
+        cand
+    }
+}
+
+fn strip_tar_link_target(raw: &str, mode_first: u8) -> &str {
+    match mode_first {
+        b'l' => raw.split_once(" -> ").map_or(raw, |(name, _)| name),
+        b'h' => raw.split_once(" link to ").map_or(raw, |(name, _)| name),
+        _ => raw,
+    }
+}
+
+/// Parse one verbose line emitted by `tar -tvf -` (supports both Windows `bsdtar` and GNU `tar`).
+fn parse_tar_verbose_line(line: &str) -> Option<TarEntry> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if line.is_empty() {
+        return None;
+    }
+    // Collect up to 12 whitespace-delimited tokens with byte spans so filenames with spaces stay intact.
+    let mut toks: Vec<(&str, usize, usize)> = Vec::with_capacity(12);
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && toks.len() < 12 {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        toks.push((&line[start..i], start, i));
+    }
+    if toks.len() < 6 || !is_mode_token(toks[0].0) {
+        return None;
+    }
+    let mode_first = toks[0].0.as_bytes()[0];
+    let dir_flag = mode_first == b'd';
+    let symlink = matches!(mode_first, b'l' | b'h' | b'b' | b'c' | b'p');
+
+    // Case 1: GNU tar format (`mode owner/group size YYYY-MM-DD HH:MM[:SS] name...`)
+    for idx in 3..toks.len().saturating_sub(1) {
+        if let (Some((y, m, d)), Some((hh, mm, ss))) = (parse_iso_date(toks[idx].0), parse_hms(toks[idx + 1].0)) {
+            let size = toks[idx - 1].0.parse::<u64>().unwrap_or(0);
+            let after = toks[idx + 1].2;
+            let raw = line.get(after..)?.strip_prefix(' ').or_else(|| line.get(after..).map(str::trim_start))?;
+            let raw = strip_tar_link_target(raw, mode_first);
+            if raw.is_empty() {
+                return None;
+            }
+            let dir = dir_flag || (!symlink && raw.ends_with('/'));
+            return Some(TarEntry { raw_name: raw.to_string(), dir, symlink, size, modified: civil_to_unix(y, m, d, hh, mm, ss) });
+        }
+    }
+
+    // Case 2: BSD / Windows bsdtar format (`mode links owner group size Mon DD HH:MM|YYYY name...` or `DD Mon ...`)
+    for idx in 3..toks.len().saturating_sub(2) {
+        let size_ok = toks[idx - 1].0.parse::<u64>().ok();
+        let Some(size) = size_ok else { continue };
+        let t_a = toks[idx].0;
+        let t_b = toks[idx + 1].0;
+        let t_c = toks[idx + 2].0;
+
+        let time_or_year = parse_hms(t_c).map(Ok).or_else(|| parse_year(t_c).map(Err));
+        let Some(ty) = time_or_year else { continue };
+
+        let md = if let (Some(m), Ok(d)) = (parse_month(t_a), t_b.parse::<i64>()) {
+            (1..=31).contains(&d).then_some((m, d))
+        } else if let (Ok(d), Some(m)) = (t_a.parse::<i64>(), parse_month(t_b)) {
+            (1..=31).contains(&d).then_some((m, d))
+        } else if let Ok(d) = t_b.parse::<i64>() {
+            // Fallback for unknown localized month token when day + time/year match cleanly.
+            (t_a.len() <= 5 && (1..=31).contains(&d)).then_some((0, d))
+        } else {
+            None
+        };
+        let Some((m, d)) = md else { continue };
+
+        let after = toks[idx + 2].2;
+        let raw = line.get(after..)?.strip_prefix(' ').or_else(|| line.get(after..).map(str::trim_start))?;
+        let raw = strip_tar_link_target(raw, mode_first);
+        if raw.is_empty() {
+            return None;
+        }
+        let modified = if m == 0 {
+            0
+        } else {
+            match ty {
+                Ok((hh, mm, _)) => infer_year_for_md(m, d, hh, mm),
+                Err(year) => civil_to_unix(year, m, d, 0, 0, 0),
+            }
+        };
+        let dir = dir_flag || (!symlink && raw.ends_with('/'));
+        return Some(TarEntry { raw_name: raw.to_string(), dir, symlink, size, modified });
+    }
+    None
+}
+
+fn run_tar_lines(archive: &Path, args: &[&str]) -> Result<(bool, Vec<String>, String), String> {
+    const MAX_STDOUT_BYTES: usize = 32 << 20;
+    let arch_w = win_path(archive);
+    let file = File::open(&arch_w).map_err(text)?;
+    let mut child = tar_command().args(args).stdin(Stdio::from(file)).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(text)?;
+
+    // Drain stderr concurrently (keeping up to 16 KB) so tar.exe can never deadlock on Windows' 4 KB pipe buffer.
+    let stderr_pipe = child.stderr.take();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut err_buf = Vec::new();
+        if let Some(mut err) = stderr_pipe {
+            let _ = (&mut err).take(16 * 1024).read_to_end(&mut err_buf);
+            let _ = std::io::copy(&mut err, &mut std::io::sink());
+        }
+        String::from_utf8_lossy(&err_buf).trim().to_string()
+    });
+
+    let mut lines = Vec::new();
+    let mut bytes_read = 0usize;
+    let mut overflow = false;
+    if let Some(stdout) = child.stdout.take() {
+        // Cap underlying reader so even a single newline-less line cannot allocate unbounded memory.
+        let mut reader = BufReader::new(stdout.take((MAX_STDOUT_BYTES + 1) as u64));
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let n = match std::io::BufRead::read_until(&mut reader, b'\n', &mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    drop(reader);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stderr_thread.join();
+                    return Err(text(e));
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            bytes_read = bytes_read.saturating_add(n);
+            if bytes_read > MAX_STDOUT_BYTES || lines.len() >= MAX_ENTRIES {
+                overflow = true;
+                break;
+            }
+            let s = String::from_utf8_lossy(&buf);
+            let trimmed = s.trim_end_matches(['\r', '\n']);
+            if !trimmed.is_empty() {
+                lines.push(trimmed.to_string());
+            }
+        }
+    }
+    if overflow {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_thread.join();
+        return Err("Archive has too many items".into());
+    }
+    let status = child.wait().map_err(text)?;
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok((status.success(), lines, stderr))
+}
+
+fn list_tar_entries(archive: &Path) -> Result<(Vec<TarEntry>, bool), String> {
+    let (ok, lines, _) = run_tar_lines(archive, &["-tvf", "-"])?;
+    if ok {
+        let mut parsed = Vec::with_capacity(lines.len());
+        for line in &lines {
+            if let Some(entry) = parse_tar_verbose_line(line) {
+                parsed.push(entry);
+            }
+        }
+        if !parsed.is_empty() || lines.is_empty() {
+            return Ok((parsed, true));
+        }
+    }
+
+    // Fallback to plain `tar -tf -` if verbose formatting was unrecognized.
+    let (ok, lines, stderr) = run_tar_lines(archive, &["-tf", "-"])?;
+    if !ok {
+        return Err(if stderr.is_empty() { "Failed to read archive".into() } else { stderr });
+    }
+    Ok((lines.into_iter().map(|raw_name| TarEntry { dir: raw_name.ends_with('/'), raw_name, symlink: false, size: 0, modified: 0 }).collect(), false))
+}
+
+fn items_from_tar_entries(entries: &[TarEntry], inner: &str) -> Vec<ZipItem> {
+    let prefix = norm_inner(inner);
+    let prefix_slash = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
+    let mut dirs: BTreeMap<String, ZipItem> = BTreeMap::new();
+    let mut files: BTreeMap<String, ZipItem> = BTreeMap::new();
+    for entry in entries {
+        if entry.symlink {
+            continue;
+        }
+        let Some(rel) = safe_tar_entry_norm(&entry.raw_name) else {
+            continue;
+        };
+        let rest = if prefix_slash.is_empty() {
+            rel.as_str()
+        } else if let Some(r) = rel.strip_prefix(&prefix_slash) {
+            r
+        } else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        if let Some((dir_name, _)) = rest.split_once('/') {
+            let key = dir_name.to_lowercase();
+            let item = dirs.entry(key).or_insert_with(|| ZipItem { name: dir_name.to_string(), inner: inner_join(&prefix, dir_name), dir: true, size: 0, compressed: 0, modified: 0 });
+            item.size = item.size.saturating_add(entry.size);
+            item.modified = item.modified.max(entry.modified);
+        } else if entry.dir {
+            let key = rest.to_lowercase();
+            let item = dirs.entry(key).or_insert_with(|| ZipItem { name: rest.to_string(), inner: inner_join(&prefix, rest), dir: true, size: 0, compressed: 0, modified: 0 });
+            item.modified = item.modified.max(entry.modified);
+        } else {
+            let key = rest.to_lowercase();
+            files.insert(key, ZipItem { name: rest.to_string(), inner: inner_join(&prefix, rest), dir: false, size: entry.size, compressed: 0, modified: entry.modified });
+        }
+    }
+    let mut out = Vec::with_capacity(dirs.len() + files.len());
+    out.extend(dirs.into_values());
+    out.extend(files.into_values());
+    out
+}
+
+/// List immediate files and subfolders inside a foreign archive (`.7z`, `.rar`, `.tar`, `.gz`, `.xz`, `.zst`, `.bz2`, `.iso`)
+/// at directory `inner` (`""` for archive root) via Windows 11's built-in `System32\tar.exe`.
+pub fn list_foreign_dir(archive: &Path, inner: &str) -> Result<Vec<ZipItem>, String> {
+    let (entries, _) = list_tar_entries(archive)?;
+    Ok(items_from_tar_entries(&entries, inner))
+}
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn raw_falls_under_target(raw: &str, target: &str) -> bool {
+    let norm = raw.replace('\\', "/");
+    let mut trimmed = norm.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    let trimmed = trimmed.trim_end_matches('/');
+    trimmed == target || trimmed.starts_with(&format!("{target}/"))
+}
+
+fn verify_stage_has_no_symlinks(stage: &Path) -> Result<(), String> {
+    let mut stack = vec![stage.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(win_path(&dir)) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let meta = std::fs::symlink_metadata(win_path(&p)).map_err(text)?;
+            if meta.file_type().is_symlink() {
+                return Err("Archive contains an unsafe link".into());
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extract selected inner files/folders from a foreign archive into `into` via `System32\tar.exe`
+/// (stdin file handle + `--null -T` list of explicit regular files only, zero filename/flag injection,
+/// strict pre-flight & post-extract path and symlink verification).
+pub fn extract_foreign_selected(archive: &Path, entries: &[String], into: &Path) -> Result<Vec<PathBuf>, String> {
+    let targets: Vec<String> = entries.iter().map(|s| norm_inner(s)).filter(|s| !s.is_empty()).collect();
+    if targets.is_empty() {
+        return Ok(vec![]);
+    }
+    let (manifest, verbose_ok) = list_tar_entries(archive)?;
+    let mut matched: Vec<(String, String, String, String, bool)> = Vec::new();
+    let mut archive_has_unsafe = false;
+    let mut total_bytes = 0u64;
+
+    for entry in &manifest {
+        let rel_opt = safe_tar_entry_norm(&entry.raw_name);
+        let is_unsafe_path = rel_opt.is_none();
+        if entry.symlink || is_unsafe_path {
+            archive_has_unsafe = true;
+            for t in &targets {
+                let under_target = match &rel_opt {
+                    Some(rel) => rel == t || rel.starts_with(&format!("{t}/")),
+                    None => raw_falls_under_target(&entry.raw_name, t),
+                };
+                if under_target {
+                    return Err(if entry.symlink { "Archive contains an unsafe link" } else { "Archive contains an unsafe path" }.into());
+                }
+            }
+            continue;
+        }
+        let Some(rel) = rel_opt else { continue };
+        for t in &targets {
+            let hit = rel == *t || rel.starts_with(&format!("{t}/"));
+            if hit {
+                total_bytes = total_bytes.saturating_add(entry.size);
+                if total_bytes > MAX_BYTES {
+                    return Err("Archive is too large".into());
+                }
+                let strip = inner_parent(t).unwrap_or_default();
+                let sub = if strip.is_empty() { rel.clone() } else { rel.strip_prefix(&format!("{strip}/")).unwrap_or(&rel).to_string() };
+                let top = sub.split('/').next().unwrap_or(&sub).to_string();
+                matched.push((entry.raw_name.clone(), rel, sub, top, entry.dir));
+                break;
+            }
+        }
+    }
+    if matched.is_empty() {
+        return Err("Item not found in archive".into());
+    }
+
+    // `bsdtar -T` treats `*`, `?`, `[` as glob wildcards; refuse extraction if any selected file
+    // contains glob characters in an archive that has unsafe entries or lacked verbose mode metadata.
+    let file_entries: Vec<&(String, String, String, String, bool)> = matched.iter().filter(|m| !m.4).collect();
+    let has_glob_file = file_entries.iter().any(|(raw, _, _, _, _)| raw.contains(['*', '?', '[']));
+    if has_glob_file && (archive_has_unsafe || !verbose_ok) {
+        return Err("Archive contains an unsafe path".into());
+    }
+
+    let into_w = win_path(into);
+    std::fs::create_dir_all(&into_w).map_err(text)?;
+    let root = std::fs::canonicalize(&into_w).map_err(text)?;
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage = into.join(format!(".sheen-tar-stage-{}-{seq}", std::process::id()));
+    let stage_w = win_path(&stage);
+    std::fs::create_dir_all(&stage_w).map_err(text)?;
+    let _stage_guard = TempDirGuard(stage_w.clone());
+
+    // Pass ONLY explicit non-directory regular file entries to `--null -T` so `bsdtar` never
+    // recursively extracts directory patterns; matched directories are created directly in Rust.
+    if !file_entries.is_empty() {
+        let list_path = into.join(format!(".sheen-tar-list-{}-{seq}.bin", std::process::id()));
+        let list_w = win_path(&list_path);
+        let mut list_bytes = Vec::new();
+        for (raw_name, _, _, _, _) in &file_entries {
+            if raw_name.contains('\0') {
+                return Err("Archive contains an unsafe path".into());
+            }
+            list_bytes.extend_from_slice(raw_name.as_bytes());
+            list_bytes.push(0);
+        }
+        std::fs::write(&list_w, &list_bytes).map_err(text)?;
+        let _list_guard = TempFileGuard(list_w.clone());
+
+        let arch_w = win_path(archive);
+        let file = File::open(&arch_w).map_err(text)?;
+        let out =
+            tar_command().args(["-xf", "-", "-C"]).arg(&stage).args(["--null", "-T"]).arg(&list_path).stdin(Stdio::from(file)).stdout(Stdio::piped()).stderr(Stdio::piped()).output().map_err(text)?;
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if msg.is_empty() { "Failed to extract archive".into() } else { msg });
+        }
+        verify_stage_has_no_symlinks(&stage)?;
+    }
+
+    let stage_canon = std::fs::canonicalize(&stage_w).map_err(text)?;
+    let mut made_top: Vec<PathBuf> = Vec::new();
+    let mut seen_top: HashSet<String> = HashSet::new();
+    let mut copied_bytes = 0u64;
+
+    for (_, rel, sub, top, is_dir) in &matched {
+        let dst_path = into.join(sub);
+        let dst_w = win_path(&dst_path);
+        if *is_dir {
+            std::fs::create_dir_all(&dst_w).map_err(text)?;
+            let canon = std::fs::canonicalize(&dst_w).map_err(text)?;
+            if !canon.starts_with(&root) {
+                return Err("Archive contains an unsafe path".into());
+            }
+        } else {
+            let src_path = stage.join(rel);
+            let src_w = win_path(&src_path);
+            let Ok(meta) = std::fs::symlink_metadata(&src_w) else { continue };
+            if meta.file_type().is_symlink() {
+                return Err("Archive contains an unsafe link".into());
+            }
+            let src_canon = std::fs::canonicalize(&src_w).map_err(text)?;
+            if !src_canon.starts_with(&stage_canon) {
+                return Err("Archive contains an unsafe path".into());
+            }
+            if meta.is_dir() {
+                std::fs::create_dir_all(&dst_w).map_err(text)?;
+                let canon = std::fs::canonicalize(&dst_w).map_err(text)?;
+                if !canon.starts_with(&root) {
+                    return Err("Archive contains an unsafe path".into());
+                }
+            } else {
+                copied_bytes = copied_bytes.saturating_add(meta.len());
+                if copied_bytes > MAX_BYTES {
+                    return Err("Archive is too large".into());
+                }
+                if let Some(parent) = dst_path.parent() {
+                    let parent_w = win_path(parent);
+                    std::fs::create_dir_all(&parent_w).map_err(text)?;
+                    let canon = std::fs::canonicalize(&parent_w).map_err(text)?;
+                    if !canon.starts_with(&root) {
+                        return Err("Archive contains an unsafe path".into());
+                    }
+                }
+                if let Ok(dst_meta) = std::fs::symlink_metadata(&dst_w) {
+                    if dst_meta.file_type().is_symlink() {
+                        return Err("Destination path is an unsafe link".into());
+                    }
+                    if dst_meta.is_file() {
+                        let _ = std::fs::remove_file(&dst_w);
+                    }
+                }
+                std::fs::rename(&src_w, &dst_w).map_err(text)?;
+            }
+        }
+        if seen_top.insert(top.to_lowercase()) {
+            made_top.push(into.join(top));
+        }
+    }
+    Ok(made_top)
+}
+
+/// Detect whether a `.zip` archive has any encrypted entry (ZIP general-purpose bit 0 set).
+/// Inspects the ZIP Central Directory (including ZIP64) without decoding compressed payloads.
+pub fn is_encrypted_zip(archive: &Path) -> bool {
+    let Ok(mut f) = File::open(win_path(archive)) else { return false };
+    let Ok(file_len) = f.metadata().map(|m| m.len()) else { return false };
+    if file_len < 22 {
+        return false;
+    }
+
+    // Locate End of Central Directory (EOCD) in the last 65,557 bytes.
+    let tail_len = file_len.min(65_557) as usize;
+    let tail_start = file_len - tail_len as u64;
+    let mut tail = vec![0u8; tail_len];
+    if f.seek(SeekFrom::Start(tail_start)).is_err() || f.read_exact(&mut tail).is_err() {
+        return false;
+    }
+    let mut eocd_rel = None;
+    for i in (0..=tail_len.saturating_sub(22)).rev() {
+        if &tail[i..i + 4] == b"PK\x05\x06" {
+            let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
+            if i + 22 + comment_len == tail_len {
+                eocd_rel = Some(i);
+                break;
+            }
+        }
+    }
+    let Some(eocd_i) = eocd_rel else {
+        // Fallback: check minimal local file header at byte 0.
+        let mut lfh = [0u8; 8];
+        if f.seek(SeekFrom::Start(0)).is_ok() && f.read_exact(&mut lfh).is_ok() && &lfh[0..4] == b"PK\x03\x04" {
+            let flags = u16::from_le_bytes([lfh[6], lfh[7]]);
+            return (flags & 0x0001) != 0;
+        }
+        return false;
+    };
+
+    let mut cd_size = u32::from_le_bytes([tail[eocd_i + 12], tail[eocd_i + 13], tail[eocd_i + 14], tail[eocd_i + 15]]) as u64;
+    let mut cd_offset = u32::from_le_bytes([tail[eocd_i + 16], tail[eocd_i + 17], tail[eocd_i + 18], tail[eocd_i + 19]]) as u64;
+
+    // Handle ZIP64 EOCD Locator + ZIP64 EOCD Record when 32-bit fields saturate.
+    if (cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF) && eocd_i >= 20 && &tail[eocd_i - 20..eocd_i - 16] == b"PK\x06\x07" {
+        let z64_off = u64::from_le_bytes(tail[eocd_i - 12..eocd_i - 4].try_into().unwrap_or([0; 8]));
+        let mut z64 = [0u8; 56];
+        if z64_off <= file_len.saturating_sub(56) && f.seek(SeekFrom::Start(z64_off)).is_ok() && f.read_exact(&mut z64).is_ok() && &z64[0..4] == b"PK\x06\x06" {
+            cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap_or([0; 8]));
+            cd_offset = u64::from_le_bytes(z64[48..56].try_into().unwrap_or([0; 8]));
+        }
+    }
+
+    if cd_offset >= file_len || cd_size > file_len - cd_offset {
+        return false;
+    }
+    if f.seek(SeekFrom::Start(cd_offset)).is_err() {
+        return false;
+    }
+    let mut reader = BufReader::new(f);
+    let mut read_so_far = 0u64;
+    let mut seen = 0usize;
+    let mut hdr = [0u8; 46];
+    while read_so_far + 46 <= cd_size && seen < MAX_ENTRIES {
+        if reader.read_exact(&mut hdr).is_err() || &hdr[0..4] != b"PK\x01\x02" {
+            break;
+        }
+        let flags = u16::from_le_bytes([hdr[8], hdr[9]]);
+        if (flags & 0x0001) != 0 {
+            return true;
+        }
+        let name_len = u16::from_le_bytes([hdr[28], hdr[29]]) as u64;
+        let extra_len = u16::from_le_bytes([hdr[30], hdr[31]]) as u64;
+        let comment_len = u16::from_le_bytes([hdr[32], hdr[33]]) as u64;
+        let skip = name_len + extra_len + comment_len;
+        let step = 46 + skip;
+        if read_so_far + step > cd_size {
+            break;
+        }
+        if skip > 0 && reader.seek(SeekFrom::Current(skip as i64)).is_err() {
+            break;
+        }
+        read_so_far += step;
+        seen += 1;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,6 +1557,181 @@ mod tests {
         let extracted = extract_selected_with(&z, &["src/renamed_dir".into()], &d.join("partial"), |_, _, _| {}, || false).unwrap();
         assert_eq!(extracted.len(), 1);
         assert_eq!(fs::read_to_string(d.join("partial/renamed_dir/code.rs")).unwrap(), "fn main() {}\n");
+
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn archive_extensions_and_writability() {
+        for ext in ["zip", "7z", "rar", "tar", "gz", "tgz", "xz", "zst", "bz2", "iso"] {
+            let name = format!("C:\\tmp\\bundle.{ext}");
+            assert!(is_archive_ext(&name), "expected archive ext for {name}");
+            assert_eq!(is_writable_archive(&name), ext == "zip");
+            assert_eq!(parse_entry_path(&format!("{name}::dir/file.txt")), Some((name.as_str(), "dir/file.txt")));
+        }
+        assert!(is_archive_ext("archive.TAR.GZ"));
+        assert!(!is_writable_archive("archive.tar.gz"));
+        assert!(!is_archive_ext("readme.txt"));
+        assert_eq!(parse_entry_path("C:\\tmp\\readme.txt::a"), None);
+    }
+
+    #[test]
+    fn tar_verbose_line_parser_handles_bsd_gnu_spaces_and_unsafe_links() {
+        let bsd_dir = parse_tar_verbose_line("drwxrwxrwx  0 0      0           0 Dec 28 14:26 sub/").unwrap();
+        assert!(bsd_dir.dir && !bsd_dir.symlink && bsd_dir.raw_name == "sub/");
+
+        let bsd_file = parse_tar_verbose_line("-rw-rw-rw-  0 0      0        1024 Jan  5  2024 sub/hello world.txt").unwrap();
+        assert!(!bsd_file.dir && !bsd_file.symlink && bsd_file.size == 1024 && bsd_file.raw_name == "sub/hello world.txt");
+        assert_eq!(bsd_file.modified, civil_to_unix(2024, 1, 5, 0, 0, 0));
+
+        let gnu_file = parse_tar_verbose_line("-rw-r--r-- alice/staff   4096 2025-07-04 09:30 dir/my report.pdf").unwrap();
+        assert!(!gnu_file.dir && !gnu_file.symlink && gnu_file.size == 4096 && gnu_file.raw_name == "dir/my report.pdf");
+        assert_eq!(gnu_file.modified, civil_to_unix(2025, 7, 4, 9, 30, 0));
+
+        let link = parse_tar_verbose_line("lrwxrwxrwx  0 0      0           0 Dec 28 14:26 evil -> /etc/passwd").unwrap();
+        assert!(link.symlink && link.raw_name == "evil");
+
+        let hard = parse_tar_verbose_line("hrw-r--r--  0 0      0           0 Dec 28 14:26 nested/hard link to ../../outside").unwrap();
+        assert!(hard.symlink && hard.raw_name == "nested/hard");
+
+        // Safe path normalization rejects traversal, absolute roots, and drive prefixes.
+        assert_eq!(safe_tar_entry_norm("./sub/ok.txt"), Some("sub/ok.txt".into()));
+        assert_eq!(safe_tar_entry_norm("../evil.txt"), None);
+        assert_eq!(safe_tar_entry_norm("sub/../../evil.txt"), None);
+        assert_eq!(safe_tar_entry_norm("/etc/passwd"), None);
+        assert_eq!(safe_tar_entry_norm("C:\\Windows\\win.ini"), None);
+
+        // Directory grouping skips symlinks and unsafe entries.
+        let grouped = items_from_tar_entries(&[bsd_dir, bsd_file, link, TarEntry { raw_name: "../escape.txt".into(), dir: false, symlink: false, size: 9, modified: 0 }], "");
+        assert_eq!(grouped.len(), 1);
+        assert!(grouped[0].dir && grouped[0].name == "sub" && grouped[0].size == 1024);
+    }
+
+    #[test]
+    fn foreign_tar_listing_split_and_selective_extract() {
+        let d = std::env::temp_dir().join(format!("sheen-tar-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("src/nested")).unwrap();
+        fs::write(d.join("src/hello world.txt"), "foreign archive payload").unwrap();
+        fs::write(d.join("src/nested/data.json"), "{\"ok\":true}").unwrap();
+
+        let tar_path = d.join("sample.tar");
+        let status = tar_command().args(["-cf"]).arg(&tar_path).arg("-C").arg(d.join("src")).args(["hello world.txt", "nested"]).status();
+        let Ok(st) = status else {
+            let _ = fs::remove_dir_all(&d);
+            return;
+        };
+        assert!(st.success(), "tar -cf failed");
+
+        let tar_str = tar_path.to_string_lossy().into_owned();
+        assert_eq!(split_archive_path(&tar_str), Some((tar_str.clone(), String::new())));
+        assert_eq!(split_any_archive_path(&format!("{tar_str}\\nested")), Some((tar_str.clone(), "nested".into())));
+
+        let root_items = list_foreign_dir(&tar_path, "").unwrap();
+        assert!(root_items.iter().any(|i| i.dir && i.name == "nested"));
+        assert!(root_items.iter().any(|i| !i.dir && i.name == "hello world.txt" && i.size == 23));
+
+        let nested_items = list_foreign_dir(&tar_path, "nested").unwrap();
+        assert_eq!(nested_items.len(), 1);
+        assert_eq!(nested_items[0].name, "data.json");
+
+        let extracted = extract_foreign_selected(&tar_path, &["nested".into(), "hello world.txt".into()], &d.join("out")).unwrap();
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(fs::read_to_string(d.join("out/hello world.txt")).unwrap(), "foreign archive payload");
+        assert_eq!(fs::read_to_string(d.join("out/nested/data.json")).unwrap(), "{\"ok\":true}");
+
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn encrypted_zip_detection_flags_bit_zero() {
+        let d = std::env::temp_dir().join(format!("sheen-enc-zip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let plain = d.join("plain.zip");
+        {
+            let mut z = ZipWriter::new(File::create(&plain).unwrap());
+            z.start_file("secret.txt", SimpleFileOptions::default().compression_method(CompressionMethod::Stored)).unwrap();
+            std::io::Write::write_all(&mut z, b"plaintext").unwrap();
+            z.finish().unwrap();
+        }
+        assert!(!is_encrypted_zip(&plain));
+
+        // Flip general-purpose bit 0 in Central Directory header (PK\x01\x02 + 8).
+        let mut bytes = fs::read(&plain).unwrap();
+        let cd_pos = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        bytes[cd_pos + 8] |= 0x01;
+        let enc = d.join("encrypted.zip");
+        fs::write(&enc, &bytes).unwrap();
+        assert!(is_encrypted_zip(&enc));
+
+        // Non-ZIP files return false cleanly.
+        let txt = d.join("notes.txt");
+        fs::write(&txt, b"not a zip file").unwrap();
+        assert!(!is_encrypted_zip(&txt));
+        assert!(!is_encrypted_zip(&d.join("missing.zip")));
+
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn push_ustar_entry(buf: &mut Vec<u8>, name: &str, typeflag: u8, linkname: &str, data: &[u8]) {
+        let mut hdr = [0u8; 512];
+        let nb = name.as_bytes();
+        hdr[..nb.len()].copy_from_slice(nb);
+        hdr[100..108].copy_from_slice(b"0000755\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let sz = format!("{:011o}\0", data.len());
+        hdr[124..136].copy_from_slice(sz.as_bytes());
+        hdr[136..148].copy_from_slice(b"14700000000\0");
+        hdr[148..156].fill(b' ');
+        hdr[156] = typeflag;
+        let lb = linkname.as_bytes();
+        hdr[157..157 + lb.len()].copy_from_slice(lb);
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let csum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        let cs = format!("{csum:06o}\0 ");
+        hdr[148..156].copy_from_slice(cs.as_bytes());
+        buf.extend_from_slice(&hdr);
+        if !data.is_empty() {
+            buf.extend_from_slice(data);
+            let pad = (512 - (data.len() % 512)) % 512;
+            buf.resize(buf.len() + pad, 0);
+        }
+    }
+
+    #[test]
+    fn foreign_tar_rejects_dir_containing_escaping_symlink() {
+        let d = std::env::temp_dir().join(format!("sheen-tar-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+
+        let mut tar_bytes = Vec::new();
+        push_ustar_entry(&mut tar_bytes, "nested/", b'5', "", b"");
+        push_ustar_entry(&mut tar_bytes, "nested/ok.txt", b'0', "", b"safe content");
+        push_ustar_entry(&mut tar_bytes, "nested/evil", b'2', "../../outside", b"");
+        tar_bytes.resize(tar_bytes.len() + 1024, 0);
+        let tar_path = d.join("with_symlink.tar");
+        fs::write(&tar_path, &tar_bytes).unwrap();
+
+        // Listing skips the symlink cleanly.
+        let items = list_foreign_dir(&tar_path, "nested").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "ok.txt");
+
+        // Extracting the whole `nested` directory MUST reject because `nested/evil -> ../../outside` is under `nested`.
+        let out_dir = d.join("out_bad");
+        let err = extract_foreign_selected(&tar_path, &["nested".into()], &out_dir).unwrap_err();
+        assert!(err.contains("unsafe link"), "expected unsafe link error, got: {err}");
+        assert!(!out_dir.join("nested/evil").exists());
+
+        // Extracting ONLY the safe sibling file `nested/ok.txt` succeeds without touching the symlink.
+        let out_ok = d.join("out_ok");
+        let made = extract_foreign_selected(&tar_path, &["nested/ok.txt".into()], &out_ok).unwrap();
+        assert_eq!(made, vec![out_ok.join("ok.txt")]);
+        assert_eq!(fs::read_to_string(out_ok.join("ok.txt")).unwrap(), "safe content");
+        assert!(!out_ok.join("evil").exists());
 
         fs::remove_dir_all(&d).unwrap();
     }
