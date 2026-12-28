@@ -1,12 +1,13 @@
 //! Measuring: processes, processor, memory, disks, network, graphics; what starts with Windows; services.
 use sheen_apps::raw::{self, Raw};
 use sheen_apps::tasks::{DiskNow, NetNow, Now, Priority, Proc, Service, ServiceMode, Start};
+use sheen_core::rules::{RuleStore, PRIORITY_ABOVE, PRIORITY_BELOW, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_REALTIME};
 use sheen_platform::stats;
 use sheen_platform::util::{self, reg_bytes, reg_keys, reg_text, reg_u32};
 use sheen_platform::wins;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::windows::io::AsRawHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -33,7 +34,7 @@ const MAX_NAMES: usize = 2048;
 static ECO_DIRTY: AtomicBool = AtomicBool::new(false);
 static SUSPENDED: Mutex<Option<HashSet<(u32, u64)>>> = Mutex::new(None);
 
-/// What stays the same for as long as a process lives (plus incrementally refreshed `eco`).
+/// What stays the same for as long as a process lives (plus incrementally refreshed `eco` & `priority`).
 #[derive(Clone)]
 struct Known {
     created: u64,
@@ -41,6 +42,7 @@ struct Known {
     name: String,
     cmd: String,
     eco: bool,
+    priority: Option<u8>,
     eco_tick: u64,
 }
 
@@ -426,6 +428,7 @@ impl Sampler {
                 threads: r.threads,
                 handles: r.handles,
                 eco: k.eco,
+                priority: k.priority,
                 suspended: susp.contains(&(r.pid, r.created)),
             });
         }
@@ -464,13 +467,15 @@ impl Sampler {
             admin: *self.admin.get_or_insert_with(|| wins::elevated(std::process::id())),
         }
     }
-    /// Its file, command line, name, and incrementally cached `eco` state by `(pid, created_ft)`.
+    /// Its file, command line, name, and incrementally cached `eco` / `priority` state by `(pid, created_ft)`.
     fn known(&mut self, r: &Raw, eco_dirty: bool) -> (Known, bool) {
         let tick = self.tick;
         if let Some(k) = self.known.get_mut(&r.pid).filter(|k| k.created == r.created) {
-            // Query eco incrementally (on dirty signal or staggered 1/16th slice) instead of OpenProcess on all ~300 PIDs every second.
+            // Query eco & priority incrementally (on dirty signal or staggered 1/16th slice) instead of OpenProcess on all ~300 PIDs every second.
             if r.pid > 4 && (eco_dirty || (tick.saturating_sub(k.eco_tick) >= 16 && (r.pid % 16) as u64 == (tick % 16))) {
-                k.eco = eco(r.pid);
+                let (eco_now, prio_now) = eco_and_priority(r.pid);
+                k.eco = eco_now;
+                k.priority = prio_now;
                 k.eco_tick = tick;
             }
             return (k.clone(), true);
@@ -495,8 +500,8 @@ impl Sampler {
         } else {
             self.names.get_or_insert(exe.to_lowercase(), |_| wins::describe(&exe))
         };
-        let eco_now = if r.pid > 4 { eco(r.pid) } else { false };
-        let k = Known { created: r.created, exe, name, cmd, eco: eco_now, eco_tick: tick };
+        let (eco_now, prio_now) = if r.pid > 4 { eco_and_priority(r.pid) } else { (false, None) };
+        let k = Known { created: r.created, exe, name, cmd, eco: eco_now, priority: prio_now, eco_tick: tick };
         self.known.insert(r.pid, k.clone());
         (k, false)
     }
@@ -629,10 +634,42 @@ fn open<T>(pid: u32, rights: PROCESS_ACCESS_RIGHTS, f: impl FnOnce(HANDLE) -> Re
         r
     }
 }
-fn eco(pid: u32) -> bool {
-    let mut s = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ..Default::default() };
-    open(pid, PROCESS_QUERY_LIMITED_INFORMATION, |p| unsafe { GetProcessInformation(p, ProcessPowerThrottling, &mut s as *mut _ as _, size_of_val(&s) as u32) }).is_ok()
-        && s.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0
+pub fn rules_path() -> PathBuf {
+    util::data_dir().join("process_rules.json")
+}
+pub fn load_rules() -> RuleStore {
+    RuleStore::load(&rules_path())
+}
+pub fn save_rules(store: &RuleStore) -> std::io::Result<()> {
+    store.save(&rules_path())
+}
+pub fn mark_eco_dirty() {
+    ECO_DIRTY.store(true, Ordering::Release);
+}
+pub fn foreground_pid() -> u32 {
+    let fg = wins::foreground();
+    if fg == 0 {
+        0
+    } else {
+        wins::pid(util::hwnd(fg))
+    }
+}
+fn eco_and_priority(pid: u32) -> (bool, Option<u8>) {
+    open(pid, PROCESS_QUERY_LIMITED_INFORMATION, |p| unsafe {
+        let mut s = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ..Default::default() };
+        let is_eco = GetProcessInformation(p, ProcessPowerThrottling, &mut s as *mut _ as _, size_of_val(&s) as u32).is_ok() && s.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0;
+        let prio = match GetPriorityClass(p) {
+            x if x == IDLE_PRIORITY_CLASS.0 => Some(PRIORITY_LOW),
+            x if x == BELOW_NORMAL_PRIORITY_CLASS.0 => Some(PRIORITY_BELOW),
+            x if x == NORMAL_PRIORITY_CLASS.0 => Some(PRIORITY_NORMAL),
+            x if x == ABOVE_NORMAL_PRIORITY_CLASS.0 => Some(PRIORITY_ABOVE),
+            x if x == HIGH_PRIORITY_CLASS.0 => Some(PRIORITY_HIGH),
+            x if x == REALTIME_PRIORITY_CLASS.0 => Some(PRIORITY_REALTIME),
+            _ => None,
+        };
+        Ok((is_eco, prio))
+    })
+    .unwrap_or((false, None))
 }
 pub fn set_eco(pid: u32, on: bool) -> Result<()> {
     let s = PROCESS_POWER_THROTTLING_STATE {
@@ -662,7 +699,11 @@ pub fn set_priority(pid: u32, to: Priority) -> Result<()> {
         Priority::Below => BELOW_NORMAL_PRIORITY_CLASS,
         Priority::Low => IDLE_PRIORITY_CLASS,
     };
-    open(pid, PROCESS_SET_INFORMATION, |p| unsafe { SetPriorityClass(p, c) })
+    let r = open(pid, PROCESS_SET_INFORMATION, |p| unsafe { SetPriorityClass(p, c) });
+    if r.is_ok() {
+        ECO_DIRTY.store(true, Ordering::Release);
+    }
+    r
 }
 pub fn is_vital(pid: u32) -> bool {
     if pid <= 4 || pid == std::process::id() {

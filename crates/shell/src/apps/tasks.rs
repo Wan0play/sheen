@@ -2,14 +2,16 @@
 use super::window::{self, App, Errand, Kind};
 use super::{hand, procs, Link};
 use sheen_apps::raw;
-use sheen_apps::tasks::{Ask, LockInfo, Msg, ProcConn, Tasks};
+use sheen_apps::tasks::{Ask, LockInfo, Msg, Priority, ProcConn, Tasks};
 use sheen_apps::ui::{Input, Out};
 use sheen_apps::{Canvas, Palette, Picture};
-use sheen_platform::{locker, netproc, util, wins};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use sheen_core::rules::{BalanceTracker, ProcSample, RuleStore, RunawayAlert, RunawayTracker};
+use sheen_platform::{live_ops, locker, netproc, util, wins};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -19,6 +21,8 @@ pub const ID: &str = "Sheen.Tasks";
 pub const LOCK_COPYDATA: usize = 0x544C_4B01;
 const KEPT: &str = "tasks.json";
 
+const RUNAWAY_SUSTAIN_SECS: u64 = 30;
+
 struct TasksApp {
     t: Tasks,
     link: Link<Msg>,
@@ -27,19 +31,136 @@ struct TasksApp {
     now: Sender<()>,
     seen: Arc<AtomicBool>,
     gpu_index: Arc<AtomicUsize>,
+    rules: Arc<Mutex<RuleStore>>,
+    rules_gen: Arc<AtomicU64>,
+    foreground_balance: Arc<AtomicBool>,
+}
+
+struct GuardCfg {
+    enabled: bool,
+    ram_gb: f32,
+    cpu_pct: f32,
 }
 
 /// Measures once a second, but not while nobody can see it.
-fn measure(link: Link<Msg>, now: Receiver<()>, seen: Arc<AtomicBool>, gpu_index: Arc<AtomicUsize>) {
+#[allow(clippy::too_many_arguments)]
+fn measure(
+    link: Link<Msg>,
+    now: Receiver<()>,
+    seen: Arc<AtomicBool>,
+    gpu_index: Arc<AtomicUsize>,
+    rules: Arc<Mutex<RuleStore>>,
+    rules_gen: Arc<AtomicU64>,
+    foreground_balance: Arc<AtomicBool>,
+    guard_cfg: GuardCfg,
+) {
     util::thread("measure", move || {
         let mut s = procs::Sampler::default();
+        let mut applied_pids: HashMap<u32, String> = HashMap::new();
+        let mut cached_rules = rules.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut seen_gen = rules_gen.load(Acquire);
+        let mut runaway = RunawayTracker::new();
+        let mut last_runaway: Option<RunawayAlert> = None;
+        let mut balance = BalanceTracker::new();
+        let started = Instant::now();
+        let my_pid = std::process::id();
+
         loop {
             if seen.load(Relaxed) {
                 s.gpu_index = gpu_index.load(Relaxed);
-                link.send(Msg::Now(Box::new(s.read())));
+                let sample = s.read();
+
+                let cur_gen = rules_gen.load(Acquire);
+                let rules_changed = cur_gen != seen_gen;
+                if rules_changed {
+                    cached_rules = rules.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    seen_gen = cur_gen;
+                }
+
+                // Apply persisted ProcessRules to newly seen PIDs (and matching live PIDs after edits).
+                let alive: HashSet<u32> = sample.procs.iter().map(|p| p.pid).collect();
+                applied_pids.retain(|pid, _| alive.contains(pid));
+                if !cached_rules.rules.is_empty() {
+                    let mut changed_any = false;
+                    for p in &sample.procs {
+                        if p.vital || p.pid <= 4 || p.pid == my_pid {
+                            continue;
+                        }
+                        let exe_key = if p.exe.is_empty() { p.name.as_str() } else { p.exe.as_str() };
+                        let newly_seen = applied_pids.get(&p.pid).is_none_or(|prev| !prev.eq_ignore_ascii_case(exe_key));
+                        if newly_seen || rules_changed {
+                            if let Some(rule) = cached_rules.find(exe_key) {
+                                if live_ops::apply_process_rule(p.pid, rule) {
+                                    changed_any = true;
+                                }
+                            }
+                            applied_pids.insert(p.pid, exe_key.to_string());
+                        }
+                    }
+                    if changed_any {
+                        procs::mark_eco_dirty();
+                    }
+                } else {
+                    for p in &sample.procs {
+                        let exe_key = if p.exe.is_empty() { p.name.as_str() } else { p.exe.as_str() };
+                        applied_pids.entry(p.pid).or_insert_with(|| exe_key.to_string());
+                    }
+                }
+
+                // Feed RunawayTracker and Foreground BalanceTracker.
+                let fg_pid = procs::foreground_pid();
+                let proc_samples: Vec<ProcSample> = sample
+                    .procs
+                    .iter()
+                    .map(|p| ProcSample {
+                        pid: p.pid,
+                        exe: if p.exe.is_empty() { p.name.clone() } else { p.exe.clone() },
+                        name: p.name.clone(),
+                        ram_bytes: p.memory,
+                        cpu_pct: p.cpu * 100.0,
+                        vital: p.vital || p.pid <= 4 || p.pid == my_pid,
+                    })
+                    .collect();
+
+                if guard_cfg.enabled {
+                    let alert = runaway.update(&proc_samples, fg_pid, started.elapsed().as_secs(), guard_cfg.ram_gb, guard_cfg.cpu_pct, RUNAWAY_SUSTAIN_SECS);
+                    if alert != last_runaway {
+                        last_runaway = alert.clone();
+                        link.send(Msg::Runaway(alert));
+                    }
+                } else if last_runaway.take().is_some() {
+                    link.send(Msg::Runaway(None));
+                }
+
+                let restore_pid = |pid: u32| {
+                    let restored_by_rule = proc_samples.iter().find(|ps| ps.pid == pid).and_then(|ps| cached_rules.find(&ps.exe)).is_some_and(|rule| live_ops::apply_process_rule(pid, rule));
+                    if !restored_by_rule {
+                        let _ = procs::set_priority(pid, Priority::Normal);
+                    }
+                };
+                if foreground_balance.load(Relaxed) {
+                    let plan = balance.update_with_rules(&proc_samples, fg_pid, &cached_rules);
+                    for pid in plan.lower_pids {
+                        let _ = procs::set_priority(pid, Priority::Below);
+                    }
+                    for pid in plan.restore_pids {
+                        restore_pid(pid);
+                    }
+                } else {
+                    for pid in balance.clear() {
+                        restore_pid(pid);
+                    }
+                }
+
+                link.send(Msg::Now(Box::new(sample)));
             }
             match now.recv_timeout(Duration::from_millis(1000)) {
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => {
+                    for pid in balance.clear() {
+                        let _ = procs::set_priority(pid, Priority::Normal);
+                    }
+                    return;
+                }
                 Ok(()) => std::thread::sleep(Duration::from_millis(150)),
                 Err(_) => {}
             }
@@ -184,6 +305,48 @@ impl TasksApp {
                     }
                 }))
             }
+            Ask::SaveRule(rule) => {
+                let rules = self.rules.clone();
+                let gen = self.rules_gen.clone();
+                let now = self.now.clone();
+                util::thread("save-rule", move || {
+                    let store = {
+                        let mut g = rules.lock().unwrap_or_else(|e| e.into_inner());
+                        g.upsert(rule);
+                        g.clone()
+                    };
+                    if let Err(e) = procs::save_rules(&store) {
+                        link.send(Msg::Failed(format!("Could not save process rule: {e}")));
+                    } else {
+                        gen.fetch_add(1, Release);
+                        link.send(Msg::Rules(store));
+                        let _ = now.send(());
+                    }
+                });
+            }
+            Ask::DeleteRule(exe) => {
+                let rules = self.rules.clone();
+                let gen = self.rules_gen.clone();
+                let now = self.now.clone();
+                util::thread("delete-rule", move || {
+                    let store = {
+                        let mut g = rules.lock().unwrap_or_else(|e| e.into_inner());
+                        g.remove(&exe);
+                        g.clone()
+                    };
+                    if let Err(e) = procs::save_rules(&store) {
+                        link.send(Msg::Failed(format!("Could not save process rules: {e}")));
+                    } else {
+                        gen.fetch_add(1, Release);
+                        link.send(Msg::Rules(store));
+                        let _ = now.send(());
+                    }
+                });
+            }
+            Ask::SetForegroundBalance(on) => {
+                self.foreground_balance.store(on, Relaxed);
+                let _ = self.now.send(());
+            }
         }
         None
     }
@@ -254,10 +417,22 @@ pub fn run() -> windows::core::Result<()> {
         let seen = Arc::new(AtomicBool::new(true));
         let gpu_index = Arc::new(AtomicUsize::new(0));
         let kept = std::fs::read_to_string(crate::app::file(KEPT)).unwrap_or_default();
-        measure(link.clone(), bell, seen.clone(), gpu_index.clone());
+        let cfg = sheen_core::config::Config::load(&crate::app::file("config.toml"));
+        let initial_rules = procs::load_rules();
+        let rules = Arc::new(Mutex::new(initial_rules.clone()));
+        let rules_gen = Arc::new(AtomicU64::new(0));
+        let mut t = Tasks::new(&kept);
+        t.rules = initial_rules.clone();
+        if !kept.contains("\"foreground_balance\"") {
+            t.foreground_balance = cfg.general.foreground_balance;
+        }
+        let foreground_balance = Arc::new(AtomicBool::new(t.foreground_balance));
+        let guard_cfg = GuardCfg { enabled: cfg.general.runaway_guard, ram_gb: cfg.general.runaway_ram_gb, cpu_pct: cfg.general.runaway_cpu_pct };
+        measure(link.clone(), bell, seen.clone(), gpu_index.clone(), rules.clone(), rules_gen.clone(), foreground_balance.clone(), guard_cfg);
+        link.send(Msg::Rules(initial_rules));
         if let Some(p) = lock_path {
             link.send(Msg::FindLock(p));
         }
-        Box::new(TasksApp { t: Tasks::new(&kept), link, news, now, seen, gpu_index })
+        Box::new(TasksApp { t, link, news, now, seen, gpu_index, rules, rules_gen, foreground_balance })
     })
 }
