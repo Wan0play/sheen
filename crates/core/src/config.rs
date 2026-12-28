@@ -61,6 +61,9 @@ choice!(Units { Celsius, Fahrenheit });
 choice!(Lang { Auto, En, Pl });
 choice!(Size { Normal, Small, Large, Larger });
 choice!(Engine { Google, DuckDuckGo, Bing, Brave });
+choice!(Density { Balanced, Compact, Spacious });
+choice!(TileMode { Floating, MasterStack, ScrollStrip });
+choice!(HudCorner { TopRight, TopLeft, BottomRight, BottomLeft });
 
 impl Size {
     pub fn factor(self) -> f32 {
@@ -139,6 +142,27 @@ const fn yes() -> bool {
 const fn default_night_kelvin() -> u16 {
     3400
 }
+const fn default_sound_volume() -> f32 {
+    0.25
+}
+const fn default_focus_dim_alpha() -> f32 {
+    0.28
+}
+const fn default_runaway_ram_gb() -> f32 {
+    6.0
+}
+const fn default_runaway_cpu_pct() -> f32 {
+    85.0
+}
+const fn default_master_ratio() -> f32 {
+    0.55
+}
+const fn default_tile_gap() -> f32 {
+    8.0
+}
+const fn default_strip_width_pct() -> f32 {
+    0.52
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -187,6 +211,15 @@ pub struct Hotkeys {
     pub snap_right: String,
     pub snap_up: String,
     pub snap_down: String,
+    pub ocr: String,
+    pub eyedropper: String,
+    pub paste_plain: String,
+    pub pin_top: String,
+    pub pip: String,
+    pub hud: String,
+    pub tile_toggle: String,
+    pub tile_scroll_left: String,
+    pub tile_scroll_right: String,
 }
 
 impl Default for Hotkeys {
@@ -206,12 +239,21 @@ impl Default for Hotkeys {
             snap_right: "Win+Right".into(),
             snap_up: "Win+Up".into(),
             snap_down: "Win+Down".into(),
+            ocr: "Win+Shift+T".into(),
+            eyedropper: "Win+Shift+C".into(),
+            paste_plain: "Ctrl+Shift+V".into(),
+            pin_top: "Win+Ctrl+T".into(),
+            pip: "Win+Shift+P".into(),
+            hud: "Win+Shift+O".into(),
+            tile_toggle: "Win+Alt+T".into(),
+            tile_scroll_left: "Win+Alt+Left".into(),
+            tile_scroll_right: "Win+Alt+Right".into(),
         }
     }
 }
 
 impl Hotkeys {
-    pub fn entries(&self) -> [(&'static str, &str); 14] {
+    pub fn entries(&self) -> [(&'static str, &str); 23] {
         [
             ("start", &self.start),
             ("switcher", &self.switcher),
@@ -227,6 +269,15 @@ impl Hotkeys {
             ("snap_right", &self.snap_right),
             ("snap_up", &self.snap_up),
             ("snap_down", &self.snap_down),
+            ("ocr", &self.ocr),
+            ("eyedropper", &self.eyedropper),
+            ("paste_plain", &self.paste_plain),
+            ("pin_top", &self.pin_top),
+            ("pip", &self.pip),
+            ("hud", &self.hud),
+            ("tile_toggle", &self.tile_toggle),
+            ("tile_scroll_left", &self.tile_scroll_left),
+            ("tile_scroll_right", &self.tile_scroll_right),
         ]
     }
 
@@ -254,6 +305,97 @@ impl Hotkeys {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TilingCfg {
+    #[serde(default)]
+    pub mode: TileMode,
+    #[serde(default = "default_master_ratio")]
+    pub master_ratio: f32,
+    #[serde(default = "default_tile_gap")]
+    pub gap: f32,
+    #[serde(default = "default_strip_width_pct")]
+    pub strip_width_pct: f32,
+}
+
+impl Default for TilingCfg {
+    fn default() -> Self {
+        Self { mode: TileMode::Floating, master_ratio: 0.55, gap: 8.0, strip_width_pct: 0.52 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HudCfg {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub corner: HudCorner,
+    #[serde(default = "yes")]
+    pub show_cpu: bool,
+    #[serde(default = "yes")]
+    pub show_gpu: bool,
+    #[serde(default = "yes")]
+    pub show_ram: bool,
+    #[serde(default = "yes")]
+    pub show_net: bool,
+    #[serde(default = "yes")]
+    pub show_clock: bool,
+}
+
+impl Default for HudCfg {
+    fn default() -> Self {
+        Self { enabled: false, corner: HudCorner::TopRight, show_cpu: true, show_gpu: true, show_ram: true, show_net: true, show_clock: true }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotifyRuleCfg {
+    #[serde(default)]
+    pub app: String,
+    #[serde(default)]
+    pub keyword: String,
+    #[serde(default)]
+    pub vip: bool,
+    #[serde(default)]
+    pub mute: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedWindowCfg {
+    #[serde(default)]
+    pub exe: String,
+    #[serde(default)]
+    pub aumid: String,
+    #[serde(default)]
+    pub monitor: usize,
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+    #[serde(default)]
+    pub w: f32,
+    #[serde(default)]
+    pub h: f32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceSessionCfg {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<SavedWindowCfg>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_tabs: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -277,6 +419,14 @@ pub struct Config {
     pub ai: Ai,
     #[serde(default)]
     pub hotkeys: Hotkeys,
+    #[serde(default)]
+    pub tiling: TilingCfg,
+    #[serde(default)]
+    pub hud: HudCfg,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notify_rules: Vec<NotifyRuleCfg>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<WorkspaceSessionCfg>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<Profile>,
 }
@@ -310,6 +460,28 @@ pub struct General {
     pub install_updates: bool,
     #[serde(default = "yes")]
     pub tips_enabled: bool,
+    #[serde(default = "yes")]
+    pub mft_search: bool,
+    #[serde(default = "yes")]
+    pub snippets: bool,
+    #[serde(default = "yes")]
+    pub drag_snap_zones: bool,
+    #[serde(default)]
+    pub focus_dim: bool,
+    #[serde(default = "default_focus_dim_alpha")]
+    pub focus_dim_alpha: f32,
+    #[serde(default = "yes")]
+    pub runaway_guard: bool,
+    #[serde(default = "default_runaway_ram_gb")]
+    pub runaway_ram_gb: f32,
+    #[serde(default = "default_runaway_cpu_pct")]
+    pub runaway_cpu_pct: f32,
+    #[serde(default)]
+    pub foreground_balance: bool,
+    #[serde(default = "yes")]
+    pub live_downloads: bool,
+    #[serde(default = "yes")]
+    pub extensions: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -334,6 +506,14 @@ pub struct Look {
     pub night_kelvin: u16,
     #[serde(default)]
     pub link_brightness: bool,
+    #[serde(default)]
+    pub density: Density,
+    #[serde(default = "yes")]
+    pub adaptive_contrast: bool,
+    #[serde(default)]
+    pub sound_fx: bool,
+    #[serde(default = "default_sound_volume")]
+    pub sound_volume: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -481,6 +661,17 @@ impl Default for General {
             updates: true,
             install_updates: true,
             tips_enabled: true,
+            mft_search: true,
+            snippets: true,
+            drag_snap_zones: true,
+            focus_dim: false,
+            focus_dim_alpha: 0.28,
+            runaway_guard: true,
+            runaway_ram_gb: 6.0,
+            runaway_cpu_pct: 85.0,
+            foreground_balance: false,
+            live_downloads: true,
+            extensions: true,
         }
     }
 }
@@ -500,6 +691,10 @@ impl Default for Look {
             night_light: false,
             night_kelvin: 3400,
             link_brightness: false,
+            density: Density::Balanced,
+            adaptive_contrast: true,
+            sound_fx: false,
+            sound_volume: 0.25,
         }
     }
 }
@@ -646,26 +841,28 @@ impl Config {
                 }
             }
         }
-        let profiles = match t.get("profiles") {
-            None => Vec::new(),
-            Some(v) => match v.as_array() {
-                Some(arr) => arr
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, item)| match item.clone().try_into::<Profile>() {
-                        Ok(p) => Some(p),
-                        Err(e) => {
-                            warnings.push(format!("profiles[{idx}] ignored: {e}"));
-                            None
-                        }
-                    })
-                    .collect(),
-                None => {
-                    warnings.push("profiles is not an array; ignored".into());
-                    Vec::new()
-                }
-            },
-        };
+        fn array<T: for<'a> Deserialize<'a>>(t: &toml::Table, k: &str, warnings: &mut Vec<String>) -> Vec<T> {
+            match t.get(k) {
+                None => Vec::new(),
+                Some(v) => match v.as_array() {
+                    Some(arr) => arr
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, item)| match item.clone().try_into::<T>() {
+                            Ok(x) => Some(x),
+                            Err(e) => {
+                                warnings.push(format!("{k}[{idx}] ignored: {e}"));
+                                None
+                            }
+                        })
+                        .collect(),
+                    None => {
+                        warnings.push(format!("{k} is not an array; ignored"));
+                        Vec::new()
+                    }
+                },
+            }
+        }
         let mut c = Config {
             active_profile: top(&t, "active_profile", &mut warnings),
             hidden_audio: top(&t, "hidden_audio", &mut warnings),
@@ -682,7 +879,11 @@ impl Config {
             feeds: section(&t, "feeds", &mut warnings),
             ai: section(&t, "ai", &mut warnings),
             hotkeys: section(&t, "hotkeys", &mut warnings),
-            profiles,
+            tiling: section(&t, "tiling", &mut warnings),
+            hud: section(&t, "hud", &mut warnings),
+            notify_rules: array(&t, "notify_rules", &mut warnings),
+            workspaces: array(&t, "workspaces", &mut warnings),
+            profiles: array(&t, "profiles", &mut warnings),
         };
         c.repair();
         (c, warnings)
@@ -735,6 +936,13 @@ impl Config {
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.05, 0.95) } else { 0.2 };
         self.look.light = if self.look.light.is_finite() { self.look.light.clamp(0.0, 1.0) } else { 0.8 };
         self.look.night_kelvin = self.look.night_kelvin.clamp(2700, 6500);
+        self.look.sound_volume = if self.look.sound_volume.is_finite() { self.look.sound_volume.clamp(0.0, 1.0) } else { 0.25 };
+        self.general.focus_dim_alpha = if self.general.focus_dim_alpha.is_finite() { self.general.focus_dim_alpha.clamp(0.0, 0.85) } else { 0.28 };
+        self.general.runaway_ram_gb = if self.general.runaway_ram_gb.is_finite() { self.general.runaway_ram_gb.clamp(0.5, 256.0) } else { 6.0 };
+        self.general.runaway_cpu_pct = if self.general.runaway_cpu_pct.is_finite() { self.general.runaway_cpu_pct.clamp(10.0, 100.0) } else { 85.0 };
+        self.tiling.master_ratio = if self.tiling.master_ratio.is_finite() { self.tiling.master_ratio.clamp(0.2, 0.8) } else { 0.55 };
+        self.tiling.gap = if self.tiling.gap.is_finite() { self.tiling.gap.clamp(0.0, 48.0) } else { 8.0 };
+        self.tiling.strip_width_pct = if self.tiling.strip_width_pct.is_finite() { self.tiling.strip_width_pct.clamp(0.2, 1.0) } else { 0.52 };
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
@@ -913,5 +1121,143 @@ codex = "hidden"
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].0, "clipboard");
         assert_eq!(conflicts[0].1, "mic_mute");
+    }
+
+    #[test]
+    fn legacy_v121_toml_deserializes_with_all_v20_defaults_intact() {
+        let legacy_v121 = r#"
+[general]
+language = "en"
+name = "Ada"
+size = "normal"
+replace_taskbar = true
+win_key = true
+alt_tab = true
+media_keys = true
+clips_key = true
+files_app = true
+folders = true
+uploads = true
+tasks_app = true
+clock = "h24"
+week_starts_monday = true
+welcomed = true
+updates = true
+install_updates = false
+tips_enabled = true
+
+[look]
+theme = "dark"
+glass = "live"
+tint = 0.22
+light = 0.75
+accent = ""
+font = ""
+style = "springy"
+speed = "normal"
+marquee = true
+album_colour = true
+night_light = false
+night_kelvin = 3400
+link_brightness = false
+
+[bar]
+edge = "bottom"
+order = ["disk", "memory", "cpu", "status", "pill", "apps", "ai"]
+all_screens = true
+apps_on = "everywhere"
+floating_panels = false
+hide = "never"
+reserve_space = true
+icon_size = 26.0
+magnify = true
+middle_click_closes = false
+labels = true
+disk = "free"
+hidden_apps = []
+tray_pins = []
+bar_gestures = true
+
+[hotkeys]
+start = "Win"
+switcher = "Alt+Tab"
+clipboard = "Win+V"
+files = "Win+E"
+tasks = "Ctrl+Shift+Esc"
+quick = "Win+A"
+home = "Win+B"
+search = "Win+S"
+shortcuts = "Win+/"
+mic_mute = "Win+Shift+M"
+snap_left = "Win+Left"
+snap_right = "Win+Right"
+snap_up = "Win+Up"
+snap_down = "Win+Down"
+"#;
+        let (c, warnings) = Config::parse_with_warnings(legacy_v121);
+        assert!(warnings.is_empty(), "legacy v1.2.1 config produced warnings: {warnings:?}");
+
+        // Existing v1.2.1 values are preserved
+        assert_eq!(c.general.name, "Ada");
+        assert!(!c.general.install_updates);
+        assert_eq!(c.look.theme, Theme::Dark);
+        assert!((c.look.tint - 0.22).abs() < 1e-6);
+
+        // New Look defaults
+        assert_eq!(c.look.density, Density::Balanced);
+        assert!(c.look.adaptive_contrast);
+        assert!(!c.look.sound_fx);
+        assert!((c.look.sound_volume - 0.25).abs() < 1e-6);
+
+        // New Hotkeys defaults & 23 entries with zero conflicts
+        assert_eq!(c.hotkeys.entries().len(), 23);
+        assert!(c.hotkeys.conflicts().is_empty());
+        assert_eq!(c.hotkeys.ocr, "Win+Shift+T");
+        assert_eq!(c.hotkeys.eyedropper, "Win+Shift+C");
+        assert_eq!(c.hotkeys.paste_plain, "Ctrl+Shift+V");
+        assert_eq!(c.hotkeys.pin_top, "Win+Ctrl+T");
+        assert_eq!(c.hotkeys.pip, "Win+Shift+P");
+        assert_eq!(c.hotkeys.hud, "Win+Shift+O");
+        assert_eq!(c.hotkeys.tile_toggle, "Win+Alt+T");
+        assert_eq!(c.hotkeys.tile_scroll_left, "Win+Alt+Left");
+        assert_eq!(c.hotkeys.tile_scroll_right, "Win+Alt+Right");
+
+        // New General defaults
+        assert!(c.general.mft_search);
+        assert!(c.general.snippets);
+        assert!(c.general.drag_snap_zones);
+        assert!(!c.general.focus_dim);
+        assert!((c.general.focus_dim_alpha - 0.28).abs() < 1e-6);
+        assert!(c.general.runaway_guard);
+        assert!((c.general.runaway_ram_gb - 6.0).abs() < 1e-6);
+        assert!((c.general.runaway_cpu_pct - 85.0).abs() < 1e-6);
+        assert!(!c.general.foreground_balance);
+        assert!(c.general.live_downloads);
+        assert!(c.general.extensions);
+
+        // New Config sub-structs defaults
+        assert_eq!(c.tiling, TilingCfg { mode: TileMode::Floating, master_ratio: 0.55, gap: 8.0, strip_width_pct: 0.52 });
+        assert_eq!(c.hud, HudCfg { enabled: false, corner: HudCorner::TopRight, show_cpu: true, show_gpu: true, show_ram: true, show_net: true, show_clock: true });
+        assert!(c.notify_rules.is_empty());
+        assert!(c.workspaces.is_empty());
+
+        // Round-trip populated v2.0 config sections
+        let mut v2 = c;
+        v2.look.density = Density::Compact;
+        v2.look.sound_fx = true;
+        v2.look.sound_volume = 0.4;
+        v2.tiling = TilingCfg { mode: TileMode::ScrollStrip, master_ratio: 0.6, gap: 12.0, strip_width_pct: 0.55 };
+        v2.hud = HudCfg { enabled: true, corner: HudCorner::BottomLeft, show_cpu: true, show_gpu: false, show_ram: true, show_net: false, show_clock: true };
+        v2.notify_rules.push(NotifyRuleCfg { app: "Discord".into(), keyword: "urgent".into(), vip: true, mute: false });
+        v2.workspaces.push(WorkspaceSessionCfg {
+            name: "Coding".into(),
+            profile: Some("Focus".into()),
+            windows: vec![SavedWindowCfg { exe: "code.exe".into(), aumid: String::new(), monitor: 0, x: 0.0, y: 0.0, w: 0.5, h: 1.0, maximized: false }],
+            files_tabs: vec![r"E:\apps\Sheen".into()],
+        });
+        let saved = toml::to_string_pretty(&v2).unwrap();
+        let (reloaded, w2) = Config::parse_with_warnings(&saved);
+        assert!(w2.is_empty(), "v2.0 round-trip warnings: {w2:?}");
+        assert_eq!(reloaded, v2);
     }
 }

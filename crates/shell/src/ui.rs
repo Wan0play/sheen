@@ -202,7 +202,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         Ui { p, st, c: st.pal, out: Out::default(), ctx }
     }
     #[inline]
-    pub fn read(&self, topic_mask: u32) {
+    pub fn read(&self, topic_mask: u64) {
         self.st.track(topic_mask);
     }
     pub fn style(size: f32, weight: u16, color: Color, align: Align) -> TextStyle {

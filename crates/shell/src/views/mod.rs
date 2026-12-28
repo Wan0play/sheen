@@ -20,39 +20,54 @@ use sheen_compose::painter::Shared;
 
 /// Parts of the state. A view is painted again only when one of its parts changed.
 pub mod topic {
-    pub const CLOCK: u32 = 1;
-    pub const MEDIA: u32 = 1 << 1;
-    pub const SOUND: u32 = 1 << 2;
-    pub const NET: u32 = 1 << 3;
-    pub const POWER: u32 = 1 << 4;
-    pub const STATS: u32 = 1 << 5;
-    pub const APPS: u32 = 1 << 6;
-    pub const ICONS: u32 = 1 << 7;
-    pub const NOTES: u32 = 1 << 8;
-    pub const TRAY: u32 = 1 << 9;
-    pub const WEATHER: u32 = 1 << 10;
-    pub const AGENDA: u32 = 1 << 11;
-    pub const LISTS: u32 = 1 << 12;
-    pub const TIMER: u32 = 1 << 13;
-    pub const SEARCH: u32 = 1 << 14;
-    pub const LIMITS: u32 = 1 << 15;
-    pub const GITHUB: u32 = 1 << 16;
-    pub const SCREEN: u32 = 1 << 17;
-    pub const WALL: u32 = 1 << 18;
-    pub const EDIT: u32 = 1 << 19;
-    pub const PRIVACY: u32 = 1 << 20;
-    pub const PILL: u32 = 1 << 21;
-    pub const VIEW: u32 = 1 << 22;
-    pub const UPDATE: u32 = 1 << 23;
-    pub const PLAYERS: u32 = 1 << 24;
+    pub const CLOCK: u64 = 1;
+    pub const MEDIA: u64 = 1 << 1;
+    pub const SOUND: u64 = 1 << 2;
+    pub const NET: u64 = 1 << 3;
+    pub const POWER: u64 = 1 << 4;
+    pub const STATS: u64 = 1 << 5;
+    pub const APPS: u64 = 1 << 6;
+    pub const ICONS: u64 = 1 << 7;
+    pub const NOTES: u64 = 1 << 8;
+    pub const TRAY: u64 = 1 << 9;
+    pub const WEATHER: u64 = 1 << 10;
+    pub const AGENDA: u64 = 1 << 11;
+    pub const LISTS: u64 = 1 << 12;
+    pub const TIMER: u64 = 1 << 13;
+    pub const SEARCH: u64 = 1 << 14;
+    pub const LIMITS: u64 = 1 << 15;
+    pub const GITHUB: u64 = 1 << 16;
+    pub const SCREEN: u64 = 1 << 17;
+    pub const WALL: u64 = 1 << 18;
+    pub const EDIT: u64 = 1 << 19;
+    pub const PRIVACY: u64 = 1 << 20;
+    pub const PILL: u64 = 1 << 21;
+    pub const VIEW: u64 = 1 << 22;
+    pub const UPDATE: u64 = 1 << 23;
+    pub const PLAYERS: u64 = 1 << 24;
     /// Pictures that somebody waits for. No view names it: a page is painted again when one of them was missing on it.
-    pub const ARRIVED: u32 = 1 << 25;
-    pub const DESKTOPS: u32 = 1 << 26;
-    pub const REMINDERS: u32 = 1 << 27;
-    pub const SHELF: u32 = 1 << 28;
-    pub const CUSTOMIZE: u32 = 1 << 29;
-    pub const HEALTH: u32 = 1 << 30;
-    pub const ALL: u32 = u32::MAX;
+    pub const ARRIVED: u64 = 1 << 25;
+    pub const DESKTOPS: u64 = 1 << 26;
+    pub const REMINDERS: u64 = 1 << 27;
+    pub const SHELF: u64 = 1 << 28;
+    pub const CUSTOMIZE: u64 = 1 << 29;
+    pub const HEALTH: u64 = 1 << 30;
+    // Stage 0 frozen contracts consumed by Stages 2–3 views and hub integration.
+    #[allow(dead_code)]
+    pub const SNIPPETS: u64 = 1 << 31;
+    #[allow(dead_code)]
+    pub const TILING: u64 = 1 << 32;
+    #[allow(dead_code)]
+    pub const PIP: u64 = 1 << 33;
+    #[allow(dead_code)]
+    pub const LIVE_OPS: u64 = 1 << 34;
+    #[allow(dead_code)]
+    pub const HUD: u64 = 1 << 35;
+    #[allow(dead_code)]
+    pub const EXT: u64 = 1 << 36;
+    #[allow(dead_code)]
+    pub const GUARD: u64 = 1 << 37;
+    pub const ALL: u64 = u64::MAX;
 }
 
 /// What a surface is called, for those who cannot see it.
@@ -287,7 +302,7 @@ mod tests {
             move |st, ui| {
                 let mut sample = |w: What| {
                     let sz = size(st, ui.p.shared(), ctx, &w);
-                    let mut mask = 0u32;
+                    let mut mask = 0u64;
                     ui.p.inner(sheen_core::rect(0.0, 0.0, sz.0.max(1.0), sz.1.max(1.0)), |p| {
                         st.begin_track();
                         let mut p_ui = Ui::new(p, st, ctx);
@@ -312,6 +327,26 @@ mod tests {
                 assert_eq!(sample(What::Widget(I::ScreenTime)) & (CLOCK | APPS), CLOCK | APPS);
             },
         );
+    }
+
+    #[test]
+    fn topic_bits_widen_cleanly_above_u32() {
+        use topic::*;
+        let bits = [
+            CLOCK, MEDIA, SOUND, NET, POWER, STATS, APPS, ICONS, NOTES, TRAY, WEATHER, AGENDA, LISTS, TIMER, SEARCH, LIMITS, GITHUB, SCREEN, WALL, EDIT, PRIVACY, PILL, VIEW, UPDATE, PLAYERS, ARRIVED,
+            DESKTOPS, REMINDERS, SHELF, CUSTOMIZE, HEALTH, SNIPPETS, TILING, PIP, LIVE_OPS, HUD, EXT, GUARD,
+        ];
+        let mut combined = 0u64;
+        for b in bits {
+            assert!(b.is_power_of_two(), "topic bit must be a power of two: {b:#x}");
+            assert_eq!(combined & b, 0, "duplicate topic bit: {b:#x}");
+            combined |= b;
+        }
+        assert_eq!(ALL, u64::MAX);
+        let st = test_state();
+        st.begin_track();
+        st.track(SNIPPETS | TILING | PIP | LIVE_OPS | HUD | EXT | GUARD);
+        assert_eq!(st.take_track(), SNIPPETS | TILING | PIP | LIVE_OPS | HUD | EXT | GUARD);
     }
 
     #[test]

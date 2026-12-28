@@ -589,7 +589,7 @@ pub struct State {
     /// Whether the elevated logon scheduled task is registered.
     pub elevated_task: bool,
     /// Topic bits read during the current surface paint pass.
-    pub read_topics: Cell<u32>,
+    pub read_topics: Cell<u64>,
     /// Preserved scroll offset for the Settings navigation sidebar when overflowing.
     pub nav_scroll: Cell<f32>,
 
@@ -744,7 +744,7 @@ impl State {
     }
 
     #[inline]
-    pub fn track(&self, mask: u32) {
+    pub fn track(&self, mask: u64) {
         self.read_topics.set(self.read_topics.get() | mask);
     }
     #[inline]
@@ -752,7 +752,7 @@ impl State {
         self.read_topics.set(0);
     }
     #[inline]
-    pub fn take_track(&self) -> u32 {
+    pub fn take_track(&self) -> u64 {
         self.read_topics.replace(0)
     }
 

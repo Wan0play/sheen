@@ -264,7 +264,7 @@ pub struct Page {
     pub held: Option<String>,
     /// The pictures it still waits for.
     missing: HashSet<String>,
-    pub topics: u32,
+    pub topics: u64,
     pub out: Out,
 }
 
@@ -834,7 +834,7 @@ pub struct Surface {
     pub what: What,
     key: views::Key,
     /// State topics read during the last paint of this surface.
-    pub topics: u32,
+    pub topics: u64,
     /// The list under the chrome changed since anyone asked: places have new numbers.
     pub swapped: bool,
     pub glass: Glass,
@@ -863,7 +863,7 @@ impl Surface {
         Shape { rect: px(r, cx.scale), radius: views::radius(&self.what, r.h) * cx.scale }
     }
     /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
-    pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
+    pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u64, spring: Option<Spring>) -> Result<()> {
         let key = views::key(cx.st, what);
         let mut change = views::change(&self.key, &key);
         let other = self.what != *what;
