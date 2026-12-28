@@ -401,7 +401,19 @@ impl App {
             }
             Act::Set(f) => {
                 self.set(|c| f(c));
-                self.play_cue(Cue::Click);
+                if !self.cue_played.get() {
+                    let cue = match self.click_role.get() {
+                        Some(crate::ui::Role::Toggle(was_on)) => {
+                            if was_on {
+                                Cue::ToggleOff
+                            } else {
+                                Cue::ToggleOn
+                            }
+                        }
+                        _ => Cue::Click,
+                    };
+                    self.play_cue(cue);
+                }
             }
             Act::TasksEverywhere(on) => {
                 // Windows asks whether this may be changed, so it takes as long as the person does.

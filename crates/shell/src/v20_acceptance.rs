@@ -519,9 +519,48 @@ fn stage3_app_runtime_handlers_and_prior_invariants() {
 
         // Tactile SoundVolume slider drag updates volume and auto-enables sound_fx cleanly.
         app.st.cfg.look.sound_fx = false;
+        app.cues_triggered.borrow_mut().clear();
         app.slide_to(&Slide::SoundVolume, 0.72);
         assert!(app.st.cfg.look.sound_fx);
         assert!((app.st.cfg.look.sound_volume - 0.72).abs() < 0.001);
+        assert_eq!(app.cues_triggered.borrow().as_slice(), &[Cue::ToggleOn], "enabling sound_fx via slider plays ToggleOn once");
+
+        // Direct user clicks/toggles MUST still play even when music is playing, DND is active, or monitor is covered.
+        app.st.track = Some(sheen_platform::media::Track {
+            app: "spotify.exe".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            cover: None,
+            playing: true,
+            position: 0.0,
+            duration: 180.0,
+            at: std::time::Instant::now(),
+            can_next: true,
+            can_prev: true,
+            can_seek: true,
+            sources: 1,
+        });
+        app.st.cfg.alerts.do_not_disturb = true;
+        app.covered.push(mon);
+        app.st.monitor = mon;
+        app.cues_triggered.borrow_mut().clear();
+        app.click_act(crate::ui::Role::Button, Act::Open(What::Settings(Page::Bar)), at);
+        app.click_act(crate::ui::Role::Toggle(false), Act::Set(std::rc::Rc::new(|c| c.bar.magnify = true)), at);
+        app.click_act(crate::ui::Role::Toggle(true), Act::Set(std::rc::Rc::new(|c| c.bar.magnify = false)), at);
+        assert_eq!(app.cues_triggered.borrow().as_slice(), &[Cue::Click, Cue::ToggleOn, Cue::ToggleOff]);
+
+        // Unsolicited background ambient alerts stay suppressed during DND / covered monitor.
+        app.cues_triggered.borrow_mut().clear();
+        app.play_ambient_cue(Cue::Alert);
+        assert!(app.cues_triggered.borrow().is_empty(), "ambient alerts stay suppressed during DND / covered");
+
+        // Disabling tactile sound silences all click cues cleanly.
+        app.st.cfg.look.sound_fx = false;
+        app.click_act(crate::ui::Role::Button, Act::Close, at);
+        assert!(app.cues_triggered.borrow().is_empty());
+        app.st.cfg.alerts.do_not_disturb = false;
+        app.st.track = None;
+        app.covered.clear();
         app.act(Act::ExtReload, at);
 
         // 9. v1.2.1 Settings multi-strip click + v1.1.1 game mode non-regression

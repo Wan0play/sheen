@@ -1,7 +1,7 @@
 //! An ordinary window of Windows, made of the same glass as the bar: it can be moved, snapped, maximised and closed like
 //! any other. Only its frame is ours.
 use super::ink::Ink;
-use sheen_apps::ui::{Cmd, Cursor, Input, Key, Out};
+use sheen_apps::ui::{Cmd, Cursor, Input, Key, Out, Tactile};
 use sheen_apps::{Canvas, Color, Palette, Rect};
 use sheen_compose::gfx::{Gfx, Layer};
 use sheen_compose::glass::{fade, quiet, ui_color};
@@ -412,6 +412,17 @@ impl Host {
             dirty();
         }
         let out = out.unwrap_or_default();
+        if let Some(t) = out.tactile {
+            self.look_again();
+            if self.cfg.look.sound_fx {
+                let cue = match t {
+                    Tactile::Click => sheen_platform::sound_fx::Cue::Click,
+                    Tactile::ToggleOn => sheen_platform::sound_fx::Cue::ToggleOn,
+                    Tactile::ToggleOff => sheen_platform::sound_fx::Cue::ToggleOff,
+                };
+                sheen_platform::sound_fx::play(cue, self.cfg.look.sound_volume, false);
+            }
+        }
         (self.moving, self.at) = (out.moving, out.at);
         let ime_rect = out.ime_rect;
         HITS.with_borrow_mut(|h| {

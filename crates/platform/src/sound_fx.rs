@@ -20,6 +20,8 @@ const PLAY_WAIT_TIMEOUT_MS: u32 = 120;
 /// 20 ms zero-sample wake-up lead-in on cold `waveOutOpen` so Windows audio mixer/DAC fade-in
 /// never swallows the 4.5–8 ms tactile transient.
 const COLD_OPEN_LEAD_IN_SAMPLES: usize = (SAMPLE_RATE as usize) / 50;
+/// 4 ms trailing silence pad so WASAPI-bridged `waveOut` finishes flushing the final samples.
+const TAIL_PAD_SAMPLES: usize = (SAMPLE_RATE as usize) / 250;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cue {
@@ -301,6 +303,7 @@ fn worker_loop(rx: mpsc::Receiver<(Cue, f32)>) {
             scratch.resize(COLD_OPEN_LEAD_IN_SAMPLES, 0);
         }
         scratch.extend(src.iter().map(|&s| ((s as f32 * volume).round().clamp(-32_767.0, 32_767.0)) as i16));
+        scratch.resize(scratch.len() + TAIL_PAD_SAMPLES, 0);
 
         if let Some(ref w) = wave {
             if !w.play_pcm(&event, &mut scratch) {

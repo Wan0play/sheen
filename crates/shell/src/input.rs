@@ -581,7 +581,7 @@ impl App {
                 }
                 let at = At { monitor, slot, from, x, y };
                 match button {
-                    Button::Left => self.act(spot.act, at),
+                    Button::Left => self.click_act(spot.role, spot.act, at),
                     Button::Right => {
                         // The menu is about this one, so the card next to the results should be too.
                         if let Act::Result(i) = spot.act {
@@ -598,15 +598,15 @@ impl App {
                             }
                             _ => spot.alt,
                         };
-                        self.act(act, at);
+                        self.click_act(Role::Button, act, at);
                     }
                     Button::Middle => match spot.act {
-                        Act::App(id) if slot == Slot::Bar(Island::Apps) && self.st.cfg.bar.middle_click_closes => self.act(Act::CloseApp(id), at),
-                        Act::App(id) => self.act(Act::NewWindow(id), at),
-                        Act::Window(w) => self.act(Act::CloseWindow(w), at),
-                        _ if self.st.cfg.bar.bar_gestures && slot == Slot::Bar(Island::Status) => self.act(Act::ToggleDnd, at),
+                        Act::App(id) if slot == Slot::Bar(Island::Apps) && self.st.cfg.bar.middle_click_closes => self.click_act(Role::Button, Act::CloseApp(id), at),
+                        Act::App(id) => self.click_act(Role::Button, Act::NewWindow(id), at),
+                        Act::Window(w) => self.click_act(Role::Button, Act::CloseWindow(w), at),
+                        _ if self.st.cfg.bar.bar_gestures && slot == Slot::Bar(Island::Status) => self.click_act(Role::Button, Act::ToggleDnd, at),
                         _ if self.st.cfg.bar.bar_gestures && slot == Slot::Bar(Island::Pill) && self.st.pill() == Pill::Media => {
-                            self.act(Act::Media(media::Cmd::Toggle), at);
+                            self.click_act(Role::Button, Act::Media(media::Cmd::Toggle), at);
                         }
                         _ => {}
                     },
@@ -1264,8 +1264,9 @@ impl App {
         let Some((s, r)) = self.screens[n].spot(slot, p).map(|(s, r)| (s.clone(), r)) else { return };
         // Shift+F10 opens the normal menu, never the Shift+right click action (End task).
         let act = if menu { s.alt } else { s.act };
+        let role = if menu { Role::Button } else { s.role };
         let (x, y) = if matches!(act, Act::Tray(_) | Act::TrayMenu(_)) { r.center_point() } else { (r.x, r.bottom()) };
-        self.act(act, At { monitor: self.screens[n].m.id, slot, from: r, x, y });
+        self.click_act(role, act, At { monitor: self.screens[n].m.id, slot, from: r, x, y });
     }
     /// Arrow keys on a slider change it.
     fn nudge(&mut self, by: f32) -> bool {

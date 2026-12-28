@@ -304,6 +304,10 @@ pub struct App {
     pub(crate) finished_dl_until: Option<Instant>,
     live_dl_progress: HashMap<String, (u64, Instant)>,
     pub hover_anchor: Option<(isize, f32, f32)>,
+    pub(crate) cue_played: std::cell::Cell<bool>,
+    pub(crate) click_role: std::cell::Cell<Option<crate::ui::Role>>,
+    #[cfg(test)]
+    pub(crate) cues_triggered: std::cell::RefCell<Vec<Cue>>,
     quit: bool,
 }
 
@@ -431,6 +435,10 @@ impl App {
             finished_dl_until: None,
             live_dl_progress: HashMap::new(),
             hover_anchor: None,
+            cue_played: std::cell::Cell::new(false),
+            click_role: std::cell::Cell::new(None),
+            #[cfg(test)]
+            cues_triggered: std::cell::RefCell::new(Vec::new()),
             quit: false,
         };
         keys::set_hotkeys(&a.st.cfg.hotkeys);
@@ -1646,7 +1654,7 @@ impl App {
                         self.live_dl_progress.remove(&dl.path.to_ascii_lowercase());
                     }
                     self.finished_dl_until = Some(now + Duration::from_secs(10));
-                    self.play_cue(Cue::Done);
+                    self.play_ambient_cue(Cue::Done);
                 } else if !dl.path.is_empty() {
                     let k = dl.path.to_ascii_lowercase();
                     match self.live_dl_progress.get_mut(&k) {
@@ -1729,7 +1737,7 @@ impl App {
                         self.st.runaway = next;
                         self.dirty |= topic::GUARD | topic::PILL;
                         if newly_raised {
-                            self.play_cue(Cue::Alert);
+                            self.play_ambient_cue(Cue::Alert);
                         }
                     }
                 } else if self.st.runaway.take().is_some() {
@@ -3337,15 +3345,58 @@ impl App {
     pub fn monitor_scale(&self, mon: isize) -> f32 {
         self.screen(mon).or_else(|| self.screens.first()).map_or(1.0, |s| s.m.scale)
     }
+    /// Tactile sound for direct user interactions (clicks, toggles, buttons, snaps, menus).
+    /// Only suppressed when tactile sound is disabled in Settings (never muted by playing media,
+    /// Do Not Disturb, or background windows).
     pub fn play_cue(&self, cue: Cue) {
+        if !self.st.cfg.look.sound_fx {
+            return;
+        }
+        self.cue_played.set(true);
+        #[cfg(test)]
+        self.cues_triggered.borrow_mut().push(cue);
+        sound_fx::play(cue, self.st.cfg.look.sound_volume, self.run.hands_off);
+    }
+    /// Tactile sound for unsolicited background alerts (finished downloads, runaway guard,
+    /// snoozed reminders), suppressed during games, fullscreen windows, and Do Not Disturb.
+    pub fn play_ambient_cue(&self, cue: Cue) {
         let active_covered = self.covered.contains(&self.st.monitor);
-        let suppressed = !self.st.cfg.look.sound_fx || self.run.hands_off || self.game || active_covered || self.quiet() || self.st.track.as_ref().is_some_and(|t| t.playing);
-        sound_fx::play(cue, self.st.cfg.look.sound_volume, suppressed);
+        if !self.st.cfg.look.sound_fx || self.game || active_covered || self.quiet() {
+            return;
+        }
+        self.cue_played.set(true);
+        #[cfg(test)]
+        self.cues_triggered.borrow_mut().push(cue);
+        sound_fx::play(cue, self.st.cfg.look.sound_volume, self.run.hands_off);
     }
     /// Immediate tactile preview used when enabling or adjusting sound volume in Settings.
     pub fn play_cue_preview(&self, cue: Cue) {
-        let suppressed = !self.st.cfg.look.sound_fx || self.run.hands_off;
-        sound_fx::play(cue, self.st.cfg.look.sound_volume, suppressed);
+        self.play_cue(cue);
+    }
+    /// Dispatch a user-initiated Spot click/activation and ensure it emits an appropriate
+    /// tactile cue (`ToggleOn`/`ToggleOff` for toggles, `Click` for buttons/tabs/menus) if
+    /// the action did not already play a specialized cue (`Snap`/`Done`/`Alert`).
+    pub fn click_act(&mut self, role: crate::ui::Role, act: Act, at: crate::acts::At) {
+        if matches!(act, Act::None | Act::Slide(_)) {
+            return;
+        }
+        self.cue_played.set(false);
+        self.click_role.set(Some(role));
+        self.act(act, at);
+        self.click_role.set(None);
+        if !self.cue_played.get() {
+            let cue = match role {
+                crate::ui::Role::Toggle(was_on) => {
+                    if was_on {
+                        Cue::ToggleOff
+                    } else {
+                        Cue::ToggleOn
+                    }
+                }
+                _ => Cue::Click,
+            };
+            self.play_cue(cue);
+        }
     }
     pub fn dismiss_live_download(&mut self, key: &str) {
         let before = self.st.live_downloads.len();
@@ -3549,7 +3600,7 @@ impl App {
         for entry in due {
             let n = notify::Note { id: entry.id, app: entry.app, aumid: String::new(), title: entry.title, body: entry.body, at: util::now(), face: None, link: None };
             self.st.toast = Some(Toast { note: n, until: Instant::now() + Duration::from_secs(self.st.cfg.alerts.seconds as u64), to: To::Sender });
-            self.play_cue(Cue::Alert);
+            self.play_ambient_cue(Cue::Alert);
         }
         self.dirty |= topic::NOTES | topic::PILL;
     }

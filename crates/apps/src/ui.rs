@@ -176,6 +176,13 @@ pub struct Memory {
     typed_at: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tactile {
+    Click,
+    ToggleOn,
+    ToggleOff,
+}
+
 /// What the host has to know after a frame.
 #[derive(Default)]
 pub struct Out {
@@ -190,6 +197,7 @@ pub struct Out {
     pub maximize: Option<Rect>,
     pub cmds: Vec<Cmd>,
     pub ime_rect: Option<Rect>,
+    pub tactile: Option<Tactile>,
     tip: Option<(Rect, String)>,
 }
 
@@ -307,6 +315,9 @@ impl<'a> Ui<'a> {
         let click = mine && over && self.i.release[0];
         if mine && !self.i.down[0] {
             self.m.active = None;
+        }
+        if click && self.out.tactile.is_none() {
+            self.out.tactile = Some(Tactile::Click);
         }
         self.solid(r, over);
         Hit { over, held: mine && over && self.i.down[0], click, right: over && self.i.release[1], middle: over && self.i.release[2], double: over && self.i.double }
@@ -494,6 +505,9 @@ impl<'a> Ui<'a> {
         let k = self.go(nth(i, 1), if h.held { 1.0 } else { 0.0 }, 24.0) * 3.0;
         let x = r.x + 10.5 + t * (r.w - 21.0);
         self.c.fill(rect(x - 7.0 - k * if on { 1.0 } else { 0.0 }, r.cy() - 7.0, 14.0 + k, 14.0), 7.0, Color::WHITE.mix(self.p.on_accent, t));
+        if h.click {
+            self.out.tactile = Some(if on { Tactile::ToggleOff } else { Tactile::ToggleOn });
+        }
         h.click
     }
 
@@ -1177,6 +1191,45 @@ mod tests {
             // Verify physical-pixel snapping of the card's y coordinate (20.3 * 1.5 = 30.45 -> 30 / 1.5 = 20.0).
             assert!((rec.clips[0].y * scale - (rec.clips[0].y * scale).round()).abs() < 1e-4);
             assert!(rec.clips[0].h < 16.0, "sheen clip must stay inside the top corner inset");
+        }
+
+        // Clicking a button emits Tactile::Click; clicking a toggle emits ToggleOn / ToggleOff.
+        let p = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2);
+        let mut mem = Memory::default();
+        let mut rec = Rec::default();
+        let btn_r = rect(20.0, 20.0, 100.0, 32.0);
+        let press_i = Input { now: 1.0, dt: 0.016, inside: true, focused: true, mouse: (50.0, 36.0), press: [true, false, false], down: [true, false, false], ..Default::default() };
+        let rel_i = Input { now: 1.05, dt: 0.016, inside: true, focused: true, mouse: (50.0, 36.0), release: [true, false, false], ..Default::default() };
+        {
+            let mut ui = Ui::new(&mut rec, &press_i, &mut mem, &p, (300.0, 200.0));
+            assert!(!ui.button("tactile_btn", btn_r, "Go", true, true));
+            assert_eq!(ui.out.tactile, None);
+        }
+        {
+            let mut ui = Ui::new(&mut rec, &rel_i, &mut mem, &p, (300.0, 200.0));
+            assert!(ui.button("tactile_btn", btn_r, "Go", true, true));
+            assert_eq!(ui.out.tactile, Some(Tactile::Click));
+        }
+        let tog_r = rect(20.0, 80.0, 44.0, 28.0);
+        let t_press = Input { mouse: (42.0, 94.0), ..press_i.clone() };
+        let t_rel = Input { mouse: (42.0, 94.0), ..rel_i.clone() };
+        {
+            let mut ui = Ui::new(&mut rec, &t_press, &mut mem, &p, (300.0, 200.0));
+            assert!(!ui.toggle(id("tactile_tog"), tog_r, false));
+        }
+        {
+            let mut ui = Ui::new(&mut rec, &t_rel, &mut mem, &p, (300.0, 200.0));
+            assert!(ui.toggle(id("tactile_tog"), tog_r, false));
+            assert_eq!(ui.out.tactile, Some(Tactile::ToggleOn));
+        }
+        {
+            let mut ui = Ui::new(&mut rec, &t_press, &mut mem, &p, (300.0, 200.0));
+            assert!(!ui.toggle(id("tactile_tog"), tog_r, true));
+        }
+        {
+            let mut ui = Ui::new(&mut rec, &t_rel, &mut mem, &p, (300.0, 200.0));
+            assert!(ui.toggle(id("tactile_tog"), tog_r, true));
+            assert_eq!(ui.out.tactile, Some(Tactile::ToggleOff));
         }
     }
 }
