@@ -341,7 +341,7 @@ fn action_glyph(kind: &ActionKind) -> char {
     }
 }
 
-fn draw_action_palette(ui: &mut Ui, a: Rect, target: &ActionTarget, actions: &[ContextAction], selected: usize) {
+pub(crate) fn draw_action_palette(ui: &mut Ui, a: Rect, target: &ActionTarget, actions: &[ContextAction], selected: usize) {
     let (st, c) = (ui.st, ui.c);
     ui.card(a);
     ui.p.stroke(a, 16.0, 1.0, c.accent.alpha(0.45));

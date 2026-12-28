@@ -275,6 +275,22 @@ impl App {
         let transformed = transform_text(raw, t);
         self.paste_kind(StashKind::Text(transformed));
     }
+    /// Write plain text to the clipboard and paste it cleanly into `to` once modifier keys are released.
+    pub fn paste_plain_to(&mut self, plain: String, to: isize) {
+        let k = StashKind::Text(plain);
+        let blocked = to == 0 || !wins::exists(to) || wins::is_shell(wins::pid(util::hwnd(to))) || wins::elevated(wins::pid(util::hwnd(to))) && !wins::elevated(std::process::id());
+        if blocked || self.run.hands_off {
+            if self.put(&k) {
+                self.say(tr("Copied"), "");
+            }
+            return;
+        }
+        if self.shown.panel.is_some() {
+            self.close(false);
+        }
+        self.pasting = Some(Pasting { what: Some(k), to, since: Instant::now(), there: None });
+        self.later(Tick::Paste, 0);
+    }
     fn paste_kind(&mut self, k: StashKind) {
         let to = self.before();
         // Windows does not pass keys on to a program that may do more than we may.

@@ -45,6 +45,20 @@ fn groups(st: &State) -> Vec<(&'static str, Vec<(String, &'static str)>)> {
             ],
         ),
         (
+            tr("Window management"),
+            vec![
+                (hk.ocr.clone(), tr("Screen OCR")),
+                (hk.eyedropper.clone(), tr("Eyedropper")),
+                (hk.paste_plain.clone(), tr("Paste plain text")),
+                (hk.pin_top.clone(), tr("Always on top")),
+                (hk.pip.clone(), tr("Picture-in-Picture")),
+                (hk.hud.clone(), tr("Performance HUD")),
+                (hk.tile_toggle.clone(), tr("Toggle tiling mode")),
+                (hk.tile_scroll_left.clone(), tr("Scroll strip left")),
+                (hk.tile_scroll_right.clone(), tr("Scroll strip right")),
+            ],
+        ),
+        (
             tr("Scroll & middle-click gestures on the bar"),
             vec![
                 ("Status · Scroll".into(), tr("Volume")),

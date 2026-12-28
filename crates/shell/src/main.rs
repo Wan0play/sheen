@@ -168,6 +168,8 @@ fn run(trial: bool, ready_event: Option<String>) {
 
 #[cfg(test)]
 mod v12_tests;
+#[cfg(test)]
+mod v20_acceptance;
 
 #[cfg(test)]
 mod tests {

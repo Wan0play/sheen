@@ -27,7 +27,7 @@ use sheen_platform::wins::{VirtualDesktop, Win};
 use std::sync::Mutex;
 use std::time::Instant;
 
-static APP_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static APP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn test_look() -> SystemLook {
     SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None }

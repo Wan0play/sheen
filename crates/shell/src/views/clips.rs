@@ -95,14 +95,23 @@ pub fn draw(ui: &mut Ui) {
         return ui.empty(a, g::STASH, tr("Nothing here yet"), tr("What you copy waits here for you"));
     }
     if grid(st) {
-        ui.out.body = Some((a, st.clips.len().div_ceil(COLS) as f32 * CELL));
+        if let Some((target, actions, selected)) = &st.action_palette {
+            let side = a.cut_right(a.w * 0.44);
+            a.cut_right(14.0);
+            ui.out.body = Some((a, st.clips.len().div_ceil(COLS) as f32 * CELL));
+            super::start::draw_action_palette(ui, side, target, actions, *selected);
+        } else {
+            ui.out.body = Some((a, st.clips.len().div_ceil(COLS) as f32 * CELL));
+        }
         return;
     }
     let side = a.cut_right(a.w * 0.42);
     a.cut_right(14.0);
     let pins = pins(st);
     ui.out.body = Some((a, st.clips.len() as f32 * ROW + if pins > 0 { HEAD * if pins < st.clips.len() { 2.0 } else { 1.0 } } else { 0.0 }));
-    if let Some(i) = st.clips.get(st.selected).and_then(|id| st.stash.get(*id)) {
+    if let Some((target, actions, selected)) = &st.action_palette {
+        super::start::draw_action_palette(ui, side, target, actions, *selected);
+    } else if let Some(i) = st.clips.get(st.selected).and_then(|id| st.stash.get(*id)) {
         closer(ui, i, side);
     }
 }
@@ -305,7 +314,7 @@ fn transform_label(t: Transform) -> &'static str {
     }
 }
 
-fn clip_action_target(i: &StashItem) -> Option<ActionTarget> {
+pub(crate) fn clip_action_target(i: &StashItem) -> Option<ActionTarget> {
     if i.sensitive && !i.revealed {
         return None;
     }

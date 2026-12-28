@@ -283,7 +283,10 @@ pub fn register() -> Result<()> {
         for name in [CLASS, HOST] {
             let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: name, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() };
             if RegisterClassW(&wc) == 0 {
-                return Err(Error::from_thread());
+                let err = Error::from_thread();
+                if err.code() != HRESULT::from_win32(ERROR_CLASS_ALREADY_EXISTS.0) {
+                    return Err(err);
+                }
             }
         }
         Ok(())

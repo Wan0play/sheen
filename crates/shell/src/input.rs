@@ -391,6 +391,19 @@ impl App {
         };
         if self.soft {
             let over_it = matches!(hit, Some((_, s, _)) if s == Slot::Pop || matches!(s, Slot::Bar(i) if self.panel().and_then(crate::overlay::panel_owner) == Some(i)));
+            let gliding = !over_it
+                && self.pointer.is_some_and(|(w, px, py)| {
+                    self.hover_anchor.filter(|a| a.0 == w).is_some_and(|(_, ax, ay)| {
+                        self.index(w).and_then(|n| self.screens[n].surface(Slot::Pop)).is_some_and(|pop| crate::overlay::pointer_in_safe_corridor((px, py), (ax, ay), pop.rect))
+                    })
+                });
+            if over_it {
+                if let Some((w, px, py)) = self.pointer {
+                    if matches!(hit, Some((_, Slot::Bar(_), _))) {
+                        self.hover_anchor = Some((w, px, py));
+                    }
+                }
+            }
             match (&windows, self.panel()) {
                 (Some(a), Some(What::Windows(b))) if a == b => self.cancel(Tick::Unhover),
                 // From one app to the next without waiting.
@@ -398,20 +411,25 @@ impl App {
                     self.cancel(Tick::Unhover);
                     self.after(Tick::Tip, 60);
                 }
-                _ if over_it => self.cancel(Tick::Unhover),
+                _ if over_it || gliding => self.cancel(Tick::Unhover),
                 _ => self.after(Tick::Unhover, 260),
             }
             if windows.is_none() && spot.as_ref().is_some_and(|s| s.1.is_some()) {
                 self.after(Tick::Tip, rest);
             }
-        } else if self.shown.panel.is_none() && matches!(spot, Some((Act::Open(What::Shot), _))) {
-            // Long enough for a pointer that only passes by.
-            self.after(Tick::Tip, 140);
-        } else if windows.is_some() && self.shown.panel.is_none() {
-            // Pictures of windows are what was asked for by pointing there; a name can wait.
-            self.after(Tick::Tip, if calling { rest } else { 160 });
-        } else if windows.is_none() && spot.is_some_and(|s| s.1.is_some()) {
-            self.after(Tick::Tip, rest);
+        } else {
+            if matches!(hit, Some((_, Slot::Bar(_), _))) {
+                self.hover_anchor = self.pointer;
+            }
+            if self.shown.panel.is_none() && matches!(spot, Some((Act::Open(What::Shot), _))) {
+                // Long enough for a pointer that only passes by.
+                self.after(Tick::Tip, 140);
+            } else if windows.is_some() && self.shown.panel.is_none() {
+                // Pictures of windows are what was asked for by pointing there; a name can wait.
+                self.after(Tick::Tip, if calling { rest } else { 160 });
+            } else if windows.is_none() && spot.is_some_and(|s| s.1.is_some()) {
+                self.after(Tick::Tip, rest);
+            }
         }
     }
     fn hide_tip(&mut self) {
@@ -823,7 +841,7 @@ impl App {
     // Text.
 
     /// The field that has the caret when nothing else does.
-    fn home_field(&self) -> Option<Field> {
+    pub(crate) fn home_field(&self) -> Option<Field> {
         match self.panel()? {
             What::Start => Some(Field::Search),
             What::Clips => Some(Field::Clips),
@@ -938,9 +956,27 @@ impl App {
     pub fn edited(&mut self, f: Field) {
         match f {
             Field::Search => {
-                (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
+                let q = self.st.draft(f).to_string();
+                let ext_match = self.st.cfg.general.extensions && sheen_core::extensions::match_prefix(&self.st.ext_manifests, &q).is_some();
+                if ext_match {
+                    self.st.ext_results.clear();
+                    self.later(Tick::ExtSearch, 140);
+                } else {
+                    self.cancel(Tick::ExtSearch);
+                    self.st.ext_results.clear();
+                }
+                (self.st.results, self.st.selected) = (crate::search::results(&self.st, &q), 0);
                 self.later(Tick::Files, 120);
-                self.dirty |= topic::SEARCH;
+                self.dirty |= topic::SEARCH | topic::EXT;
+            }
+            Field::ActionFilter => {
+                if let Some((_, _, sel)) = &mut self.st.action_palette {
+                    *sel = 0;
+                }
+                self.dirty |= topic::SEARCH | topic::LISTS | topic::VIEW;
+            }
+            Field::NotifySearch => {
+                self.dirty |= topic::NOTES | topic::VIEW;
             }
             Field::Town => self.later(Tick::Towns, 350),
             Field::Filter => self.filter_switcher(),
@@ -980,6 +1016,15 @@ impl App {
                             "snap_right" => hk.snap_right = combo,
                             "snap_up" => hk.snap_up = combo,
                             "snap_down" => hk.snap_down = combo,
+                            "ocr" => hk.ocr = combo,
+                            "eyedropper" => hk.eyedropper = combo,
+                            "paste_plain" => hk.paste_plain = combo,
+                            "pin_top" => hk.pin_top = combo,
+                            "pip" => hk.pip = combo,
+                            "hud" => hk.hud = combo,
+                            "tile_toggle" => hk.tile_toggle = combo,
+                            "tile_scroll_left" => hk.tile_scroll_left = combo,
+                            "tile_scroll_right" => hk.tile_scroll_right = combo,
                             _ => {}
                         }
                     });
@@ -992,6 +1037,60 @@ impl App {
         }
         let menu = self.shown.menu.is_some();
         let searching = self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
+        if self.st.action_palette.is_some() && !menu {
+            match k {
+                VK_ESCAPE | VK_TAB => {
+                    self.act(Act::ActionPaletteClose, self.keyboard());
+                    return;
+                }
+                VK_K if ctrl => {
+                    self.act(Act::ActionPaletteClose, self.keyboard());
+                    return;
+                }
+                VK_UP | VK_DOWN => {
+                    let q = self.st.draft(Field::ActionFilter).to_string();
+                    if let Some((_, actions, sel)) = &mut self.st.action_palette {
+                        let n = sheen_core::actions::filter_actions(actions, &q).len();
+                        if n > 0 {
+                            *sel = (*sel + if k == VK_UP { n - 1 } else { 1 }) % n;
+                            self.dirty |= topic::SEARCH | topic::LISTS | topic::VIEW;
+                        }
+                    }
+                    return;
+                }
+                VK_RETURN => {
+                    let chosen = self.st.action_palette.as_ref().and_then(|(_, actions, sel)| {
+                        let filtered = sheen_core::actions::filter_actions(actions, self.st.draft(Field::ActionFilter));
+                        if filtered.is_empty() {
+                            None
+                        } else {
+                            Some(filtered[(*sel).min(filtered.len() - 1)].kind.clone())
+                        }
+                    });
+                    if let Some(kind) = chosen {
+                        self.act(Act::ActionPaletteRun(kind), self.keyboard());
+                    }
+                    return;
+                }
+                _ => {
+                    if self.edit_key(Field::ActionFilter, k, ctrl, shift) {
+                        self.edited(Field::ActionFilter);
+                    }
+                    return;
+                }
+            }
+        }
+        if !menu && self.focus.is_none() && ((k == VK_TAB && !ctrl && !shift) || (k == VK_K && ctrl)) {
+            let target = match self.panel() {
+                Some(What::Start) if searching => self.st.results.get(self.st.selected).and_then(crate::search::action_target_of),
+                Some(What::Clips) => self.st.clips.get(self.st.selected).and_then(|id| self.st.stash.get(*id)).and_then(crate::views::clips::clip_action_target),
+                _ => None,
+            };
+            if let Some(target) = target {
+                self.act(Act::ActionPaletteOpen(target), self.keyboard());
+                return;
+            }
+        }
         match k {
             VK_ESCAPE if menu => return self.close_menu(),
             VK_ESCAPE => {
@@ -1293,7 +1392,62 @@ impl App {
                     wins::activate(h);
                 }
             }
+            Key::Ocr => self.act(Act::OcrCapture, self.keyboard()),
+            Key::Eyedropper => self.act(Act::Eyedropper, self.keyboard()),
+            Key::PastePlain => self.act(Act::PastePlain, self.keyboard()),
+            Key::PinTop => self.act(Act::PinTopToggle(0), self.keyboard()),
+            Key::Pip => self.act(Act::PipToggle(0), self.keyboard()),
+            Key::Hud => self.act(Act::HudToggle, self.keyboard()),
+            Key::TileToggle => {
+                use sheen_core::config::TileMode;
+                let mon = self.here();
+                let cur = self.st.tile_modes.get(&mon).copied().unwrap_or(self.st.cfg.tiling.mode);
+                let next = match cur {
+                    TileMode::Floating => TileMode::MasterStack,
+                    TileMode::MasterStack => TileMode::ScrollStrip,
+                    TileMode::ScrollStrip => TileMode::Floating,
+                };
+                self.act(Act::TileSetMode(mon, next), At { monitor: mon, ..self.keyboard() });
+            }
+            Key::TileScroll(dir) => {
+                let mon = self.here();
+                self.act(Act::TileScroll(mon, dir), At { monitor: mon, ..self.keyboard() });
+            }
+            Key::Snippet(trigger) => self.expand_global_snippet(&trigger),
         }
+    }
+
+    fn expand_global_snippet(&mut self, trigger: &str) {
+        if self.run.hands_off || !self.st.cfg.general.snippets || self.game {
+            return;
+        }
+        let fg = wins::foreground();
+        if fg == 0 || self.is_own_window(fg) || wins::is_start(fg) {
+            return;
+        }
+        if wins::elevated(wins::pid(util::hwnd(fg))) && !wins::elevated(std::process::id()) {
+            return;
+        }
+        let Some(snip) = self.st.snippets.find_trigger(trigger).cloned() else { return };
+        let clip_text = match clipboard::read(self.link_host()) {
+            Some(clipboard::Clip::Text(t)) => t,
+            _ => String::new(),
+        };
+        let exp = snip.expand(&clip_text, util::local_now());
+        let host = self.link_host();
+        self.play_cue(sheen_platform::sound_fx::Cue::Done);
+        util::thread("snippet-expand", move || {
+            keys::send_backspaces(exp.backspaces);
+            std::thread::sleep(Duration::from_millis(18));
+            if clipboard::write(host, &clipboard::Clip::Text(exp.text)) {
+                std::thread::sleep(Duration::from_millis(12));
+                keys::paste();
+                if exp.cursor_left > 0 {
+                    std::thread::sleep(Duration::from_millis(24));
+                    keys::send_left_arrows(exp.cursor_left);
+                }
+            }
+        });
     }
     fn choose(&mut self, by: isize) {
         let n = self.st.switch.len();
@@ -1422,7 +1576,7 @@ impl App {
         }
         self.after(Tick::Unhover, 1200);
     }
-    fn park_shelf(&mut self, files: Vec<String>, text: Option<String>) {
+    pub(crate) fn park_shelf(&mut self, files: Vec<String>, text: Option<String>) {
         let (label, kind) = if !files.is_empty() {
             let lbl = if files.len() == 1 { std::path::Path::new(&files[0]).file_name().and_then(|n| n.to_str()).unwrap_or(&files[0]).to_string() } else { format!("{} items", files.len()) };
             let is_img = files.len() == 1 && sheen_core::stash::is_picture(&files[0]);

@@ -3,6 +3,43 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.0.0
+
+### Master UI Engine 2.0
+
+- **APCA adaptive contrast & optical polish:** Live glass surfaces automatically protect legibility over bright or dark wallpapers via
+  an optional APCA contrast guard, nested cards compute concentric corner radii, tabular figures keep live clocks/counters/telemetry
+  rock-steady with zero horizontal jitter, diagonal safe-triangle hover corridors keep preview popovers open as you glide into them,
+  and Compact / Normal / Spacious density modes adapt spacing across Settings and panels.
+- **Opt-in tactile sound cues:** Subtle, procedurally synthesized 4–8 ms micro-clicks on toggles, snaps, and alerts (off by default,
+  auto-suppressed during media playback, Do Not Disturb, or fullscreen games).
+
+### Built-in ZIP & Universal Archive Manager
+
+- **First-class archives in Files:** Open `.zip` archives natively and browse/extract `.7z`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`,
+  `.tar.xz`, `.tar.zst`, and `.rar` via Windows' native `tar.exe` with zero third-party DLLs, drag-and-drop extraction, Zip-slip path
+  traversal protection, and seamless Explorer interception.
+
+### 20 Standout Power Features
+
+- **Speed & Capture:** Instant NTFS MFT file search when elevated (with automatic Windows Search fallback), one-shortcut Screen OCR
+  (`Win+Shift+T`) and Clipboard Image OCR via built-in WinRT OCR, a 12× magnified Screen Eyedropper (`Win+Shift+C`) with HEX/RGB/OKLCH
+  readouts, and Global Plain-Text Paste (`Ctrl+Shift+V`).
+- **Command & Workflow:** Universal Contextual Action Palette (`Tab` / `Ctrl+K`) in Start Search and Clipboard History, expanded
+  clipboard transforms (Minify JSON, Decode JWT, Base64 Decode, Clean URL Tracking, Case Cycle), Active Drop Shelf pipelines (Zip All,
+  PNG/JPG conversion, Resize 50%, Strip EXIF, Copy Paths), and Global Text Snippets (`;trigger` expansion anywhere with `{date}`,
+  `{time}`, `{iso}`, `{clip}`, and `{cursor}` tokens).
+- **Window & Focus Mastery:** Shift+Drag Smoked-Glass Snap Zones (adaptive halves/quarters or ultrawide thirds with multi-zone border
+  spanning), Hybrid Auto-Tiling (`Win+Alt+T` cycling Floating, Master-Stack, and `niri`-style Scrollable Strip with `Win+Alt+Left/Right`),
+  Workspace Sessions (snapshot and restore app layouts across monitors), Always-on-Top window pinning (`Win+Ctrl+T`), Floating Live Glass
+  Picture-in-Picture (`Win+Shift+P`), Focus Spotlight Dimmer, and an anti-cheat-safe click-through Smoked-Glass Performance Micro-HUD
+  (`Win+Shift+O`, 0% CPU when hidden).
+- **System Intelligence & Extensions:** Live browser download progress in the Dynamic Pill, passive Claude Code / Codex / custom hook AI
+  agent status indicators, Runaway Process Guard (with Eco / Inspect / Dismiss / safe End actions) & Foreground Balance Advisor with
+  persistent `process_rules.json`, Notification Stacking + Keyword VIP/Mute Rules + Snooze + searchable 24-hour Notification Archive,
+  Quick Look PDF / SVG / Markdown / CSV / JSON / EXIF previews in Files, and a zero-SDK declarative `.toml` Extension System for custom
+  Start search prefixes and bar widgets.
+
 ## 1.2.1
 
 ### Fixed

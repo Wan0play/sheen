@@ -147,6 +147,37 @@ pub enum Msg {
     ChosenIcon(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
+    /// Direct NTFS MFT index readiness & entry count.
+    MftStatus {
+        ready: bool,
+        count: usize,
+    },
+    /// Completed screen OCR or magnified color eyedropper overlay session.
+    CaptureDone(crate::capture::CaptureOutcome),
+    /// Completed off-thread WinRT OCR on a clipboard image file.
+    OcrDone(Result<String, String>),
+    /// Passive browser download progress / completion event.
+    Download(os::live_ops::DownloadActivity),
+    /// Passive AI agent status feed (Claude Code / Codex / Antigravity hooks).
+    AgentsExt(Vec<os::live_ops::AgentActivity>),
+    /// Results of a `.toml` extension search command for a Start query.
+    ExtSearch(String, Vec<sheen_core::extensions::ExtItem>),
+    /// Refreshed bar mini-widget output from a periodic `.toml` extension.
+    ExtWidget(sheen_core::extensions::ExtWidget),
+    /// Completion of an off-thread Shelf or Contextual Action file operation.
+    ShelfOpDone {
+        title: String,
+        body: String,
+        reveal: Option<String>,
+        copy: Option<String>,
+    },
+    /// Window move/size start or end from `MoveWatcher` (for Drag-to-Snap glass zones).
+    Move(os::pip::MoveEvent),
+    /// Lightweight per-process telemetry snapshot for Runaway Guard & Foreground Balance.
+    GuardSample {
+        procs: Vec<sheen_core::rules::ProcSample>,
+        fg_pid: u32,
+    },
 }
 
 /// A way back to the interface's thread, which it wakes up.
@@ -414,14 +445,86 @@ pub fn wallpapers(link: &Link) {
     pool_spawn(move || link.send(Msg::Wallpapers(os::wallpaper::choices(60))));
 }
 
+static MFT_INDEX: OnceLock<Mutex<Option<Arc<os::mft::MftIndex>>>> = OnceLock::new();
+static MFT_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn mft_slot() -> &'static Mutex<Option<Arc<os::mft::MftIndex>>> {
+    MFT_INDEX.get_or_init(|| Mutex::new(None))
+}
+
+/// Lazily starts the non-blocking NTFS MFT/USN index on a background thread when enabled.
+/// Silently reports `ready: false` when unelevated so file search falls back to Windows Search.
+pub fn start_mft(link: &Link) {
+    {
+        let g = mft_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = g.as_ref() {
+            link.send(Msg::MftStatus { ready: idx.is_ready(), count: idx.entry_count() });
+            return;
+        }
+    }
+    let gen = MFT_GEN.fetch_add(1, SeqCst) + 1;
+    let link = link.clone();
+    pool_spawn(move || match os::mft::MftIndex::try_start() {
+        Ok(idx) => {
+            let idx = Arc::new(idx);
+            if MFT_GEN.load(SeqCst) != gen {
+                return;
+            }
+            *mft_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(idx.clone());
+            for _ in 0..800 {
+                if MFT_GEN.load(SeqCst) != gen {
+                    return;
+                }
+                if idx.is_ready() {
+                    link.send(Msg::MftStatus { ready: true, count: idx.entry_count() });
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            link.send(Msg::MftStatus { ready: idx.is_ready(), count: idx.entry_count() });
+        }
+        Err(_) => {
+            link.send(Msg::MftStatus { ready: false, count: 0 });
+        }
+    });
+}
+
+/// Stops and drops the NTFS MFT index off the UI thread.
+pub fn stop_mft() {
+    MFT_GEN.fetch_add(1, SeqCst);
+    let old = mft_slot().lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(idx) = old {
+        pool_spawn(move || drop(idx));
+    }
+}
+
 static QUERY: AtomicU64 = AtomicU64::new(0);
-pub fn files(link: &Link, query: String) {
+pub fn files(link: &Link, query: String, use_mft: bool) {
     let link = link.clone();
     let turn = QUERY.fetch_add(1, SeqCst) + 1;
     pool_spawn(move || {
         const MAX: usize = 8;
         // Something else may be typed in the meantime.
         let current = || QUERY.load(SeqCst) == turn;
+        if use_mft {
+            let idx = mft_slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(idx) = idx.filter(|i| i.is_ready()) {
+                let mut hits: Vec<_> = idx
+                    .search(&query, MAX * 3)
+                    .into_iter()
+                    .filter(|h| {
+                        let low = h.path.to_lowercase();
+                        !low.contains(r"\appdata\") && !low.contains(r"\start menu\") && !low.contains(r"\$recycle.bin\")
+                    })
+                    .collect();
+                hits.truncate(MAX);
+                if !hits.is_empty() && current() {
+                    link.send(Msg::MftStatus { ready: true, count: idx.entry_count() });
+                    link.send(Msg::Files(query, hits));
+                    return;
+                }
+            }
+        }
         let mut hits = os::files::search(&query, MAX).unwrap_or_default();
         if current() {
             link.send(Msg::Files(query.clone(), hits.clone()));
@@ -845,6 +948,412 @@ pub fn import_backup(link: &Link) {
         if let Some(p) = picked {
             let res = std::fs::read_to_string(&p).map_err(|e| e.to_string()).map(|t| sheen_core::config::Config::parse(&t));
             link.send(Msg::ImportedConfig(Box::new(res)));
+        }
+    });
+}
+
+/// Runs the full-screen frozen-frame OCR or 12x magnified Eyedropper overlay off the UI thread.
+pub fn capture(link: &Link, mode: crate::capture::CaptureMode) {
+    let link = link.clone();
+    os::util::thread("capture", move || {
+        // Let any open Sheen panel vanish before freezing the desktop frame.
+        std::thread::sleep(Duration::from_millis(120));
+        let outcome = crate::capture::run_capture(mode);
+        link.send(Msg::CaptureDone(outcome));
+    });
+}
+
+/// Runs offline WinRT OCR on an image file off the UI thread.
+pub fn ocr_file(link: &Link, path: String) {
+    let link = link.clone();
+    pool_spawn(move || {
+        let res = os::ocr::recognize_file(&path).map(|r| r.text);
+        link.send(Msg::OcrDone(res));
+    });
+}
+
+/// Probes passive AI agent activity files (Claude Code / Codex / Antigravity hooks).
+pub fn agents_ext(link: &Link) {
+    let link = link.clone();
+    pool_spawn(move || {
+        link.send(Msg::AgentsExt(os::live_ops::probe_ai_agents()));
+    });
+}
+
+static EXT_QUERY: AtomicU64 = AtomicU64::new(0);
+
+/// Runs a prefix-matched `.toml` extension off-thread with superseding turn cancellation.
+pub fn ext_search(link: &Link, query: String, ext: sheen_core::extensions::ExtensionManifest, arg: String) {
+    let link = link.clone();
+    let turn = EXT_QUERY.fetch_add(1, SeqCst) + 1;
+    pool_spawn(move || {
+        let items = os::live_ops::run_extension(&ext, &arg).unwrap_or_default();
+        if EXT_QUERY.load(SeqCst) == turn {
+            link.send(Msg::ExtSearch(query, items));
+        }
+    });
+}
+
+/// Runs a periodic bar mini-widget `.toml` extension off-thread, supporting both
+/// `{ "label", "detail" }` widget JSON and `{ "items": [{ "title", "subtitle" }] }` JSON.
+pub fn ext_widget(link: &Link, ext: sheen_core::extensions::ExtensionManifest) {
+    let link = link.clone();
+    pool_spawn(move || {
+        if let Some(widget) = run_widget_extension(&ext) {
+            link.send(Msg::ExtWidget(widget));
+        }
+    });
+}
+
+fn run_widget_extension(ext: &sheen_core::extensions::ExtensionManifest) -> Option<sheen_core::extensions::ExtWidget> {
+    use sheen_core::extensions::{parse_output, parse_widget, ExtWidget, DEFAULT_EXT_TIMEOUT_MS, MAX_EXT_OUTPUT_BYTES, MAX_EXT_TIMEOUT_MS};
+    use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{WaitForSingleObject, CREATE_NO_WINDOW};
+
+    if !ext.enabled || ext.command.trim().is_empty() {
+        return None;
+    }
+    let timeout_ms = if ext.timeout_ms == 0 { DEFAULT_EXT_TIMEOUT_MS } else { ext.timeout_ms.min(MAX_EXT_TIMEOUT_MS) } as u32;
+    let mut child = Command::new(ext.command.trim())
+        .args(&ext.args)
+        .env("SHEEN_QUERY", "")
+        .env("SHEEN_EXT_ID", &ext.id)
+        .env("SHEEN_WIDGET", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = (&mut stdout).take((MAX_EXT_OUTPUT_BYTES + 1) as u64);
+        let _ = limited.read_to_end(&mut buf);
+        buf
+    });
+    let wait = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle() as _), timeout_ms) };
+    if wait != WAIT_OBJECT_0 {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let status = child.wait().ok()?;
+    let bytes = reader.join().ok()?;
+    if !status.success() || bytes.len() > MAX_EXT_OUTPUT_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    if let Ok(w) = parse_widget(&ext.id, &text) {
+        return Some(w);
+    }
+    if let Ok(items) = parse_output(&text) {
+        if let Some(first) = items.into_iter().next() {
+            return Some(ExtWidget { id: ext.id.clone(), label: first.title, detail: first.subtitle });
+        }
+    }
+    None
+}
+
+/// Image pipeline operation run off-thread for Drop Shelf or Contextual Action Palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageOp {
+    Convert(os::pdf::ImgFmt),
+    ResizeHalf,
+    StripExif,
+}
+
+fn default_output_dir() -> PathBuf {
+    if let Some(dl) = os::live_ops::downloads_dir() {
+        return dl;
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let desk = PathBuf::from(home).join("Desktop");
+        if desk.is_dir() {
+            return desk;
+        }
+    }
+    std::env::temp_dir()
+}
+
+fn free_file_path(dir: &std::path::Path, stem: &str, ext: &str) -> PathBuf {
+    let base = if ext.is_empty() { stem.to_string() } else { format!("{stem}.{ext}") };
+    let name = sheen_apps::raw::free_name(&base, false, |cand| dir.join(cand).exists());
+    dir.join(name)
+}
+
+fn free_dir_path(dir: &std::path::Path, stem: &str) -> PathBuf {
+    let name = sheen_apps::raw::free_name(stem, true, |cand| dir.join(cand).exists());
+    dir.join(name)
+}
+
+fn fmt_for_path(path: &std::path::Path) -> (os::pdf::ImgFmt, &'static str) {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => (os::pdf::ImgFmt::Jpg, "jpg"),
+        "bmp" => (os::pdf::ImgFmt::Bmp, "bmp"),
+        _ => (os::pdf::ImgFmt::Png, "png"),
+    }
+}
+
+/// Compresses `paths` into a free-named `.zip` archive off-thread (alongside source if `beside`,
+/// otherwise in Downloads/Desktop).
+pub fn zip_paths(link: &Link, paths: Vec<PathBuf>, beside: bool) {
+    let link = link.clone();
+    pool_spawn(move || {
+        let valid: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+        if valid.is_empty() {
+            link.send(Msg::ShelfOpDone { title: tr("That did not work").into(), body: tr("It is no longer there").into(), reveal: None, copy: None });
+            return;
+        }
+        let out_dir = if beside { valid[0].parent().filter(|d| d.is_dir()).map(PathBuf::from).unwrap_or_else(default_output_dir) } else { default_output_dir() };
+        let stem = if valid.len() == 1 {
+            valid[0].file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("Archive").to_string()
+        } else {
+            format!("Sheen {}", date::Date::of(os::util::local_now()).key())
+        };
+        let out = free_file_path(&out_dir, &stem, "zip");
+        match sheen_apps::pack::pack(&valid, &out) {
+            Ok(()) => {
+                let name = out.file_name().and_then(|n| n.to_str()).unwrap_or("archive.zip").to_string();
+                link.send(Msg::ShelfOpDone { title: tr("Finished").into(), body: name, reveal: Some(out.to_string_lossy().into_owned()), copy: None });
+            }
+            Err(e) => {
+                link.send(Msg::ShelfOpDone { title: tr("That did not work").into(), body: e, reveal: None, copy: None });
+            }
+        }
+    });
+}
+
+/// Converts, resizes (50%), or strips EXIF metadata from `paths` off-thread via WIC.
+pub fn convert_images(link: &Link, paths: Vec<PathBuf>, op: ImageOp, beside: bool) {
+    let link = link.clone();
+    pool_spawn(move || {
+        let valid: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+        if valid.is_empty() {
+            link.send(Msg::ShelfOpDone { title: tr("That did not work").into(), body: tr("It is no longer there").into(), reveal: None, copy: None });
+            return;
+        }
+        let mut first_out: Option<PathBuf> = None;
+        let mut done = 0usize;
+        let mut last_err = String::new();
+        for src in &valid {
+            let out_dir = if beside { src.parent().filter(|d| d.is_dir()).map(PathBuf::from).unwrap_or_else(default_output_dir) } else { default_output_dir() };
+            let stem = src.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("image");
+            let (fmt, ext, suffix, max_edge) = match op {
+                ImageOp::Convert(os::pdf::ImgFmt::Png) => (os::pdf::ImgFmt::Png, "png", "", None),
+                ImageOp::Convert(os::pdf::ImgFmt::Jpg) => (os::pdf::ImgFmt::Jpg, "jpg", "", None),
+                ImageOp::Convert(os::pdf::ImgFmt::Bmp) => (os::pdf::ImgFmt::Bmp, "bmp", "", None),
+                ImageOp::ResizeHalf => {
+                    let (fmt, ext) = fmt_for_path(src);
+                    let edge = os::image::load(&src.to_string_lossy(), 0).ok().map(|p| (p.w.max(p.h) / 2).max(16));
+                    (fmt, ext, " 50%", edge)
+                }
+                ImageOp::StripExif => {
+                    let (fmt, ext) = fmt_for_path(src);
+                    (fmt, ext, " clean", None)
+                }
+            };
+            let dst = free_file_path(&out_dir, &format!("{stem}{suffix}"), ext);
+            match os::pdf::convert_image(src, &dst, fmt, max_edge, 0.90) {
+                Ok(()) => {
+                    done += 1;
+                    if first_out.is_none() {
+                        first_out = Some(dst);
+                    }
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        if done > 0 {
+            let label = match (&first_out, done) {
+                (Some(p), 1) => p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string(),
+                _ => sheen_core::i18n::plural(done as u64, "item", "items", ["plik", "pliki", "plików"]),
+            };
+            link.send(Msg::ShelfOpDone { title: tr("Finished").into(), body: label, reveal: first_out.map(|p| p.to_string_lossy().into_owned()), copy: None });
+        } else {
+            link.send(Msg::ShelfOpDone { title: tr("That did not work").into(), body: last_err, reveal: None, copy: None });
+        }
+    });
+}
+
+/// Extracts all entries from a `.zip` or foreign archive (`.7z`, `.rar`, `.tar`, `.gz`, `.xz`, `.zst`, `.iso`) off-thread.
+pub fn extract_archive(link: &Link, archive: PathBuf) {
+    let link = link.clone();
+    pool_spawn(move || {
+        if !archive.is_file() {
+            link.send(Msg::ShelfOpDone { title: tr("That did not work").into(), body: tr("It is no longer there").into(), reveal: None, copy: None });
+            return;
+        }
+        let parent = archive.parent().filter(|d| d.is_dir()).map(PathBuf::from).unwrap_or_else(default_output_dir);
+        let stem = archive.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("Extracted");
+        let dest = free_dir_path(&parent, stem);
+        let arch_str = archive.to_string_lossy().into_owned();
+        let res = if sheen_apps::pack::is_zip_ext(&arch_str) {
+            sheen_apps::pack::unpack(&archive, &dest)
+        } else {
+            sheen_apps::pack::list_foreign_dir(&archive, "").and_then(|items| {
+                let entries: Vec<String> = items.into_iter().map(|it| it.inner).collect();
+                if entries.is_empty() {
+                    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())
+                } else {
+                    sheen_apps::pack::extract_foreign_selected(&archive, &entries, &dest).map(|_| ())
+                }
+            })
+        };
+        match res {
+            Ok(()) => {
+                let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or(stem).to_string();
+                link.send(Msg::ShelfOpDone { title: tr("Finished").into(), body: name, reveal: Some(dest.to_string_lossy().into_owned()), copy: None });
+            }
+            Err(e) => {
+                link.send(Msg::ShelfOpDone { title: tr("That did not work").into(), body: e, reveal: None, copy: None });
+            }
+        }
+    });
+}
+
+/// Computes SHA-256 and SHA-512 checksums off-thread and copies SHA-256 to the clipboard.
+pub fn checksums(link: &Link, path: String) {
+    let link = link.clone();
+    pool_spawn(move || match crate::apps::disk::checksums(&path) {
+        Ok((sha256, _sha512)) => {
+            let short = if sha256.len() > 20 { format!("SHA-256 {}…", &sha256[..16]) } else { format!("SHA-256 {sha256}") };
+            link.send(Msg::ShelfOpDone { title: tr("Checksums").into(), body: short, reveal: None, copy: Some(sha256) });
+        }
+        Err(e) => {
+            link.send(Msg::ShelfOpDone { title: tr("That did not work").into(), body: e, reveal: None, copy: None });
+        }
+    });
+}
+
+#[derive(Default)]
+struct GuardSampler {
+    prev_total: u64,
+    prev_procs: std::collections::HashMap<u32, (u64, u64)>,
+}
+
+fn guard_ft(t: windows::Win32::Foundation::FILETIME) -> u64 {
+    (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
+}
+
+fn sample_processes_for_guard(sampler: &mut GuardSampler) -> Vec<sheen_core::rules::ProcSample> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::{GetProcessTimes, GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    const VITAL_NAMES: &[&str] = &["system", "registry", "secure system", "memory compression", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "lsaiso.exe"];
+
+    let mut sys_i = FILETIME::default();
+    let mut sys_k = FILETIME::default();
+    let mut sys_u = FILETIME::default();
+    unsafe {
+        let _ = GetSystemTimes(Some(&mut sys_i), Some(&mut sys_k), Some(&mut sys_u));
+    }
+    let total = guard_ft(sys_k) + guard_ft(sys_u);
+    let dt = total.saturating_sub(sampler.prev_total);
+    let has_prev = sampler.prev_total != 0 && dt > 0;
+    sampler.prev_total = total;
+
+    let my_pid = std::process::id();
+    let mut next_procs = std::collections::HashMap::with_capacity(sampler.prev_procs.len().max(64));
+    let mut out = Vec::new();
+    let mut buf = [0u16; 512];
+
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return out;
+        };
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut ok = Process32FirstW(snap, &mut entry).is_ok();
+        while ok {
+            let pid = entry.th32ProcessID;
+            if pid > 4 {
+                let name = os::util::text(&entry.szExeFile);
+                let low = name.to_ascii_lowercase();
+                let vital = pid == my_pid || VITAL_NAMES.contains(&low.as_str());
+                if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    let mut mem_c = PROCESS_MEMORY_COUNTERS_EX::default();
+                    let ram_bytes = if GetProcessMemoryInfo(proc_h, &mut mem_c as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32).is_ok() { mem_c.PrivateUsage as u64 } else { 0 };
+                    let (mut a, mut b, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+                    let cpu_pct = if GetProcessTimes(proc_h, &mut a, &mut b, &mut k, &mut u).is_ok() {
+                        let created = guard_ft(a);
+                        let used = guard_ft(k) + guard_ft(u);
+                        let pct = match sampler.prev_procs.get(&pid).copied() {
+                            Some((old_c, old_u)) if has_prev && old_c == created => ((used.saturating_sub(old_u) as f64 / dt as f64) * 100.0).clamp(0.0, 100.0) as f32,
+                            _ => 0.0,
+                        };
+                        next_procs.insert(pid, (created, used));
+                        pct
+                    } else {
+                        0.0
+                    };
+                    let mut len = buf.len() as u32;
+                    let exe = if QueryFullProcessImageNameW(proc_h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok() {
+                        String::from_utf16_lossy(&buf[..len as usize])
+                    } else {
+                        name.clone()
+                    };
+                    let _ = CloseHandle(proc_h);
+                    out.push(sheen_core::rules::ProcSample { pid, exe, name, ram_bytes, cpu_pct, vital });
+                }
+            }
+            ok = Process32NextW(snap, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    sampler.prev_procs = next_procs;
+    out
+}
+
+/// Runs a lightweight off-thread process snapshot for `RunawayTracker` and `BalanceTracker`.
+pub fn guard_sample(link: &Link) {
+    static SAMPLER: OnceLock<Mutex<GuardSampler>> = OnceLock::new();
+    let link = link.clone();
+    pool_spawn(move || {
+        let fg_pid = crate::apps::procs::foreground_pid();
+        let procs = {
+            let mut s = SAMPLER.get_or_init(|| Mutex::new(GuardSampler::default())).lock().unwrap_or_else(|e| e.into_inner());
+            sample_processes_for_guard(&mut s)
+        };
+        link.send(Msg::GuardSample { procs, fg_pid });
+    });
+}
+
+/// Applies Foreground Balance priority transitions off the UI thread.
+pub fn apply_balance_plan(plan: sheen_core::rules::BalancePlan, rules: sheen_core::rules::RuleStore, procs: Vec<sheen_core::rules::ProcSample>) {
+    if plan.lower_pids.is_empty() && plan.restore_pids.is_empty() {
+        return;
+    }
+    pool_spawn(move || {
+        let below = sheen_core::rules::ProcessRule { exe: String::new(), priority: Some(sheen_core::rules::PRIORITY_BELOW), eco: None, affinity: None, auto_balance: true };
+        let normal = sheen_core::rules::ProcessRule { exe: String::new(), priority: Some(sheen_core::rules::PRIORITY_NORMAL), eco: None, affinity: None, auto_balance: true };
+        for pid in plan.lower_pids {
+            let _ = os::live_ops::apply_process_rule(pid, &below);
+        }
+        for pid in plan.restore_pids {
+            let restored = procs.iter().find(|p| p.pid == pid).and_then(|p| rules.find(&p.exe)).is_some_and(|rule| os::live_ops::apply_process_rule(pid, rule));
+            if !restored {
+                let _ = os::live_ops::apply_process_rule(pid, &normal);
+            }
+        }
+    });
+}
+
+/// Restores a list of previously lowered PIDs back to Normal priority off-thread.
+pub fn restore_balanced_pids(pids: Vec<u32>) {
+    if pids.is_empty() {
+        return;
+    }
+    pool_spawn(move || {
+        let normal = sheen_core::rules::ProcessRule { exe: String::new(), priority: Some(sheen_core::rules::PRIORITY_NORMAL), eco: None, affinity: None, auto_balance: true };
+        for pid in pids {
+            let _ = os::live_ops::apply_process_rule(pid, &normal);
         }
     });
 }

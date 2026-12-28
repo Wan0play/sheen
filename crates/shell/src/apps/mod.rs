@@ -2,12 +2,12 @@
 //! the bar can be started again without closing them.
 #[cfg(feature = "check")]
 pub mod check;
-mod disk;
+pub(crate) mod disk;
 pub mod files;
 mod hand;
 mod ink;
 mod ops;
-mod procs;
+pub(crate) mod procs;
 pub mod tasks;
 mod window;
 
@@ -85,6 +85,9 @@ pub fn ask_files(dialog: isize) {
 pub fn open_tasks() {
     start(&["--tasks"]);
 }
+pub fn open_tasks_locks(path: &str) {
+    start(&["--tasks", "--locks", path]);
+}
 /// The newest window of Files comes to the front. `false` if there is none.
 pub fn bring_files() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
@@ -125,7 +128,7 @@ pub fn takes(what: &str, own: (bool, bool)) -> bool {
         open_tasks();
     } else if own.0 && what == "shell:RecycleBinFolder" {
         open_files("bin");
-    } else if own.0 && std::path::Path::new(what).is_absolute() && (std::path::Path::new(what).is_dir() || sheen_apps::pack::split_archive_path(what).is_some()) {
+    } else if own.0 && std::path::Path::new(what).is_absolute() && (std::path::Path::new(what).is_dir() || sheen_apps::pack::split_any_archive_path(what).is_some()) {
         open_files(what);
     } else {
         return false;

@@ -669,47 +669,27 @@ pub struct State {
     pub active_tip: Option<(String, String)>,
 
     // V2.0 Stage 2–3 state contracts
-    #[allow(dead_code)]
     pub snippets: sheen_core::snippets::SnippetStore,
-    #[allow(dead_code)]
     pub ext_manifests: Vec<sheen_core::extensions::ExtensionManifest>,
-    #[allow(dead_code)]
     pub ext_widgets: Vec<sheen_core::extensions::ExtWidget>,
-    #[allow(dead_code)]
     pub ext_results: Vec<sheen_core::extensions::ExtItem>,
-    #[allow(dead_code)]
     pub process_rules: sheen_core::rules::RuleStore,
-    #[allow(dead_code)]
     pub runaway: Option<sheen_core::rules::RunawayAlert>,
-    #[allow(dead_code)]
     pub live_downloads: Vec<sheen_platform::live_ops::DownloadActivity>,
-    #[allow(dead_code)]
     pub live_agents_ext: Vec<sheen_platform::live_ops::AgentActivity>,
-    #[allow(dead_code)]
     pub notify_history: sheen_core::notify_rules::NotifyHistory,
-    #[allow(dead_code)]
     pub collapsed_stacks: HashSet<String>,
-    #[allow(dead_code)]
     pub notify_log_open: bool,
-    #[allow(dead_code)]
     pub action_palette: Option<(sheen_core::actions::ActionTarget, Vec<sheen_core::actions::ContextAction>, usize)>,
-    #[allow(dead_code)]
     pub tile_modes: HashMap<isize, sheen_core::config::TileMode>,
-    #[allow(dead_code)]
     pub tile_scroll: HashMap<isize, f32>,
-    #[allow(dead_code)]
     pub pinned_top: HashSet<isize>,
-    #[allow(dead_code, clippy::type_complexity)]
+    #[allow(clippy::type_complexity)]
     pub pip_win: Option<(isize, Option<(i32, i32, i32, i32)>)>,
-    #[allow(dead_code)]
     pub hud_open: bool,
-    #[allow(dead_code)]
     pub focus_dim_active: bool,
-    #[allow(dead_code)]
     pub backdrop_luma: HashMap<isize, f32>,
-    #[allow(dead_code)]
     pub mft_ready: bool,
-    #[allow(dead_code)]
     pub mft_count: usize,
 }
 

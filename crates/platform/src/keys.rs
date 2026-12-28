@@ -15,7 +15,7 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Key {
     /// The Windows key on its own.
     Win,
@@ -45,6 +45,24 @@ pub enum Key {
     VolumeUp,
     VolumeDown,
     Mute,
+    /// Win+Shift+T: region OCR screen capture.
+    Ocr,
+    /// Win+Shift+C: 12x magnified color eyedropper.
+    Eyedropper,
+    /// Ctrl+Shift+V: paste clipboard as plain text.
+    PastePlain,
+    /// Win+Ctrl+T: toggle always-on-top on active window.
+    PinTop,
+    /// Win+Shift+P: pop out live PiP card for active window.
+    Pip,
+    /// Win+Shift+O: toggle click-through Performance Micro-HUD.
+    Hud,
+    /// Win+Alt+T: cycle monitor tiling mode.
+    TileToggle,
+    /// Win+Alt+Left / Win+Alt+Right: pan scrollable tiling strip.
+    TileScroll(i8),
+    /// Global rolling text snippet trigger matched (e.g. `;email`).
+    Snippet(String),
 }
 
 pub static WIN: AtomicBool = AtomicBool::new(false);
@@ -158,6 +176,15 @@ pub struct Bindings {
     pub snap_right: Option<Combo>,
     pub snap_up: Option<Combo>,
     pub snap_down: Option<Combo>,
+    pub ocr: Option<Combo>,
+    pub eyedropper: Option<Combo>,
+    pub paste_plain: Option<Combo>,
+    pub pin_top: Option<Combo>,
+    pub pip: Option<Combo>,
+    pub hud: Option<Combo>,
+    pub tile_toggle: Option<Combo>,
+    pub tile_scroll_left: Option<Combo>,
+    pub tile_scroll_right: Option<Combo>,
 }
 
 impl Default for Bindings {
@@ -185,12 +212,23 @@ impl Bindings {
             snap_right: parse_combo(&h.snap_right),
             snap_up: parse_combo(&h.snap_up),
             snap_down: parse_combo(&h.snap_down),
+            ocr: parse_combo(&h.ocr),
+            eyedropper: parse_combo(&h.eyedropper),
+            paste_plain: parse_combo(&h.paste_plain),
+            pin_top: parse_combo(&h.pin_top),
+            pip: parse_combo(&h.pip),
+            hud: parse_combo(&h.hud),
+            tile_toggle: parse_combo(&h.tile_toggle),
+            tile_scroll_left: parse_combo(&h.tile_scroll_left),
+            tile_scroll_right: parse_combo(&h.tile_scroll_right),
         }
     }
 }
 
 static BINDINGS: Mutex<Option<Bindings>> = Mutex::new(None);
 static BINDINGS_GEN: AtomicU64 = AtomicU64::new(0);
+static SNIPPETS_CFG: Mutex<(bool, sheen_core::snippets::SnippetStore)> = Mutex::new((false, sheen_core::snippets::SnippetStore { items: Vec::new() }));
+static SNIPPETS_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Update the active hotkey bindings from `sheen_core::config::Hotkeys`.
 /// Takes effect immediately on the keyboard hook thread without allocations on key events.
@@ -200,8 +238,21 @@ pub fn set_hotkeys(h: &sheen_core::config::Hotkeys) {
     BINDINGS_GEN.fetch_add(1, Release);
 }
 
+/// Update global rolling text snippet triggers watched by the keyboard hook.
+/// Regular keystrokes never lock this mutex or allocate on the heap; the hook refreshes its
+/// thread-local trigger table only when `SNIPPETS_GEN` advances.
+pub fn set_snippets(enabled: bool, triggers: Vec<String>) {
+    let items = triggers.into_iter().filter(|t| !t.is_empty()).map(|trigger| sheen_core::snippets::Snippet { trigger, title: String::new(), body: String::new(), enabled: true }).collect();
+    *SNIPPETS_CFG.lock().unwrap_or_else(|e| e.into_inner()) = (enabled, sheen_core::snippets::SnippetStore { items });
+    SNIPPETS_GEN.fetch_add(1, Release);
+}
+
 fn current_bindings() -> Bindings {
     BINDINGS.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default()
+}
+
+fn current_snippets() -> (bool, sheen_core::snippets::SnippetStore) {
+    SNIPPETS_CFG.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Seconds since keys for a screenshot were pressed: Print Screen or Win+Shift+S.
@@ -363,6 +414,8 @@ impl Machine {
         let matches = |c: Option<Combo>| c == Some(cur);
         let configured = if on.clips && matches(bindings.clipboard) {
             Some(Key::Clips)
+        } else if on.clips && matches(bindings.paste_plain) {
+            Some(Key::PastePlain)
         } else if on.files && matches(bindings.files) {
             Some(Key::Files)
         } else if on.tasks && matches(bindings.tasks) {
@@ -387,6 +440,22 @@ impl Machine {
             Some(Key::Snap(sheen_core::layout::SnapZone::TopHalf))
         } else if on.win && matches(bindings.snap_down) {
             Some(Key::Snap(sheen_core::layout::SnapZone::BottomHalf))
+        } else if on.win && matches(bindings.ocr) {
+            Some(Key::Ocr)
+        } else if on.win && matches(bindings.eyedropper) {
+            Some(Key::Eyedropper)
+        } else if on.win && matches(bindings.pin_top) {
+            Some(Key::PinTop)
+        } else if on.win && matches(bindings.pip) {
+            Some(Key::Pip)
+        } else if on.win && matches(bindings.hud) {
+            Some(Key::Hud)
+        } else if on.win && matches(bindings.tile_toggle) {
+            Some(Key::TileToggle)
+        } else if on.win && matches(bindings.tile_scroll_left) {
+            Some(Key::TileScroll(-1))
+        } else if on.win && matches(bindings.tile_scroll_right) {
+            Some(Key::TileScroll(1))
         } else {
             None
         };
@@ -460,6 +529,12 @@ impl KeyRing {
     }
 }
 
+impl Drop for KeyRing {
+    fn drop(&mut self) {
+        while self.pop().is_some() {}
+    }
+}
+
 #[derive(Clone)]
 struct KeySender {
     ring: Arc<KeyRing>,
@@ -473,8 +548,34 @@ impl KeySender {
     }
 }
 
+struct HookState {
+    machine: Machine,
+    post: Option<KeySender>,
+    bindings_gen: u64,
+    bindings: Bindings,
+    snippets_gen: u64,
+    snippets_on: bool,
+    snippets: sheen_core::snippets::SnippetStore,
+    trigger_ring: sheen_core::snippets::TriggerRing,
+}
+
+impl Default for HookState {
+    fn default() -> Self {
+        Self {
+            machine: Machine::default(),
+            post: None,
+            bindings_gen: 0,
+            bindings: Bindings::default(),
+            snippets_gen: 0,
+            snippets_on: false,
+            snippets: sheen_core::snippets::SnippetStore::default(),
+            trigger_ring: sheen_core::snippets::TriggerRing::new(),
+        }
+    }
+}
+
 thread_local! {
-    static STATE: RefCell<(Machine, Option<KeySender>, u64, Bindings)> = RefCell::new((Machine::default(), None, 0, Bindings::default()));
+    static STATE: RefCell<HookState> = RefCell::new(HookState::default());
 }
 static LOCK: Mutex<()> = Mutex::new(());
 static RUN: Mutex<Option<Running>> = Mutex::new(None);
@@ -518,15 +619,15 @@ fn mask_release(vk: VIRTUAL_KEY) -> bool {
 fn resolve_verdict(v: &Verdict, down: bool, vk: u16, mask_ok: impl FnOnce(VIRTUAL_KEY) -> bool) -> (Option<Key>, bool) {
     if v.mask && !down && !v.swallow {
         if mask_ok(VIRTUAL_KEY(vk)) {
-            return (v.key, true);
+            return (v.key.clone(), true);
         }
-        let key = match v.key {
+        let key = match v.key.clone() {
             Some(Key::Win) => None,
             other => other,
         };
         return (key, false);
     }
-    (v.key, v.swallow)
+    (v.key.clone(), v.swallow)
 }
 
 fn press(v: VIRTUAL_KEY, up: bool) -> INPUT {
@@ -542,6 +643,78 @@ pub fn paste() {
 pub fn escape() {
     unsafe {
         SendInput(&[press(VK_ESCAPE, false), press(VK_ESCAPE, true)], size_of::<INPUT>() as i32);
+    }
+}
+/// Send `count` synthetic Backspace keypresses tagged with `OURS` so the keyboard hook ignores them.
+pub fn send_backspaces(count: usize) {
+    send_key_repeat(VK_BACK, count);
+}
+/// Send `count` synthetic Left-arrow keypresses tagged with `OURS` (for `{cursor}` snippet placement).
+pub fn send_left_arrows(count: usize) {
+    send_key_repeat(VK_LEFT, count);
+}
+fn send_key_repeat(vk: VIRTUAL_KEY, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let n = count.min(256);
+    let mut batch = Vec::with_capacity(n * 2);
+    for _ in 0..n {
+        batch.push(press_with_scan(vk, false));
+        batch.push(press_with_scan(vk, true));
+    }
+    unsafe {
+        SendInput(&batch, size_of::<INPUT>() as i32);
+    }
+}
+/// Translate a keystroke to a character using Windows' state-preserving `ToUnicode` (`wFlags = 4`)
+/// with zero heap allocation and zero mutation of kernel dead-key state.
+fn key_to_char(vk: u16, scan: u32, shift: bool) -> Option<char> {
+    let mut kb = [0u8; 256];
+    if shift {
+        kb[VK_SHIFT.0 as usize] = 0x80;
+    }
+    if unsafe { GetKeyState(VK_CAPITAL.0 as i32) & 1 } != 0 {
+        kb[VK_CAPITAL.0 as usize] = 0x01;
+    }
+    let mut out = [0u16; 4];
+    // Flag 0x04 preserves keyboard dead-key state on Windows 10 1607+ / Windows 11.
+    let n = unsafe { ToUnicode(vk as u32, scan, Some(&kb), &mut out, 4) };
+    if n == 1 {
+        char::from_u32(out[0] as u32)
+    } else {
+        None
+    }
+}
+/// Feed one non-intercepted keydown into `ring` without allocating on regular keystrokes.
+/// Returns the matched trigger string only on an exact snippet trigger match.
+fn feed_snippet_ring(ring: &mut sheen_core::snippets::TriggerRing, store: &sheen_core::snippets::SnippetStore, vk: u16, ch: Option<char>) -> Option<String> {
+    if store.items.is_empty() {
+        return None;
+    }
+    match VIRTUAL_KEY(vk) {
+        VK_BACK => {
+            ring.pop();
+            None
+        }
+        VK_RETURN | VK_TAB | VK_SPACE => {
+            ring.push(' ');
+            None
+        }
+        VK_ESCAPE | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT | VK_DELETE => {
+            ring.clear();
+            None
+        }
+        _ => {
+            let c = ch?;
+            if c.is_control() {
+                return None;
+            }
+            ring.push(c);
+            let matched = ring.match_snippet(store)?.trigger.clone();
+            ring.clear();
+            Some(matched)
+        }
     }
 }
 /// Is something held down that would turn Ctrl+V into something else, or Enter, which would repeat?
@@ -564,26 +737,55 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     tasks: TASKS.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
                 };
-                let (v, tx) = STATE.with_borrow_mut(|(m, post, cached_gen, bindings)| {
+                let (v, snippet_hit, tx) = STATE.with_borrow_mut(|st| {
                     let g = BINDINGS_GEN.load(Acquire);
-                    if g != *cached_gen {
-                        *bindings = current_bindings();
-                        *cached_gen = g;
+                    if g != st.bindings_gen {
+                        st.bindings = current_bindings();
+                        st.bindings_gen = g;
+                    }
+                    let sg = SNIPPETS_GEN.load(Acquire);
+                    if sg != st.snippets_gen {
+                        let (enabled, store) = current_snippets();
+                        st.snippets_on = enabled;
+                        st.snippets = store;
+                        st.snippets_gen = sg;
+                        if !enabled {
+                            st.trigger_ring.clear();
+                        }
                     }
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
                     let v = VIRTUAL_KEY(k.vkCode as u16);
                     if v == VK_SNAPSHOT || down && v == VK_S && held(VK_SHIFT) && (held(VK_LWIN) || held(VK_RWIN)) {
                         SNIP.store(GetTickCount64(), Relaxed);
                     }
-                    m.agree(k.vkCode as u16, Held { win: held(VK_LWIN) || held(VK_RWIN), alt: held(VK_MENU), shift: held(VK_SHIFT), ctrl: held(VK_CONTROL) });
-                    if on.switching && !m.alt && !held(VK_MENU) {
+                    st.machine.agree(k.vkCode as u16, Held { win: held(VK_LWIN) || held(VK_RWIN), alt: held(VK_MENU), shift: held(VK_SHIFT), ctrl: held(VK_CONTROL) });
+                    if on.switching && !st.machine.alt && !held(VK_MENU) {
                         // Alt was released where we could not see it.
                         SWITCHING.store(false, Relaxed);
-                        if let Some(tx) = post.as_ref() {
+                        if let Some(tx) = st.post.as_ref() {
                             tx.send(Key::SwitchDone);
                         }
                     }
-                    (m.step(k.vkCode as u16, down, &on, bindings), post.clone())
+                    let verdict = st.machine.step(k.vkCode as u16, down, &on, &st.bindings);
+                    let snippet_hit = if st.snippets_on && !st.snippets.items.is_empty() && down && !verdict.swallow && !on.switching {
+                        if st.machine.win || st.machine.ctrl || st.machine.alt {
+                            if !matches!(v, VK_LSHIFT | VK_RSHIFT | VK_SHIFT) {
+                                st.trigger_ring.clear();
+                            }
+                            None
+                        } else if matches!(v, VK_LSHIFT | VK_RSHIFT | VK_SHIFT | VK_CAPITAL) {
+                            None
+                        } else {
+                            let ch = key_to_char(k.vkCode as u16, k.scanCode, st.machine.shift);
+                            feed_snippet_ring(&mut st.trigger_ring, &st.snippets, k.vkCode as u16, ch)
+                        }
+                    } else {
+                        if verdict.swallow {
+                            st.trigger_ring.clear();
+                        }
+                        None
+                    };
+                    (verdict, snippet_hit, st.post.clone())
                 });
                 let (key, swallow) = resolve_verdict(&v, down, k.vkCode as u16, mask_release);
                 if let (Some(key), Some(tx)) = (key, tx.as_ref()) {
@@ -592,6 +794,9 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         SWITCHING.store(true, Relaxed);
                     }
                     tx.send(key);
+                }
+                if let (Some(trigger), Some(tx)) = (snippet_hit, tx.as_ref()) {
+                    tx.send(Key::Snippet(trigger));
                 }
                 if swallow {
                     return LRESULT(1);
@@ -652,12 +857,22 @@ pub fn start(post: Post<Key>) {
         // Force Win32 message-queue creation before publishing `tid` so rapid `PostThreadMessageW(WM_QUIT)` never fails.
         let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
         let tid = GetCurrentThreadId();
-        STATE.set((Machine::default(), Some(hook_sender), BINDINGS_GEN.load(Acquire), current_bindings()));
+        let (snippets_on, snippets) = current_snippets();
+        STATE.set(HookState {
+            machine: Machine::default(),
+            post: Some(hook_sender),
+            bindings_gen: BINDINGS_GEN.load(Acquire),
+            bindings: current_bindings(),
+            snippets_gen: SNIPPETS_GEN.load(Acquire),
+            snippets_on,
+            snippets,
+            trigger_ring: sheen_core::snippets::TriggerRing::new(),
+        });
         THREAD.store(tid, Relaxed);
         let _ = tx.send(tid);
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {}
         let _ = UnhookWindowsHookEx(h);
-        STATE.set((Machine::default(), None, 0, Bindings::default()));
+        STATE.set(HookState::default());
         THREAD.store(0, Relaxed);
     }) else {
         let _ = stop_evt.set();
@@ -738,10 +953,10 @@ mod tests {
         const ESC: u16 = VK_ESCAPE.0;
         let on = On { win: false, files: true, tasks: true, ..ALL };
         let v = run(&mut Machine::default(), &on, &[(LWIN, true), (E, true), (E, true), (E, false), (LWIN, false)]);
-        assert_eq!((v[1].key, v[2].key, v[1].swallow && v[2].swallow && v[3].swallow), (Some(Key::Files), None, true));
+        assert_eq!((v[1].key.clone(), v[2].key.clone(), v[1].swallow && v[2].swallow && v[3].swallow), (Some(Key::Files), None, true));
         assert_eq!(v[4], Verdict { swallow: false, mask: true, key: None }, "and Start stays closed");
         let v = run(&mut Machine::default(), &on, &[(VK_LCONTROL.0, true), (VK_LSHIFT.0, true), (ESC, true), (ESC, false), (VK_LSHIFT.0, false), (VK_LCONTROL.0, false)]);
-        assert_eq!((v[2].key, v[2].swallow, v[3].swallow), (Some(Key::Tasks), true, true));
+        assert_eq!((v[2].key.clone(), v[2].swallow, v[3].swallow), (Some(Key::Tasks), true, true));
         // Ctrl+Esc is Start, Shift+Esc belongs to browsers.
         for m in [VK_LCONTROL.0, VK_LSHIFT.0] {
             assert!(run(&mut Machine::default(), &on, &[(m, true), (ESC, true), (ESC, false)]).iter().all(|v| *v == Verdict::default()));
@@ -763,7 +978,7 @@ mod tests {
         for on in [ALL, On { win: false, ..ALL }] {
             let v = run(&mut Machine::default(), &on, &press);
             assert_eq!(v[1], Verdict { swallow: true, mask: false, key: Some(Key::Clips) });
-            assert_eq!((v[2].key, v[2].swallow, v[3].swallow), (None, true, true));
+            assert_eq!((v[2].key.clone(), v[2].swallow, v[3].swallow), (None, true, true));
             assert_eq!(v[4], Verdict { swallow: false, mask: true, key: None });
         }
         // Otherwise the list of Windows opens, and Win+Shift+V is somebody else's.
@@ -947,5 +1162,80 @@ mod tests {
         assert_eq!(m.step(0x56, false, &ALL, &custom), Verdict { swallow: true, mask: false, key: None });
         // Reset back to defaults.
         set_hotkeys(&sheen_core::config::Hotkeys::default());
+    }
+
+    #[test]
+    fn v2_hotkeys_and_rolling_snippet_ring_dispatch_cleanly() {
+        let b = Bindings::default();
+        // 1. Win+Shift+T -> Ocr, preserving Win release masking
+        let mut m = Machine::default();
+        let v = [
+            m.step(LWIN, true, &ALL, &b),
+            m.step(VK_LSHIFT.0, true, &ALL, &b),
+            m.step(0x54, true, &ALL, &b),
+            m.step(0x54, false, &ALL, &b),
+            m.step(VK_LSHIFT.0, false, &ALL, &b),
+            m.step(LWIN, false, &ALL, &b),
+        ];
+        assert_eq!(v[2], Verdict { swallow: true, mask: false, key: Some(Key::Ocr) });
+        assert!(v[3].swallow);
+        assert_eq!(v[5], Verdict { swallow: false, mask: true, key: None });
+
+        // 2. Win+Shift+C -> Eyedropper, Win+Shift+P -> Pip, Win+Shift+O -> Hud
+        for (vk, expected) in [(0x43, Key::Eyedropper), (0x50, Key::Pip), (0x4F, Key::Hud)] {
+            let mut m = Machine::default();
+            m.step(LWIN, true, &ALL, &b);
+            m.step(VK_LSHIFT.0, true, &ALL, &b);
+            assert_eq!(m.step(vk, true, &ALL, &b), Verdict { swallow: true, mask: false, key: Some(expected) });
+            assert!(m.step(vk, false, &ALL, &b).swallow);
+            m.step(VK_LSHIFT.0, false, &ALL, &b);
+            assert_eq!(m.step(LWIN, false, &ALL, &b), Verdict { swallow: false, mask: true, key: None });
+        }
+
+        // 3. Ctrl+Shift+V -> PastePlain
+        let mut m = Machine::default();
+        m.step(VK_LCONTROL.0, true, &ALL, &b);
+        m.step(VK_LSHIFT.0, true, &ALL, &b);
+        assert_eq!(m.step(0x56, true, &ALL, &b), Verdict { swallow: true, mask: false, key: Some(Key::PastePlain) });
+        assert!(m.step(0x56, false, &ALL, &b).swallow);
+
+        // 4. Win+Ctrl+T -> PinTop
+        let mut m = Machine::default();
+        m.step(LWIN, true, &ALL, &b);
+        m.step(VK_LCONTROL.0, true, &ALL, &b);
+        assert_eq!(m.step(0x54, true, &ALL, &b), Verdict { swallow: true, mask: false, key: Some(Key::PinTop) });
+
+        // 5. Win+Alt+T -> TileToggle, Win+Alt+Left/Right -> TileScroll(-1 / 1), Alt release masked
+        for (vk, expected) in [(0x54, Key::TileToggle), (VK_LEFT.0, Key::TileScroll(-1)), (VK_RIGHT.0, Key::TileScroll(1))] {
+            let mut m = Machine::default();
+            m.step(LWIN, true, &ALL, &b);
+            m.step(ALT, true, &ALL, &b);
+            assert_eq!(m.step(vk, true, &ALL, &b), Verdict { swallow: true, mask: false, key: Some(expected) });
+            assert!(m.step(vk, false, &ALL, &b).swallow);
+            assert_eq!(m.step(ALT, false, &ALL, &b), Verdict { swallow: false, mask: true, key: None });
+            m.step(LWIN, false, &ALL, &b);
+        }
+
+        // 6. Rolling snippet trigger detection (zero heap alloc on non-matching keystrokes, respects boundaries & backspace)
+        set_snippets(true, vec![";email".into(), ";sig".into()]);
+        let (enabled, store) = current_snippets();
+        assert!(enabled);
+        let mut ring = sheen_core::snippets::TriggerRing::new();
+        assert_eq!(feed_snippet_ring(&mut ring, &store, 0x41, Some('a')), None);
+        assert_eq!(feed_snippet_ring(&mut ring, &store, VK_SPACE.0, Some(' ')), None);
+        for c in ";emai".chars() {
+            assert_eq!(feed_snippet_ring(&mut ring, &store, 0x41, Some(c)), None);
+        }
+        // Typo + Backspace + 'l' matches ";email"
+        assert_eq!(feed_snippet_ring(&mut ring, &store, 0x58, Some('x')), None);
+        assert_eq!(feed_snippet_ring(&mut ring, &store, VK_BACK.0, None), None);
+        assert_eq!(feed_snippet_ring(&mut ring, &store, 0x4C, Some('l')), Some(";email".into()));
+        // Ring clears after match, and cursor nav clears partial state.
+        assert_eq!(feed_snippet_ring(&mut ring, &store, VK_OEM_1.0, Some(';')), None);
+        assert_eq!(feed_snippet_ring(&mut ring, &store, VK_LEFT.0, None), None);
+        for c in "sig".chars() {
+            assert_eq!(feed_snippet_ring(&mut ring, &store, 0x41, Some(c)), None);
+        }
+        set_snippets(false, vec![]);
     }
 }

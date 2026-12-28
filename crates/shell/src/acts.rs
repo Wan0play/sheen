@@ -5,14 +5,21 @@ use crate::overlay::{grows_from, panel_owner, Slot};
 use crate::state::*;
 use crate::surface::{Poke, STEP};
 use crate::views::topic;
-use sheen_core::config::{Alerts, Bar, Feeds, Games, General, Home, Look, Profile, SearchCfg};
+use sheen_core::actions::{actions_for, ActionKind, ActionTarget};
+use sheen_core::config::{Alerts, Bar, Feeds, Games, General, Home, Look, NotifyRuleCfg, Profile, SearchCfg, TileMode, WorkspaceSessionCfg};
 use sheen_core::edit::TextBox;
-use sheen_core::i18n::tr;
+use sheen_core::extensions::ExtAction;
+use sheen_core::i18n::{plural, tr};
+use sheen_core::notify_rules::NoteEntry;
 use sheen_core::removal::Remove;
-use sheen_core::stash::StashKind;
+use sheen_core::rules::ProcessRule;
+use sheen_core::snippets::Snippet;
+use sheen_core::stash::{is_picture, transform_text, StashKind, Transform};
 use sheen_core::store::{OwnEvent, Todo};
+use sheen_core::tiling::{restore_session_rects, snapshot_window, upsert_session};
 use sheen_core::{looks, quickadd, Rect};
-use sheen_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
+use sheen_platform::sound_fx::Cue;
+use sheen_platform::{apps, audio, clipboard, live_ops, media, net, notify, pip, power, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 
 /// Where an action was started.
@@ -273,11 +280,13 @@ impl App {
             Act::Wifi(on) => {
                 self.st.net.wifi = Some(on);
                 let _ = self.to.net.send(net::Cmd::WifiPower(on));
+                self.play_cue(if on { Cue::ToggleOn } else { Cue::ToggleOff });
                 self.dirty |= topic::NET;
             }
             Act::Bluetooth(on) => {
                 self.st.net.bluetooth = Some(on);
                 let _ = self.to.net.send(net::Cmd::BluetoothPower(on));
+                self.play_cue(if on { Cue::ToggleOn } else { Cue::ToggleOff });
                 self.dirty |= topic::NET;
             }
             Act::Connect(ssid, ask) => {
@@ -307,6 +316,7 @@ impl App {
             Act::Mute => {
                 self.st.sound.muted ^= true;
                 let _ = self.to.audio.send(audio::Cmd::ToggleMute);
+                self.play_cue(if self.st.sound.muted { Cue::ToggleOff } else { Cue::ToggleOn });
                 self.dirty |= topic::SOUND;
             }
             Act::MuteApp(exe, on) => {
@@ -372,6 +382,7 @@ impl App {
                 if self.copy(&t) {
                     self.close(true);
                     self.say(tr("Copied"), &t);
+                    self.play_cue(Cue::Done);
                 }
             }
             Act::Town(t) => {
@@ -379,7 +390,10 @@ impl App {
                 self.set_field(None);
                 self.set(|c| c.weather.town = Some(t));
             }
-            Act::Set(f) => self.set(|c| f(c)),
+            Act::Set(f) => {
+                self.set(|c| f(c));
+                self.play_cue(Cue::Click);
+            }
             Act::TasksEverywhere(on) => {
                 // Windows asks whether this may be changed, so it takes as long as the person does.
                 let link = self.link.clone();
@@ -473,7 +487,9 @@ impl App {
                 });
             }
             Act::ToggleDnd => {
-                self.set(|c| c.alerts.do_not_disturb ^= true);
+                let next = !self.st.cfg.alerts.do_not_disturb;
+                self.set(|c| c.alerts.do_not_disturb = next);
+                self.play_cue(if next { Cue::ToggleOn } else { Cue::ToggleOff });
             }
             Act::EmptyRecycleBin => {
                 self.close(false);
@@ -494,6 +510,7 @@ impl App {
                 self.close(false);
                 if target != 0 {
                     wins::snap_window(target, zone);
+                    self.play_cue(Cue::Snap);
                     self.after(Tick::Windows, 120);
                 }
             }
@@ -536,6 +553,7 @@ impl App {
             Act::ToggleMicMute => {
                 self.st.sound.mic_muted ^= true;
                 let _ = self.to.audio.send(audio::Cmd::ToggleMicMute);
+                self.play_cue(if self.st.sound.mic_muted { Cue::ToggleOff } else { Cue::ToggleOn });
                 self.dirty |= topic::SOUND;
             }
             Act::HideAudio(id) => self.set(|c| {
@@ -806,44 +824,621 @@ impl App {
                 self.set(|c| c.disable_tips());
                 self.dirty |= topic::CUSTOMIZE;
             }
-            // Stage 2–3 v2.0 action placeholders (wired in Stage 3 hub integration)
-            Act::OcrCapture
-            | Act::Eyedropper
-            | Act::OcrClip(_)
-            | Act::PastePlain
-            | Act::ActionPaletteOpen(_)
-            | Act::ActionPaletteClose
-            | Act::ActionPaletteRun(_)
-            | Act::ShelfZip
-            | Act::ShelfConvert(_)
-            | Act::ShelfResize
-            | Act::ShelfStripExif
-            | Act::ShelfCopyPaths
-            | Act::SnippetAdd
-            | Act::SnippetDelete(_)
-            | Act::SnippetToggle(_)
-            | Act::TileSetMode(_, _)
-            | Act::TileScroll(_, _)
-            | Act::WorkspaceSave
-            | Act::WorkspaceRestore(_)
-            | Act::WorkspaceDelete(_)
-            | Act::PinTopToggle(_)
-            | Act::PipToggle(_)
-            | Act::PipClose
-            | Act::FocusDimToggle
-            | Act::HudToggle
-            | Act::RunawayDismiss(_)
-            | Act::RunawayEco(_)
-            | Act::RunawayInspect(_)
-            | Act::RunawayEnd(_)
-            | Act::NoteStackToggle(_)
-            | Act::NoteSnooze(_, _)
-            | Act::NoteHistoryToggle
-            | Act::NotifyRuleAdd
-            | Act::NotifyRuleDelete(_)
-            | Act::ExtReload
-            | Act::ExtOpenFolder
-            | Act::ExtRun(_) => {}
+            // Stage 3 v2.0 runtime handlers
+            Act::OcrCapture => {
+                self.close(false);
+                self.play_cue(Cue::Click);
+                if !self.run.hands_off {
+                    jobs::capture(&self.link, crate::capture::CaptureMode::Ocr);
+                }
+            }
+            Act::Eyedropper => {
+                self.close(false);
+                self.play_cue(Cue::Click);
+                if !self.run.hands_off {
+                    jobs::capture(&self.link, crate::capture::CaptureMode::Eyedropper);
+                }
+            }
+            Act::OcrClip(id) => {
+                if let Some(StashKind::Image(path)) = self.st.stash.get(id).map(|i| i.kind.clone()) {
+                    self.play_cue(Cue::Click);
+                    jobs::ocr_file(&self.link, path);
+                }
+            }
+            Act::PastePlain => {
+                let raw = if !self.run.hands_off {
+                    match clipboard::read(self.link_host()) {
+                        Some(clipboard::Clip::Text(t)) => Some(t),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    self.st.stash.items.iter().find_map(|i| match &i.kind {
+                        StashKind::Text(t) | StashKind::Code { code: t, .. } if !i.sensitive => Some(t.clone()),
+                        _ => None,
+                    })
+                });
+                if let Some(text) = raw {
+                    let plain = transform_text(&text, Transform::PlainText);
+                    let to = self.before_or_fg();
+                    self.paste_plain_to(plain, to);
+                    self.play_cue(Cue::Click);
+                }
+            }
+            Act::ActionPaletteOpen(target) => {
+                if !matches!(self.panel(), Some(What::Start | What::Clips)) {
+                    self.open(What::Start, Some(at.monitor), None);
+                }
+                let actions = actions_for(&target);
+                self.st.action_palette = Some((target, actions, 0));
+                self.st.drafts.insert(Field::ActionFilter, TextBox::default());
+                self.set_field(Some(Field::ActionFilter));
+                self.dirty |= topic::SEARCH | topic::LISTS | topic::VIEW | topic::EDIT;
+                self.play_cue(Cue::Click);
+            }
+            Act::ActionPaletteClose => {
+                self.st.action_palette = None;
+                self.st.drafts.remove(&Field::ActionFilter);
+                self.set_field(self.home_field());
+                self.dirty |= topic::SEARCH | topic::LISTS | topic::VIEW | topic::EDIT;
+            }
+            Act::ActionPaletteRun(kind) => {
+                let target = self.st.action_palette.take().map(|(t, _, _)| t);
+                self.st.drafts.remove(&Field::ActionFilter);
+                self.set_field(self.home_field());
+                self.dirty |= topic::SEARCH | topic::LISTS | topic::VIEW | topic::EDIT;
+                if let Some(target) = target {
+                    self.run_action_palette(target, kind, at);
+                }
+            }
+            Act::ShelfZip => {
+                let paths: Vec<std::path::PathBuf> = self.shelf_paths().into_iter().map(std::path::PathBuf::from).collect();
+                if !paths.is_empty() {
+                    jobs::zip_paths(&self.link, paths, false);
+                    self.play_cue(Cue::Click);
+                }
+            }
+            Act::ShelfConvert(ext) => {
+                let imgs: Vec<std::path::PathBuf> = self.shelf_image_paths().into_iter().map(std::path::PathBuf::from).collect();
+                if !imgs.is_empty() {
+                    jobs::convert_images(&self.link, imgs, jobs::ImageOp::Convert(parse_img_fmt(ext)), false);
+                    self.play_cue(Cue::Click);
+                }
+            }
+            Act::ShelfResize => {
+                let imgs: Vec<std::path::PathBuf> = self.shelf_image_paths().into_iter().map(std::path::PathBuf::from).collect();
+                if !imgs.is_empty() {
+                    jobs::convert_images(&self.link, imgs, jobs::ImageOp::ResizeHalf, false);
+                    self.play_cue(Cue::Click);
+                }
+            }
+            Act::ShelfStripExif => {
+                let imgs: Vec<std::path::PathBuf> = self.shelf_image_paths().into_iter().map(std::path::PathBuf::from).collect();
+                if !imgs.is_empty() {
+                    jobs::convert_images(&self.link, imgs, jobs::ImageOp::StripExif, false);
+                    self.play_cue(Cue::Click);
+                }
+            }
+            Act::ShelfCopyPaths => {
+                let paths = self.shelf_paths();
+                if !paths.is_empty() {
+                    let joined = paths.join("\r\n");
+                    if self.copy(&joined) {
+                        self.say(tr("Copied"), &plural(paths.len() as u64, "item", "items", ["rzecz", "rzeczy", "rzeczy"]));
+                        self.play_cue(Cue::Done);
+                    }
+                }
+            }
+            Act::SnippetAdd => {
+                let trigger = self.st.draft(Field::SnippetTrigger).trim().to_string();
+                let body = self.st.draft(Field::SnippetBody).to_string();
+                if !trigger.is_empty() && !body.trim().is_empty() {
+                    self.st.snippets.upsert(Snippet { trigger, title: String::new(), body, enabled: true });
+                    self.st.drafts.insert(Field::SnippetTrigger, TextBox::default());
+                    self.st.drafts.insert(Field::SnippetBody, TextBox::default());
+                    self.unsaved.snippets = true;
+                    self.after(Tick::Save, 300);
+                    self.sync_snippet_hooks();
+                    self.dirty |= topic::SNIPPETS | topic::EDIT | topic::VIEW;
+                    self.play_cue(Cue::Done);
+                }
+            }
+            Act::SnippetDelete(trigger) => {
+                if self.st.snippets.remove(&trigger) {
+                    self.unsaved.snippets = true;
+                    self.after(Tick::Save, 300);
+                    self.sync_snippet_hooks();
+                    self.dirty |= topic::SNIPPETS | topic::VIEW;
+                    self.play_cue(Cue::Click);
+                }
+            }
+            Act::SnippetToggle(trigger) => {
+                if let Some(snip) = self.st.snippets.items.iter_mut().find(|s| s.trigger == trigger) {
+                    snip.enabled ^= true;
+                    let on = snip.enabled;
+                    self.unsaved.snippets = true;
+                    self.after(Tick::Save, 300);
+                    self.sync_snippet_hooks();
+                    self.dirty |= topic::SNIPPETS | topic::VIEW;
+                    self.play_cue(if on { Cue::ToggleOn } else { Cue::ToggleOff });
+                }
+            }
+            Act::TileSetMode(mon, mode) => {
+                let mon = if mon != 0 { mon } else { at.monitor };
+                self.st.tile_modes.insert(mon, mode);
+                self.dirty |= topic::TILING | topic::VIEW;
+                if mode != TileMode::Floating {
+                    self.apply_tiling(mon);
+                }
+                self.play_cue(Cue::Snap);
+            }
+            Act::TileScroll(mon, dir) => {
+                let mon = if mon != 0 { mon } else { at.monitor };
+                self.scroll_tiling(mon, dir);
+                self.play_cue(Cue::Click);
+            }
+            Act::WorkspaceSave => {
+                let draft = self.st.draft(Field::WorkspaceName).trim().to_string();
+                let name = if draft.is_empty() { format!("Workspace {}", self.st.cfg.workspaces.len() + 1) } else { draft };
+                if !self.run.hands_off {
+                    self.windows();
+                }
+                let mut saved = Vec::new();
+                for w in &self.st.wins {
+                    if w.minimized || self.is_own_window(w.hwnd) || wins::is_start(w.hwnd) || (w.exe.is_empty() && w.aumid.is_empty()) {
+                        continue;
+                    }
+                    let mon_idx = self.screens.iter().position(|s| s.m.id == w.monitor).unwrap_or(0);
+                    let work = self.monitor_work_rect(w.monitor);
+                    let win_rect = pip::window_rect(w.hwnd).unwrap_or(work);
+                    let maximized = unsafe { windows::Win32::UI::WindowsAndMessaging::IsZoomed(util::hwnd(w.hwnd)).as_bool() };
+                    saved.push(snapshot_window(&w.exe, &w.aumid, mon_idx, win_rect, work, maximized));
+                }
+                let session = WorkspaceSessionCfg { name: name.clone(), windows: saved, ..Default::default() };
+                self.st.drafts.insert(Field::WorkspaceName, TextBox::default());
+                self.set(move |c| upsert_session(&mut c.workspaces, session));
+                self.say(tr("Workspace sessions"), &name);
+                self.play_cue(Cue::Done);
+            }
+            Act::WorkspaceRestore(name) => {
+                let Some(session) = self.st.cfg.workspaces.iter().find(|s| s.name.eq_ignore_ascii_case(&name)).cloned() else {
+                    return;
+                };
+                if !self.run.hands_off {
+                    self.windows();
+                }
+                let works: Vec<Rect> = if self.screens.is_empty() { vec![self.monitor_work_rect(at.monitor)] } else { self.screens.iter().map(|s| self.monitor_work_rect(s.m.id)).collect() };
+                let restored = restore_session_rects(&session, &works);
+                let mut used = std::collections::HashSet::new();
+                let mut placements: Vec<(isize, Rect)> = Vec::new();
+                let mut to_maximize: Vec<isize> = Vec::new();
+                let mut to_launch: Vec<(String, String)> = Vec::new();
+
+                for (saved, (_, target_rect)) in session.windows.iter().zip(restored) {
+                    let matched = self.st.wins.iter().find(|w| {
+                        !used.contains(&w.hwnd)
+                            && !self.is_own_window(w.hwnd)
+                            && ((!saved.aumid.is_empty() && w.aumid.eq_ignore_ascii_case(&saved.aumid)) || (!saved.exe.is_empty() && w.exe.eq_ignore_ascii_case(&saved.exe)))
+                    });
+                    if let Some(w) = matched {
+                        used.insert(w.hwnd);
+                        placements.push((w.hwnd, target_rect));
+                        if saved.maximized {
+                            to_maximize.push(w.hwnd);
+                        }
+                    } else if !saved.exe.is_empty() || !saved.aumid.is_empty() {
+                        to_launch.push((saved.exe.clone(), saved.aumid.clone()));
+                    }
+                }
+                if !self.run.hands_off {
+                    pip::apply_layout(&placements);
+                    for h in to_maximize {
+                        unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(util::hwnd(h), windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE);
+                        }
+                    }
+                    if !to_launch.is_empty() {
+                        util::thread("workspace-restore", move || {
+                            for (exe, aumid) in to_launch {
+                                if !exe.is_empty() && std::path::Path::new(&exe).is_file() {
+                                    let _ = util::run_unelevated(&exe, "");
+                                } else if !aumid.is_empty() {
+                                    apps::launch(&aumid, false);
+                                }
+                            }
+                        });
+                    }
+                    self.after(Tick::Windows, 250);
+                }
+                self.say(tr("Restore"), &session.name);
+                self.play_cue(Cue::Snap);
+            }
+            Act::WorkspaceDelete(name) => {
+                self.set(move |c| c.workspaces.retain(|w| !w.name.eq_ignore_ascii_case(&name)));
+                self.play_cue(Cue::Click);
+            }
+            Act::PinTopToggle(hwnd) => {
+                let target = if hwnd != 0 { hwnd } else { self.before_or_fg() };
+                if target != 0 && !self.is_own_window(target) {
+                    let was = self.st.pinned_top.contains(&target) || (!self.run.hands_off && pip::is_topmost(target));
+                    let next = !was;
+                    let ok = self.run.hands_off || pip::set_topmost(target, next);
+                    if ok {
+                        if next {
+                            self.st.pinned_top.insert(target);
+                        } else {
+                            self.st.pinned_top.remove(&target);
+                        }
+                        self.dirty |= topic::TILING | topic::APPS;
+                        self.say(tr("Always on top"), if next { tr("On") } else { tr("Off") });
+                        self.play_cue(if next { Cue::ToggleOn } else { Cue::ToggleOff });
+                    } else {
+                        self.say(tr("Windows did not allow it"), "");
+                        self.play_cue(Cue::Alert);
+                    }
+                }
+            }
+            Act::PipToggle(hwnd) => {
+                let target = if hwnd != 0 { hwnd } else { self.before_or_fg() };
+                let same_open = self.st.pip_win.is_some_and(|(h, _)| target == 0 || h == target);
+                if same_open {
+                    self.pip_card.close();
+                    self.st.pip_win = None;
+                    self.dirty |= topic::TILING;
+                    self.play_cue(Cue::ToggleOff);
+                } else if target != 0 && !self.is_own_window(target) {
+                    let work = self.monitor_work_rect(at.monitor);
+                    let scale = self.monitor_scale(at.monitor);
+                    if !self.run.hands_off {
+                        self.pip_card.open(target, None, work, scale, self.st.pal);
+                    }
+                    self.st.pip_win = Some((target, None));
+                    self.dirty |= topic::TILING;
+                    self.play_cue(Cue::ToggleOn);
+                }
+            }
+            Act::PipClose => {
+                self.pip_card.close();
+                self.st.pip_win = None;
+                self.dirty |= topic::TILING;
+                self.play_cue(Cue::ToggleOff);
+            }
+            Act::FocusDimToggle => {
+                let next = !(self.st.focus_dim_active || self.st.cfg.general.focus_dim);
+                self.st.focus_dim_active = next;
+                self.set(|c| c.general.focus_dim = next);
+                self.sync_focus_dim();
+                self.dirty |= topic::TILING | topic::VIEW;
+                self.play_cue(if next { Cue::ToggleOn } else { Cue::ToggleOff });
+            }
+            Act::HudToggle => {
+                let next = !(self.st.hud_open || self.st.cfg.hud.enabled);
+                self.st.hud_open = next;
+                self.set(|c| c.hud.enabled = next);
+                self.sync_hud();
+                self.dirty |= topic::HUD | topic::VIEW;
+                self.play_cue(if next { Cue::ToggleOn } else { Cue::ToggleOff });
+            }
+            Act::RunawayDismiss(pid) => {
+                self.runaway_tracker.dismiss(pid);
+                if self.st.runaway.as_ref().is_some_and(|r| r.pid == pid) {
+                    self.st.runaway = None;
+                }
+                self.dirty |= topic::GUARD | topic::PILL;
+                self.play_cue(Cue::Click);
+            }
+            Act::RunawayEco(pid) => {
+                if pid <= 4 || pid == std::process::id() || crate::apps::procs::is_vital(pid) {
+                    self.say(tr("Critical process"), tr("Windows did not allow it"));
+                    self.play_cue(Cue::Alert);
+                    return;
+                }
+                let exe = self.st.runaway.as_ref().filter(|r| r.pid == pid).map(|r| r.exe.clone()).or_else(|| util::process_path(pid)).unwrap_or_default();
+                let name = self.st.runaway.as_ref().filter(|r| r.pid == pid).map(|r| r.name.clone()).unwrap_or_else(|| util::file_stem(&exe));
+                let rule = ProcessRule { exe, priority: Some(1), eco: Some(true), affinity: None, auto_balance: false };
+                if !self.run.hands_off {
+                    util::thread("runaway-eco", move || {
+                        let _ = live_ops::apply_process_rule(pid, &rule);
+                    });
+                }
+                self.runaway_tracker.dismiss(pid);
+                if self.st.runaway.as_ref().is_some_and(|r| r.pid == pid) {
+                    self.st.runaway = None;
+                }
+                self.dirty |= topic::GUARD | topic::PILL;
+                self.say(tr("Eco"), &name);
+                self.play_cue(Cue::Done);
+            }
+            Act::RunawayInspect(_pid) => {
+                self.close(false);
+                if !self.run.hands_off {
+                    crate::apps::open_tasks();
+                }
+                self.play_cue(Cue::Click);
+            }
+            Act::RunawayEnd(pid) => {
+                if pid <= 4 || pid == std::process::id() || wins::is_shell(pid) || crate::apps::procs::is_vital(pid) {
+                    self.say(tr("Critical process"), tr("Windows did not allow it"));
+                    self.play_cue(Cue::Alert);
+                    return;
+                }
+                let ok = self.run.hands_off || wins::end_task(pid);
+                if ok {
+                    self.runaway_tracker.dismiss(pid);
+                    if self.st.runaway.as_ref().is_some_and(|r| r.pid == pid) {
+                        self.st.runaway = None;
+                    }
+                    self.dirty |= topic::GUARD | topic::PILL;
+                    self.play_cue(Cue::Done);
+                } else {
+                    self.say(tr("Windows did not allow it"), "");
+                    self.play_cue(Cue::Alert);
+                }
+            }
+            Act::NoteStackToggle(app) => {
+                let had = self.st.collapsed_stacks.iter().any(|s| s.eq_ignore_ascii_case(&app));
+                if had {
+                    self.st.collapsed_stacks.retain(|s| !s.eq_ignore_ascii_case(&app));
+                } else {
+                    self.st.collapsed_stacks.insert(app);
+                }
+                self.dirty |= topic::NOTES | topic::VIEW;
+                self.play_cue(Cue::Click);
+            }
+            Act::NoteSnooze(id, secs) => {
+                let note = self.st.notes.iter().find(|n| n.id == id).or_else(|| self.st.toast.as_ref().map(|t| &t.note).filter(|n| n.id == id)).cloned();
+                if let Some(n) = note {
+                    let app_name = if n.app.is_empty() { tr("Notifications").to_string() } else { n.app.clone() };
+                    let entry = NoteEntry { id: n.id, app: app_name, title: n.title, body: n.body, at_unix: n.at };
+                    let dur = secs.max(60);
+                    self.st.notify_history.snooze(entry, util::now().saturating_add(dur));
+                    self.unsaved.notify_history = true;
+                    self.after(Tick::Save, 300);
+                    self.dismiss(id);
+                    self.say(tr("Snooze"), &sheen_core::date::exact(dur));
+                    self.play_cue(Cue::Done);
+                }
+            }
+            Act::NoteHistoryToggle => {
+                self.st.notify_log_open ^= true;
+                if self.st.notify_log_open {
+                    self.st.notify_history.prune(util::now());
+                    self.set_field(Some(Field::NotifySearch));
+                } else {
+                    self.st.drafts.remove(&Field::NotifySearch);
+                    if self.st.field == Some(Field::NotifySearch) {
+                        self.set_field(None);
+                    }
+                }
+                self.dirty |= topic::NOTES | topic::VIEW | topic::EDIT;
+                self.play_cue(Cue::Click);
+            }
+            Act::NotifyRuleAdd => {
+                let app = self.st.draft(Field::NotifyRuleApp).trim().to_string();
+                let keyword = self.st.draft(Field::NotifyRuleKw).trim().to_string();
+                if !app.is_empty() || !keyword.is_empty() {
+                    self.st.drafts.insert(Field::NotifyRuleApp, TextBox::default());
+                    self.st.drafts.insert(Field::NotifyRuleKw, TextBox::default());
+                    let rule = NotifyRuleCfg { app, keyword, vip: true, mute: false };
+                    self.set(move |c| c.notify_rules.push(rule));
+                    self.dirty |= topic::NOTES | topic::EDIT | topic::VIEW;
+                    self.play_cue(Cue::Done);
+                }
+            }
+            Act::NotifyRuleDelete(idx) => {
+                self.set(move |c| {
+                    if idx < c.notify_rules.len() {
+                        c.notify_rules.remove(idx);
+                    }
+                });
+                self.dirty |= topic::NOTES | topic::VIEW;
+                self.play_cue(Cue::Click);
+            }
+            Act::ExtReload => {
+                self.reload_extensions();
+                let msg = plural(self.st.ext_manifests.len() as u64, "extension loaded", "extensions loaded", ["rozszerzenie załadowane", "rozszerzenia załadowane", "rozszerzeń załadowanych"]);
+                self.say(tr("Extensions"), &msg);
+                self.play_cue(Cue::Done);
+            }
+            Act::ExtOpenFolder => {
+                let dir = crate::app::file("extensions");
+                let _ = std::fs::create_dir_all(&dir);
+                self.act(Act::Url(dir.to_string_lossy().into_owned()), at);
+            }
+            Act::ExtRun(ext_act) => match ext_act {
+                ExtAction::Copy(text) => self.act(Act::Copy(text), at),
+                ExtAction::Open(target) => self.act(Act::Url(target), at),
+                ExtAction::Run(cmd) => {
+                    let cmd = cmd.trim().to_string();
+                    if !cmd.is_empty() && !self.run.hands_off {
+                        self.close(false);
+                        util::thread("ext-run", move || {
+                            let (exe, args) = sheen_apps::raw::command(&cmd, |p| std::path::Path::new(p).is_file());
+                            if !exe.is_empty() {
+                                if !util::run_unelevated(&exe, &args) {
+                                    util::open(&cmd);
+                                }
+                            } else {
+                                util::open(&cmd);
+                            }
+                        });
+                    }
+                    self.play_cue(Cue::Click);
+                }
+            },
+        }
+    }
+
+    fn shelf_paths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for item in &self.st.shelf {
+            match &item.kind {
+                ShelfKind::Files(fs) => out.extend(fs.iter().cloned()),
+                ShelfKind::Image(p, _) => out.push(p.clone()),
+                ShelfKind::Text(_) => {}
+            }
+        }
+        out
+    }
+
+    fn shelf_image_paths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for item in &self.st.shelf {
+            match &item.kind {
+                ShelfKind::Image(p, _) => out.push(p.clone()),
+                ShelfKind::Files(fs) => out.extend(fs.iter().filter(|p| is_picture(p)).cloned()),
+                ShelfKind::Text(_) => {}
+            }
+        }
+        out
+    }
+
+    fn target_path(&self, target: &ActionTarget) -> Option<String> {
+        match target {
+            ActionTarget::File(p) | ActionTarget::Folder(p) | ActionTarget::Archive(p) | ActionTarget::Image(p) | ActionTarget::ClipImage(_, p) => Some(p.clone()),
+            ActionTarget::App(id) => {
+                self.st.app(id).map(|a| if !a.target.is_empty() { a.target.clone() } else { a.place.clone() }).filter(|s| !s.is_empty()).or_else(|| id.contains(":\\").then(|| id.clone()))
+            }
+            ActionTarget::ClipText(_) | ActionTarget::Color(_) => None,
+        }
+    }
+
+    fn run_action_palette(&mut self, target: ActionTarget, kind: ActionKind, at: At) {
+        self.play_cue(Cue::Click);
+        match kind {
+            ActionKind::Open => match target {
+                ActionTarget::File(p) | ActionTarget::Folder(p) | ActionTarget::Archive(p) | ActionTarget::Image(p) | ActionTarget::ClipImage(_, p) => self.act(Act::Url(p), at),
+                ActionTarget::App(id) => self.act(Act::Launch(id), at),
+                ActionTarget::ClipText(id) => self.act(Act::Paste(id), at),
+                ActionTarget::Color(c) => self.act(Act::Copy(c), at),
+            },
+            ActionKind::ShowInFiles => {
+                if let Some(p) = self.target_path(&target) {
+                    self.act(Act::Reveal(p), at);
+                }
+            }
+            ActionKind::CompressZip => {
+                if let Some(p) = self.target_path(&target) {
+                    self.close(false);
+                    jobs::zip_paths(&self.link, vec![p.into()], true);
+                }
+            }
+            ActionKind::ExtractAll => {
+                if let Some(p) = self.target_path(&target) {
+                    self.close(false);
+                    jobs::extract_archive(&self.link, p.into());
+                }
+            }
+            ActionKind::CopyPath => {
+                if let Some(p) = self.target_path(&target) {
+                    self.act(Act::Copy(p), at);
+                }
+            }
+            ActionKind::Checksums => {
+                if let Some(p) = self.target_path(&target) {
+                    self.close(false);
+                    jobs::checksums(&self.link, p);
+                }
+            }
+            ActionKind::FindLockers => {
+                if let Some(p) = self.target_path(&target) {
+                    self.close(false);
+                    if !self.run.hands_off {
+                        crate::apps::open_tasks_locks(&p);
+                    }
+                }
+            }
+            ActionKind::PinToShelf => {
+                if let Some(p) = self.target_path(&target) {
+                    let name = std::path::Path::new(&p).file_name().and_then(|n| n.to_str()).unwrap_or(&p).to_string();
+                    self.park_shelf(vec![p], None);
+                    self.say(tr("Drop shelf"), &name);
+                } else if let ActionTarget::ClipText(id) = target {
+                    if let Some(StashKind::Text(t) | StashKind::Code { code: t, .. }) = self.st.stash.get(id).map(|i| i.kind.clone()) {
+                        self.park_shelf(vec![], Some(t));
+                        self.say(tr("Drop shelf"), "");
+                    }
+                }
+            }
+            ActionKind::OpenTerminal => {
+                if let Some(p) = self.target_path(&target) {
+                    let dir = if std::path::Path::new(&p).is_dir() { p } else { std::path::Path::new(&p).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or(p) };
+                    self.close(false);
+                    if !self.run.hands_off {
+                        util::thread("open-terminal", move || {
+                            let arg = format!("-d \"{}\"", dir.replace('"', "\\\""));
+                            if !util::run_unelevated("wt.exe", &arg) {
+                                let ps_arg = format!("-NoExit -Command Set-Location -LiteralPath '{}'", dir.replace('\'', "''"));
+                                let _ = util::run_unelevated("powershell.exe", &ps_arg);
+                            }
+                        });
+                    }
+                }
+            }
+            ActionKind::OcrImage => match target {
+                ActionTarget::ClipImage(id, _) => self.act(Act::OcrClip(id), at),
+                ActionTarget::Image(p) | ActionTarget::File(p) => {
+                    self.close(false);
+                    jobs::ocr_file(&self.link, p);
+                }
+                _ => {}
+            },
+            ActionKind::ConvertImage(ext) => {
+                if let Some(p) = self.target_path(&target) {
+                    self.close(false);
+                    jobs::convert_images(&self.link, vec![p.into()], jobs::ImageOp::Convert(parse_img_fmt(ext)), true);
+                }
+            }
+            ActionKind::StripExif => {
+                if let Some(p) = self.target_path(&target) {
+                    self.close(false);
+                    jobs::convert_images(&self.link, vec![p.into()], jobs::ImageOp::StripExif, true);
+                }
+            }
+            ActionKind::Launch => {
+                if let ActionTarget::App(id) = target {
+                    self.act(Act::Launch(id), at);
+                }
+            }
+            ActionKind::LaunchAdmin => {
+                if let ActionTarget::App(id) = target {
+                    self.act(Act::Admin(id), at);
+                }
+            }
+            ActionKind::OpenLocation => {
+                if let ActionTarget::App(id) = target {
+                    if let Some((_, _, act)) = crate::search::place(&self.st, &id) {
+                        self.act(act, at);
+                    }
+                } else if let Some(p) = self.target_path(&target) {
+                    self.act(Act::Reveal(p), at);
+                }
+            }
+            ActionKind::PinToBar => {
+                if let ActionTarget::App(id) = target {
+                    self.act(Act::Pin(id), at);
+                }
+            }
+            ActionKind::KillApp => {
+                if let ActionTarget::App(id) = target {
+                    self.act(Act::EndTask(id), at);
+                }
+            }
+            ActionKind::PastePlain => {
+                if let ActionTarget::ClipText(id) = target {
+                    self.act(Act::PasteTransform(id, Transform::PlainText), at);
+                } else {
+                    self.act(Act::PastePlain, at);
+                }
+            }
+            ActionKind::Transform(t) => {
+                if let ActionTarget::ClipText(id) = target {
+                    self.act(Act::PasteTransform(id, t), at);
+                }
+            }
+            ActionKind::CopyText(s) => self.act(Act::Copy(s), at),
         }
     }
 
@@ -909,6 +1504,7 @@ impl App {
             }
             self.st.focus_mode = true;
             self.st.cfg.alerts.do_not_disturb = true;
+            self.sync_focus_dim();
             self.dirty |= topic::NOTES;
         }
         self.st.timer = Some(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs.max(1) as u64), paused: None, focus });
@@ -924,6 +1520,7 @@ impl App {
             self.st.cfg.alerts.do_not_disturb = prev;
             self.dirty |= topic::NOTES;
         }
+        self.sync_focus_dim();
     }
     fn dismiss(&mut self, id: u32) {
         if id != 0 {
@@ -973,17 +1570,19 @@ impl App {
             a.dirty |= topic::EDIT;
         };
         match f {
-            Field::Search
-            | Field::Filter
-            | Field::Clips
-            | Field::SettingsSearch
-            | Field::SnippetTrigger
-            | Field::SnippetBody
-            | Field::NotifyRuleApp
-            | Field::NotifyRuleKw
-            | Field::WorkspaceName
-            | Field::NotifySearch
-            | Field::ActionFilter => {}
+            Field::Search | Field::Filter | Field::Clips | Field::SettingsSearch | Field::NotifySearch | Field::ActionFilter => {}
+            Field::SnippetTrigger | Field::SnippetBody => {
+                let at = self.keyboard();
+                self.act(Act::SnippetAdd, at);
+            }
+            Field::NotifyRuleApp | Field::NotifyRuleKw => {
+                let at = self.keyboard();
+                self.act(Act::NotifyRuleAdd, at);
+            }
+            Field::WorkspaceName => {
+                let at = self.keyboard();
+                self.act(Act::WorkspaceSave, at);
+            }
             Field::ProfileName => {
                 if !text.is_empty() {
                     clear(self);
@@ -1118,6 +1717,14 @@ impl App {
         self.st.todos.retain(|t| !(t.done && t.day < today));
         let old = self.st.now - 90 * 86400;
         self.st.own.retain(|e| e.start > old);
+    }
+}
+
+fn parse_img_fmt(ext: &str) -> sheen_platform::pdf::ImgFmt {
+    match ext.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => sheen_platform::pdf::ImgFmt::Jpg,
+        "bmp" => sheen_platform::pdf::ImgFmt::Bmp,
+        _ => sheen_platform::pdf::ImgFmt::Png,
     }
 }
 

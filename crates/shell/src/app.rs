@@ -1,8 +1,11 @@
 //! The program: one thread that waits, hears what happened, changes the state and repaints
 //! what the change touched. Between events it sleeps.
+use crate::capture::CaptureOutcome;
+use crate::hud::{HudSnapshot, PerfHud};
 use crate::icons::FACE;
 use crate::jobs::{self, Link, Loader, Msg, StatsAsk};
 use crate::overlay::{in_the_middle, Overlay, Panel, Scene, Shown, Side, Slot};
+use crate::snap_overlay::{FocusDimmer, PipCard, SnapZoneOverlay};
 use crate::state::*;
 use crate::surface::{Place, Poke, LEAP};
 use crate::update::Answer;
@@ -11,17 +14,25 @@ use crate::win::{self, Call, Ev};
 use sheen_compose::{Bitmap, Gfx};
 use sheen_core::agents::{Agent, Phase};
 use sheen_core::color::{Color, Palette};
-use sheen_core::config::{Agents, Config, DiskShows, Edge, Glass, Hide, Island, Lang, MotionSpeed, MotionStyle, Seat, Theme};
+use sheen_core::config::{Agents, Config, DiskShows, Edge, Glass, Hide, Island, Lang, MotionSpeed, MotionStyle, Seat, Theme, TileMode};
 use sheen_core::edit::TextBox;
+use sheen_core::extensions;
 use sheen_core::i18n::tr;
+use sheen_core::notify_rules::{self, NoteEntry, NotifyHistory, RuleAction};
 use sheen_core::release::{Memory, News, Version};
+use sheen_core::rules::{BalanceTracker, RuleStore, RunawayTracker};
+use sheen_core::snippets::SnippetStore;
 use sheen_core::stash::StashKind;
 use sheen_core::store::{self, KeptTimer};
+use sheen_core::tiling::{scroll_to_reveal, solve_master_stack, solve_scroll_strip};
 use sheen_core::tray_menu::{self, Foreground, MenuFocus};
 use sheen_core::usage::{self, Turn};
 use sheen_core::{rect, Rect};
 use sheen_motion::{Motion, Speed, Style};
 use sheen_platform as os;
+use sheen_platform::live_ops::DownloadWatcher;
+use sheen_platform::pip::{self, MoveEvent, MoveWatcher};
+use sheen_platform::sound_fx::{self, Cue};
 use sheen_platform::{audio, keys, media, net, notify, power, taskbar, tray, util, wins};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -94,6 +105,18 @@ pub enum Tick {
     KeepAwake,
     DisplayRates,
     Revert,
+    /// 1 Hz refresh for the smoked-glass Performance Micro-HUD (only active while HUD is open).
+    Hud,
+    /// Cursor tracking during Shift+drag window snapping.
+    SnapDrag,
+    /// Periodic runaway process guard & foreground balance sample.
+    Guard,
+    /// Debounced `.toml` extension search invocation.
+    ExtSearch,
+    /// Periodic `.toml` extension bar widget refresh.
+    ExtWidgets,
+    /// Lightweight passive probe for external AI coding agents (Claude Code / Codex / hooks).
+    AgentsExt,
 }
 
 struct TrayMenu {
@@ -118,6 +141,8 @@ pub struct Unsaved {
     pub own: bool,
     pub stash: bool,
     pub screen: bool,
+    pub snippets: bool,
+    pub notify_history: bool,
 }
 
 /// Something is being started. Until its window comes, the keyboard stays where it was, and that may be
@@ -263,6 +288,19 @@ pub struct App {
     behind_dirty: bool,
     pub drop_on_pill: bool,
     night_light_applied: bool,
+    pub perf_hud: PerfHud,
+    pub snap_overlay: SnapZoneOverlay,
+    pub focus_dimmer: FocusDimmer,
+    pub pip_card: PipCard,
+    move_watcher: Option<MoveWatcher>,
+    download_watcher: Option<DownloadWatcher>,
+    pub runaway_tracker: RunawayTracker,
+    pub balance_tracker: BalanceTracker,
+    dragging_win: Option<isize>,
+    guard_started: Instant,
+    ext_widget_due: HashMap<String, Instant>,
+    finished_dl_until: Option<Instant>,
+    pub hover_anchor: Option<(isize, f32, f32)>,
     quit: bool,
 }
 
@@ -286,6 +324,12 @@ impl App {
         st.own = store::load(&file("events.json"));
         st.stash = store::load(&file("stash.json"));
         st.screen = store::load(&file("screen.json"));
+        st.snippets = SnippetStore::load(&file("snippets.json"));
+        st.notify_history = NotifyHistory::load(&file("notify_history.json"));
+        st.notify_history.prune(util::now());
+        st.process_rules = RuleStore::load(&file("process_rules.json"));
+        st.hud_open = st.cfg.hud.enabled;
+        st.focus_dim_active = st.cfg.general.focus_dim;
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
@@ -305,6 +349,10 @@ impl App {
             loader: Loader::new(&link),
         };
         let hands_off = run.hands_off;
+        let perf_hud = PerfHud::new();
+        let snap_overlay = SnapZoneOverlay::new(&gfx);
+        let focus_dimmer = FocusDimmer::new();
+        let pip_card = PipCard::new(&gfx);
         let mut a = App {
             gfx,
             st,
@@ -366,9 +414,23 @@ impl App {
             behind_dirty: true,
             drop_on_pill: false,
             night_light_applied: false,
+            perf_hud,
+            snap_overlay,
+            focus_dimmer,
+            pip_card,
+            move_watcher: None,
+            download_watcher: None,
+            runaway_tracker: RunawayTracker::new(),
+            balance_tracker: BalanceTracker::new(),
+            dragging_win: None,
+            guard_started: Instant::now(),
+            ext_widget_due: HashMap::new(),
+            finished_dl_until: None,
+            hover_anchor: None,
             quit: false,
         };
         keys::set_hotkeys(&a.st.cfg.hotkeys);
+        a.sync_snippet_hooks();
         if a.st.cfg.look.night_light {
             power::set_night_light(true, a.st.cfg.look.night_kelvin);
             a.night_light_applied = true;
@@ -380,14 +442,37 @@ impl App {
         a.take_over();
         // Everything else arrives while the bar is already there.
         a.watchers = vec![wins::watch_guarded(a.link.post(Msg::Windows)), os::privacy::watch_guarded(a.link.post(Msg::InUse)), os::apps::watch_guarded(a.link.post(|()| Msg::AppsChanged))];
+        if !hands_off {
+            if a.st.cfg.general.mft_search {
+                jobs::start_mft(&a.link);
+            }
+            if !a.run.trial && a.st.cfg.general.drag_snap_zones {
+                a.move_watcher = Some(MoveWatcher::start(a.link.post(Msg::Move)));
+            }
+            if a.st.cfg.general.live_downloads {
+                let post = a.link.post(Msg::Download);
+                a.download_watcher = DownloadWatcher::start(move |dl| post(dl)).ok();
+            }
+        }
+        if a.st.cfg.general.extensions {
+            a.reload_extensions();
+        }
         a.refresh_apps();
         a.wallpaper();
         a.power();
+        a.sync_hud();
+        a.sync_focus_dim();
         jobs::virtual_desktops(&a.link);
         jobs::display_rates(&a.link);
         let now = Instant::now();
         for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
             a.at(t, now);
+        }
+        if !hands_off && (a.st.cfg.general.runaway_guard || a.st.cfg.general.foreground_balance) {
+            a.after(Tick::Guard, 4000);
+        }
+        if !hands_off && a.st.cfg.alerts.agents != Agents::Off {
+            a.after(Tick::AgentsExt, 3000);
         }
         a.arrived();
         if !a.st.cfg.general.welcomed && !hands_off {
@@ -558,14 +643,15 @@ impl App {
             _ => None,
         };
         let measured = |i: &Island| matches!(i, Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network);
-        let stats = !self.suspended() && (widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured));
+        let hud_live = self.st.hud_open && !self.suspended() && !self.run.hands_off;
+        let stats = !self.suspended() && (hud_live || widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured));
         if stats && !self.waiting(Tick::Stats) {
             // Real numbers as soon as possible: the processor's load needs two looks.
             self.after(
                 Tick::Stats,
                 if self.st.cpu.len() < 2 {
                     250
-                } else if widget.is_some() {
+                } else if widget.is_some() || hud_live {
                     1000
                 } else {
                     2000
@@ -573,6 +659,16 @@ impl App {
             );
         } else if !stats {
             self.cancel(Tick::Stats);
+        }
+        if hud_live {
+            if !self.waiting(Tick::Hud) {
+                self.after(Tick::Hud, 1000);
+            }
+        } else {
+            self.cancel(Tick::Hud);
+            if self.perf_hud.is_visible() {
+                self.perf_hud.set_visible(false);
+            }
         }
         // The second hand: a running timer, or a song that is being looked at.
         let home = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home);
@@ -590,7 +686,8 @@ impl App {
         let code_at = self.st.code.as_ref().and_then(|c| code_pill_deadline(c, now, secs));
         let now_unix = util::now();
         let stash_exp = self.st.stash.items.iter().filter_map(|i| i.expires_at).min().map(|e| now + Duration::from_secs((e - now_unix).max(1) as u64));
-        let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), code_at, self.st.shot.map(|s| s.until), stash_exp];
+        let snooze_at = self.st.notify_history.snoozed.first().map(|s| now + Duration::from_secs((s.wake_unix - now_unix).max(1) as u64));
+        let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), code_at, self.st.shot.map(|s| s.until), stash_exp, self.finished_dl_until, snooze_at];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
@@ -620,6 +717,8 @@ impl App {
                 self.screen_time();
                 self.sweep_stash_expired();
                 self.fire_due_reminders();
+                self.wake_snoozed_notes();
+                self.st.notify_history.prune(util::now());
                 self.after(Tick::Minute, (60 - self.st.now.rem_euclid(60)) as u64 * 1000 + 20);
             }
             Tick::Second => {
@@ -641,8 +740,8 @@ impl App {
                 let ask = StatsAsk {
                     disks: widget == Some(Island::Disk) || on_bar(Island::Disk),
                     disk_activity: widget == Some(Island::Disk) || on_bar(Island::Disk) && self.st.cfg.bar.disk == DiskShows::Activity,
-                    gpu: widget == Some(Island::Gpu) || on_bar(Island::Gpu),
-                    gpu_details: widget == Some(Island::Gpu),
+                    gpu: (self.st.hud_open && self.st.cfg.hud.show_gpu) || widget == Some(Island::Gpu) || on_bar(Island::Gpu),
+                    gpu_details: widget == Some(Island::Gpu) || (self.st.hud_open && self.st.cfg.hud.show_gpu),
                     top: match widget {
                         Some(Island::Memory) => Some(true),
                         Some(Island::Cpu) => Some(false),
@@ -664,6 +763,12 @@ impl App {
                 }
                 self.shot_expires();
                 self.sweep_stash_expired();
+                self.wake_snoozed_notes();
+                if self.finished_dl_until.is_some_and(|u| u <= now) {
+                    self.finished_dl_until = None;
+                    self.st.live_downloads.retain(|d| !d.finished);
+                    self.dirty |= topic::LIVE_OPS;
+                }
                 self.dirty |= topic::PILL | topic::NOTES;
             }
             Tick::Paste => self.go_on_pasting(),
@@ -717,7 +822,7 @@ impl App {
             Tick::Files => {
                 let q = self.st.draft(Field::Search).trim().to_string();
                 if self.st.cfg.search.files && q.chars().count() >= 2 {
-                    jobs::files(&self.link, q);
+                    jobs::files(&self.link, q, self.st.cfg.general.mft_search);
                 }
             }
             Tick::Towns => {
@@ -812,6 +917,82 @@ impl App {
                     self.set_without_revert(pr.prev);
                 }
             }
+            Tick::Hud => {
+                if self.st.hud_open && !self.suspended() && !self.run.hands_off {
+                    self.paint_hud();
+                    self.after(Tick::Hud, 1000);
+                } else {
+                    self.perf_hud.set_visible(false);
+                }
+            }
+            Tick::SnapDrag => {
+                if let Some(_hwnd) = self.dragging_win {
+                    let shift = win::held(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT);
+                    if self.st.cfg.general.drag_snap_zones && shift && !self.game {
+                        let (cx, cy) = util::cursor();
+                        let mon = util::monitor_at(cx, cy);
+                        let work = self.monitor_work_rect(mon);
+                        let scale = self.monitor_scale(mon);
+                        if !self.snap_overlay.is_visible() {
+                            self.snap_overlay.show_for_monitor(work, scale, self.st.pal);
+                        }
+                        self.snap_overlay.update_cursor((cx as f32, cy as f32));
+                    } else if self.snap_overlay.is_visible() {
+                        let _ = self.snap_overlay.hide();
+                    }
+                    self.later(Tick::SnapDrag, 16);
+                } else if self.snap_overlay.is_visible() {
+                    let _ = self.snap_overlay.hide();
+                }
+            }
+            Tick::Guard => {
+                if self.suspended() || self.run.hands_off || (!self.st.cfg.general.runaway_guard && !self.st.cfg.general.foreground_balance) {
+                    return;
+                }
+                jobs::guard_sample(&self.link);
+                self.after(Tick::Guard, 3000);
+            }
+            Tick::ExtSearch => {
+                if !self.st.cfg.general.extensions || self.panel() != Some(&What::Start) {
+                    return;
+                }
+                let q = self.st.draft(Field::Search).trim().to_string();
+                if let Some((ext, arg)) = extensions::match_prefix(&self.st.ext_manifests, &q) {
+                    jobs::ext_search(&self.link, q.clone(), ext.clone(), arg.to_string());
+                }
+            }
+            Tick::ExtWidgets => {
+                if self.suspended() || self.run.hands_off || !self.st.cfg.general.extensions {
+                    return;
+                }
+                let now = Instant::now();
+                let mut next_due: Option<Instant> = None;
+                for ext in &self.st.ext_manifests {
+                    if !ext.enabled || ext.widget_interval_secs == 0 {
+                        continue;
+                    }
+                    let interval = Duration::from_secs(ext.widget_interval_secs.max(5));
+                    let due = self.ext_widget_due.get(&ext.id).copied().unwrap_or(now);
+                    if due <= now {
+                        jobs::ext_widget(&self.link, ext.clone());
+                        let next = now + interval;
+                        self.ext_widget_due.insert(ext.id.clone(), next);
+                        next_due = Some(next_due.map_or(next, |n| n.min(next)));
+                    } else {
+                        next_due = Some(next_due.map_or(due, |n| n.min(due)));
+                    }
+                }
+                if let Some(t) = next_due {
+                    self.at(Tick::ExtWidgets, t);
+                }
+            }
+            Tick::AgentsExt => {
+                if self.suspended() || self.run.hands_off || self.st.cfg.alerts.agents == Agents::Off {
+                    return;
+                }
+                jobs::agents_ext(&self.link);
+                self.after(Tick::AgentsExt, 4000);
+            }
         }
     }
 
@@ -896,14 +1077,24 @@ impl App {
                         self.after(Tick::Look, 0);
                         if self.st.cfg.alerts.agents != Agents::Off {
                             self.after(Tick::Agents, 0);
+                            if !self.run.hands_off {
+                                self.after(Tick::AgentsExt, 1000);
+                            }
+                        }
+                        if !self.run.hands_off && (self.st.cfg.general.runaway_guard || self.st.cfg.general.foreground_balance) {
+                            self.after(Tick::Guard, 2000);
+                        }
+                        if !self.run.hands_off && self.st.cfg.general.extensions {
+                            self.after(Tick::ExtWidgets, 500);
                         }
                         self.after(Tick::Limits, 0);
                         self.demand();
                     }
                 } else if !on {
-                    for t in [Tick::Look, Tick::Agents, Tick::Limits, Tick::Stats] {
+                    for t in [Tick::Look, Tick::Agents, Tick::AgentsExt, Tick::Guard, Tick::ExtWidgets, Tick::Hud, Tick::Limits, Tick::Stats] {
                         self.cancel(t);
                     }
+                    self.perf_hud.set_visible(false);
                     self.demand();
                 }
             }
@@ -1028,6 +1219,7 @@ impl App {
         }
         self.used.0 = self.st.owner.get(&h).cloned().unwrap_or_default();
         self.evaluate_profile_triggers();
+        self.sync_focus_dim();
     }
 
     pub fn message(&mut self, m: Msg) {
@@ -1100,6 +1292,7 @@ impl App {
             Msg::Windows(wins::Change::Foreground) => {
                 self.behind_dirty = true;
                 self.tray_foreground(false);
+                self.sync_focus_dim();
                 if self.mixed_glass() || self.game {
                     self.after(Tick::Look, 40);
                 }
@@ -1326,14 +1519,28 @@ impl App {
                 }
             }
             Msg::Wallpaper(small, accent, blurred) => {
-                st.wallpaper = Some(Bitmap::new(small.w, small.h, small.bgra));
+                let small_bmp = Bitmap::new(small.w, small.h, small.bgra);
+                let top_edge = st.cfg.bar.edge == Edge::Top;
+                let fallback_luma = crate::overlay::sample_bitmap_luma(&small_bmp, top_edge);
+                st.wallpaper = Some(small_bmp);
                 let had = !self.walls.is_empty();
                 self.walls = blurred.into_iter().map(|(id, p)| (id, Bitmap::new(p.w, p.h, p.bgra))).collect();
+                st.backdrop_luma.clear();
+                for s in &self.screens {
+                    let luma = self.walls.get(&s.m.id).and_then(|b| crate::overlay::sample_bitmap_luma(b, top_edge)).or(fallback_luma);
+                    if let Some(l) = luma {
+                        st.backdrop_luma.insert(s.m.id, l);
+                    }
+                }
                 let accent = accent.unwrap_or(sheen_core::color::rgb(0x7aa2f7));
                 if accent != st.accent || had || !self.walls.is_empty() {
                     st.accent = accent;
                     self.look();
                     self.restyle();
+                } else {
+                    for s in &self.screens {
+                        s.sync_scrim_boost(&self.st);
+                    }
                 }
                 self.dirty |= topic::WALL;
             }
@@ -1345,6 +1552,140 @@ impl App {
                 c.bar.icons.insert(id.clone(), path.clone());
             }),
             Msg::Picked(p) => self.picked(p),
+            Msg::MftStatus { ready, count } => {
+                st.mft_ready = ready;
+                st.mft_count = count;
+                self.dirty |= topic::SEARCH | topic::VIEW;
+            }
+            Msg::CaptureDone(outcome) => match outcome {
+                CaptureOutcome::OcrText(text) => {
+                    let trimmed = text.trim().to_string();
+                    if trimmed.is_empty() {
+                        self.say(tr("Screen OCR"), tr("Nothing found"));
+                    } else if self.copy(&trimmed) {
+                        self.keep(StashKind::Text(trimmed.clone()));
+                        let preview: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+                        self.say(tr("Copied"), &preview);
+                        self.play_cue(Cue::Done);
+                    }
+                }
+                CaptureOutcome::Color(codes, oklch) => {
+                    let picked = if oklch { codes.oklch } else { codes.hex };
+                    if self.copy(&picked) {
+                        self.keep(StashKind::Text(picked.clone()));
+                        self.say(tr("Copied"), &picked);
+                        self.play_cue(Cue::Done);
+                    }
+                }
+                CaptureOutcome::Cancelled => {}
+            },
+            Msg::OcrDone(res) => match res {
+                Ok(text) => {
+                    let trimmed = text.trim().to_string();
+                    if trimmed.is_empty() {
+                        self.say(tr("OCR text"), tr("Nothing found"));
+                    } else if self.copy(&trimmed) {
+                        self.keep(StashKind::Text(trimmed.clone()));
+                        let preview: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+                        self.say(tr("Copied"), &preview);
+                        self.play_cue(Cue::Done);
+                    }
+                }
+                Err(e) => {
+                    self.say(tr("That did not work"), &e);
+                    self.play_cue(Cue::Alert);
+                }
+            },
+            Msg::Download(dl) => {
+                if !st.cfg.general.live_downloads {
+                    return;
+                }
+                if let Some(pos) = st.live_downloads.iter().position(|d| d.name.eq_ignore_ascii_case(&dl.name) || (!dl.path.is_empty() && d.path.eq_ignore_ascii_case(&dl.path))) {
+                    st.live_downloads[pos] = dl.clone();
+                } else {
+                    st.live_downloads.insert(0, dl.clone());
+                    st.live_downloads.truncate(6);
+                }
+                if dl.finished {
+                    self.finished_dl_until = Some(Instant::now() + Duration::from_secs(12));
+                    self.play_cue(Cue::Done);
+                }
+                self.dirty |= topic::LIVE_OPS | topic::PILL;
+            }
+            Msg::AgentsExt(list) => {
+                if st.live_agents_ext != list {
+                    st.live_agents_ext = list;
+                    self.dirty |= topic::LIVE_OPS | topic::PILL;
+                }
+            }
+            Msg::ExtSearch(query, items) => {
+                if st.draft(Field::Search).trim() == query {
+                    st.ext_results = items;
+                    st.results = crate::search::results(st, &query);
+                    st.selected = st.selected.min(st.results.len().saturating_sub(1));
+                    self.dirty |= topic::SEARCH | topic::EXT;
+                }
+            }
+            Msg::ExtWidget(w) => {
+                if let Some(existing) = st.ext_widgets.iter_mut().find(|x| x.id == w.id) {
+                    *existing = w;
+                } else {
+                    st.ext_widgets.push(w);
+                }
+                self.dirty |= topic::EXT | topic::VIEW;
+            }
+            Msg::ShelfOpDone { title, body, reveal, copy } => {
+                if let Some(text) = copy {
+                    let _ = self.copy(&text);
+                }
+                self.say(&title, &body);
+                if let Some(path) = reveal {
+                    if let Some(t) = &mut self.st.toast {
+                        t.note.link = Some(path);
+                    }
+                }
+                self.play_cue(Cue::Done);
+            }
+            Msg::Move(ev) => match ev {
+                MoveEvent::Start { hwnd } => {
+                    if self.st.cfg.general.drag_snap_zones && !self.is_own_window(hwnd) && !self.game {
+                        self.dragging_win = Some(hwnd);
+                        self.later(Tick::SnapDrag, 16);
+                    }
+                }
+                MoveEvent::End { hwnd } => {
+                    self.dragging_win = None;
+                    self.cancel(Tick::SnapDrag);
+                    if let Some(target_rect) = self.snap_overlay.hide() {
+                        if !self.is_own_window(hwnd) {
+                            pip::apply_layout(&[(hwnd, target_rect)]);
+                            self.play_cue(Cue::Snap);
+                            self.after(Tick::Windows, 140);
+                        }
+                    }
+                }
+            },
+            Msg::GuardSample { procs, fg_pid } => {
+                let now_secs = self.guard_started.elapsed().as_secs();
+                if self.st.cfg.general.runaway_guard {
+                    let prev_pid = self.st.runaway.as_ref().map(|r| r.pid);
+                    let next = self.runaway_tracker.update(&procs, fg_pid, now_secs, self.st.cfg.general.runaway_ram_gb, self.st.cfg.general.runaway_cpu_pct, 12);
+                    if next != self.st.runaway {
+                        let newly_raised = next.as_ref().is_some_and(|n| Some(n.pid) != prev_pid);
+                        self.st.runaway = next;
+                        self.dirty |= topic::GUARD | topic::PILL;
+                        if newly_raised {
+                            self.play_cue(Cue::Alert);
+                        }
+                    }
+                } else if self.st.runaway.take().is_some() {
+                    self.dirty |= topic::GUARD | topic::PILL;
+                }
+                if self.st.cfg.general.foreground_balance {
+                    let plan = self.balance_tracker.update_with_rules(&procs, fg_pid, &self.st.process_rules);
+                    jobs::apply_balance_plan(plan, self.st.process_rules.clone(), procs);
+                }
+            }
         }
     }
 
@@ -1560,7 +1901,9 @@ impl App {
         keys::CLIPS.store(on && clips, Relaxed);
         keys::FILES.store(on && g.files_app, Relaxed);
         keys::TASKS.store(on && g.tasks_app, Relaxed);
-        if on && g.win_key || calm && (g.alt_tab || g.media_keys || clips || g.files_app || g.tasks_app) {
+        let snippets_on = calm && g.snippets && self.st.snippets.items.iter().any(|s| s.enabled && !s.trigger.is_empty());
+        self.sync_snippet_hooks();
+        if on && g.win_key || calm && (g.alt_tab || g.media_keys || clips || g.files_app || g.tasks_app) || snippets_on {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -1622,7 +1965,7 @@ impl App {
             let Some(s) = foldered::shown(h) else { return foldered::give_back(h) };
             let clean = sheen_apps::raw::display_path(&s.folder);
             let is_unc_server = clean.strip_prefix("\\\\").is_some_and(|r| !r.trim_end_matches('\\').contains('\\'));
-            let supported = is_unc_server || std::path::Path::new(&sheen_apps::raw::long_path(&clean)).is_dir() || sheen_apps::pack::split_archive_path(&clean).is_some();
+            let supported = is_unc_server || std::path::Path::new(&sheen_apps::raw::long_path(&clean)).is_dir() || sheen_apps::pack::split_any_archive_path(&clean).is_some();
             if !supported {
                 return foldered::give_back(h);
             }
@@ -1715,6 +2058,14 @@ impl App {
             self.dirty |= topic::APPS;
         }
         st.attention.retain(|h| owner.contains_key(h));
+        st.pinned_top.retain(|h| owner.contains_key(h));
+        if let Some((pip_h, _)) = st.pip_win {
+            if !wins::exists(pip_h) {
+                self.pip_card.close();
+                st.pip_win = None;
+                self.dirty |= topic::TILING;
+            }
+        }
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
         self.activated();
         // The last window of the app that is being looked at is gone, so there is nothing to look at.
@@ -1776,7 +2127,10 @@ impl App {
             if game {
                 self.close(false);
                 self.take_keys();
-                for t in [Tick::Look, Tick::Agents, Tick::Limits, Tick::Stats] {
+                self.perf_hud.set_visible(false);
+                let _ = self.snap_overlay.hide();
+                self.focus_dimmer.hide();
+                for t in [Tick::Look, Tick::Agents, Tick::AgentsExt, Tick::Guard, Tick::ExtWidgets, Tick::Hud, Tick::Limits, Tick::Stats] {
                     self.cancel(t);
                 }
                 for s in &self.screens {
@@ -1814,7 +2168,18 @@ impl App {
             self.after(Tick::Look, 400);
             if self.st.cfg.alerts.agents != Agents::Off {
                 self.after(Tick::Agents, 400);
+                if !self.run.hands_off {
+                    self.after(Tick::AgentsExt, 1000);
+                }
             }
+            if !self.run.hands_off && (self.st.cfg.general.runaway_guard || self.st.cfg.general.foreground_balance) {
+                self.after(Tick::Guard, 2000);
+            }
+            if !self.run.hands_off && self.st.cfg.general.extensions {
+                self.after(Tick::ExtWidgets, 1000);
+            }
+            self.sync_hud();
+            self.sync_focus_dim();
             self.after(Tick::Limits, 1000);
         }
         self.dirty |= topic::CLOCK;
@@ -2198,6 +2563,9 @@ impl App {
             self.st.customize = false;
             self.dirty |= topic::CUSTOMIZE;
         }
+        if self.st.action_palette.take().is_some() {
+            self.st.drafts.remove(&Field::ActionFilter);
+        }
         self.commit_field();
         self.set_field(None);
         self.forget_password();
@@ -2293,6 +2661,16 @@ impl App {
             return;
         }
         let secs = Duration::from_secs(self.st.cfg.alerts.seconds as u64);
+        let app_name = if n.app.is_empty() { tr("Notifications").to_string() } else { n.app.clone() };
+        self.st.notify_history.push(NoteEntry { id: n.id, app: app_name.clone(), title: n.title.clone(), body: n.body.clone(), at_unix: if n.at != 0 { n.at } else { util::now() } });
+        self.unsaved.notify_history = true;
+        self.after(Tick::Save, 1000);
+
+        let rule = notify_rules::evaluate_rules(&self.st.cfg.notify_rules, &app_name, &n.title, &n.body);
+        if rule == RuleAction::Mute {
+            self.dirty |= topic::NOTES;
+            return;
+        }
         if self.st.cfg.alerts.codes {
             if let Some(d) = sheen_core::codes::find(&format!("{}\n{}", n.title, n.body)) {
                 let from = if n.title.is_empty() { n.app.clone() } else { n.title.clone() };
@@ -2302,8 +2680,16 @@ impl App {
                 return;
             }
         }
-        if self.st.cfg.alerts.in_pill && !self.quiet() {
+        let show = match rule {
+            RuleAction::VipBreakDnd => true,
+            RuleAction::Allow => self.st.cfg.alerts.in_pill && !self.quiet(),
+            RuleAction::Mute => false,
+        };
+        if show {
             self.st.toast = Some(Toast { note: n, until: Instant::now() + secs, to: To::Sender });
+            if rule == RuleAction::VipBreakDnd {
+                self.play_cue(Cue::Alert);
+            }
             self.dirty |= topic::NOTES;
         }
     }
@@ -2683,6 +3069,86 @@ impl App {
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify || was.bar.icon_size != now.bar.icon_size {
             self.after(Tick::Restyle, 0);
         }
+        if was.look.adaptive_contrast != now.look.adaptive_contrast {
+            for s in &self.screens {
+                s.sync_scrim_boost(&self.st);
+            }
+        }
+        if was.general.mft_search != now.general.mft_search {
+            if now.general.mft_search && !self.run.hands_off {
+                jobs::start_mft(&self.link);
+            } else {
+                jobs::stop_mft();
+                self.st.mft_ready = false;
+                self.st.mft_count = 0;
+            }
+        }
+        if was.general.snippets != now.general.snippets {
+            self.take_keys();
+        }
+        if was.general.live_downloads != now.general.live_downloads {
+            if now.general.live_downloads && !self.run.hands_off {
+                let post = self.link.post(Msg::Download);
+                self.download_watcher = DownloadWatcher::start(move |dl| post(dl)).ok();
+            } else {
+                self.download_watcher = None;
+                self.st.live_downloads.clear();
+                self.finished_dl_until = None;
+            }
+        }
+        if was.general.drag_snap_zones != now.general.drag_snap_zones {
+            if now.general.drag_snap_zones && !self.run.hands_off && !self.run.trial {
+                self.move_watcher = Some(MoveWatcher::start(self.link.post(Msg::Move)));
+            } else {
+                self.move_watcher = None;
+                self.dragging_win = None;
+                self.cancel(Tick::SnapDrag);
+                let _ = self.snap_overlay.hide();
+            }
+        }
+        if was.general.extensions != now.general.extensions {
+            if now.general.extensions {
+                self.reload_extensions();
+            } else {
+                self.st.ext_manifests.clear();
+                self.st.ext_results.clear();
+                self.st.ext_widgets.clear();
+                self.ext_widget_due.clear();
+                self.cancel(Tick::ExtWidgets);
+                self.cancel(Tick::ExtSearch);
+            }
+        }
+        if was.general.runaway_guard != now.general.runaway_guard || was.general.foreground_balance != now.general.foreground_balance {
+            if !now.general.runaway_guard {
+                self.st.runaway = None;
+            }
+            if !now.general.foreground_balance {
+                let restore = self.balance_tracker.clear();
+                if !self.run.hands_off {
+                    jobs::restore_balanced_pids(restore);
+                }
+            }
+            if !self.run.hands_off && (now.general.runaway_guard || now.general.foreground_balance) {
+                self.after(Tick::Guard, 1000);
+            } else {
+                self.cancel(Tick::Guard);
+            }
+        }
+        if was.general.focus_dim != now.general.focus_dim {
+            self.st.focus_dim_active = now.general.focus_dim;
+            self.sync_focus_dim();
+        }
+        if was.hud != now.hud {
+            self.st.hud_open = now.hud.enabled;
+            self.sync_hud();
+        }
+        if was.tiling.mode != now.tiling.mode {
+            let mon = self.st.monitor;
+            self.st.tile_modes.insert(mon, now.tiling.mode);
+            if now.tiling.mode != TileMode::Floating {
+                self.apply_tiling(mon);
+            }
+        }
         self.dirty = topic::ALL;
     }
 
@@ -2705,6 +3171,12 @@ impl App {
         if u.screen {
             ok &= store::save(&file("screen.json"), &st.screen).is_ok();
         }
+        if u.snippets {
+            ok &= st.snippets.save(&file("snippets.json")).is_ok();
+        }
+        if u.notify_history {
+            ok &= st.notify_history.save(&file("notify_history.json")).is_ok();
+        }
         if !ok {
             // The disk may be full or busy; what is not written yet is not forgotten.
             self.unsaved = u;
@@ -2726,6 +3198,17 @@ impl App {
         if self.st.keep_awake.take().is_some() {
             power::set_keep_awake(false);
         }
+        self.perf_hud.set_visible(false);
+        let _ = self.snap_overlay.hide();
+        self.focus_dimmer.hide();
+        self.pip_card.close();
+        self.move_watcher = None;
+        self.download_watcher = None;
+        let restore = self.balance_tracker.clear();
+        if !self.run.hands_off {
+            jobs::restore_balanced_pids(restore);
+        }
+        jobs::stop_mft();
         self.screen_time();
         self.save();
         self.watchers.clear();
@@ -2754,6 +3237,177 @@ impl App {
     /// Whose keyboard it was before a panel took it, or 0.
     pub fn before(&self) -> isize {
         self.before
+    }
+    pub fn is_own_window(&self, h: isize) -> bool {
+        h != 0
+            && (h == self.host
+                || (self.focus_dimmer.hwnd() != 0 && h == self.focus_dimmer.hwnd())
+                || (self.pip_card.hwnd() != 0 && h == self.pip_card.hwnd())
+                || self.screens.iter().any(|s| s.input == h || s.show == h))
+    }
+    pub fn before_or_fg(&self) -> isize {
+        if self.before != 0 && !self.is_own_window(self.before) && wins::exists(self.before) {
+            return self.before;
+        }
+        let fg = wins::foreground();
+        if fg != 0 && !self.is_own_window(fg) && wins::exists(fg) {
+            return fg;
+        }
+        if self.st.active != 0 && !self.is_own_window(self.st.active) && wins::exists(self.st.active) {
+            return self.st.active;
+        }
+        0
+    }
+    pub fn monitor_work_rect(&self, mon: isize) -> Rect {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+        if mon != 0 {
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if unsafe { GetMonitorInfoW(HMONITOR(mon as _), &mut info).as_bool() } {
+                let r = info.rcWork;
+                if r.right > r.left && r.bottom > r.top {
+                    return rect(r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
+                }
+            }
+        }
+        if let Some(s) = self.screen(mon).or_else(|| self.screens.first()) {
+            rect(s.m.x as f32, s.m.y as f32, s.m.w as f32, s.m.h as f32)
+        } else {
+            rect(0.0, 0.0, 1920.0, 1080.0)
+        }
+    }
+    pub fn monitor_scale(&self, mon: isize) -> f32 {
+        self.screen(mon).or_else(|| self.screens.first()).map_or(1.0, |s| s.m.scale)
+    }
+    pub fn play_cue(&self, cue: Cue) {
+        let suppressed = !self.st.cfg.look.sound_fx || self.run.hands_off || self.game || !self.covered.is_empty() || self.quiet() || self.st.track.as_ref().is_some_and(|t| t.playing);
+        sound_fx::play(cue, self.st.cfg.look.sound_volume, suppressed);
+    }
+    pub fn sync_snippet_hooks(&self) {
+        let enabled = !self.run.trial && !self.game && self.st.cfg.general.snippets;
+        let triggers: Vec<String> = self.st.snippets.items.iter().filter(|s| s.enabled && !s.trigger.is_empty()).map(|s| s.trigger.clone()).collect();
+        keys::set_snippets(enabled && !triggers.is_empty(), triggers);
+    }
+    pub fn sync_focus_dim(&mut self) {
+        let on = !self.run.hands_off && !self.game && (self.st.focus_dim_active || (self.st.focus_mode && self.st.cfg.general.focus_dim));
+        if !on {
+            self.focus_dimmer.hide();
+            return;
+        }
+        let fg = self.before_or_fg();
+        if fg == 0 || self.is_own_window(fg) {
+            self.focus_dimmer.hide();
+        } else {
+            self.focus_dimmer.set_active(true, fg, self.st.cfg.general.focus_dim_alpha);
+        }
+    }
+    pub fn sync_hud(&mut self) {
+        if self.st.hud_open && !self.suspended() && !self.run.hands_off {
+            self.perf_hud.set_visible(true);
+            self.paint_hud();
+            self.after(Tick::Hud, 1000);
+        } else {
+            self.cancel(Tick::Hud);
+            self.perf_hud.set_visible(false);
+        }
+    }
+    fn paint_hud(&mut self) {
+        let mon = self.st.main;
+        let work = self.monitor_work_rect(mon);
+        let scale = self.monitor_scale(mon);
+        let s = &self.st.stats;
+        let snap = HudSnapshot {
+            cpu: s.cpu,
+            gpu: s.gpu.first().map(|(_, v)| *v),
+            gpu_heat: s.gpu_details.temperature,
+            mem_used: s.mem_used,
+            mem_total: s.mem_total,
+            net_down: s.down,
+            net_up: s.up,
+            mic_muted: self.st.sound.mic_muted,
+            clock: self.st.clock(sheen_core::date::minutes(self.st.now)),
+        };
+        self.perf_hud.update(work, scale, self.st.pal, &self.st.cfg.hud, &snap);
+    }
+    fn tilable_windows_on(&self, mon: isize) -> Vec<isize> {
+        self.st.wins.iter().filter(|w| w.monitor == mon && !w.minimized && !self.is_own_window(w.hwnd) && !wins::is_start(w.hwnd)).map(|w| w.hwnd).collect()
+    }
+    pub fn apply_tiling(&mut self, mon: isize) {
+        let mode = self.st.tile_modes.get(&mon).copied().unwrap_or(self.st.cfg.tiling.mode);
+        if mode == TileMode::Floating {
+            return;
+        }
+        let hwnds = self.tilable_windows_on(mon);
+        if hwnds.is_empty() {
+            return;
+        }
+        let work = self.monitor_work_rect(mon);
+        let gap = (self.st.cfg.tiling.gap * self.monitor_scale(mon)).round();
+        let placements: Vec<(isize, Rect)> = match mode {
+            TileMode::Floating => return,
+            TileMode::MasterStack => {
+                let rects = solve_master_stack(work, hwnds.len(), self.st.cfg.tiling.master_ratio, gap);
+                hwnds.into_iter().zip(rects).collect()
+            }
+            TileMode::ScrollStrip => {
+                let widths = vec![self.st.cfg.tiling.strip_width_pct; hwnds.len()];
+                let scroll = self.st.tile_scroll.get(&mon).copied().unwrap_or(0.0);
+                let slots = solve_scroll_strip(work, &widths, scroll, gap);
+                hwnds.into_iter().zip(slots).map(|(h, sl)| (h, sl.rect)).collect()
+            }
+        };
+        if !self.run.hands_off {
+            pip::apply_layout(&placements);
+            self.after(Tick::Windows, 140);
+        }
+    }
+    pub fn scroll_tiling(&mut self, mon: isize, dir: i8) {
+        let mode = self.st.tile_modes.get(&mon).copied().unwrap_or(self.st.cfg.tiling.mode);
+        let hwnds = self.tilable_windows_on(mon);
+        if hwnds.is_empty() {
+            return;
+        }
+        if mode != TileMode::ScrollStrip {
+            self.st.tile_modes.insert(mon, TileMode::ScrollStrip);
+        }
+        let cur_idx = hwnds.iter().position(|h| *h == self.st.active).unwrap_or(0);
+        let next_idx = if dir < 0 { cur_idx.saturating_sub(1) } else { (cur_idx + 1).min(hwnds.len().saturating_sub(1)) };
+        let work = self.monitor_work_rect(mon);
+        let gap = (self.st.cfg.tiling.gap * self.monitor_scale(mon)).round();
+        let widths = vec![self.st.cfg.tiling.strip_width_pct; hwnds.len()];
+        let cur_scroll = self.st.tile_scroll.get(&mon).copied().unwrap_or(0.0);
+        let next_scroll = scroll_to_reveal(work, &widths, cur_scroll, next_idx, gap);
+        self.st.tile_scroll.insert(mon, next_scroll);
+        self.apply_tiling(mon);
+        if !self.run.hands_off {
+            wins::activate(hwnds[next_idx]);
+        }
+        self.dirty |= topic::TILING;
+    }
+    pub fn reload_extensions(&mut self) {
+        let dir = file("extensions");
+        self.st.ext_manifests = extensions::load_manifests(&dir);
+        self.st.ext_widgets.retain(|w| self.st.ext_manifests.iter().any(|m| m.enabled && m.id == w.id && m.widget_interval_secs > 0));
+        self.ext_widget_due.clear();
+        if !self.run.hands_off && self.st.cfg.general.extensions && self.st.ext_manifests.iter().any(|m| m.enabled && m.widget_interval_secs > 0) {
+            self.after(Tick::ExtWidgets, 200);
+        } else {
+            self.cancel(Tick::ExtWidgets);
+        }
+        self.dirty |= topic::EXT | topic::SEARCH | topic::VIEW;
+    }
+    pub fn wake_snoozed_notes(&mut self) {
+        let due = self.st.notify_history.take_due(util::now());
+        if due.is_empty() {
+            return;
+        }
+        self.unsaved.notify_history = true;
+        self.after(Tick::Save, 400);
+        for entry in due {
+            let n = notify::Note { id: entry.id, app: entry.app, aumid: String::new(), title: entry.title, body: entry.body, at: util::now(), face: None, link: None };
+            self.st.toast = Some(Toast { note: n, until: Instant::now() + Duration::from_secs(self.st.cfg.alerts.seconds as u64), to: To::Sender });
+            self.play_cue(Cue::Alert);
+        }
+        self.dirty |= topic::NOTES | topic::PILL;
     }
 }
 
