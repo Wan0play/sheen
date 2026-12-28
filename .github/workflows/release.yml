@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 concurrency:
   group: release
@@ -60,33 +61,145 @@ jobs:
             echo "SHEEN_RELEASE_PUBKEY=$PUBKEY" >> "$GITHUB_ENV"
           fi
       - run: cargo build --release --locked -p sheen-shell
-      - name: Sign binary with Authenticode (if certificate configured)
+      - name: Stage release binary
+        run: |
+          mkdir -p dist
+          cp target/release/sheen.exe dist/sheen.exe
+      - name: Detect configured Authenticode signing backend
+        id: sign-mode
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT || secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT || secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_CERT_PROFILE: ${{ vars.AZURE_SIGNING_CERT_PROFILE || secrets.AZURE_SIGNING_CERT_PROFILE }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID || secrets.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG || secrets.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          CERT_PFX_B64: ${{ secrets.CERT_PFX_B64 }}
+        run: |
+          mode="none"
+          if [ -n "${AZURE_CLIENT_ID:-}" ] && [ -n "${AZURE_TENANT_ID:-}" ] && [ -n "${AZURE_SIGNING_ENDPOINT:-}" ] && [ -n "${AZURE_SIGNING_ACCOUNT:-}" ] && [ -n "${AZURE_SIGNING_CERT_PROFILE:-}" ]; then
+            mode="azure"
+          elif [ -n "${SIGNPATH_API_TOKEN:-}" ] && [ -n "${SIGNPATH_ORGANIZATION_ID:-}" ] && [ -n "${SIGNPATH_PROJECT_SLUG:-}" ] && [ -n "${SIGNPATH_SIGNING_POLICY_SLUG:-}" ]; then
+            mode="signpath"
+          elif [ -n "${CERT_PFX_B64:-}" ]; then
+            mode="pfx"
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          if [ -z "${AZURE_CLIENT_SECRET:-}" ]; then
+            echo "azure_oidc=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "azure_oidc=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Authenticode signing backend: $mode"
+
+      # Option 1: Microsoft Artifact Signing (formerly Azure Trusted Signing)
+      - name: Azure login (OIDC) for Artifact Signing
+        if: steps.sign-mode.outputs.mode == 'azure' && steps.sign-mode.outputs.azure_oidc == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          allow-no-subscriptions: true
+      - name: Sign binary with Microsoft Artifact Signing
+        if: steps.sign-mode.outputs.mode == 'azure'
+        uses: azure/artifact-signing-action@v2
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT || secrets.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT || secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_CERT_PROFILE || secrets.AZURE_SIGNING_CERT_PROFILE }}
+          files-folder: ${{ github.workspace }}/dist
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      # Option 2: SignPath Foundation (free Authenticode signing for GPL OSS projects)
+      - name: Upload unsigned artifact for SignPath
+        id: upload-unsigned
+        if: steps.sign-mode.outputs.mode == 'signpath'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheen-unsigned-${{ needs.look.outputs.version }}
+          path: dist/sheen.exe
+          retention-days: 1
+      - name: Sign binary with SignPath
+        if: steps.sign-mode.outputs.mode == 'signpath'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID || secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist-signed
+      - name: Collect SignPath signed binary
+        if: steps.sign-mode.outputs.mode == 'signpath'
+        run: |
+          SIGNED="$(find dist-signed -type f -name 'sheen.exe' | head -1)"
+          test -n "$SIGNED"
+          cp "$SIGNED" dist/sheen.exe
+
+      # Option 3: Direct PKCS#12 (.pfx) certificate via signtool.exe
+      - name: Sign binary with PFX Authenticode certificate
+        if: steps.sign-mode.outputs.mode == 'pfx'
         env:
           CERT_PFX_B64: ${{ secrets.CERT_PFX_B64 }}
           CERT_PFX_PASS: ${{ secrets.CERT_PFX_PASS }}
         run: |
-          if [ -n "${CERT_PFX_B64:-}" ]; then
-            printf '%s' "$CERT_PFX_B64" | base64 -d > cert.pfx
-            SIGNTOOL="$(find "/c/Program Files (x86)/Windows Kits/10/bin" -name signtool.exe -path '*/x64/*' | sort -V | tail -1)"
-            test -n "$SIGNTOOL"
-            "$SIGNTOOL" sign /f cert.pfx /p "$CERT_PFX_PASS" /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 target/release/sheen.exe
-            rm -f cert.pfx
-          fi
+          printf '%s' "$CERT_PFX_B64" | base64 -d > cert.pfx
+          SIGNTOOL="$(find "/c/Program Files (x86)/Windows Kits/10/bin" -name signtool.exe -path '*/x64/*' | sort -V | tail -1)"
+          test -n "$SIGNTOOL"
+          "$SIGNTOOL" sign /f cert.pfx /p "$CERT_PFX_PASS" /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 dist/sheen.exe
+          rm -f cert.pfx
+
+      - name: Verify Authenticode signature (when signed)
+        if: steps.sign-mode.outputs.mode != 'none'
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature -FilePath dist/sheen.exe
+          Write-Host "Authenticode status: $($sig.Status) ($($sig.SignerCertificate.Subject))"
+          if ($sig.Status -ne 'Valid') {
+            throw "Authenticode signature verification failed: $($sig.Status) - $($sig.StatusMessage)"
+          }
+
       - name: Sign binary with Ed25519 (if signing key configured)
         env:
           ED25519_SIGNING_KEY: ${{ secrets.ED25519_SIGNING_KEY }}
         run: |
           if [ -n "${ED25519_SIGNING_KEY:-}" ]; then
-            cargo run --release --locked --example sign_release -- target/release/sheen.exe
-            test -f target/release/sheen.exe.sig
+            cargo run --release --locked --example sign_release -- dist/sheen.exe
+            test -f dist/sheen.exe.sig
           fi
+
       - name: It says what it should
-        run: test "$(target/release/sheen.exe --version | tr -d '\r')" = "Sheen $V"
+        run: test "$(dist/sheen.exe --version | tr -d '\r')" = "Sheen $V"
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          (
+            cd dist
+            sha256sum sheen.exe > SHA256SUMS.txt
+            if [ -f sheen.exe.sig ]; then
+              sha256sum sheen.exe.sig >> SHA256SUMS.txt
+            fi
+          )
+          cat dist/SHA256SUMS.txt
+
       # Running copies look for a file of this name, and compare it with the sum and signature GitHub keeps.
       - name: Publish GitHub Release
         run: |
-          ASSETS=(target/release/sheen.exe)
-          if [ -f target/release/sheen.exe.sig ]; then
-            ASSETS+=(target/release/sheen.exe.sig)
+          ASSETS=(dist/sheen.exe dist/SHA256SUMS.txt)
+          if [ -f dist/sheen.exe.sig ]; then
+            ASSETS+=(dist/sheen.exe.sig)
           fi
           gh release create "v$V" "${ASSETS[@]}" --target "$GITHUB_SHA" --title "Sheen $V" --notes-file notes.md

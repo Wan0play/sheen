@@ -6,9 +6,13 @@ fn main() {
         .set_icon_with_id("res/files.ico", "2")
         .set_icon_with_id("res/tasks.ico", "3")
         .set_manifest_file("res/sheen.manifest")
+        .set("CompanyName", "Wan0play")
         .set("ProductName", "Sheen")
-        .set("FileDescription", "Sheen")
-        .set("LegalCopyright", "Smooth and Sheen contributors, GPL-3.0");
+        .set("FileDescription", "Sheen - Windows 11 Desktop Shell")
+        .set("InternalName", "sheen")
+        .set("OriginalFilename", "sheen.exe")
+        .set("LegalCopyright", "Copyright (C) 2026 Smooth and Sheen contributors (GPL-3.0)")
+        .set("Comments", "https://github.com/Wan0play/sheen");
     if let Err(e) = r.compile() {
         // The program works without it, for those who build without the resource compiler.
         println!("cargo:warning=no icon: {e}");
