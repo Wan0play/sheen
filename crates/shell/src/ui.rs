@@ -1,10 +1,28 @@
 //! The controls. A view is a function that draws itself and says what can be clicked;
 //! anything that has to move is declared here and carried out by the compositor.
 use crate::state::*;
+use sheen_compose::painter::TextOpts;
 use sheen_compose::{Align, Bitmap, Painter, TextStyle};
 use sheen_core::color::{Color, Palette};
+use sheen_core::config::Density;
 use sheen_core::{rect, Rect};
 use std::rc::Rc;
+
+/// Concentric inner corner radius delegating to `sheen_shapes::geom::concentric_radius`.
+#[allow(dead_code)]
+pub fn concentric(outer: f32, inset: f32) -> f32 {
+    sheen_core::geom::concentric_radius(outer, inset)
+}
+
+/// UI spacing scale factor derived from the active layout density setting.
+#[allow(dead_code)]
+pub fn density_scale(st: &State) -> f32 {
+    match st.cfg.look.density {
+        Density::Compact => 0.88,
+        Density::Balanced => 1.0,
+        Density::Spacious => 1.12,
+    }
+}
 
 pub mod g {
     //! Glyphs of Segoe Fluent Icons.
@@ -217,6 +235,16 @@ impl<'a, 'p> Ui<'a, 'p> {
     pub fn right(&self, s: &str, r: Rect, size: f32, weight: u16, color: Color) {
         self.p.text(s, r, Self::style(size, weight, color, Align::Right));
     }
+    /// Left-aligned text explicitly rendered with OpenType tabular figures (`tnum`).
+    #[allow(dead_code)]
+    pub fn tabular(&mut self, s: &str, a: Rect, size: f32, weight: u16, col: Color) {
+        self.p.text_styled(s, a, Self::style(size, weight, col, Align::Left), TextOpts::TABULAR);
+    }
+    /// Micro-label typography with subtle positive optical tracking (`+0.03em`).
+    #[allow(dead_code)]
+    pub fn micro_cap(&mut self, s: &str, a: Rect, size: f32, weight: u16, col: Color) {
+        self.p.text_styled(s, a, Self::style(size, weight, col, Align::Left), TextOpts::tracked(size * 0.03));
+    }
     /// Wrapped text. Returns its height.
     pub fn para(&self, s: &str, r: Rect, size: f32, color: Color) -> f32 {
         let h = self.p.shared().measure(s, size, 400, Some(r.w)).1;
@@ -245,8 +273,9 @@ impl<'a, 'p> Ui<'a, 'p> {
         self.p.unclip();
     }
     pub fn card(&mut self, r: Rect) {
-        self.p.fill(r, 16.0, self.c.card);
-        self.top_sheen(r, 16.0);
+        let q = r.concentric(28.0, 12.0);
+        self.p.fill(r, q, self.c.card);
+        self.top_sheen(r, q);
     }
     /// Make an area clickable.
     pub fn spot(&mut self, r: Rect, label: &str, glow: f32, act: Act) -> &mut Spot {
@@ -276,7 +305,7 @@ impl<'a, 'p> Ui<'a, 'p> {
             Kind::Normal => (self.c.track, self.c.text),
             Kind::Quiet => (Color::BLACK.alpha(0.0), self.c.dim),
         };
-        let q = (r.h / 2.0).min(14.0);
+        let q = r.concentric(16.0, 4.0);
         self.p.fill(r, q, bg);
         if kind == Kind::Primary {
             self.top_sheen(r, q);
@@ -321,15 +350,17 @@ impl<'a, 'p> Ui<'a, 'p> {
         s.value = v;
     }
     pub fn segments(&mut self, r: Rect, items: &[(String, bool, Act)]) {
-        self.p.fill(r, 12.0, self.c.well);
+        let outer = (r.h / 2.0).min(12.0);
+        self.p.fill(r, outer, self.c.well);
         let cells = r.inset(3.0, 3.0).columns(items.len(), 3.0);
         for ((label, on, act), cell) in items.iter().zip(cells) {
+            let inner = cell.concentric(outer, 3.0);
             if *on {
-                self.p.fill(cell, 9.5, self.c.raised);
-                self.top_sheen(cell, 9.5);
+                self.p.fill(cell, inner, self.c.raised);
+                self.top_sheen(cell, inner);
             }
             self.center(label, cell.inset(4.0, 0.0), 12.5, if *on { 600 } else { 400 }, if *on { self.c.text } else { self.c.dim });
-            let s = self.spot(cell, label, 9.5, act.clone());
+            let s = self.spot(cell, label, inner, act.clone());
             s.role = Role::Radio(*on);
         }
     }
@@ -479,4 +510,26 @@ pub fn bytes(n: u64) -> String {
     };
     let s = if v >= 100.0 || u == "KB" { format!("{v:.0}") } else { format!("{v:.1}") };
     format!("{} {u}", if sheen_core::i18n::polish() { s.replace('.', ",") } else { s })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concentric_and_density_scale_match_spec() {
+        assert_eq!(concentric(28.0, 12.0), 16.0);
+        assert_eq!(concentric(12.0, 3.0), 9.0);
+        assert_eq!(concentric(8.0, 6.0), 4.0);
+        assert_eq!(concentric(0.0, 4.0), 0.0);
+
+        let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.cfg.look.density = Density::Compact;
+        assert_eq!(density_scale(&st), 0.88);
+        st.cfg.look.density = Density::Balanced;
+        assert_eq!(density_scale(&st), 1.0);
+        st.cfg.look.density = Density::Spacious;
+        assert_eq!(density_scale(&st), 1.12);
+    }
 }

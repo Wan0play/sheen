@@ -2,20 +2,23 @@
 use super::topic;
 use crate::state::*;
 use crate::ui::*;
+use sheen_core::config::TileMode;
 use sheen_core::i18n::tr;
 use sheen_core::layout::SnapZone;
 use sheen_core::{rect, Rect};
 
 const PAD: f32 = 16.0;
 const HEAD: f32 = 32.0;
+const SPATIAL_BAR: f32 = 34.0;
 const DESK_BAR: f32 = 36.0;
 const SNAP_BAR: f32 = 38.0;
 
-fn extra_chrome_h(st: &State, ctx: Ctx, has_windows: bool) -> (f32, f32, f32) {
+fn extra_chrome_h(st: &State, ctx: Ctx, has_windows: bool) -> (f32, f32, f32, f32) {
+    let spatial = if ctx.h >= 260.0 { SPATIAL_BAR } else { 0.0 };
     let filter = if st.draft(Field::Filter).is_empty() { 0.0 } else { 40.0 };
     let desk = if ctx.h >= 220.0 { DESK_BAR } else { 0.0 };
     let snap = if has_windows && ctx.h >= 260.0 { SNAP_BAR } else { 0.0 };
-    (desk, filter, snap)
+    (spatial, desk, filter, snap)
 }
 
 /// Columns and tile size for `n` windows on this screen.
@@ -59,22 +62,23 @@ fn layout(n: usize, ctx: Ctx, chrome_h: f32) -> (usize, usize, f32, f32) {
 
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     let n = st.switch.iter().filter(|h| st.wins.iter().any(|w| w.hwnd == **h)).count();
-    let (desk, filter, snap) = extra_chrome_h(st, ctx, n > 0);
-    let chrome_h = desk + filter + snap;
+    let (spatial, desk, filter, snap) = extra_chrome_h(st, ctx, n > 0);
+    let chrome_h = spatial + desk + filter + snap;
     if n == 0 {
-        return (460.0f32.min((ctx.w - 24.0).max(240.0)), (130.0f32 + chrome_h).min((ctx.h - 24.0).max(110.0)));
+        return (560.0f32.min((ctx.w - 24.0).max(240.0)), (130.0f32 + chrome_h).min((ctx.h - 24.0).max(110.0)));
     }
     let (cols, cap, w, h) = layout(n, ctx, chrome_h);
     let shown = n.min(cap);
-    ((cols as f32 * w + 2.0 * PAD).max(520.0f32.min(ctx.w - 24.0)).min((ctx.w - 24.0).max(240.0)), (shown.div_ceil(cols) as f32 * h + 2.0 * PAD + chrome_h).min((ctx.h - 24.0).max(120.0)))
+    ((cols as f32 * w + 2.0 * PAD).max(560.0f32.min(ctx.w - 24.0)).min((ctx.w - 24.0).max(240.0)), (shown.div_ceil(cols) as f32 * h + 2.0 * PAD + chrome_h).min((ctx.h - 24.0).max(120.0)))
 }
 
 pub fn draw(ui: &mut Ui) {
-    ui.read(topic::VIEW | topic::ICONS | topic::EDIT | topic::APPS | topic::DESKTOPS);
+    ui.read(topic::VIEW | topic::ICONS | topic::EDIT | topic::APPS | topic::DESKTOPS | topic::TILING | topic::PIP);
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
     let visible = visible_wins(st);
-    let (desk_h, filter_h, snap_h) = extra_chrome_h(st, ui.ctx, !visible.is_empty());
+    let (spatial_h, desk_h, filter_h, snap_h) = extra_chrome_h(st, ui.ctx, !visible.is_empty());
+    let spatial_rect = if spatial_h > 0.0 { Some(a.cut_top(spatial_h)) } else { None };
     let desk_rect = if desk_h > 0.0 { Some(a.cut_top(desk_h)) } else { None };
     if filter_h > 0.0 {
         let mut f = a.cut_top(34.0);
@@ -87,7 +91,7 @@ pub fn draw(ui: &mut Ui) {
     if visible.is_empty() {
         ui.empty(a, g::WINDOW, tr("No windows"), if st.draft(Field::Filter).is_empty() { "" } else { tr("Nothing matches") });
     } else {
-        let (cols, cap, w, h) = layout(visible.len(), ui.ctx, desk_h + filter_h + snap_h);
+        let (cols, cap, w, h) = layout(visible.len(), ui.ctx, spatial_h + desk_h + filter_h + snap_h);
         let sel_pos = visible.iter().position(|(i, _, _)| *i == st.selected).unwrap_or(0);
         let page = sel_pos / cap.max(1);
         let start = page * cap;
@@ -103,6 +107,9 @@ pub fn draw(ui: &mut Ui) {
     }
 
     let sel_hwnd = visible.iter().find(|(i, _, _)| *i == st.selected).or_else(|| visible.first()).map(|(_, h, _)| *h);
+    if let Some(sp) = spatial_rect {
+        draw_spatial_bar(ui, sp);
+    }
     if let Some(dr) = desk_rect {
         draw_desktops(ui, dr, sel_hwnd);
     }
@@ -112,19 +119,67 @@ pub fn draw(ui: &mut Ui) {
 }
 
 pub fn body(ui: &mut Ui) {
-    ui.read(topic::VIEW | topic::ICONS | topic::EDIT | topic::APPS | topic::DESKTOPS);
+    ui.read(topic::VIEW | topic::ICONS | topic::EDIT | topic::APPS | topic::DESKTOPS | topic::TILING | topic::PIP);
     let st = ui.st;
     let visible = visible_wins(st);
     if visible.is_empty() {
         return;
     }
-    let (desk_h, filter_h, snap_h) = extra_chrome_h(st, ui.ctx, true);
-    let (cols, cap, w, h) = layout(visible.len(), ui.ctx, desk_h + filter_h + snap_h);
+    let (spatial_h, desk_h, filter_h, snap_h) = extra_chrome_h(st, ui.ctx, true);
+    let (cols, cap, w, h) = layout(visible.len(), ui.ctx, spatial_h + desk_h + filter_h + snap_h);
     let sel_pos = visible.iter().position(|(i, _, _)| *i == st.selected).unwrap_or(0);
     let page = sel_pos / cap.max(1);
     let start = page * cap;
     let end = (start + cap).min(visible.len());
     draw_tiles(ui, ui.p.area(), &visible[start..end], cols, w, h);
+}
+
+fn draw_spatial_bar(ui: &mut Ui, mut r: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    r.cut_bottom(6.0);
+    let mon = ui.ctx.monitor;
+    let mode = st.tile_modes.get(&mon).copied().unwrap_or(st.cfg.tiling.mode);
+
+    let items = [
+        (tr("Floating").to_string(), mode == TileMode::Floating, Act::TileSetMode(mon, TileMode::Floating)),
+        (tr("Master-Stack").to_string(), mode == TileMode::MasterStack, Act::TileSetMode(mon, TileMode::MasterStack)),
+        (tr("Scroll Strip").to_string(), mode == TileMode::ScrollStrip, Act::TileSetMode(mon, TileMode::ScrollStrip)),
+    ];
+    let max_lbl = items.iter().map(|(l, _, _)| ui.p.measure(l, 12.0, 600)).fold(0.0, f32::max) + 18.0;
+    let seg_w = (max_lbl * 3.0).clamp(168.0, (r.w * 0.50).clamp(168.0, 280.0));
+    ui.segments(r.cut_left(seg_w), &items);
+
+    if mode == TileMode::ScrollStrip && r.w >= 62.0 {
+        r.cut_left(6.0);
+        let lr = r.cut_left(26.0).center(26.0, r.h.min(26.0));
+        ui.p.fill(lr, lr.concentric(12.0, 3.0), c.card);
+        ui.icon_button(lr, g::LEFT, tr("Scroll strip left"), Act::TileScroll(mon, -1)).tip = Some(tr("Scroll strip left").into());
+        r.cut_left(4.0);
+        let rr = r.cut_left(26.0).center(26.0, r.h.min(26.0));
+        ui.p.fill(rr, rr.concentric(12.0, 3.0), c.card);
+        ui.icon_button(rr, g::RIGHT, tr("Scroll strip right"), Act::TileScroll(mon, 1)).tip = Some(tr("Scroll strip right").into());
+    }
+
+    let save_lbl = tr("Save session");
+    let save_w = (ui.p.measure(save_lbl, 11.5, 600) + 32.0).clamp(96.0, 140.0);
+    if r.w >= save_w + 8.0 {
+        ui.button(r.cut_right(save_w), Some(g::ADD), save_lbl, Kind::Normal, Act::WorkspaceSave);
+        r.cut_right(8.0);
+    }
+    r.cut_left(8.0);
+
+    for ws in &st.cfg.workspaces {
+        let lw = (ui.p.measure(&ws.name, 11.5, 600) + 20.0).clamp(48.0, 128.0);
+        if r.w < lw {
+            break;
+        }
+        let pill = r.cut_left(lw);
+        let rad = pill.concentric(14.0, 4.0);
+        ui.p.fill(pill, rad, c.card);
+        ui.center(&ws.name, pill.inset(8.0, 0.0), 11.5, 500, c.text);
+        ui.spot(pill, &ws.name, rad, Act::WorkspaceRestore(ws.name.clone()));
+        r.cut_left(5.0);
+    }
 }
 
 fn draw_desktops(ui: &mut Ui, mut r: Rect, sel_hwnd: Option<isize>) {
@@ -235,6 +290,7 @@ fn draw_tiles(ui: &mut Ui, a: Rect, slice: &[(usize, isize, &sheen_platform::win
     let (st, c) = (ui.st, ui.c);
     let w = w.min(a.w / cols as f32);
     let left = a.cx() - cols as f32 * w / 2.0;
+    let mut overlays: Vec<(isize, Rect, Rect, bool, bool)> = Vec::new();
     for (slot, &(orig_i, hwnd, win)) in slice.iter().enumerate() {
         let id = st.owner.get(&hwnd).cloned().unwrap_or_default();
         let r = rect(left + (slot % cols) as f32 * w, a.y + (slot / cols) as f32 * h, w, h).inset(4.0, 4.0);
@@ -249,18 +305,45 @@ fn draw_tiles(ui: &mut Ui, a: Rect, slice: &[(usize, isize, &sheen_platform::win
         ui.picture(&IconRef::App(id.clone()), t.cut_left(18.0).center(17.0, 17.0));
         t.cut_left(7.0);
         if orig_i < 9 {
-            ui.center(&(orig_i + 1).to_string(), t.cut_right(18.0), 11.0, 600, c.faint);
+            ui.center(&(orig_i + 1).to_string(), t.cut_right(16.0), 11.0, 600, c.faint);
+        }
+        if t.w >= 72.0 {
+            let pinned = st.pinned_top.contains(&hwnd);
+            let pip_on = st.pip_win.is_some_and(|(h, _)| h == hwnd);
+            let pip_r = t.cut_right(20.0).center(18.0, 18.0);
+            t.cut_right(2.0);
+            let pin_r = t.cut_right(20.0).center(18.0, 18.0);
+            t.cut_right(4.0);
+            if pip_on {
+                ui.p.fill(pip_r, pip_r.h * 0.5, c.accent.alpha(0.24));
+            }
+            ui.p.icon(g::WINDOW, pip_r, 11.0, if pip_on { c.accent } else { c.faint });
+            if pinned {
+                ui.p.fill(pin_r, pin_r.h * 0.5, c.accent.alpha(0.24));
+            }
+            ui.p.icon(g::PIN, pin_r, 11.0, if pinned { c.accent } else { c.faint });
+            overlays.push((hwnd, pin_r, pip_r, pinned, pip_on));
         }
         ui.text(&win.title, t, 12.0, if on { 600 } else { 400 }, if on { c.text } else { c.dim });
         let shot = rect(r.x + 7.0, r.y + 30.0, r.w - 14.0, r.h - 37.0);
         if shot.w > 0.0 && shot.h > 0.0 {
-            ui.p.fill(shot, 11.0, c.card);
+            ui.p.fill(shot, concentric(16.0, 7.0), c.card);
             if win.minimized {
                 ui.picture(&IconRef::App(id), shot.center(48.0, 48.0));
             } else {
                 ui.out.thumbs.push((hwnd, shot));
             }
         }
+    }
+    // Emit card pin/PiP action spots after tile spots so `out.spots[selected]` stays aligned
+    // with `go_switcher` while clicking Pin/PiP hits on top of the tile card.
+    for (hwnd, pin_r, pip_r, pinned, pip_on) in overlays {
+        let ps = ui.spot(pin_r, tr("Always on top"), pin_r.h * 0.5, Act::PinTopToggle(hwnd));
+        ps.role = Role::Toggle(pinned);
+        ps.tip = Some(tr("Always on top").into());
+        let vs = ui.spot(pip_r, tr("Picture-in-Picture"), pip_r.h * 0.5, Act::PipToggle(hwnd));
+        vs.role = Role::Toggle(pip_on);
+        vs.tip = Some(tr("Picture-in-Picture").into());
     }
 }
 
@@ -285,5 +368,48 @@ mod tests {
         let cols = |n| grid(n, ctx).0;
         assert_eq!((cols(1), cols(2), cols(3), cols(4)), (1, 2, 3, 2));
         assert_eq!((cols(5), cols(6), cols(7), cols(8), cols(9)), (3, 3, 4, 4, 3));
+    }
+
+    #[test]
+    fn spatial_bar_and_card_pin_pip_actions_preserve_tile_spot_order() {
+        std::thread::spawn(|| {
+            use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+            let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dispatcher queue");
+            let gfx = sheen_compose::Gfx::new().expect("gfx");
+            let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+            let mut st = State::new(Default::default(), look);
+            let ctx = Ctx { apps: 4, monitor: 7, w: 1280.0, h: 800.0 };
+            st.wins.push(sheen_platform::wins::Win { hwnd: 101, title: "Editor".into(), aumid: String::new(), exe: "code.exe".into(), pid: 1, minimized: false, monitor: 7 });
+            st.wins.push(sheen_platform::wins::Win { hwnd: 102, title: "Browser".into(), aumid: String::new(), exe: "msedge.exe".into(), pid: 2, minimized: false, monitor: 7 });
+            st.switch = vec![101, 102];
+            st.tile_modes.insert(7, TileMode::ScrollStrip);
+            st.pinned_top.insert(101);
+            st.pip_win = Some((102, None));
+            st.cfg.workspaces.push(sheen_core::config::WorkspaceSessionCfg { name: "Dev".into(), ..Default::default() });
+
+            let sz = size(&st, ctx);
+            let mut out = Out::default();
+            gfx.offscreen(sz.0.ceil() as u32, sz.1.ceil() as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui);
+                out = ui.out;
+            })
+            .expect("offscreen");
+
+            assert!(matches!(out.spots.first().map(|s| &s.act), Some(Act::Window(101))));
+            assert!(matches!(out.spots.get(1).map(|s| &s.act), Some(Act::Window(102))));
+            assert!(out.spots.iter().any(|s| matches!(s.act, Act::TileSetMode(7, TileMode::Floating))));
+            assert!(out.spots.iter().any(|s| matches!(s.act, Act::TileSetMode(7, TileMode::MasterStack))));
+            assert!(out.spots.iter().any(|s| matches!(s.act, Act::TileSetMode(7, TileMode::ScrollStrip))));
+            assert!(out.spots.iter().any(|s| matches!(s.act, Act::TileScroll(7, -1))));
+            assert!(out.spots.iter().any(|s| matches!(s.act, Act::TileScroll(7, 1))));
+            assert!(out.spots.iter().any(|s| matches!(s.act, Act::WorkspaceSave)));
+            assert!(out.spots.iter().any(|s| matches!(&s.act, Act::WorkspaceRestore(n) if n == "Dev")));
+            assert!(out.spots.iter().any(|s| matches!(s.act, Act::PinTopToggle(101)) && s.role == Role::Toggle(true)));
+            assert!(out.spots.iter().any(|s| matches!(s.act, Act::PipToggle(102)) && s.role == Role::Toggle(true)));
+        })
+        .join()
+        .expect("switcher test panicked");
     }
 }

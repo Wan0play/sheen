@@ -11,6 +11,7 @@ use std::rc::Rc;
 const W: f32 = 384.0;
 const PAD: f32 = 16.0;
 const TRAY_COLS: usize = 8;
+const TILES_H: f32 = 3.0 * 66.0 + 2.0 * 8.0 + 12.0;
 
 fn tray(st: &State) -> Vec<usize> {
     st.tray.iter().enumerate().filter(|(_, i)| i.available()).map(|(i, _)| i).collect()
@@ -60,7 +61,7 @@ fn extra_main_h(st: &State) -> f32 {
 fn main_full_height(st: &State, ctx: Ctx) -> f32 {
     let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
     let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
-    PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + extra_main_h(st) + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
+    PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + extra_main_h(st) + TILES_H + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
 }
 
 fn main_overflows(st: &State, ctx: Ctx) -> bool {
@@ -81,7 +82,7 @@ fn main_all_in_body(st: &State, ctx: Ctx) -> bool {
 
 fn main_scroll_height(st: &State) -> f32 {
     let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
-    let mid = if st.mixer { 28.0 + session_height(st) + 12.0 } else { 2.0 * 66.0 + 8.0 + 12.0 };
+    let mid = if st.mixer { 28.0 + session_height(st) + 12.0 } else { TILES_H };
     mid + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 }
 }
 
@@ -123,7 +124,9 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
 }
 
 fn track_quick(ui: &mut Ui) {
-    ui.read(topic::SOUND | topic::NET | topic::POWER | topic::TRAY | topic::ICONS | topic::VIEW | topic::EDIT | topic::TIMER | topic::PRIVACY | topic::HEALTH | topic::CUSTOMIZE);
+    ui.read(
+        topic::SOUND | topic::NET | topic::POWER | topic::TRAY | topic::ICONS | topic::VIEW | topic::EDIT | topic::TIMER | topic::PRIVACY | topic::HEALTH | topic::CUSTOMIZE | topic::HUD | topic::PIP,
+    );
 }
 
 pub fn draw(ui: &mut Ui, q: Quick) {
@@ -187,10 +190,14 @@ fn wide(ui: &mut Ui, r: Rect, glyph: char, title: &str, sub: &str, on: bool, act
 fn small(ui: &mut Ui, r: Rect, glyph: char, label: &str, on: Option<bool>, act: Act) {
     let c = ui.c;
     let lit = on == Some(true);
-    ui.p.fill(r, 15.0, if lit { c.accent } else { c.card });
+    let q = r.concentric(28.0, 14.0);
+    ui.p.fill(r, q, if lit { c.accent } else { c.card });
+    if lit {
+        ui.top_sheen(r, q);
+    }
     ui.p.icon(glyph, rect(r.x, r.y + 9.0, r.w, 24.0), 17.0, if lit { c.on_accent } else { c.text });
     ui.center(label, rect(r.x + 3.0, r.bottom() - 25.0, r.w - 6.0, 16.0), 10.8, 400, if lit { c.on_accent } else { c.dim });
-    let s = ui.spot(r, label, 15.0, act);
+    let s = ui.spot(r, label, q, act);
     if let Some(v) = on {
         s.role = Role::Toggle(v);
     }
@@ -224,7 +231,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
         ui.out.body = Some((a, main_scroll_height(st)));
         return;
     }
-    let mut tiles = a.cut_top(152.0);
+    let mut tiles = a.cut_top(TILES_H);
     if st.mixer {
         ui.text(label, tiles.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
         tiles.cut_bottom(12.0);
@@ -367,7 +374,7 @@ fn draw_foot(ui: &mut Ui, foot: &mut Rect) {
 fn shortcuts(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let focus = st.timer.as_ref().is_some_and(|t| t.focus);
-    let tiles: [(char, &str, Option<bool>, Act); 8] = [
+    let tiles: [(char, &str, Option<bool>, Act); 12] = [
         (g::BELL, tr("Quiet"), Some(st.cfg.alerts.do_not_disturb), Act::Set(Rc::new(|c| c.alerts.do_not_disturb ^= true))),
         (g::FOCUS, tr("Focus"), Some(focus), if focus { Act::TimerStop } else { Act::Focus }),
         (g::BRUSH, if c.dark { tr("Dark") } else { tr("Light") }, Some(c.dark), {
@@ -375,13 +382,17 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
             Act::Set(Rc::new(move |c| c.look.theme = if dark { sheen_core::config::Theme::Light } else { sheen_core::config::Theme::Dark }))
         }),
         (g::PICTURE, tr("Screenshot"), None, Act::Url("ms-screenclip:".into())),
+        (g::TEXT, tr("OCR"), None, Act::OcrCapture),
+        (g::PICKER, tr("Eyedropper"), None, Act::Eyedropper),
+        (g::MOON, tr("Focus dim"), Some(st.focus_dim_active), Act::FocusDimToggle),
+        (g::SPEED, tr("Perf HUD"), Some(st.hud_open), Act::HudToggle),
         (g::PICKER, tr("Colour picker"), None, Act::ColorPicker),
         (g::NIGHT, tr("Night light"), Some(st.cfg.look.night_light), Act::Set(Rc::new(|c| c.look.night_light ^= true))),
         (g::SUN, tr("Keep awake"), Some(st.keep_awake.is_some()), Act::KeepAwake(if st.keep_awake.is_some() { KeepAwakeMode::Off } else { KeepAwakeMode::Mins(60) })),
         (g::ACCESS, tr("Accessibility"), None, Act::Url("ms-settings:easeofaccess".into())),
     ];
     let mut it = tiles.into_iter();
-    for _ in 0..2 {
+    for _ in 0..3 {
         for r in a.cut_top(66.0).columns(4, 8.0) {
             if let Some((gl, l, on, act)) = it.next() {
                 small(ui, r, gl, l, on, act);
@@ -666,7 +677,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 sessions(ui, a.cut_top(session_height(st)));
                 a.cut_top(12.0);
             } else {
-                shortcuts(ui, a.cut_top(2.0 * 66.0 + 8.0 + 12.0));
+                shortcuts(ui, a.cut_top(TILES_H));
             }
             draw_tray(ui, &mut a);
         }
@@ -676,7 +687,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 sessions(ui, a.cut_top(session_height(st)));
                 a.cut_top(12.0);
             } else {
-                shortcuts(ui, a.cut_top(2.0 * 66.0 + 8.0 + 12.0));
+                shortcuts(ui, a.cut_top(TILES_H));
             }
             draw_tray(ui, &mut a);
         }
@@ -751,5 +762,61 @@ mod tests {
         st.sound.sessions = vec![sheen_platform::audio::Session { exe: String::new(), volume: 0.5, muted: false, playing: true, ..Default::default() }; 10];
         assert_eq!(size(&st, ctx, Quick::Main), closed);
         assert_eq!(session_height(&st), 560.0);
+    }
+
+    #[test]
+    fn quick_main_exposes_capture_dim_hud_tiles_without_clipping() {
+        std::thread::spawn(|| {
+            use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+            let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dispatcher queue");
+            let gfx = sheen_compose::Gfx::new().expect("gfx");
+            let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+            let mut st = State::new(Default::default(), look);
+            st.focus_dim_active = true;
+            st.hud_open = true;
+
+            // Standard desktop: tiles render directly in chrome without clipping.
+            let ctx = Ctx { apps: 8, monitor: 1, w: 1280.0, h: 720.0 };
+            let sz = size(&st, ctx, Quick::Main);
+            assert!(sz.1 <= ctx.h - 24.0);
+            let mut out = Out::default();
+            gfx.offscreen(sz.0.ceil() as u32, sz.1.ceil() as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui, Quick::Main);
+                out = ui.out;
+            })
+            .expect("offscreen");
+            assert!(out.spots.iter().any(|s| matches!(s.act, Act::OcrCapture)));
+            assert!(out.spots.iter().any(|s| matches!(s.act, Act::Eyedropper)));
+            assert!(out.spots.iter().any(|s| matches!(s.act, Act::FocusDimToggle) && s.role == Role::Toggle(true)));
+            assert!(out.spots.iter().any(|s| matches!(s.act, Act::HudToggle) && s.role == Role::Toggle(true)));
+            for s in &out.spots {
+                assert!(s.r.bottom() <= sz.1 + 0.5, "spot `{}` clips bottom: {:?} vs {}", s.label, s.r, sz.1);
+            }
+
+            // High-DPI tight viewport: spills cleanly into scrollable body.
+            let tight = Ctx { apps: 4, monitor: 1, w: 480.0, h: 360.0 };
+            let tsz = size(&st, tight, Quick::Main);
+            assert!(tsz.1 <= tight.h - 24.0);
+            let mut body_out = Out::default();
+            gfx.offscreen(tsz.0.ceil() as u32, tsz.1.ceil() as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, tight);
+                draw(&mut ui, Quick::Main);
+                let (br, bh) = ui.out.body.expect("tight quick menu must scroll");
+                ui.p.inner(rect(0.0, 0.0, br.w, bh), |bp| {
+                    let mut bui = Ui::new(bp, &st, tight);
+                    body(&mut bui, Quick::Main);
+                    body_out = bui.out;
+                });
+            })
+            .expect("offscreen tight");
+            assert!(body_out.spots.iter().any(|s| matches!(s.act, Act::OcrCapture)));
+            assert!(body_out.spots.iter().any(|s| matches!(s.act, Act::Eyedropper)));
+            assert!(body_out.spots.iter().any(|s| matches!(s.act, Act::FocusDimToggle)));
+            assert!(body_out.spots.iter().any(|s| matches!(s.act, Act::HudToggle)));
+        })
+        .join()
+        .expect("quick test panicked");
     }
 }
