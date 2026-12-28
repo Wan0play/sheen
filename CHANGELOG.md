@@ -11,14 +11,26 @@ those who use Sheen: what they will notice, in plain words.
   an optional APCA contrast guard, nested cards compute concentric corner radii, tabular figures keep live clocks/counters/telemetry
   rock-steady with zero horizontal jitter, diagonal safe-triangle hover corridors keep preview popovers open as you glide into them,
   and Compact / Normal / Spacious density modes adapt spacing across Settings and panels.
-- **Opt-in tactile sound cues:** Subtle, procedurally synthesized 4–8 ms micro-clicks on toggles, snaps, and alerts (off by default,
-  auto-suppressed during media playback, Do Not Disturb, or fullscreen games).
+- **Opt-in tactile sound cues:** Subtle, procedurally synthesized 4–8 ms micro-clicks on clicks, toggles, snaps, and alerts across
+  Sheen Shell, Files, and Task Manager, with a live draggable volume slider (off by default; background alerts auto-suppress during
+  Do Not Disturb and fullscreen games).
 
 ### Built-in ZIP & Universal Archive Manager
 
 - **First-class archives in Files:** Open `.zip` archives natively and browse/extract `.7z`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`,
   `.tar.xz`, `.tar.zst`, and `.rar` via Windows' native `tar.exe` with zero third-party DLLs, drag-and-drop extraction, Zip-slip path
   traversal protection, and seamless Explorer interception.
+- **Native Windows 11 Save As interception:** When **Choose files in Files** is enabled, Windows 11 `IFileSaveDialog` Save As dialogs
+  now open in Sheen Files with the app's pre-filled filename, initial folder, and overwrite confirmation support.
+
+### Polish & Fixes
+
+- **Stuck downloads & pill cleanup:** Browser partial renames (`Unconfirmed *.crdownload`) and cancelled downloads now track and clear
+  reliably in the Dynamic Pill, with an inline dismiss button.
+- **Clean, non-overlapping layouts:** Fixed segmented picker, button, row, and shortcut conflict layouts across all 11 Settings pages,
+  Quick Settings, Home, Widgets, Clips, Switcher, Customize Bar, and Task Manager.
+- **Actionable AI provider status:** Claude Code and T3 Code rows in **Settings → AI limits** show accurate status (*Waiting for data*
+  when the hook is already installed, *Off* when toggled off) with working click actions.
 
 ### 20 Standout Power Features
 
