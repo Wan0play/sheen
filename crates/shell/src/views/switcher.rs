@@ -145,8 +145,8 @@ fn draw_spatial_bar(ui: &mut Ui, mut r: Rect) {
         (tr("Master-Stack").to_string(), mode == TileMode::MasterStack, Act::TileSetMode(mon, TileMode::MasterStack)),
         (tr("Scroll Strip").to_string(), mode == TileMode::ScrollStrip, Act::TileSetMode(mon, TileMode::ScrollStrip)),
     ];
-    let max_lbl = items.iter().map(|(l, _, _)| ui.p.measure(l, 12.0, 600)).fold(0.0, f32::max) + 18.0;
-    let seg_w = (max_lbl * 3.0).clamp(168.0, (r.w * 0.50).clamp(168.0, 280.0));
+    let seg_labels: Vec<&str> = items.iter().map(|(l, _, _)| l.as_str()).collect();
+    let seg_w = ui.segments_fit_width(&seg_labels, (r.w * 0.55).min(290.0));
     ui.segments(r.cut_left(seg_w), &items);
 
     if mode == TileMode::ScrollStrip && r.w >= 62.0 {

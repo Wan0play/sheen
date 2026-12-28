@@ -37,8 +37,9 @@ pub fn draw(ui: &mut Ui) {
     let mut a = ui.p.area().inset(PAD, PAD);
     let mut top = a.cut_top(TOP);
     let sorts: Vec<_> = Sort::ALL.iter().map(|s| (sort_name(*s).to_string(), *s == st.sort, Act::Sort(*s))).collect();
-    let w: f32 = sorts.iter().map(|s| ui.p.measure(&s.0, 12.5, 600) + 26.0).fold(0.0, f32::max) * sorts.len() as f32;
-    ui.segments(top.cut_right(w.min(top.w * 0.55)), &sorts);
+    let sort_labels: Vec<&str> = sorts.iter().map(|s| s.0.as_str()).collect();
+    let w = ui.segments_fit_width(&sort_labels, top.w * 0.55);
+    ui.segments(top.cut_right(w), &sorts);
     top.cut_right(10.0);
     ui.field(top, Field::Clips, tr("Search what you copied"), Some(g::SEARCH), 15.0);
     a.cut_top(10.0);
@@ -88,8 +89,9 @@ pub fn draw(ui: &mut Ui) {
             return ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Clips));
         }
         if !st.cfg.feeds.clipboard {
-            ui.empty(rect(a.x, a.y, a.w, a.h - 40.0), g::STASH, tr("What you copy is not remembered"), tr("You decide that in the settings, under Privacy"));
-            ui.button(rect(a.cx() - 80.0, a.cy() + 26.0, 160.0, 32.0), None, tr("Open settings"), Kind::Normal, Act::Open(What::Settings(Page::Privacy)));
+            let btn_r = a.cut_bottom(44.0);
+            ui.empty(a, g::STASH, tr("What you copy is not remembered"), tr("You decide that in the settings, under Privacy"));
+            ui.button(btn_r.center(160.0f32.min(btn_r.w), 32.0), None, tr("Open settings"), Kind::Normal, Act::Open(What::Settings(Page::Privacy)));
             return;
         }
         return ui.empty(a, g::STASH, tr("Nothing here yet"), tr("What you copy waits here for you"));

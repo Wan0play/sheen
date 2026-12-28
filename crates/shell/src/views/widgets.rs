@@ -171,7 +171,10 @@ fn draw_disks(ui: &mut Ui, mut a: Rect) {
         let mut q = r.inset(14.0, 11.0);
         let name = if d.label.is_empty() { format!("{} {}:", tr("Disk"), d.letter) } else { format!("{} ({}:)", d.label, d.letter) };
         let mut t = q.cut_top(20.0);
-        ui.right(&format!("{} {} · {} {}", percent(d.busy), tr("active"), bytes(d.free), tr("free")), t.cut_right(180.0), 12.0, 400, c.dim);
+        let stat = format!("{} {} · {} {}", percent(d.busy), tr("active"), bytes(d.free), tr("free"));
+        let rw = (ui.p.measure(&stat, 12.0, 400) + 4.0).min(t.w * 0.68);
+        ui.right(&stat, t.cut_right(rw), 12.0, 400, c.dim);
+        t.cut_right(8.0);
         ui.text(&name, t, 13.0, 600, c.text);
         let b = rect(q.x, q.bottom() - 10.0, q.w, 7.0);
         let v = if d.total > 0 { (1.0 - d.free as f32 / d.total as f32).clamp(0.0, 1.0) } else { 0.0 };
@@ -287,6 +290,7 @@ fn draw_gpu_body(ui: &mut Ui, mut a: Rect) {
         None => tr("Not available").into(),
     };
     ui.right(&usage, mem.cut_right(182.0), 13.0, 600, c.text);
+    mem.cut_right(8.0);
     ui.text(tr("Video memory"), mem, 13.0, 400, c.dim);
     for (name, value) in st.stats.gpu.iter().take(2) {
         let mut row = a.cut_top(32.0);
@@ -385,11 +389,21 @@ fn draw_weather_body(ui: &mut Ui, mut a: Rect) {
     ui.right(town, rect(h.x, h.y + 10.0, h.w, 22.0), 15.0, 600, c.text);
     ui.right(sky_name(w.sky), rect(h.x, h.y + 32.0, h.w, 18.0), 12.5, 400, c.dim);
     a.cut_top(8.0);
-    let row = a.cut_top(24.0).columns(3, 4.0);
-    for (r, (l, v)) in row.into_iter().zip([(tr("Feels like"), degrees(st, w.feels)), (tr("Wind"), format!("{:.0} km/h", w.wind)), (tr("Humidity"), format!("{:.0}%", w.humidity))]) {
-        let lw = ui.p.measure(l, 12.0, 400) + 5.0;
-        ui.text(l, r, 12.0, 400, c.faint);
-        ui.text(&v, rect(r.x + lw, r.y, r.w - lw, r.h), 12.0, 600, c.dim);
+    let metrics = [(tr("Feels like"), degrees(st, w.feels)), (tr("Wind"), format!("{:.0} km/h", w.wind)), (tr("Humidity"), format!("{:.0}%", w.humidity))];
+    let mut mrow = a.cut_top(24.0);
+    let m_widths: Vec<(f32, f32)> = metrics.iter().map(|(l, v)| (ui.p.measure(l, 12.0, 400) + 5.0, ui.p.measure(v, 12.0, 600) + 2.0)).collect();
+    let m_total: f32 = m_widths.iter().map(|(lw, vw)| lw + vw).sum::<f32>().max(1.0);
+    let m_gap = 6.0;
+    let m_avail = (mrow.w - m_gap * 2.0).max(0.0);
+    for (idx, ((l, v), (lw, vw))) in metrics.into_iter().zip(m_widths).enumerate() {
+        let cell_w = if idx == 2 { mrow.w } else { (m_avail * ((lw + vw) / m_total)).min(mrow.w) };
+        let r = mrow.cut_left(cell_w);
+        if idx < 2 {
+            mrow.cut_left(m_gap);
+        }
+        let clw = lw.min((r.w - 28.0).max(0.0));
+        ui.text(l, rect(r.x, r.y, clw, r.h), 12.0, 400, c.faint);
+        ui.text(&v, rect(r.x + clw, r.y, (r.w - clw).max(0.0), r.h), 12.0, 600, c.dim);
     }
     a.cut_top(10.0);
     let hours = a.cut_top(92.0);
@@ -464,7 +478,7 @@ fn limits(ui: &mut Ui, mut a: Rect) {
     let gear = rect(a.right() - 26.0, a.y - 3.0, 30.0, 30.0);
     let what = if st.cfg.ai.count == Count::Left { tr("what is left") } else { tr("what is used") };
     let w = ui.p.measure(tr("AI limits"), 15.0, 600) + 9.0;
-    ui.text(what, rect(a.x + w, a.y + 1.0, a.w - w - 30.0, 24.0), 12.5, 400, ui.c.faint);
+    ui.text(what, rect(a.x + w, a.y + 1.0, (a.w - w - 30.0).max(0.0), 24.0), 12.5, 400, ui.c.faint);
     title(ui, &mut a, tr("AI limits"), "");
     ui.icon_button(gear, g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Ai)));
     a.cut_top(4.0);
@@ -515,6 +529,7 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
         };
         let long = ui.p.measure(&when, 12.0, 400) + 6.0;
         ui.right(&when, t.cut_right(long), 12.0, 400, c.faint);
+        t.cut_right(6.0);
         ui.text(&window_name(&w), t, 13.0, 400, c.dim);
         let bar = rect(l.x, l.y + 5.0, l.w, 7.0);
         ui.p.fill(bar, 3.5, load_track(&c, v));

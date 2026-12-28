@@ -459,21 +459,23 @@ fn timer(ui: &mut Ui, mut r: Rect) {
     let fmins = st.screen.focus_on(today);
     let fstreak = st.screen.focus_streak(today);
     let streak_txt = format!("{}: {fmins}m · {fstreak}d", tr("Focus streak"));
-    let sw = ui.p.measure(&streak_txt, 11.0, 500) + 8.0;
+    let sw = (ui.p.measure(&streak_txt, 11.0, 500) + 8.0).min(sub.w * 0.45);
     ui.right(&streak_txt, sub.cut_right(sw), 11.0, 500, c.dim);
     sub.cut_right(6.0);
 
     let dnd_lbl = tr("Focus mode (DND)");
-    let dnd_w = (ui.p.measure(dnd_lbl, 11.0, 600) + 16.0).min(145.0);
+    let dnd_w = (ui.p.measure(dnd_lbl, 11.0, 600) + 16.0).min(145.0).min(sub.w);
     let dnd_r = sub.cut_left(dnd_w);
     ui.p.fill(dnd_r, 7.0, if st.cfg.alerts.do_not_disturb || st.focus_mode { c.accent.alpha(0.22) } else { c.track });
     ui.center(dnd_lbl, dnd_r.inset(4.0, 0.0), 11.0, 600, if st.cfg.alerts.do_not_disturb || st.focus_mode { c.accent } else { c.dim });
     ui.spot(dnd_r, dnd_lbl, 7.0, Act::ToggleDnd).role = Role::Toggle(st.cfg.alerts.do_not_disturb);
-    sub.cut_left(8.0);
-    ui.spot(sub, tr("Reminder"), 7.0, Act::Field(Field::Reminder)).role = Role::Field;
-    ui.p.icon(g::BELL, sub.cut_left(14.0), 11.5, c.dim);
-    sub.cut_left(4.0);
-    ui.edit(sub, Field::Reminder, tr("Reminder"), 11.5);
+    if sub.w >= 56.0 {
+        sub.cut_left(8.0);
+        ui.spot(sub, tr("Reminder"), 7.0, Act::Field(Field::Reminder)).role = Role::Field;
+        ui.p.icon(g::BELL, sub.cut_left(14.0), 11.5, c.dim);
+        sub.cut_left(4.0);
+        ui.edit(sub, Field::Reminder, tr("Reminder"), 11.5);
+    }
 
     let now_m = st.now.rem_euclid(86400) / 60;
     let draft_rem = if !st.draft(Field::Reminder).is_empty() { st.draft(Field::Reminder) } else { st.draft(Field::Timer) };
@@ -686,7 +688,7 @@ fn draw_list_rows(ui: &mut Ui, mut a: Rect, t: Tab) {
                     r.cut_left(10.0);
                     ui.icon_button(r.cut_right(30.0).center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.id));
                     ui.right(&ago(st, n.at), rect(r.right() - 56.0, r.y + 6.0, 52.0, 16.0), 11.5, 400, c.faint);
-                    ui.text(title, rect(r.x, r.y + 5.0, r.w - 60.0, 19.0), 13.0, 600, c.text);
+                    ui.text(title, rect(r.x, r.y + 5.0, (r.w - 60.0).max(0.0), 19.0), 13.0, 600, c.text);
                     let body = if n.body.is_empty() { n.app.clone() } else { n.body.replace('\n', " ") };
                     ui.text(&body, rect(r.x, r.y + 24.0, r.w, 18.0), 12.0, 400, c.dim);
                     let mut srow = rect(r.x, r.y + 46.0, r.w, 20.0);
@@ -719,7 +721,7 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
         ui.button(head.cut_right(68.0).inset(2.0, 3.0), None, tr("Today"), Kind::Normal, Act::Day(today));
     }
     let title = format!("{} {}", month(st.day.m), st.day.y);
-    let w = ui.p.measure(&title, 14.0, 600) + 34.0;
+    let w = (ui.p.measure(&title, 14.0, 600) + 34.0).min(head.w);
     let mut t = head.cut_left(w);
     ui.spot(t.inset(-4.0, 3.0), tr("Whole month"), 9.0, Act::Month).role = Role::Toggle(st.month);
     ui.p.icon(g::DOWN, t.cut_right(20.0), 10.0, c.dim);
@@ -771,7 +773,8 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
         ui.p.fill(rect(r.x + 7.0, r.y + 8.0, 3.0, r.h - 16.0), 1.5, if past { c.faint } else { c.accent });
         r.cut_left(18.0);
         let when = if all_day { tr("All day").to_string() } else { clock(minutes(*start), st.h24()) };
-        ui.text(&when, r.cut_left(62.0), 12.5, 600, c.dim);
+        let when_w = (ui.p.measure(&when, 12.5, 600) + 10.0).clamp(58.0, 84.0).min(r.w * 0.40);
+        ui.text(&when, r.cut_left(when_w), 12.5, 600, c.dim);
         if let Some(k) = own {
             ui.icon_button(r.cut_right(32.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::EventDelete(*k));
         } else if !all_day && st.now >= *start - 600 && st.now <= *end.max(start) {

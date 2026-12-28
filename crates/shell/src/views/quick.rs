@@ -295,7 +295,9 @@ fn main_controls(ui: &mut Ui, a: &mut Rect) {
         if st.screens.len() > 1 {
             let lr = a.cut_top(28.0);
             a.cut_top(6.0);
-            ui.text(tr("Link all monitors"), lr.inset(4.0, 0.0), 12.0, 500, ui.c.dim);
+            let mut lt = lr.inset(4.0, 0.0);
+            lt.cut_right(48.0);
+            ui.text(tr("Link all monitors"), lt, 12.0, 500, ui.c.dim);
             ui.toggle(lr, 4.0, 10.0, st.cfg.look.link_brightness, tr("Link all monitors"), Act::Set(Rc::new(|c| c.look.link_brightness ^= true)));
         }
     }
@@ -322,7 +324,8 @@ fn main_controls(ui: &mut Ui, a: &mut Rect) {
     if !st.cfg.profiles.is_empty() {
         let mut prow = a.cut_top(32.0);
         a.cut_top(8.0);
-        ui.text(tr("Profiles"), prow.cut_left(64.0).inset(4.0, 0.0), 12.0, 600, ui.c.dim);
+        let lbl_w = (ui.p.measure(tr("Profiles"), 12.0, 600) + 12.0).clamp(52.0, 88.0);
+        ui.text(tr("Profiles"), prow.cut_left(lbl_w).inset(4.0, 0.0), 12.0, 600, ui.c.dim);
         for p in &st.cfg.profiles {
             let on = st.cfg.active_profile.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&p.name));
             let pw = (ui.p.measure(&p.name, 11.5, 600) + 18.0).min(110.0);
@@ -343,8 +346,9 @@ fn draw_tray(ui: &mut Ui, a: &mut Rect) {
     }
     let mut heading = a.cut_top(28.0).inset(4.0, 0.0);
     let label = tr("Pin icons");
-    let width = ui.p.measure(label, 13.0, 600) + 40.0;
+    let width = (ui.p.measure(label, 13.0, 600) + 40.0).min((heading.w * 0.55).max(80.0));
     ui.button(heading.cut_right(width), Some(g::PIN), label, Kind::Normal, Act::Open(What::Quick(Quick::Tray)));
+    heading.cut_right(8.0);
     ui.text(tr("In the background"), heading, 12.5, 600, c.dim);
     for row in icons.chunks(TRAY_COLS) {
         for (i, r) in row.iter().zip(a.cut_top(42.0).columns(TRAY_COLS, 0.0)) {
@@ -412,8 +416,9 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
     if !on {
         ui.empty(a, g::WIFI[0], tr("Wi-Fi is off"), "");
     } else if st.net.blocked {
-        ui.empty(rect(a.x, a.y, a.w, a.h - 40.0), g::PLACE, tr("Windows hides the network list"), tr("Allow location access for desktop apps"));
-        ui.button(rect(a.cx() - 90.0, a.bottom() - 110.0, 180.0, 34.0), None, tr("Open settings"), Kind::Normal, Act::Url("ms-settings:privacy-location".into()));
+        let btn_r = a.cut_bottom(42.0);
+        ui.empty(a, g::PLACE, tr("Windows hides the network list"), tr("Allow location access for desktop apps"));
+        ui.button(btn_r.center(180.0f32.min(btn_r.w), 34.0), None, tr("Open settings"), Kind::Normal, Act::Url("ms-settings:privacy-location".into()));
     } else if st.net.networks.is_empty() {
         ui.empty(a, g::WIFI[4], tr("Looking for networks…"), "");
     } else {
@@ -495,7 +500,9 @@ fn power_body(ui: &mut Ui, mut a: Rect) {
     let nl_r = a.cut_top(42.0).inset(0.0, 2.0);
     ui.p.fill(nl_r, 12.0, c.card);
     ui.toggle(nl_r, 12.0, 12.0, st.cfg.look.night_light, tr("Night light"), Act::Set(Rc::new(|c| c.look.night_light ^= true)));
-    ui.text(&format!("{} ({}K)", tr("Night light"), st.cfg.look.night_kelvin), nl_r.inset(12.0, 0.0), 13.0, 500, c.text);
+    let mut nl_t = nl_r.inset(12.0, 0.0);
+    nl_t.cut_right(50.0);
+    ui.text(&format!("{} ({}K)", tr("Night light"), st.cfg.look.night_kelvin), nl_t, 13.0, 500, c.text);
     a.cut_top(2.0);
     let kelvin_stops = [2700u16, 3400, 4200, 5000, 6500];
     let k_items: Vec<_> = kelvin_stops
@@ -519,7 +526,9 @@ fn power_body(ui: &mut Ui, mut a: Rect) {
         let lr = a.cut_top(42.0).inset(0.0, 2.0);
         ui.p.fill(lr, 12.0, c.card);
         ui.toggle(lr, 12.0, 12.0, st.cfg.look.link_brightness, tr("Link all monitors"), Act::Set(Rc::new(|c| c.look.link_brightness ^= true)));
-        ui.text(tr("Link all monitors"), lr.inset(12.0, 0.0), 13.0, 500, c.text);
+        let mut lt = lr.inset(12.0, 0.0);
+        lt.cut_right(50.0);
+        ui.text(tr("Link all monitors"), lt, 13.0, 500, c.text);
         a.cut_top(2.0);
     }
 
@@ -633,6 +642,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
             let mut mq = mic_r.inset(12.0, 0.0);
             ui.p.icon(g::MIC, mq.cut_left(20.0), 15.0, if st.sound.mic_muted { c.bad } else { c.text });
             mq.cut_left(8.0);
+            mq.cut_right(50.0);
             ui.text(if st.sound.mic_muted { tr("Mic muted") } else { tr("Mute mic") }, mq, 13.0, 600, c.text);
             a.cut_top(2.0);
 
@@ -815,6 +825,32 @@ mod tests {
             assert!(body_out.spots.iter().any(|s| matches!(s.act, Act::Eyedropper)));
             assert!(body_out.spots.iter().any(|s| matches!(s.act, Act::FocusDimToggle)));
             assert!(body_out.spots.iter().any(|s| matches!(s.act, Act::HudToggle)));
+
+            // Quick::Power, Quick::Sound, and blocked Quick::Wifi stay strictly within bounds with no overlapping sibling controls.
+            st.screens.push(sheen_platform::power::Screen { monitor: 1, level: 0.7 });
+            st.screens.push(sheen_platform::power::Screen { monitor: 2, level: 0.7 });
+            st.net.wifi = Some(true);
+            st.net.blocked = true;
+            for page in [Quick::Power, Quick::Sound, Quick::Wifi] {
+                let psz = size(&st, ctx, page);
+                gfx.offscreen(psz.0.ceil() as u32, psz.1.ceil() as u32, 1.0, |p| {
+                    let mut ui = Ui::new(p, &st, ctx);
+                    draw(&mut ui, page);
+                    for s in &ui.out.spots {
+                        assert!(s.r.x >= -0.5 && s.r.right() <= psz.0 + 0.5 && s.r.bottom() <= psz.1 + 0.5, "Quick::{page:?} spot `{}` out of bounds: {:?} vs {psz:?}", s.label, s.r);
+                    }
+                    if let Some((br, bh)) = ui.out.body {
+                        ui.p.inner(rect(0.0, 0.0, br.w, bh), |bp| {
+                            let mut bui = Ui::new(bp, &st, ctx);
+                            body(&mut bui, page);
+                            for s in &bui.out.spots {
+                                assert!(s.r.x >= -0.5 && s.r.right() <= br.w + 0.5, "Quick::{page:?} body spot `{}` overflows [0..{}]: {:?}", s.label, br.w, s.r);
+                            }
+                        });
+                    }
+                })
+                .expect("offscreen subpage");
+            }
         })
         .join()
         .expect("quick test panicked");

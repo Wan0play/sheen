@@ -1081,43 +1081,68 @@ impl Tasks {
         let mut a = r;
         let mut bar = a.cut_top(48.0);
         // What can be done with the one that is chosen.
+        let v = self.pids();
+        let compact_bar = bar.w < if v.is_empty() { 560.0 } else { 860.0 };
         let mut x = bar.x + 9.0;
-        let (w, c) = ui.chip("runnew", x, bar.y + 8.0, Some(g::ADD), "Run new task", false, false);
+        let max_x = bar.right() - 8.0;
+        let (w, c) = ui.chip("runnew", x, bar.y + 8.0, Some(g::ADD), if compact_bar { "Run" } else { "Run new task" }, false, false);
         if c {
             self.ask_run(ui);
         }
         x += w + 6.0;
-        let (wc, c) = ui.chip("cmdcol", x, bar.y + 8.0, Some(g::TERMINAL), "Command line", false, self.show_cmd);
+        let (wc, c) = ui.chip("cmdcol", x, bar.y + 8.0, Some(g::TERMINAL), if compact_bar { "Cmd" } else { "Command line" }, false, self.show_cmd);
         if c {
             self.act(Do::ToggleCmd, ui);
         }
         x += wc + 6.0;
-        let (wl, c) = ui.chip("findlock", x, bar.y + 8.0, Some(g::LINK), "Find file lock", false, false);
+        let (wl, c) = ui.chip("findlock", x, bar.y + 8.0, Some(g::LINK), if compact_bar { "Locks" } else { "Find file lock" }, false, false);
         if c {
             self.act(Do::FindLocks, ui);
         }
         x += wl + 6.0;
-        let (wb, c) = ui.chip("fgbalance", x, bar.y + 8.0, Some(g::SPEED), "Foreground balance", false, self.foreground_balance);
+        let (wb, c) = ui.chip("fgbalance", x, bar.y + 8.0, Some(g::SPEED), if compact_bar { "Balance" } else { "Foreground balance" }, false, self.foreground_balance);
         if c {
             self.act(Do::ToggleForegroundBalance, ui);
         }
         x += wb + 6.0;
-        let v = self.pids();
         let eco = !v.is_empty() && self.now.procs.iter().filter(|p| v.contains(&p.pid)).all(|p| p.eco);
         if !v.is_empty() {
-            let label = if v.len() > 1 { format!("End {} processes", v.len()) } else { "End task".into() };
+            let label = if v.len() > 1 {
+                if compact_bar {
+                    format!("End ({})", v.len())
+                } else {
+                    format!("End {} processes", v.len())
+                }
+            } else if compact_bar {
+                "End".into()
+            } else {
+                "End task".into()
+            };
             let (w2, c) = ui.chip("end", x, bar.y + 8.0, Some(g::STOP), &label, false, true);
             if c {
                 self.act(Do::End, ui);
             }
             x += w2 + 6.0;
-            let (w3, c) = ui.chip("eco", x, bar.y + 8.0, Some(g::LEAF), if eco { "Full speed" } else { "Efficiency mode" }, false, false);
-            if c {
-                self.act(Do::Eco(!eco), ui);
+            if x + 64.0 < max_x {
+                let eco_lbl = if compact_bar {
+                    if eco {
+                        "Full"
+                    } else {
+                        "Eco"
+                    }
+                } else if eco {
+                    "Full speed"
+                } else {
+                    "Efficiency mode"
+                };
+                let (w3, c) = ui.chip("eco", x, bar.y + 8.0, Some(g::LEAF), eco_lbl, false, false);
+                if c {
+                    self.act(Do::Eco(!eco), ui);
+                }
+                x += w3 + 6.0;
             }
-            x += w3 + 6.0;
-            if let Some(&first_pid) = v.first().filter(|&&pid| pid > 0) {
-                let (w4, c) = ui.chip("ports", x, bar.y + 8.0, Some(g::NETWORK), "Network ports", false, self.conns_open == Some(first_pid));
+            if let Some(&first_pid) = v.first().filter(|&&pid| pid > 0 && x + 70.0 < max_x) {
+                let (w4, c) = ui.chip("ports", x, bar.y + 8.0, Some(g::NETWORK), if compact_bar { "Ports" } else { "Network ports" }, false, self.conns_open == Some(first_pid));
                 if c {
                     if self.conns_open == Some(first_pid) {
                         self.conns_open = None;
@@ -1735,7 +1760,6 @@ impl Tasks {
                 (w.name.clone(), String::new(), -1.0)
             }
         };
-        ui.say(&title, rect(head.x, head.y, head.w * 0.5, head.h), 23.0, 600, ui.p.text);
         let right_pad = if key == "cpu" {
             98.0
         } else if key == "gpu" && n.gpu_adapters.len() > 1 {
@@ -1743,7 +1767,9 @@ impl Tasks {
         } else {
             0.0
         };
-        ui.say_right(&sub, rect(head.x + head.w * 0.35, head.y, head.w * 0.65 - right_pad, head.h), 13.0, 400, ui.p.dim);
+        let title_w = (ui.width(&title, 23.0, 600) + 14.0).min((head.w - right_pad).max(0.0) * 0.52);
+        ui.say(&title, rect(head.x, head.y, title_w, head.h), 23.0, 600, ui.p.text);
+        ui.say_right(&sub, rect(head.x + title_w, head.y, (head.w - title_w - right_pad).max(0.0), head.h), 13.0, 400, ui.p.dim);
         if key == "cpu" {
             let w = 92.0;
             let (_, c) = ui.chip("cores", head.right() - w + 4.0, head.y + 4.0, None, if self.cores { "One graph" } else { "All cores" }, false, self.cores);
@@ -1924,7 +1950,7 @@ impl Tasks {
             ui.m.focus = Some(id(RUN));
         }
         b.cut_left(8.0);
-        ui.say("With administrator rights", b, 13.0, 400, ui.p.dim);
+        ui.say("With administrator rights", rect(b.x, b.y, (b.w - 66.0).max(0.0), b.h), 13.0, 400, ui.p.dim);
         let (_, go) = ui.chip("go", b.right() - 58.0, b.y + 1.0, None, "Run", false, true);
         ui.c.unlayer();
         if e.enter || go {

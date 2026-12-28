@@ -50,6 +50,7 @@ pub fn draw(ui: &mut Ui) {
     let done_label = if st.customize { tr("Done") } else { tr("Customize Bar") };
     let done_w = (ui.p.measure(done_label, 12.5, 600) + 24.0).max(66.0);
     ui.button(head.cut_right(done_w), None, done_label, if st.customize { Kind::Primary } else { Kind::Normal }, Act::CustomizeToggle);
+    head.cut_right(8.0);
     ui.text(tr("Customize Bar"), head, 16.0, 600, c.text);
     a.cut_top(4.0);
     ui.text(tr("Drag islands along the bar to arrange them."), a.cut_top(20.0), 12.0, 400, c.dim);

@@ -386,7 +386,7 @@ impl List<'_, '_, '_> {
             let c = self.ui.c;
             self.ui.p.fill(r, ROW_RADIUS, c.card);
             let q = r.inset(pad, 0.0);
-            let w = q.w - ctl - 14.0;
+            let w = if ctl > 0.0 { (q.w - ctl - 14.0).max(0.0) } else { q.w };
             if sub.is_empty() {
                 self.ui.text(title, rect(q.x, q.y, w, q.h), 13.5, 400, c.text);
             } else {
@@ -440,10 +440,11 @@ impl<'a, 'p: 'a> Sink<'a, 'p> for List<'_, 'a, 'p> {
     }
     fn pick(&mut self, title: &str, sub: &str, items: impl FnOnce() -> Vec<(String, bool, Change)>) {
         let pad = row_pad(self.ui.st);
-        let r = self.card(title, sub, (self.a.w - 2.0 * pad) * 0.45);
         let items = items();
-        let w = items.iter().map(|i| self.ui.p.measure(&i.0, 12.5, 600)).fold(0.0, f32::max) + 26.0;
-        let w = (w * items.len() as f32).min((self.a.w - 2.0 * pad) * 0.62);
+        let inner_w = (self.a.w - 2.0 * pad).max(0.0);
+        let labels: Vec<&str> = items.iter().map(|i| i.0.as_str()).collect();
+        let w = self.ui.segments_fit_width(&labels, inner_w * 0.60);
+        let r = self.card(title, sub, w);
         let q = r.inset(pad, 0.0);
         let box_h = (34.0f32).min((q.h - 4.0).max(26.0));
         let box_r = rect(q.right() - w, q.cy() - box_h * 0.5, w, box_h);
@@ -455,8 +456,9 @@ impl<'a, 'p: 'a> Sink<'a, 'p> for List<'_, 'a, 'p> {
     }
     fn button(&mut self, title: &str, sub: &str, label: &str, act: impl FnOnce() -> Act) {
         let pad = row_pad(self.ui.st);
-        let r = self.card(title, sub, 120.0);
-        let w = self.ui.p.measure(label, 13.0, 600) + 32.0;
+        let inner_w = (self.a.w - 2.0 * pad).max(0.0);
+        let w = (self.ui.p.measure(label, 13.0, 600) + 32.0).min((inner_w * 0.52).max(80.0));
+        let r = self.card(title, sub, w);
         let q = r.inset(pad, 0.0);
         let bh = (32.0f32).min((q.h - 6.0).max(26.0));
         self.ui.button(rect(q.right() - w, q.cy() - bh * 0.5, w, bh), None, label, Kind::Normal, act()).detail =
@@ -541,6 +543,7 @@ fn ai_badge(s: AiProviderStatus) -> (&'static str, bool) {
 fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
     l.ui().read(topic::VIEW);
     let cfg = l.st().cfg.clone();
+    let inner_w = (l.w() - 2.0 * row_pad(l.st())).max(0.0);
     match p {
         Page::General => {
             l.ui().read(topic::EDIT);
@@ -560,10 +563,11 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.toggle(tr("Step aside for games"), tr("Hides everything while a game is full screen; the Windows key brings it back"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
 
             l.section(tr("Profiles"));
-            l.row(tr("Save profile"), "", 280.0, |ui, q| {
-                let ctl_w = 280.0f32.min((q.w * 0.60).max(176.0));
+            let prof_ctl = 280.0f32.min((inner_w * 0.58).max(176.0)).min(inner_w);
+            l.row(tr("Save profile"), "", prof_ctl, move |ui, q| {
+                let ctl_w = prof_ctl.min(q.w);
                 let mut r = rect(q.right() - ctl_w, q.cy() - 16.0, ctl_w, 32.0);
-                let save_w = (ui.p.measure(tr("Save profile"), 12.5, 600) + 22.0).clamp(84.0, 132.0);
+                let save_w = (ui.p.measure(tr("Save profile"), 12.5, 600) + 22.0).clamp(84.0, 132.0).min((ctl_w * 0.55).max(60.0));
                 ui.button(r.cut_right(save_w), None, tr("Save profile"), Kind::Primary, Act::Submit(Field::ProfileName));
                 r.cut_right(6.0);
                 ui.field(r, Field::ProfileName, tr("Profiles"), None, 12.5);
@@ -574,13 +578,16 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 let active = cfg.active_profile.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&name));
                 let trig_lbl = format!("{}: {}", tr("Auto-switch"), trigger_label(prof.trigger.as_ref()));
                 let next_trig = next_trigger(prof.trigger.as_ref());
-                l.row(&name_row, &trig_lbl, 250.0, move |ui, q| {
-                    let del_w = (ui.p.measure(tr("Delete profile"), 12.0, 600) + 20.0).min(110.0);
-                    ui.button(rect(q.right() - del_w, q.cy() - 15.0, del_w, 30.0), None, tr("Delete profile"), Kind::Normal, Act::DeleteProfile(name.clone()));
-                    let trig_w = 88.0;
-                    let trig_x = q.right() - del_w - 6.0 - trig_w;
+                let del_w = (l.ui().p.measure(tr("Delete profile"), 12.0, 600) + 20.0).clamp(64.0, 118.0);
+                let trig_w = (l.ui().p.measure(tr("Auto-switch"), 12.0, 600) + 18.0).clamp(76.0, 112.0);
+                let app_w = (l.ui().p.measure(tr("Apply"), 12.0, 600) + 18.0).clamp(56.0, 88.0);
+                let prof_row_ctl = (del_w + 6.0 + trig_w + 6.0 + app_w).min(inner_w);
+                l.row(&name_row, &trig_lbl, prof_row_ctl, move |ui, q| {
+                    let mut r = rect(q.right() - prof_row_ctl.min(q.w), q.cy() - 15.0, prof_row_ctl.min(q.w), 30.0);
+                    ui.button(r.cut_right(del_w.min(r.w)), None, tr("Delete profile"), Kind::Normal, Act::DeleteProfile(name.clone()));
+                    r.cut_right(6.0);
                     ui.button(
-                        rect(trig_x, q.cy() - 15.0, trig_w, 30.0),
+                        r.cut_right(trig_w.min(r.w)),
                         None,
                         tr("Auto-switch"),
                         Kind::Normal,
@@ -590,8 +597,8 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                             }
                         })),
                     );
-                    let app_w = 64.0;
-                    ui.button(rect(trig_x - 6.0 - app_w, q.cy() - 15.0, app_w, 30.0), None, tr("Apply"), if active { Kind::Primary } else { Kind::Normal }, Act::ApplyProfile(name));
+                    r.cut_right(6.0);
+                    ui.button(r.cut_right(app_w.min(r.w)), None, tr("Apply"), if active { Kind::Primary } else { Kind::Normal }, Act::ApplyProfile(name));
                 });
             }
 
@@ -652,13 +659,16 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 picks!(cfg.look.glass, look.glass; tr("Live") => Glass::Live, tr("Mixed") => Glass::Mixed, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
             );
             let tint = (cfg.look.tint - 0.05) / 0.9;
-            l.row(tr("Tint"), tr("How strongly the glass is coloured"), 230.0, |ui, q| {
-                let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
+            let slider_ctl = 220.0f32.min((inner_w * 0.50).max(120.0)).min(inner_w);
+            l.row(tr("Tint"), tr("How strongly the glass is coloured"), slider_ctl, move |ui, q| {
+                let sw = slider_ctl.min(q.w);
+                let r = rect(q.right() - sw, q.cy() - 15.0, sw, 30.0);
                 ui.slider(r, tint, None, tr("Tint"), Slide::Tint);
             });
             let light = cfg.look.light;
-            l.row(tr_ctx("Light|glass", "Light"), tr("Reflections follow the pointer"), 230.0, |ui, q| {
-                let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
+            l.row(tr_ctx("Light|glass", "Light"), tr("Reflections follow the pointer"), slider_ctl, move |ui, q| {
+                let sw = slider_ctl.min(q.w);
+                let r = rect(q.right() - sw, q.cy() - 15.0, sw, 30.0);
                 ui.slider(r, light, None, tr_ctx("Light|glass", "Light"), Slide::Light);
             });
             accent(l);
@@ -677,14 +687,16 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.toggle(tr("Tactile sound effects"), tr("Subtle clicks on toggles, snaps and alerts"), cfg.look.sound_fx, |c| c.look.sound_fx ^= true);
             let sound_vol = cfg.look.sound_volume.clamp(0.0, 1.0);
             let sound_on = cfg.look.sound_fx;
-            l.row(tr("Sound volume"), "", 250.0, move |ui, q| {
-                let pct_w = 46.0;
-                let slider_w = (q.w - pct_w - 116.0).clamp(120.0, 196.0);
-                let slider_r = rect(q.right() - pct_w - 8.0 - slider_w, q.cy() - 14.0, slider_w, 28.0);
+            let sv_pct_w = 46.0;
+            let sv_slider_w = (inner_w - sv_pct_w - 116.0).clamp(110.0, 196.0).min((inner_w - sv_pct_w - 8.0).max(40.0));
+            let sv_ctl = (sv_slider_w + 8.0 + sv_pct_w).min(inner_w);
+            l.row(tr("Sound volume"), "", sv_ctl, move |ui, q| {
+                let sw = sv_slider_w.min((q.w - sv_pct_w - 8.0).max(40.0));
+                let slider_r = rect(q.right() - sv_pct_w - 8.0 - sw, q.cy() - 14.0, sw, 28.0);
                 ui.slider(slider_r, sound_vol, None, tr("Sound volume"), Slide::SoundVolume);
                 let pct = format!("{}%", (sound_vol * 100.0).round() as u32);
                 let col = if sound_on { ui.c.text } else { ui.c.dim };
-                ui.tabular(&pct, rect(q.right() - pct_w, q.y, pct_w, q.h), 12.5, 500, col);
+                ui.tabular(&pct, rect(q.right() - sv_pct_w, q.y, sv_pct_w, q.h), 12.5, 500, col);
             });
         }
         Page::Bar => {
@@ -724,8 +736,11 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.toggle(tr("Middle-click to close an app"), tr("Closes all its windows instead of opening a new one"), cfg.bar.middle_click_closes, |c| c.bar.middle_click_closes ^= true);
             l.toggle(tr("Scroll & middle-click gestures on the bar"), "", cfg.bar.bar_gestures, |c| c.bar.bar_gestures ^= true);
             let icon_size = cfg.bar.icon_size;
-            l.row(tr("App icon size"), "", 250.0, |ui, q| {
-                let slider = rect(q.right() - 198.0, q.cy() - 14.0, 132.0, 28.0);
+            let icon_slider_w = 132.0f32.min((inner_w * 0.35).max(96.0));
+            let icon_ctl = (icon_slider_w + 8.0 + 58.0).min(inner_w);
+            l.row(tr("App icon size"), "", icon_ctl, move |ui, q| {
+                let sw = icon_slider_w.min((q.w - 66.0).max(40.0));
+                let slider = rect(q.right() - 58.0 - 8.0 - sw, q.cy() - 14.0, sw, 28.0);
                 let range = Bar::ICON_SIZE_MAX - Bar::ICON_SIZE_MIN;
                 ui.slider(slider, (icon_size - Bar::ICON_SIZE_MIN) / range, None, tr("App icon size"), Slide::IconSize);
                 let color = ui.c.text;
@@ -755,10 +770,11 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 picks!(cfg.hud.corner, hud.corner; tr("Top left") => HudCorner::TopLeft, tr("Top right") => HudCorner::TopRight, tr("Bottom left") => HudCorner::BottomLeft, tr("Bottom right") => HudCorner::BottomRight),
             );
             l.section(tr("Workspace sessions"));
-            l.row(tr("Save session"), tr("Snapshot open windows and positions"), 280.0, |ui, q| {
-                let ctl_w = 280.0f32.min((q.w * 0.60).max(176.0));
+            let ws_ctl = 280.0f32.min((inner_w * 0.58).max(176.0)).min(inner_w);
+            l.row(tr("Save session"), tr("Snapshot open windows and positions"), ws_ctl, move |ui, q| {
+                let ctl_w = ws_ctl.min(q.w);
                 let mut r = rect(q.right() - ctl_w, q.cy() - 16.0, ctl_w, 32.0);
-                let save_w = (ui.p.measure(tr("Save session"), 12.5, 600) + 22.0).clamp(84.0, 128.0);
+                let save_w = (ui.p.measure(tr("Save session"), 12.5, 600) + 22.0).clamp(84.0, 128.0).min((ctl_w * 0.55).max(60.0));
                 ui.button(r.cut_right(save_w), None, tr("Save session"), Kind::Primary, Act::WorkspaceSave);
                 r.cut_right(6.0);
                 ui.field(r, Field::WorkspaceName, tr("Session name"), None, 12.5);
@@ -768,11 +784,14 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 let sub = plural(ws.windows.len() as u64, "window", "windows", ["okno", "okna", "okien"]);
                 let name_restore = name.clone();
                 let name_del = name.clone();
-                l.row(&name, &sub, 180.0, move |ui, q| {
-                    let del_w = (ui.p.measure(tr("Delete"), 12.0, 600) + 20.0).clamp(64.0, 96.0);
-                    ui.button(rect(q.right() - del_w, q.cy() - 15.0, del_w, 30.0), None, tr("Delete"), Kind::Normal, Act::WorkspaceDelete(name_del.clone()));
-                    let rest_w = (ui.p.measure(tr("Restore"), 12.0, 600) + 20.0).clamp(68.0, 102.0);
-                    ui.button(rect(q.right() - del_w - 6.0 - rest_w, q.cy() - 15.0, rest_w, 30.0), None, tr("Restore"), Kind::Primary, Act::WorkspaceRestore(name_restore.clone()));
+                let del_w = (l.ui().p.measure(tr("Delete"), 12.0, 600) + 20.0).clamp(64.0, 102.0);
+                let rest_w = (l.ui().p.measure(tr("Restore"), 12.0, 600) + 20.0).clamp(68.0, 108.0);
+                let row_ctl = (del_w + 6.0 + rest_w).min(inner_w);
+                l.row(&name, &sub, row_ctl, move |ui, q| {
+                    let mut r = rect(q.right() - row_ctl.min(q.w), q.cy() - 15.0, row_ctl.min(q.w), 30.0);
+                    ui.button(r.cut_right(del_w.min(r.w)), None, tr("Delete"), Kind::Normal, Act::WorkspaceDelete(name_del.clone()));
+                    r.cut_right(6.0);
+                    ui.button(r.cut_right(rest_w.min(r.w)), None, tr("Restore"), Kind::Primary, Act::WorkspaceRestore(name_restore.clone()));
                 });
             }
         }
@@ -801,10 +820,11 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             let mft_count = l.st().mft_count;
             let mft_badge = if mft_on && mft_ready { format!("{mft_count} {}", tr("indexed")) } else { tr("Uses Windows Search").to_string() };
             let mft_ok = mft_on && mft_ready;
-            l.row(tr("Instant NTFS search"), tr("Direct MFT file index when running as administrator"), 220.0, move |ui, q| {
+            let mft_bw = (l.ui().p.measure(&mft_badge, 11.5, 600) + 16.0).clamp(76.0, 168.0);
+            l.row(tr("Instant NTFS search"), tr("Direct MFT file index when running as administrator"), (52.0 + mft_bw).min(inner_w), move |ui, q| {
                 let pad = row_pad(ui.st);
                 let full_card = q.inset(-pad, 0.0);
-                let bw = (ui.p.measure(&mft_badge, 11.5, 600) + 16.0).clamp(76.0, 164.0);
+                let bw = mft_bw.min((q.w - 52.0).max(0.0));
                 let br = rect(q.right() - 52.0 - bw, q.cy() - 12.0, bw, 24.0);
                 ui.p.fill(br, 8.0, if mft_ok { ui.c.good.alpha(0.2) } else { ui.c.track });
                 ui.center(&mft_badge, br.inset(6.0, 0.0), 11.5, 600, if mft_ok { ui.c.good } else { ui.c.dim });
@@ -812,8 +832,9 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             });
             l.section(tr("Snippets"));
             l.toggle(tr("Global text snippets"), tr("Type triggers like ;email anywhere to expand"), cfg.general.snippets, |c| c.general.snippets ^= true);
-            l.row(tr("Add snippet"), tr("Trigger and expansion text"), 340.0, |ui, q| {
-                let ctl_w = 340.0f32.min((q.w * 0.66).max(196.0));
+            let snip_ctl = 340.0f32.min((inner_w * 0.64).max(196.0)).min(inner_w);
+            l.row(tr("Add snippet"), tr("Trigger and expansion text"), snip_ctl, move |ui, q| {
+                let ctl_w = snip_ctl.min(q.w);
                 let mut r = rect(q.right() - ctl_w, q.cy() - 16.0, ctl_w, 32.0);
                 let add_w = (ui.p.measure(tr("Add"), 12.5, 600) + 20.0).clamp(52.0, 76.0);
                 ui.button(r.cut_right(add_w), None, tr("Add"), Kind::Primary, Act::SnippetAdd);
@@ -831,21 +852,26 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 let enabled = snip.enabled;
                 let trig_tog = trig.clone();
                 let trig_del = trig.clone();
-                l.row(&trig, &preview, 136.0, move |ui, q| {
-                    let del_w = (ui.p.measure(tr("Delete"), 12.0, 600) + 18.0).clamp(60.0, 88.0);
-                    ui.button(rect(q.right() - del_w, q.cy() - 15.0, del_w, 30.0), None, tr("Delete"), Kind::Normal, Act::SnippetDelete(trig_del.clone()));
-                    let tog_r = rect(q.right() - del_w - 50.0, q.y, 44.0, q.h);
+                let del_w = (l.ui().p.measure(tr("Delete"), 12.0, 600) + 18.0).clamp(60.0, 96.0);
+                let row_ctl = (del_w + 50.0).min(inner_w);
+                l.row(&trig, &preview, row_ctl, move |ui, q| {
+                    let dw = del_w.min(q.w);
+                    ui.button(rect(q.right() - dw, q.cy() - 15.0, dw, 30.0), None, tr("Delete"), Kind::Normal, Act::SnippetDelete(trig_del.clone()));
+                    let tog_r = rect(q.right() - dw - 50.0, q.y, 44.0, q.h);
                     ui.toggle(tog_r, 0.0, 12.0, enabled, &trig_tog, Act::SnippetToggle(trig_tog.clone()));
                 });
             }
             l.section(tr("Extensions"));
             let ext_sub = plural(l.st().ext_manifests.len() as u64, "extension loaded", "extensions loaded", ["rozszerzenie załadowane", "rozszerzenia załadowane", "rozszerzeń załadowanych"]);
             l.toggle(tr("TOML extensions"), &ext_sub, cfg.general.extensions, |c| c.general.extensions ^= true);
-            l.row(tr("Extension scripts"), tr("Reload manifests or open the extensions folder"), 230.0, |ui, q| {
-                let open_w = (ui.p.measure(tr("Open folder"), 12.5, 600) + 22.0).clamp(90.0, 132.0);
-                ui.button(rect(q.right() - open_w, q.cy() - 15.0, open_w, 30.0), None, tr("Open folder"), Kind::Normal, Act::ExtOpenFolder);
-                let rel_w = (ui.p.measure(tr("Reload"), 12.5, 600) + 22.0).clamp(68.0, 102.0);
-                ui.button(rect(q.right() - open_w - 6.0 - rel_w, q.cy() - 15.0, rel_w, 30.0), None, tr("Reload"), Kind::Normal, Act::ExtReload);
+            let ext_open_w = (l.ui().p.measure(tr("Open folder"), 12.5, 600) + 22.0).clamp(90.0, 144.0);
+            let ext_rel_w = (l.ui().p.measure(tr("Reload"), 12.5, 600) + 22.0).clamp(68.0, 112.0);
+            let ext_ctl = (ext_open_w + 6.0 + ext_rel_w).min(inner_w);
+            l.row(tr("Extension scripts"), tr("Reload manifests or open the extensions folder"), ext_ctl, move |ui, q| {
+                let mut r = rect(q.right() - ext_ctl.min(q.w), q.cy() - 15.0, ext_ctl.min(q.w), 30.0);
+                ui.button(r.cut_right(ext_open_w.min(r.w)), None, tr("Open folder"), Kind::Normal, Act::ExtOpenFolder);
+                r.cut_right(6.0);
+                ui.button(r.cut_right(ext_rel_w.min(r.w)), None, tr("Reload"), Kind::Normal, Act::ExtReload);
             });
             l.section(tr("Start"));
             l.toggle(tr("Show recent files"), "", cfg.search.recent, |c| c.search.recent ^= true);
@@ -880,8 +906,9 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             });
             l.toggle(tr("Foreground balance"), tr("Gently trims noisy background processes while you work"), cfg.general.foreground_balance, |c| c.general.foreground_balance ^= true);
             l.section(tr("VIP and mute rules"));
-            l.row(tr("Add notification rule"), tr("Filter by app name or keyword"), 340.0, |ui, q| {
-                let ctl_w = 340.0f32.min((q.w * 0.66).max(196.0));
+            let rule_add_ctl = 340.0f32.min((inner_w * 0.64).max(196.0)).min(inner_w);
+            l.row(tr("Add notification rule"), tr("Filter by app name or keyword"), rule_add_ctl, move |ui, q| {
+                let ctl_w = rule_add_ctl.min(q.w);
                 let mut r = rect(q.right() - ctl_w, q.cy() - 16.0, ctl_w, 32.0);
                 let add_w = (ui.p.measure(tr("Add"), 12.5, 600) + 20.0).clamp(52.0, 76.0);
                 ui.button(r.cut_right(add_w), None, tr("Add"), Kind::Primary, Act::NotifyRuleAdd);
@@ -908,12 +935,15 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 };
                 let is_vip = rule.vip;
                 let mode_lbl = if is_vip { tr("VIP") } else { tr("Mute") };
-                l.row(&title, sub, 160.0, move |ui, q| {
-                    let del_w = (ui.p.measure(tr("Delete"), 12.0, 600) + 18.0).clamp(60.0, 88.0);
-                    ui.button(rect(q.right() - del_w, q.cy() - 15.0, del_w, 30.0), None, tr("Delete"), Kind::Normal, Act::NotifyRuleDelete(idx));
-                    let mode_w = (ui.p.measure(mode_lbl, 12.0, 600) + 20.0).clamp(56.0, 84.0);
+                let del_w = (l.ui().p.measure(tr("Delete"), 12.0, 600) + 18.0).clamp(60.0, 96.0);
+                let mode_w = (l.ui().p.measure(mode_lbl, 12.0, 600) + 20.0).clamp(56.0, 96.0);
+                let row_ctl = (del_w + 6.0 + mode_w).min(inner_w);
+                l.row(&title, sub, row_ctl, move |ui, q| {
+                    let mut r = rect(q.right() - row_ctl.min(q.w), q.cy() - 15.0, row_ctl.min(q.w), 30.0);
+                    ui.button(r.cut_right(del_w.min(r.w)), None, tr("Delete"), Kind::Normal, Act::NotifyRuleDelete(idx));
+                    r.cut_right(6.0);
                     ui.button(
-                        rect(q.right() - del_w - 6.0 - mode_w, q.cy() - 15.0, mode_w, 30.0),
+                        r.cut_right(mode_w.min(r.w)),
                         None,
                         mode_lbl,
                         if is_vip { Kind::Primary } else { Kind::Normal },
@@ -1000,17 +1030,20 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 let cap = if is_rec { tr("Press shortcut...").to_string() } else { val.to_string() };
                 let sub = if has_conflict { tr("Shortcut conflict") } else { "" };
                 let slot_owned = slot.to_string();
-                l.row(title, sub, 200.0, move |ui, q| {
-                    if has_conflict {
-                        let cw = ui.p.measure(tr("Shortcut conflict"), 11.0, 600) + 14.0;
-                        let cr = rect(q.right() - 180.0 - cw, q.cy() - 11.0, cw, 22.0);
+                let key_w = (l.ui().p.measure(&cap, 12.5, 600) + 22.0).max(80.0);
+                let cw = if has_conflict { l.ui().p.measure(tr("Shortcut conflict"), 11.0, 600) + 14.0 } else { 0.0 };
+                let row_ctl = (if has_conflict { key_w + 8.0 + cw } else { key_w }).min(inner_w);
+                l.row(title, sub, row_ctl, move |ui, q| {
+                    let w = key_w.min(q.w);
+                    if has_conflict && q.w > w + 24.0 {
+                        let c_w = cw.min((q.w - w - 8.0).max(0.0));
+                        let cr = rect(q.right() - w - 8.0 - c_w, q.cy() - 11.0, c_w, 22.0);
                         ui.p.fill(cr, 7.0, ui.c.warn.alpha(0.2));
-                        ui.center(tr("Shortcut conflict"), cr, 11.0, 600, ui.c.warn);
+                        ui.center(tr("Shortcut conflict"), cr.inset(4.0, 0.0), 11.0, 600, ui.c.warn);
                     }
-                    let w = (ui.p.measure(&cap, 12.5, 600) + 22.0).max(80.0);
                     let r = rect(q.right() - w, q.cy() - 14.0, w, 28.0);
                     ui.p.fill(r, 8.0, if is_rec { ui.c.accent } else { ui.c.track });
-                    ui.center(&cap, r, 12.5, 600, if is_rec { ui.c.on_accent } else { ui.c.text });
+                    ui.center(&cap, r.inset(6.0, 0.0), 12.5, 600, if is_rec { ui.c.on_accent } else { ui.c.text });
                     ui.spot(r, title, 8.0, Act::RecordHotkey(if is_rec { None } else { Some(slot_owned) }));
                 });
             }
@@ -1030,22 +1063,24 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 if l.st().found.t3.is_some() {
                     l.toggle("T3 Code", &sub, cfg.ai.t3, |c| c.ai.t3 ^= true);
                 } else {
-                    l.row("T3 Code", &sub, 110.0, move |ui, q| {
-                        let bw = (ui.p.measure(badge, 11.5, 600) + 16.0).min(110.0);
-                        let br = rect(q.right() - bw, q.cy() - 12.0, bw, 24.0);
+                    let bw = (l.ui().p.measure(badge, 11.5, 600) + 16.0).min(160.0);
+                    l.row("T3 Code", &sub, bw, move |ui, q| {
+                        let w = bw.min(q.w);
+                        let br = rect(q.right() - w, q.cy() - 12.0, w, 24.0);
                         ui.p.fill(br, 8.0, if ok { ui.c.good.alpha(0.2) } else { ui.c.track });
-                        ui.center(badge, br, 11.5, 600, if ok { ui.c.good } else { ui.c.dim });
+                        ui.center(badge, br.inset(6.0, 0.0), 11.5, 600, if ok { ui.c.good } else { ui.c.dim });
                     });
                 }
             }
             {
                 let (badge, ok) = ai_badge(ai_st.claude);
                 if l.st().claude_ready {
-                    l.row("Claude Code", &format!("{badge} · {}", tr("Connected: limits update while you use it")), 110.0, move |ui, q| {
-                        let bw = (ui.p.measure(badge, 11.5, 600) + 16.0).min(110.0);
-                        let br = rect(q.right() - bw, q.cy() - 12.0, bw, 24.0);
+                    let bw = (l.ui().p.measure(badge, 11.5, 600) + 16.0).min(160.0);
+                    l.row("Claude Code", &format!("{badge} · {}", tr("Connected: limits update while you use it")), bw, move |ui, q| {
+                        let w = bw.min(q.w);
+                        let br = rect(q.right() - w, q.cy() - 12.0, w, 24.0);
                         ui.p.fill(br, 8.0, if ok { ui.c.good.alpha(0.2) } else { ui.c.warn.alpha(0.2) });
-                        ui.center(badge, br, 11.5, 600, if ok { ui.c.good } else { ui.c.warn });
+                        ui.center(badge, br.inset(6.0, 0.0), 11.5, 600, if ok { ui.c.good } else { ui.c.warn });
                     });
                 } else {
                     l.button("Claude Code", &format!("{badge} · {}", tr("Reads your limits from its status line, never your account")), tr("Connect"), || Act::ClaudeSetup);
@@ -1191,7 +1226,8 @@ fn accent<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>) {
     let cur = l.st().cfg.look.accent.clone();
     let win_accent = l.st().look.accent;
     let fallback_accent = l.st().accent;
-    let ctl = 321.0f32.min((l.w() * 0.65).max(160.0));
+    let inner_w = (l.w() - 2.0 * row_pad(l.st())).max(0.0);
+    let ctl = 321.0f32.min((inner_w * 0.62).max(160.0)).min(inner_w);
     l.row(tr("Accent"), tr("Automatic follows the wallpaper"), ctl, move |ui, q| {
         let c = ui.c;
         let choices = ["", "windows", "#7aa2f7", "#a78bfa", "#f472b6", "#fb7185", "#fb923c", "#facc15", "#4ade80", "#2dd4bf"];
@@ -1322,5 +1358,88 @@ mod tests {
         })
         .join()
         .expect("settings test panicked");
+    }
+
+    #[test]
+    fn all_settings_pages_have_no_overlapping_controls_or_text_bleed() {
+        std::thread::spawn(|| {
+            use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+            let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dispatcher queue");
+            let gfx = sheen_compose::Gfx::new().expect("gfx");
+
+            let check_layout = |panel_w: f32| {
+                let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: false, h24: true, polish: false, accent: None };
+                let mut st = State::new(Default::default(), look);
+                st.cfg.bar.all_screens = true;
+                st.cfg.bar.order.push(Island::Disk);
+                st.cfg.bar.hidden_apps.push("notepad.exe".into());
+                st.cfg.profiles.push(Profile { name: "Gaming".into(), trigger: Some(ProfileTrigger::OnAc), ..Default::default() });
+                st.cfg.workspaces.push(WorkspaceSessionCfg { name: "Focus Work".into(), ..Default::default() });
+                st.snippets.items.push(sheen_core::snippets::Snippet { trigger: ";sig".into(), title: "Sig".into(), body: "Best regards, Alex".into(), enabled: true });
+                st.cfg.notify_rules.push(NotifyRuleCfg { app: "Discord".into(), keyword: "urgent".into(), vip: true, mute: false });
+                st.cfg.alerts.muted.push("slack.exe".into());
+                st.cfg.feeds.calendars.push("https://calendar.example.com/private.ics".into());
+                // Force a real hotkey conflict + recording state on Page::Keys.
+                st.cfg.hotkeys.ocr = "Ctrl+Shift+Space".into();
+                st.cfg.hotkeys.eyedropper = "Ctrl+Shift+Space".into();
+                st.recording_hotkey = Some("pip".into());
+                st.mft_ready = true;
+                st.mft_count = 128_400;
+                let ctx = Ctx { apps: 4, monitor: 1, w: 1280.0, h: 800.0 };
+                let body_w = panel_w - NAV - 52.0;
+
+                for pg in Page::ALL {
+                    let hide_modes: &[Hide] = if pg == Page::Bar { &[Hide::Never, Hide::Covered, Hide::Always] } else { &[Hide::Never] };
+                    for &hm in hide_modes {
+                        st.cfg.bar.hide = hm;
+                        let mut out = Out::default();
+                        let mut hide_sub_w = 0.0f32;
+                        gfx.offscreen(body_w.ceil() as u32, 3200, 1.0, |p| {
+                            hide_sub_w = p.measure("Touch the edge of the screen to bring it back", 12.0, 400);
+                            let mut ui = Ui::new(p, &st, ctx);
+                            body(&mut ui, pg);
+                            out = ui.out;
+                        })
+                        .expect("offscreen");
+
+                        // 1. Every control stays strictly inside the body column.
+                        for s in &out.spots {
+                            assert!(s.r.x >= -0.5 && s.r.right() <= body_w + 0.5, "page {pg:?} (w={panel_w}) spot `{}` overflows body [0..{body_w}]: {:?}", s.label, s.r);
+                        }
+
+                        // 2. Sibling controls on the same row never intersect horizontally.
+                        for (i, a) in out.spots.iter().enumerate() {
+                            if a.r.w >= body_w - 2.0 {
+                                continue; // Full-row toggle card backdrop.
+                            }
+                            for b in out.spots.iter().skip(i + 1) {
+                                if b.r.w >= body_w - 2.0 {
+                                    continue;
+                                }
+                                let y_overlap = a.r.y < b.r.bottom() - 1.0 && b.r.y < a.r.bottom() - 1.0;
+                                if y_overlap {
+                                    let x_overlap = a.r.x < b.r.right() - 0.5 && b.r.x < a.r.right() - 0.5;
+                                    assert!(!x_overlap, "page {pg:?} (w={panel_w}) controls `{}` ({:?}) and `{}` ({:?}) overlap!", a.label, a.r, b.label, b.r);
+                                }
+                            }
+                        }
+
+                        // 3. Specifically verify `Hide by itself` ("Touch the edge...") never collides with its segmented picker.
+                        if pg == Page::Bar && panel_w >= W {
+                            let never_spot = out.spots.iter().find(|s| s.detail == tr("Hide by itself") && s.label == tr("Never")).expect("Hide by itself Never segment");
+                            let text_right = row_pad(&st) + hide_sub_w;
+                            assert!(text_right + 14.0 <= never_spot.r.x + 0.5, "Hide by itself subtitle (right={text_right:.1}) collides with picker (x={:.1})", never_spot.r.x);
+                        }
+                    }
+                }
+            };
+
+            check_layout(W);
+            check_layout(720.0);
+            check_layout(620.0);
+        })
+        .join()
+        .expect("settings overlap regression test panicked");
     }
 }

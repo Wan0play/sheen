@@ -348,18 +348,74 @@ impl<'a, 'p> Ui<'a, 'p> {
         s.glow = None;
         s.value = v;
     }
+    /// Computes a compact segmented-control container width for `labels`, clamped to `max_w`.
+    /// Uses equal column widths when labels are similar in length, and proportional widths when
+    /// labels vary significantly (e.g. "Never" / "When in the way" / "Always").
+    pub fn segments_fit_width(&self, labels: &[&str], max_w: f32) -> f32 {
+        if labels.is_empty() || max_w <= 0.0 {
+            return 0.0;
+        }
+        let gap = 3.0;
+        let pad = 6.0; // 3.0 inset on each horizontal side
+        let nat: Vec<f32> = labels.iter().map(|l| (self.p.measure(l, 12.5, 600) + 22.0).max(36.0)).collect();
+        let min_nat = nat.iter().copied().fold(f32::MAX, f32::min);
+        let max_nat = nat.iter().copied().fold(0.0f32, f32::max);
+        let gaps = gap * labels.len().saturating_sub(1) as f32;
+        let ideal = if max_nat <= min_nat * 1.35 { max_nat * labels.len() as f32 + gaps + pad } else { nat.iter().sum::<f32>() + gaps + pad };
+        ideal.min(max_w)
+    }
     pub fn segments(&mut self, r: Rect, items: &[(String, bool, Act)]) {
+        if items.is_empty() {
+            return;
+        }
         let outer = (r.h / 2.0).min(12.0);
         self.p.fill(r, outer, self.c.well);
-        let cells = r.inset(3.0, 3.0).columns(items.len(), 3.0);
+        let inner = r.inset(3.0, 3.0);
+        let gap = 3.0;
+        let n = items.len();
+        let nat: Vec<f32> = items.iter().map(|(l, _, _)| (self.p.measure(l, 12.5, 600) + 22.0).max(36.0)).collect();
+        let min_nat = nat.iter().copied().fold(f32::MAX, f32::min);
+        let max_nat = nat.iter().copied().fold(0.0f32, f32::max);
+        let cells: Vec<Rect> = if n == 1 || max_nat <= min_nat * 1.35 {
+            inner.columns(n, gap)
+        } else {
+            let total_gap = gap * (n - 1) as f32;
+            let avail = (inner.w - total_gap).max(0.0);
+            let sum_nat = nat.iter().sum::<f32>().max(1.0);
+            let widths: Vec<f32> = if avail >= sum_nat {
+                let extra = (avail - sum_nat) / n as f32;
+                nat.iter().map(|w| w + extra).collect()
+            } else {
+                let floor = (avail / n as f32).min(34.0);
+                let rem = (avail - floor * n as f32).max(0.0);
+                let excess: Vec<f32> = nat.iter().map(|w| (w - floor).max(0.0)).collect();
+                let sum_excess: f32 = excess.iter().sum();
+                if sum_excess > 0.0 {
+                    excess.iter().map(|e| floor + rem * (e / sum_excess)).collect()
+                } else {
+                    vec![avail / n as f32; n]
+                }
+            };
+            let mut x = inner.x;
+            widths
+                .into_iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    let cell_w = if i + 1 == n { (inner.right() - x).max(0.0) } else { w.max(0.0) };
+                    let cell = rect(x, inner.y, cell_w, inner.h);
+                    x += cell_w + gap;
+                    cell
+                })
+                .collect()
+        };
         for ((label, on, act), cell) in items.iter().zip(cells) {
-            let inner = cell.concentric(outer, 3.0);
+            let inner_rad = cell.concentric(outer, 3.0);
             if *on {
-                self.p.fill(cell, inner, self.c.raised);
-                self.top_sheen(cell, inner);
+                self.p.fill(cell, inner_rad, self.c.raised);
+                self.top_sheen(cell, inner_rad);
             }
             self.center(label, cell.inset(4.0, 0.0), 12.5, if *on { 600 } else { 400 }, if *on { self.c.text } else { self.c.dim });
-            let s = self.spot(cell, label, inner, act.clone());
+            let s = self.spot(cell, label, inner_rad, act.clone());
             s.role = Role::Radio(*on);
         }
     }
@@ -530,5 +586,50 @@ mod tests {
         assert_eq!(density_scale(&st), 1.0);
         st.cfg.look.density = Density::Spacious;
         assert_eq!(density_scale(&st), 1.12);
+    }
+
+    #[test]
+    fn segments_fit_and_proportional_layout_never_overlap_or_overflow() {
+        std::thread::spawn(|| {
+            use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+            let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dq");
+            let gfx = sheen_compose::Gfx::new().expect("gfx");
+            let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+            let st = State::new(Default::default(), look);
+            let ctx = Ctx { apps: 4, monitor: 1, w: 1280.0, h: 800.0 };
+
+            gfx.offscreen(640, 200, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                // Mixed-length items ("Hide by itself") use proportional sizing.
+                let labels = ["Never", "When in the way", "Always"];
+                let fit_w = ui.segments_fit_width(&labels, 360.0);
+                let equal_bloated = (ui.p.measure("When in the way", 12.5, 600) + 26.0) * 3.0;
+                assert!(fit_w < equal_bloated - 40.0, "proportional width {fit_w} should beat bloated equal width {equal_bloated}");
+                let box_r = rect(200.0, 20.0, fit_w, 34.0);
+                let items: Vec<_> = labels.iter().enumerate().map(|(i, l)| (l.to_string(), i == 0, Act::None)).collect();
+                ui.segments(box_r, &items);
+                assert_eq!(ui.out.spots.len(), 3);
+                let [s0, s1, s2] = [&ui.out.spots[0].r, &ui.out.spots[1].r, &ui.out.spots[2].r];
+                assert!(s1.w > s0.w && s1.w > s2.w, "middle label should get proportionally more width: {s0:?}, {s1:?}, {s2:?}");
+                assert!(s0.x >= box_r.x + 2.5 && s2.right() <= box_r.right() - 2.5);
+                assert!(s0.right() <= s1.x + 0.5 && s1.right() <= s2.x + 0.5);
+
+                // Uniform-length items stay equal width.
+                let from = ui.out.spots.len();
+                let eq_r = rect(20.0, 80.0, 240.0, 34.0);
+                let eq_items = vec![("4 s".into(), true, Act::None), ("6 s".into(), false, Act::None), ("10 s".into(), false, Act::None), ("20 s".into(), false, Act::None)];
+                ui.segments(eq_r, &eq_items);
+                let cells: Vec<Rect> = ui.out.spots[from..].iter().map(|s| s.r).collect();
+                assert_eq!(cells.len(), 4);
+                for pair in cells.windows(2) {
+                    assert!((pair[0].w - pair[1].w).abs() < 1.0, "uniform items should stay equal width: {:?}", cells);
+                    assert!(pair[0].right() <= pair[1].x + 0.5);
+                }
+            })
+            .expect("offscreen");
+        })
+        .join()
+        .expect("ui segments test panicked");
     }
 }
