@@ -117,6 +117,8 @@ pub enum Tick {
     ExtWidgets,
     /// Lightweight passive probe for external AI coding agents (Claude Code / Codex / hooks).
     AgentsExt,
+    /// Periodic liveness sweep for active/finished browser downloads (only armed while non-empty).
+    LiveDlCheck,
 }
 
 struct TrayMenu {
@@ -299,7 +301,8 @@ pub struct App {
     dragging_win: Option<isize>,
     guard_started: Instant,
     ext_widget_due: HashMap<String, Instant>,
-    finished_dl_until: Option<Instant>,
+    pub(crate) finished_dl_until: Option<Instant>,
+    live_dl_progress: HashMap<String, (u64, Instant)>,
     pub hover_anchor: Option<(isize, f32, f32)>,
     quit: bool,
 }
@@ -426,6 +429,7 @@ impl App {
             guard_started: Instant::now(),
             ext_widget_due: HashMap::new(),
             finished_dl_until: None,
+            live_dl_progress: HashMap::new(),
             hover_anchor: None,
             quit: false,
         };
@@ -687,6 +691,11 @@ impl App {
         let now_unix = util::now();
         let stash_exp = self.st.stash.items.iter().filter_map(|i| i.expires_at).min().map(|e| now + Duration::from_secs((e - now_unix).max(1) as u64));
         let snooze_at = self.st.notify_history.snoozed.first().map(|s| now + Duration::from_secs((s.wake_unix - now_unix).max(1) as u64));
+        if self.finished_dl_until.is_some_and(|u| u <= now) {
+            self.finished_dl_until = None;
+            self.st.live_downloads.retain(|d| !d.finished);
+            self.dirty |= topic::LIVE_OPS | topic::PILL;
+        }
         let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), code_at, self.st.shot.map(|s| s.until), stash_exp, self.finished_dl_until, snooze_at];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
@@ -993,6 +1002,7 @@ impl App {
                 jobs::agents_ext(&self.link);
                 self.after(Tick::AgentsExt, 4000);
             }
+            Tick::LiveDlCheck => self.sweep_live_downloads(),
         }
     }
 
@@ -1600,15 +1610,59 @@ impl App {
                 if !st.cfg.general.live_downloads {
                     return;
                 }
-                if let Some(pos) = st.live_downloads.iter().position(|d| d.name.eq_ignore_ascii_case(&dl.name) || (!dl.path.is_empty() && d.path.eq_ignore_ascii_case(&dl.path))) {
+                let now = Instant::now();
+                if let Some(old) = dl.replaced_path.as_deref().filter(|s| !s.is_empty()) {
+                    let old_key = old.to_ascii_lowercase();
+                    let old_stem = std::path::Path::new(old).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                    st.live_downloads.retain(|d| !d.path.eq_ignore_ascii_case(old) && (old_stem.is_empty() || d.finished || !d.name.eq_ignore_ascii_case(old_stem)));
+                    self.live_dl_progress.remove(&old_key);
+                }
+                if dl.removed {
+                    st.live_downloads.retain(|d| {
+                        let same_path = !dl.path.is_empty() && d.path.eq_ignore_ascii_case(&dl.path);
+                        let same_name = !d.finished && d.name.eq_ignore_ascii_case(&dl.name);
+                        !(same_path || same_name)
+                    });
+                    if !dl.path.is_empty() {
+                        self.live_dl_progress.remove(&dl.path.to_ascii_lowercase());
+                    }
+                    if !st.live_downloads.iter().any(|d| d.finished) {
+                        self.finished_dl_until = None;
+                    }
+                    if st.live_downloads.is_empty() {
+                        self.cancel(Tick::LiveDlCheck);
+                    }
+                    self.dirty |= topic::LIVE_OPS | topic::PILL;
+                    return;
+                }
+                if let Some(pos) = st.live_downloads.iter().position(|d| (!dl.path.is_empty() && d.path.eq_ignore_ascii_case(&dl.path)) || d.name.eq_ignore_ascii_case(&dl.name)) {
                     st.live_downloads[pos] = dl.clone();
                 } else {
                     st.live_downloads.insert(0, dl.clone());
                     st.live_downloads.truncate(6);
                 }
                 if dl.finished {
-                    self.finished_dl_until = Some(Instant::now() + Duration::from_secs(12));
+                    if !dl.path.is_empty() {
+                        self.live_dl_progress.remove(&dl.path.to_ascii_lowercase());
+                    }
+                    self.finished_dl_until = Some(now + Duration::from_secs(10));
                     self.play_cue(Cue::Done);
+                } else if !dl.path.is_empty() {
+                    let k = dl.path.to_ascii_lowercase();
+                    match self.live_dl_progress.get_mut(&k) {
+                        Some((last_b, last_t)) => {
+                            if dl.bytes != *last_b {
+                                *last_b = dl.bytes;
+                                *last_t = now;
+                            }
+                        }
+                        None => {
+                            self.live_dl_progress.insert(k, (dl.bytes, now));
+                        }
+                    }
+                }
+                if !self.st.live_downloads.is_empty() {
+                    self.after(Tick::LiveDlCheck, 3000);
                 }
                 self.dirty |= topic::LIVE_OPS | topic::PILL;
             }
@@ -3086,6 +3140,9 @@ impl App {
         if was.general.snippets != now.general.snippets {
             self.take_keys();
         }
+        if was.look.sound_fx != now.look.sound_fx && now.look.sound_fx {
+            self.play_cue_preview(Cue::ToggleOn);
+        }
         if was.general.live_downloads != now.general.live_downloads {
             if now.general.live_downloads && !self.run.hands_off {
                 let post = self.link.post(Msg::Download);
@@ -3093,7 +3150,9 @@ impl App {
             } else {
                 self.download_watcher = None;
                 self.st.live_downloads.clear();
+                self.live_dl_progress.clear();
                 self.finished_dl_until = None;
+                self.cancel(Tick::LiveDlCheck);
             }
         }
         if was.general.drag_snap_zones != now.general.drag_snap_zones {
@@ -3279,8 +3338,93 @@ impl App {
         self.screen(mon).or_else(|| self.screens.first()).map_or(1.0, |s| s.m.scale)
     }
     pub fn play_cue(&self, cue: Cue) {
-        let suppressed = !self.st.cfg.look.sound_fx || self.run.hands_off || self.game || !self.covered.is_empty() || self.quiet() || self.st.track.as_ref().is_some_and(|t| t.playing);
+        let active_covered = self.covered.contains(&self.st.monitor);
+        let suppressed = !self.st.cfg.look.sound_fx || self.run.hands_off || self.game || active_covered || self.quiet() || self.st.track.as_ref().is_some_and(|t| t.playing);
         sound_fx::play(cue, self.st.cfg.look.sound_volume, suppressed);
+    }
+    /// Immediate tactile preview used when enabling or adjusting sound volume in Settings.
+    pub fn play_cue_preview(&self, cue: Cue) {
+        let suppressed = !self.st.cfg.look.sound_fx || self.run.hands_off;
+        sound_fx::play(cue, self.st.cfg.look.sound_volume, suppressed);
+    }
+    pub fn dismiss_live_download(&mut self, key: &str) {
+        let before = self.st.live_downloads.len();
+        self.st.live_downloads.retain(|d| !(d.path.eq_ignore_ascii_case(key) || d.name.eq_ignore_ascii_case(key)));
+        self.live_dl_progress.remove(&key.to_ascii_lowercase());
+        if !self.st.live_downloads.iter().any(|d| d.finished) {
+            self.finished_dl_until = None;
+        }
+        if self.st.live_downloads.is_empty() {
+            self.cancel(Tick::LiveDlCheck);
+        }
+        if self.st.live_downloads.len() != before {
+            self.dirty |= topic::LIVE_OPS | topic::PILL;
+        }
+    }
+    /// Removes completed downloads after timeout and prunes vanished or permanently stalled partials.
+    pub fn sweep_live_downloads(&mut self) {
+        const STALLED_AFTER: Duration = Duration::from_secs(20);
+        let now = Instant::now();
+        let mut changed = false;
+
+        if self.finished_dl_until.is_some_and(|u| u <= now) {
+            let before = self.st.live_downloads.len();
+            self.finished_dl_until = None;
+            self.st.live_downloads.retain(|d| !d.finished);
+            changed |= self.st.live_downloads.len() != before;
+        }
+
+        let live_fs = !self.run.hands_off;
+        let progress = &mut self.live_dl_progress;
+        let before = self.st.live_downloads.len();
+        self.st.live_downloads.retain_mut(|d| {
+            if d.finished {
+                return true;
+            }
+            if d.path.is_empty() {
+                return false;
+            }
+            let key = d.path.to_ascii_lowercase();
+            if live_fs {
+                match std::fs::metadata(&d.path) {
+                    Ok(meta) if meta.is_file() => {
+                        let len = meta.len();
+                        let entry = progress.entry(key.clone()).or_insert((len, now));
+                        if len != entry.0 {
+                            entry.0 = len;
+                            entry.1 = now;
+                            if len != d.bytes {
+                                d.bytes = len;
+                                changed = true;
+                            }
+                            return true;
+                        }
+                        // Partial file stopped changing (paused/abandoned/browser orphaned).
+                        if now.saturating_duration_since(entry.1) >= STALLED_AFTER {
+                            progress.remove(&key);
+                            return false;
+                        }
+                        true
+                    }
+                    _ => {
+                        // Partial file disappeared from disk (renamed/completed/cancelled).
+                        progress.remove(&key);
+                        false
+                    }
+                }
+            } else {
+                true
+            }
+        });
+        if self.st.live_downloads.len() != before {
+            changed = true;
+        }
+        if changed {
+            self.dirty |= topic::LIVE_OPS | topic::PILL;
+        }
+        if !self.st.live_downloads.is_empty() {
+            self.after(Tick::LiveDlCheck, 3000);
+        }
     }
     pub fn sync_snippet_hooks(&self) {
         let enabled = !self.run.trial && !self.game && self.st.cfg.general.snippets;

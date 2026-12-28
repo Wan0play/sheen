@@ -28,14 +28,18 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
-/// Snapshot of an active or just-finished browser download.
-#[derive(Clone, Debug, PartialEq)]
+/// Snapshot of an active, completed, or removed browser download.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DownloadActivity {
     pub name: String,
     pub path: String,
     pub bytes: u64,
     pub bytes_per_sec: f64,
     pub finished: bool,
+    /// Previous partial file path replaced by a rename or removal (e.g. `Unconfirmed 12345.crdownload`).
+    pub replaced_path: Option<String>,
+    /// True when a partial file was deleted/cancelled without producing a final file.
+    pub removed: bool,
 }
 
 const PARTIAL_EXTS: [&str; 4] = [".crdownload", ".part", ".tmp", ".opdownload"];
@@ -90,6 +94,8 @@ struct PartialTrack {
     last_at: Instant,
     last_emit: Option<Instant>,
     rate_bps: f64,
+    /// Most recently emitted path for this partial download (if ever shown in the UI).
+    emitted_path: Option<String>,
 }
 
 /// Passive zero-polling browser download monitor backed by overlapped `ReadDirectoryChangesW`.
@@ -170,6 +176,7 @@ where
     // 64 KB DWORD-aligned buffer (safe across local and SMB volumes).
     let mut buf = vec![0u32; 16 * 1024];
     let mut tracked: HashMap<String, PartialTrack> = HashMap::new();
+    let mut pending_rename: Option<(String, PartialTrack)> = None;
 
     while !stop.wait(0) {
         let _ = io_event.reset();
@@ -205,13 +212,38 @@ where
             break;
         }
         if transferred == 0 {
+            // Notify buffer overflow: sweep tracked partials against disk so none linger forever.
+            pending_rename = None;
+            sweep_missing_partials(&dir, &mut tracked, &on_activity);
             continue;
         }
 
         let raw_len = (transferred as usize).min(buf.len() * size_of::<u32>());
         let raw = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, raw_len) };
         let events = parse_notify_buffer(raw);
-        handle_download_events(&dir, &events, &mut tracked, &on_activity);
+        handle_download_events(&dir, &events, &mut tracked, &mut pending_rename, &on_activity);
+    }
+}
+
+fn sweep_missing_partials<F>(dir: &Path, tracked: &mut HashMap<String, PartialTrack>, on_activity: &F)
+where
+    F: Fn(DownloadActivity),
+{
+    let mut gone = Vec::new();
+    for (key, st) in tracked.iter() {
+        let p = st.emitted_path.as_deref().map(PathBuf::from).unwrap_or_else(|| dir.join(key));
+        if !p.is_file() {
+            gone.push(key.clone());
+        }
+    }
+    for key in gone {
+        if let Some(st) = tracked.remove(&key) {
+            if let Some(old_path) = st.emitted_path {
+                let fname = Path::new(&old_path).file_name().and_then(|n| n.to_str()).unwrap_or(&key);
+                let display_name = strip_partial_ext(fname).unwrap_or(fname).to_string();
+                on_activity(DownloadActivity { name: display_name, path: old_path.clone(), bytes: 0, bytes_per_sec: 0.0, finished: false, replaced_path: Some(old_path), removed: true });
+            }
+        }
     }
 }
 
@@ -253,46 +285,77 @@ fn parse_notify_buffer(raw: &[u8]) -> Vec<(u32, String)> {
     out
 }
 
-fn handle_download_events<F>(dir: &Path, events: &[(u32, String)], tracked: &mut HashMap<String, PartialTrack>, on_activity: &F)
+fn handle_download_events<F>(dir: &Path, events: &[(u32, String)], tracked: &mut HashMap<String, PartialTrack>, pending_rename: &mut Option<(String, PartialTrack)>, on_activity: &F)
 where
     F: Fn(DownloadActivity),
 {
     let now = Instant::now();
     tracked.retain(|_, st| now.saturating_duration_since(st.last_at) <= DOWNLOAD_STALE_AGE);
 
-    let mut renamed_from_partial: Option<PartialTrack> = None;
-
     for (action, name) in events {
         let key = name.to_ascii_lowercase();
         let full_path = dir.join(name);
+        let full_str = full_path.to_string_lossy().into_owned();
 
         if *action == FILE_ACTION_RENAMED_OLD_NAME.0 {
             if is_partial_name(name) {
-                renamed_from_partial = tracked.remove(&key).or(Some(PartialTrack { last_bytes: 0, last_at: now, last_emit: None, rate_bps: 0.0 }));
+                let prev = tracked.remove(&key).unwrap_or(PartialTrack { last_bytes: 0, last_at: now, last_emit: None, rate_bps: 0.0, emitted_path: None });
+                let old_path = prev.emitted_path.clone().unwrap_or_else(|| full_str.clone());
+                *pending_rename = Some((old_path, prev));
             } else {
-                renamed_from_partial = None;
+                *pending_rename = None;
             }
             continue;
         }
 
         if *action == FILE_ACTION_RENAMED_NEW_NAME.0 {
-            if let Some(prev) = renamed_from_partial.take() {
+            if let Some((old_path, mut prev)) = pending_rename.take() {
                 if is_partial_name(name) {
-                    // Renamed from one partial name to another (e.g. Unconfirmed -> real.crdownload).
+                    // Renamed from one partial name to another (e.g. `Unconfirmed 12345.crdownload` -> `setup.exe.crdownload`).
+                    let bytes = std::fs::metadata(&full_path).map(|m| m.len()).unwrap_or(prev.last_bytes);
+                    prev.last_bytes = bytes;
+                    prev.last_at = now;
+                    if bytes > 0 {
+                        prev.last_emit = Some(now);
+                        prev.emitted_path = Some(full_str.clone());
+                        let display_name = strip_partial_ext(name).unwrap_or(name).to_string();
+                        on_activity(DownloadActivity {
+                            name: display_name,
+                            path: full_str.clone(),
+                            bytes,
+                            bytes_per_sec: prev.rate_bps,
+                            finished: false,
+                            replaced_path: Some(old_path),
+                            removed: false,
+                        });
+                    } else if prev.emitted_path.take().is_some() {
+                        on_activity(DownloadActivity {
+                            name: strip_partial_ext(name).unwrap_or(name).to_string(),
+                            path: old_path.clone(),
+                            bytes: 0,
+                            bytes_per_sec: 0.0,
+                            finished: false,
+                            replaced_path: Some(old_path),
+                            removed: true,
+                        });
+                    }
                     tracked.insert(key.clone(), prev);
+                    continue;
                 } else {
                     let bytes = std::fs::metadata(&full_path).map(|m| m.len()).unwrap_or(prev.last_bytes);
-                    on_activity(DownloadActivity { name: name.clone(), path: full_path.to_string_lossy().into_owned(), bytes, bytes_per_sec: prev.rate_bps, finished: true });
+                    on_activity(DownloadActivity { name: name.clone(), path: full_str, bytes, bytes_per_sec: prev.rate_bps, finished: true, replaced_path: Some(old_path), removed: false });
                     continue;
                 }
             }
         } else {
-            renamed_from_partial = None;
+            *pending_rename = None;
         }
 
         if *action == FILE_ACTION_REMOVED.0 {
             if let Some(prev) = tracked.remove(&key) {
+                let old_path = prev.emitted_path.clone().unwrap_or_else(|| full_str.clone());
                 // Firefox writes `.part` alongside the final file and deletes `.part` when complete.
+                let mut completed = false;
                 if let Some(final_name) = strip_partial_ext(name) {
                     let final_path = dir.join(final_name);
                     if let Ok(meta) = std::fs::metadata(&final_path) {
@@ -303,9 +366,16 @@ where
                                 bytes: meta.len(),
                                 bytes_per_sec: prev.rate_bps,
                                 finished: true,
+                                replaced_path: Some(old_path.clone()),
+                                removed: false,
                             });
+                            completed = true;
                         }
                     }
+                }
+                if !completed && prev.emitted_path.is_some() {
+                    let display_name = strip_partial_ext(name).unwrap_or(name).to_string();
+                    on_activity(DownloadActivity { name: display_name, path: old_path.clone(), bytes: 0, bytes_per_sec: 0.0, finished: false, replaced_path: Some(old_path), removed: true });
                 }
             }
             continue;
@@ -319,7 +389,7 @@ where
                 continue;
             }
             let bytes = meta.len();
-            let entry = tracked.entry(key).or_insert(PartialTrack { last_bytes: bytes, last_at: now, last_emit: None, rate_bps: 0.0 });
+            let entry = tracked.entry(key).or_insert(PartialTrack { last_bytes: bytes, last_at: now, last_emit: None, rate_bps: 0.0, emitted_path: None });
             let dt = now.saturating_duration_since(entry.last_at).as_secs_f64();
             if dt >= 0.05 && bytes >= entry.last_bytes {
                 let inst_rate = (bytes - entry.last_bytes) as f64 / dt;
@@ -328,13 +398,20 @@ where
                 entry.last_at = now;
             } else if bytes > entry.last_bytes {
                 entry.last_bytes = bytes;
+                entry.last_at = now;
+            }
+
+            // Skip emitting empty 0-byte transient partial/temp files until data is actually written.
+            if bytes == 0 {
+                continue;
             }
 
             let should_emit = entry.last_emit.is_none_or(|t| now.saturating_duration_since(t) >= DOWNLOAD_EMIT_MIN_INTERVAL);
             if should_emit {
                 entry.last_emit = Some(now);
+                entry.emitted_path = Some(full_str.clone());
                 let display_name = strip_partial_ext(name).unwrap_or(name).to_string();
-                on_activity(DownloadActivity { name: display_name, path: full_path.to_string_lossy().into_owned(), bytes, bytes_per_sec: entry.rate_bps, finished: false });
+                on_activity(DownloadActivity { name: display_name, path: full_str, bytes, bytes_per_sec: entry.rate_bps, finished: false, replaced_path: None, removed: false });
             }
         }
     }
@@ -1037,6 +1114,57 @@ mod tests {
         let events = seen.lock().unwrap_or_else(|e| e.into_inner());
         assert!(events.iter().any(|a| !a.finished && a.name == "installer.zip"), "expected in-progress event, got: {events:?}");
         assert!(events.iter().any(|a| a.finished && a.name == "installer.zip" && a.bytes == 4096), "expected finished event, got: {events:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unconfirmed_rename_and_cancelled_partial_never_orphan() {
+        let dir = temp_dir("dl-unconfirmed");
+        let partial = dir.join("Unconfirmed 48291.crdownload");
+        let final_file = dir.join("release.zip");
+        let cancelled = dir.join("aborted.bin.crdownload");
+
+        let mut tracked: HashMap<String, PartialTrack> = HashMap::new();
+        let mut pending: Option<(String, PartialTrack)> = None;
+        let out = std::cell::RefCell::new(Vec::<DownloadActivity>::new());
+        let emit = |a: DownloadActivity| out.borrow_mut().push(a);
+
+        // 1. Brand-new 0-byte Unconfirmed partial must NOT emit a noisy 0 B event.
+        std::fs::write(&partial, []).unwrap();
+        handle_download_events(&dir, &[(FILE_ACTION_ADDED.0, "Unconfirmed 48291.crdownload".into())], &mut tracked, &mut pending, &emit);
+        assert!(out.borrow().is_empty(), "0-byte transient partial should not emit: {:?}", out.borrow());
+
+        // 2. Once bytes are written, progress emits cleanly.
+        std::fs::write(&partial, vec![1u8; 8192]).unwrap();
+        handle_download_events(&dir, &[(FILE_ACTION_MODIFIED.0, "Unconfirmed 48291.crdownload".into())], &mut tracked, &mut pending, &emit);
+        assert_eq!(out.borrow().len(), 1);
+        assert!(!out.borrow()[0].finished && out.borrow()[0].bytes == 8192);
+
+        // 3. Cross-buffer rename: OLD_NAME arrives in batch 1, NEW_NAME arrives in batch 2.
+        std::fs::rename(&partial, &final_file).unwrap();
+        handle_download_events(&dir, &[(FILE_ACTION_RENAMED_OLD_NAME.0, "Unconfirmed 48291.crdownload".into())], &mut tracked, &mut pending, &emit);
+        assert!(pending.is_some());
+        handle_download_events(&dir, &[(FILE_ACTION_RENAMED_NEW_NAME.0, "release.zip".into())], &mut tracked, &mut pending, &emit);
+        assert!(pending.is_none());
+        {
+            let events = out.borrow();
+            let done = events.last().expect("finished event");
+            assert!(done.finished && done.name == "release.zip" && done.bytes == 8192);
+            assert_eq!(done.replaced_path.as_deref(), Some(partial.to_string_lossy().as_ref()));
+        }
+
+        // 4. Cancelled partial deletion emits `removed: true` so the pill clears immediately.
+        std::fs::write(&cancelled, vec![2u8; 4096]).unwrap();
+        handle_download_events(&dir, &[(FILE_ACTION_ADDED.0, "aborted.bin.crdownload".into())], &mut tracked, &mut pending, &emit);
+        let _ = std::fs::remove_file(&cancelled);
+        handle_download_events(&dir, &[(FILE_ACTION_REMOVED.0, "aborted.bin.crdownload".into())], &mut tracked, &mut pending, &emit);
+        {
+            let events = out.borrow();
+            let rem = events.last().expect("removed event");
+            assert!(rem.removed && !rem.finished);
+            assert_eq!(rem.replaced_path.as_deref(), Some(cancelled.to_string_lossy().as_ref()));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -19,6 +19,16 @@ struct Item {
 }
 const ROW: f32 = 34.0;
 const GAP: f32 = 9.0;
+
+#[inline]
+fn row_h(st: &State) -> f32 {
+    (ROW * density_scale(st)).round()
+}
+
+#[inline]
+fn gap_h(st: &State) -> f32 {
+    (GAP * density_scale(st)).round()
+}
 /// Marks a line that only says something.
 const QUESTION: char = ' ';
 
@@ -173,21 +183,31 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                         v.push(i(g::BOLT, tr("Actions"), Act::ActionPaletteOpen(target)));
                     }
                 }
-                StashKind::Text(_) | StashKind::Code { .. } => {
+                StashKind::Text(txt) | StashKind::Code { code: txt, .. } => {
                     if let Some(l) = x.link() {
                         v.push(i(g::GLOBE, tr("Open link"), Act::Url(l.into())));
                     }
                     if !x.sensitive || x.revealed {
                         v.push(i(g::BOLT, tr("Actions"), Act::ActionPaletteOpen(ActionTarget::ClipText(*id))));
-                    }
-                    for (t, lbl) in [
-                        (Transform::PlainText, tr("Plain text")),
-                        (Transform::TrimFlatten, tr("Trim & flatten")),
-                        (Transform::PrettyJson, tr("Pretty JSON")),
-                        (Transform::ExtractUrls, tr("Extract URLs")),
-                        (Transform::UpperLower, tr("Toggle case")),
-                    ] {
-                        v.push(i(g::EDIT, lbl, Act::PasteTransform(*id, t)));
+                        let trimmed = txt.trim();
+                        let mut transforms = vec![(Transform::PlainText, tr("Plain text")), (Transform::TrimFlatten, tr("Trim & flatten")), (Transform::CaseCycle, tr("Cycle case"))];
+                        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                            transforms.push((Transform::PrettyJson, tr("Pretty JSON")));
+                            transforms.push((Transform::MinifyJson, tr("Minify JSON")));
+                        }
+                        if x.link().is_some() || trimmed.contains("http://") || trimmed.contains("https://") {
+                            transforms.push((Transform::CleanUrlTracking, tr("Clean URL tracking")));
+                            transforms.push((Transform::ExtractUrls, tr("Extract URLs")));
+                        }
+                        if trimmed.split('.').count() == 3 && !trimmed.contains(char::is_whitespace) && trimmed.len() >= 20 {
+                            transforms.push((Transform::DecodeJwt, tr("Decode JWT")));
+                        }
+                        if trimmed.len() >= 8 && !trimmed.contains(char::is_whitespace) && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')) {
+                            transforms.push((Transform::Base64Decode, tr("Base64 decode")));
+                        }
+                        for (t, lbl) in transforms {
+                            v.push(i(g::EDIT, lbl, Act::PasteTransform(*id, t)));
+                        }
                     }
                 }
                 StashKind::Image(p) => {
@@ -225,9 +245,10 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
 
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> (f32, f32) {
     let v = items(st, ctx.monitor, m);
+    let (rh, gh) = (row_h(st), gap_h(st));
     let w = v.iter().flatten().map(|i| sh.measure(&i.label, 13.0, if i.glyph == QUESTION { 600 } else { 400 }, None).0 - if i.glyph == QUESTION { 28.0 } else { 0.0 });
     let w = w.fold(120.0, f32::max).min(320.0);
-    (w.ceil() + 68.0, (v.iter().map(|i| if i.is_some() { ROW } else { GAP }).sum::<f32>() + 14.0).min(ctx.h - 24.0))
+    (w.ceil() + 68.0, (v.iter().map(|i| if i.is_some() { rh } else { gh }).sum::<f32>() + 14.0).min(ctx.h - 24.0))
 }
 
 pub fn draw(ui: &mut Ui, m: &Menu) {
@@ -240,14 +261,15 @@ pub fn draw(ui: &mut Ui, m: &Menu) {
         _ => topic::VIEW | topic::APPS,
     });
     let c = ui.c;
+    let (rh, gh) = (row_h(ui.st), gap_h(ui.st));
     let mut a = ui.p.area().inset(7.0, 7.0);
     for i in items(ui.st, ui.ctx.monitor, m) {
         let Some(i) = i else {
-            let r = a.cut_top(GAP);
+            let r = a.cut_top(gh);
             ui.p.fill(rect(r.x + 8.0, r.cy() - 0.5, r.w - 16.0, 1.0), 0.0, c.line);
             continue;
         };
-        let r = a.cut_top(ROW);
+        let r = a.cut_top(rh);
         if i.glyph == QUESTION {
             ui.text(&i.label, r.inset(11.0, 0.0), 13.0, 600, c.text);
             continue;
@@ -286,5 +308,19 @@ mod tests {
         assert!(bar_menu.iter().flatten().any(|it| matches!(it.act, Act::RunawayEco(555))));
         assert!(bar_menu.iter().flatten().any(|it| matches!(it.act, Act::RunawayDismiss(555))));
         assert!(bar_menu.iter().flatten().any(|it| matches!(it.act, Act::RunawayEnd(555))));
+
+        // Contextual text transforms in Menu::Stash expose JSON / URL / Base64 actions.
+        st.stash.push(StashKind::Text(r#"{"a":1}"#.into()), 101, None);
+        let json_id = st.stash.items[0].id;
+        let stash_json = items(&st, 1, &Menu::Stash(json_id));
+        assert!(stash_json.iter().flatten().any(|it| matches!(it.act, Act::PasteTransform(id, Transform::MinifyJson) if id == json_id)));
+        assert!(stash_json.iter().flatten().any(|it| matches!(it.act, Act::PasteTransform(id, Transform::CaseCycle) if id == json_id)));
+
+        // UI density visibly scales context menu row heights.
+        let balanced = row_h(&st);
+        st.cfg.look.density = sheen_core::config::Density::Compact;
+        assert!(row_h(&st) < balanced);
+        st.cfg.look.density = sheen_core::config::Density::Spacious;
+        assert!(row_h(&st) > balanced);
     }
 }

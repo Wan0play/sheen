@@ -15,8 +15,11 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 pub const SAMPLE_RATE: u32 = 44_100;
-const IDLE_CLOSE_AFTER: Duration = Duration::from_secs(3);
-const PLAY_WAIT_TIMEOUT_MS: u32 = 80;
+const IDLE_CLOSE_AFTER: Duration = Duration::from_secs(5);
+const PLAY_WAIT_TIMEOUT_MS: u32 = 120;
+/// 20 ms zero-sample wake-up lead-in on cold `waveOutOpen` so Windows audio mixer/DAC fade-in
+/// never swallows the 4.5–8 ms tactile transient.
+const COLD_OPEN_LEAD_IN_SAMPLES: usize = (SAMPLE_RATE as usize) / 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cue {
@@ -289,12 +292,16 @@ fn worker_loop(rx: mpsc::Receiver<(Cue, f32)>) {
         }
 
         let src = bank.pcm(cue);
-        scratch.clear();
-        scratch.extend(src.iter().map(|&s| ((s as f32 * volume).round().clamp(-32_767.0, 32_767.0)) as i16));
-
-        if wave.is_none() {
+        let was_cold = wave.is_none();
+        if was_cold {
             wave = WaveOutGuard::open(&event);
         }
+        scratch.clear();
+        if was_cold {
+            scratch.resize(COLD_OPEN_LEAD_IN_SAMPLES, 0);
+        }
+        scratch.extend(src.iter().map(|&s| ((s as f32 * volume).round().clamp(-32_767.0, 32_767.0)) as i16));
+
         if let Some(ref w) = wave {
             if !w.play_pcm(&event, &mut scratch) {
                 // Device may have changed or been disconnected; reopen on next cue.

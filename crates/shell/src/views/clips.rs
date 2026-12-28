@@ -199,22 +199,25 @@ fn cell(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     let (st, c) = (ui.st, ui.c);
     let q = rect(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 6.0);
     choice(ui, i, q, 15.0, n);
+    let mut a = q.inset(5.0, 5.0);
+    let line = a.cut_bottom(20.0);
+    let ocr_box = matches!(i.kind, StashKind::Image(_)).then(|| rect(a.right() - 27.0, a.bottom() - 27.0, 22.0, 22.0));
+    if let Some(ob) = ocr_box {
+        // Emit spot unconditionally across every scroll strip; painter skips off-strip drawing.
+        ui.spot(ob, tr("OCR text"), 7.0, Act::OcrClip(i.id)).tip = Some(tr("OCR text").into());
+    }
     if !ui.p.sees(q) {
         return;
     }
-    let mut a = q.inset(5.0, 5.0);
-    let line = a.cut_bottom(20.0);
     tile(ui, i, a, 11.0);
     if i.pinned {
         let b = rect(a.right() - 25.0, a.y + 5.0, 20.0, 20.0);
         ui.p.fill(b, 10.0, c.accent);
         ui.p.icon(g::PIN, b, 10.0, c.on_accent);
     }
-    if matches!(i.kind, StashKind::Image(_)) {
-        let ob = rect(a.right() - 27.0, a.bottom() - 27.0, 22.0, 22.0);
+    if let Some(ob) = ocr_box {
         ui.p.fill(ob, 7.0, c.raised.alpha(0.88));
         ui.p.icon(g::TEXT, ob, 11.5, c.text);
-        ui.spot(ob, tr("OCR text"), 7.0, Act::OcrClip(i.id)).tip = Some(tr("OCR text").into());
     }
     let when = ago(st, i.at);
     let w = ui.p.measure(&when, 11.0, 400) + 3.0;

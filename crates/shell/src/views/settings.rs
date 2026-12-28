@@ -294,12 +294,21 @@ fn draw_search_results(ui: &mut Ui, mut a: Rect, q: &str) {
     }
 }
 
-fn card_h(sub: &str) -> f32 {
-    if sub.is_empty() {
-        50.0
-    } else {
-        62.0
-    }
+fn card_h(st: &State, sub: &str) -> f32 {
+    let base = if sub.is_empty() { 50.0 } else { 62.0 };
+    (base * density_scale(st)).round()
+}
+
+fn row_pad(st: &State) -> f32 {
+    (ROW_PAD * density_scale(st)).round()
+}
+
+fn sec_gap(st: &State) -> f32 {
+    (8.0 * density_scale(st)).round()
+}
+
+fn sec_h(st: &State) -> f32 {
+    (28.0 * density_scale(st)).round()
 }
 
 trait Sink<'a, 'p: 'a> {
@@ -334,28 +343,28 @@ impl<'a, 'p: 'a> Sink<'a, 'p> for Sizer<'_, 'a, 'p> {
         self.w
     }
     fn section(&mut self, _: &str) {
-        self.h += 8.0 + 28.0;
+        self.h += sec_gap(self.ui.st) + sec_h(self.ui.st);
     }
     fn block(&mut self, h: f32, _: impl FnOnce(&mut Ui, Rect)) {
         self.h += h;
     }
     fn row(&mut self, _: &str, sub: &str, _: f32, _: impl FnOnce(&mut Ui, Rect)) {
-        self.h += card_h(sub);
+        self.h += card_h(self.ui.st, sub);
     }
     fn toggle(&mut self, _: &str, sub: &str, _: bool, _: fn(&mut Config)) {
-        self.h += card_h(sub);
+        self.h += card_h(self.ui.st, sub);
     }
     fn switch(&mut self, _: &str, sub: &str, _: bool, _: impl FnOnce() -> Act) {
-        self.h += card_h(sub);
+        self.h += card_h(self.ui.st, sub);
     }
     fn pick(&mut self, _: &str, sub: &str, _: impl FnOnce() -> Vec<(String, bool, Change)>) {
-        self.h += card_h(sub);
+        self.h += card_h(self.ui.st, sub);
     }
     fn button(&mut self, _: &str, sub: &str, _: &str, _: impl FnOnce() -> Act) {
-        self.h += card_h(sub);
+        self.h += card_h(self.ui.st, sub);
     }
     fn field(&mut self, _: &str, sub: &str, _: Field, _: &str) {
-        self.h += card_h(sub);
+        self.h += card_h(self.ui.st, sub);
     }
     fn note(&mut self, s: &str) {
         let w = self.w - 8.0;
@@ -371,17 +380,19 @@ struct List<'u, 'a, 'p> {
 
 impl List<'_, '_, '_> {
     fn card(&mut self, title: &str, sub: &str, ctl: f32) -> Rect {
-        let r = self.a.cut_top(card_h(sub)).inset(0.0, 3.0);
+        let pad = row_pad(self.ui.st);
+        let r = self.a.cut_top(card_h(self.ui.st, sub)).inset(0.0, 3.0);
         if self.ui.p.sees(r) {
             let c = self.ui.c;
             self.ui.p.fill(r, ROW_RADIUS, c.card);
-            let q = r.inset(ROW_PAD, 0.0);
+            let q = r.inset(pad, 0.0);
             let w = q.w - ctl - 14.0;
             if sub.is_empty() {
                 self.ui.text(title, rect(q.x, q.y, w, q.h), 13.5, 400, c.text);
             } else {
-                self.ui.text(title, rect(q.x, q.y + 9.0, w, 20.0), 13.5, 400, c.text);
-                self.ui.text(sub, rect(q.x, q.y + 29.0, w, 18.0), 12.0, 400, c.faint);
+                let top_y = (q.cy() - 19.0).max(q.y + 4.0);
+                self.ui.text(title, rect(q.x, top_y, w, 20.0), 13.5, 400, c.text);
+                self.ui.text(sub, rect(q.x, top_y + 20.0, w, 18.0), 12.0, 400, c.faint);
             }
         }
         r
@@ -399,8 +410,10 @@ impl<'a, 'p: 'a> Sink<'a, 'p> for List<'_, 'a, 'p> {
         self.a.w
     }
     fn section(&mut self, s: &str) {
-        self.a.cut_top(8.0);
-        let r = self.a.cut_top(28.0);
+        let gap = sec_gap(self.ui.st);
+        let h = sec_h(self.ui.st);
+        self.a.cut_top(gap);
+        let r = self.a.cut_top(h);
         if self.ui.p.sees(r) {
             self.ui.micro_cap(s, r.inset(4.0, 0.0), 12.5, 600, self.ui.c.dim);
         }
@@ -410,25 +423,30 @@ impl<'a, 'p: 'a> Sink<'a, 'p> for List<'_, 'a, 'p> {
         paint(self.ui, r);
     }
     fn row(&mut self, title: &str, sub: &str, ctl: f32, paint: impl FnOnce(&mut Ui, Rect)) {
+        let pad = row_pad(self.ui.st);
         let r = self.card(title, sub, ctl);
         // Always emit interactive spots/edits across every vertical strip; Painter skips off-strip drawing.
-        paint(self.ui, r.inset(ROW_PAD, 0.0));
+        paint(self.ui, r.inset(pad, 0.0));
     }
     fn toggle(&mut self, title: &str, sub: &str, on: bool, f: fn(&mut Config)) {
+        let pad = row_pad(self.ui.st);
         let r = self.card(title, sub, 44.0);
-        self.ui.toggle(r, ROW_PAD, ROW_RADIUS, on, title, Act::Set(Rc::new(f)));
+        self.ui.toggle(r, pad, ROW_RADIUS, on, title, Act::Set(Rc::new(f)));
     }
     fn switch(&mut self, title: &str, sub: &str, on: bool, act: impl FnOnce() -> Act) {
+        let pad = row_pad(self.ui.st);
         let r = self.card(title, sub, 44.0);
-        self.ui.toggle(r, ROW_PAD, ROW_RADIUS, on, title, act());
+        self.ui.toggle(r, pad, ROW_RADIUS, on, title, act());
     }
     fn pick(&mut self, title: &str, sub: &str, items: impl FnOnce() -> Vec<(String, bool, Change)>) {
-        let r = self.card(title, sub, (self.a.w - 2.0 * ROW_PAD) * 0.45);
+        let pad = row_pad(self.ui.st);
+        let r = self.card(title, sub, (self.a.w - 2.0 * pad) * 0.45);
         let items = items();
         let w = items.iter().map(|i| self.ui.p.measure(&i.0, 12.5, 600)).fold(0.0, f32::max) + 26.0;
-        let w = (w * items.len() as f32).min((self.a.w - 2.0 * ROW_PAD) * 0.62);
-        let q = r.inset(ROW_PAD, 0.0);
-        let box_r = rect(q.right() - w, q.cy() - 17.0, w, 34.0);
+        let w = (w * items.len() as f32).min((self.a.w - 2.0 * pad) * 0.62);
+        let q = r.inset(pad, 0.0);
+        let box_h = (34.0f32).min((q.h - 4.0).max(26.0));
+        let box_r = rect(q.right() - w, q.cy() - box_h * 0.5, w, box_h);
         let v: Vec<_> = items.into_iter().map(|(l, on, f)| (l, on, Act::Set(f))).collect();
         let from = self.ui.out.spots.len();
         self.ui.segments(box_r, &v);
@@ -436,17 +454,21 @@ impl<'a, 'p: 'a> Sink<'a, 'p> for List<'_, 'a, 'p> {
         self.ui.out.spots[from..].iter_mut().for_each(|s| s.detail = title.into());
     }
     fn button(&mut self, title: &str, sub: &str, label: &str, act: impl FnOnce() -> Act) {
+        let pad = row_pad(self.ui.st);
         let r = self.card(title, sub, 120.0);
         let w = self.ui.p.measure(label, 13.0, 600) + 32.0;
-        let q = r.inset(ROW_PAD, 0.0);
-        self.ui.button(rect(q.right() - w, q.cy() - 16.0, w, 32.0), None, label, Kind::Normal, act()).detail =
+        let q = r.inset(pad, 0.0);
+        let bh = (32.0f32).min((q.h - 6.0).max(26.0));
+        self.ui.button(rect(q.right() - w, q.cy() - bh * 0.5, w, bh), None, label, Kind::Normal, act()).detail =
             [title, sub].iter().filter(|s| !s.is_empty()).map(|s| s.to_string()).collect::<Vec<_>>().join(", ");
     }
     fn field(&mut self, title: &str, sub: &str, f: Field, hint: &str) {
-        let w = (self.a.w - 2.0 * ROW_PAD) * 0.36;
+        let pad = row_pad(self.ui.st);
+        let w = (self.a.w - 2.0 * pad) * 0.36;
         let r = self.card(title, sub, w);
-        let q = r.inset(ROW_PAD, 0.0);
-        self.ui.field(rect(q.right() - w, q.cy() - 17.0, w, 34.0), f, hint, None, 13.0);
+        let q = r.inset(pad, 0.0);
+        let fh = (34.0f32).min((q.h - 4.0).max(26.0));
+        self.ui.field(rect(q.right() - w, q.cy() - fh * 0.5, w, fh), f, hint, None, 13.0);
         if let Some(s) = self.ui.out.spots.last_mut() {
             s.detail = title.into();
         }
@@ -538,7 +560,14 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.toggle(tr("Step aside for games"), tr("Hides everything while a game is full screen; the Windows key brings it back"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
 
             l.section(tr("Profiles"));
-            l.field(tr("Save profile"), "", Field::ProfileName, tr("Profiles"));
+            l.row(tr("Save profile"), "", 280.0, |ui, q| {
+                let ctl_w = 280.0f32.min((q.w * 0.60).max(176.0));
+                let mut r = rect(q.right() - ctl_w, q.cy() - 16.0, ctl_w, 32.0);
+                let save_w = (ui.p.measure(tr("Save profile"), 12.5, 600) + 22.0).clamp(84.0, 132.0);
+                ui.button(r.cut_right(save_w), None, tr("Save profile"), Kind::Primary, Act::Submit(Field::ProfileName));
+                r.cut_right(6.0);
+                ui.field(r, Field::ProfileName, tr("Profiles"), None, 12.5);
+            });
             for (idx, prof) in cfg.profiles.iter().enumerate() {
                 let name_row = prof.name.clone();
                 let name = prof.name.clone();
@@ -648,30 +677,11 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.toggle(tr("Tactile sound effects"), tr("Subtle clicks on toggles, snaps and alerts"), cfg.look.sound_fx, |c| c.look.sound_fx ^= true);
             let sound_vol = cfg.look.sound_volume.clamp(0.0, 1.0);
             let sound_on = cfg.look.sound_fx;
-            l.row(tr("Sound volume"), "", 224.0, move |ui, q| {
-                let pct_w = 42.0;
-                let bar_w = (q.w - pct_w - 110.0).clamp(112.0, 168.0);
-                let bar = rect(q.right() - pct_w - 8.0 - bar_w, q.cy() - 13.0, bar_w, 26.0);
-                let rad = bar.h * 0.5;
-                ui.p.fill(bar, rad, ui.c.track);
-                let fill_w = (bar.h + (bar.w - bar.h) * sound_vol).max(bar.h);
-                let fill_col = if sound_on { ui.c.accent } else { ui.c.dim.alpha(0.45) };
-                ui.p.fill(rect(bar.x, bar.y, fill_w, bar.h), rad, fill_col);
-                let steps: [f32; 8] = [0.05, 0.15, 0.25, 0.35, 0.50, 0.65, 0.80, 1.0];
-                let cols = bar.columns(steps.len(), 0.0);
-                for (val, cell) in steps.into_iter().zip(cols) {
-                    let lbl = format!("{} {}%", tr("Sound volume"), (val * 100.0).round() as u32);
-                    let s = ui.spot(
-                        cell,
-                        &lbl,
-                        rad,
-                        Act::Set(Rc::new(move |c| {
-                            c.look.sound_fx = true;
-                            c.look.sound_volume = val;
-                        })),
-                    );
-                    s.glow = None;
-                }
+            l.row(tr("Sound volume"), "", 250.0, move |ui, q| {
+                let pct_w = 46.0;
+                let slider_w = (q.w - pct_w - 116.0).clamp(120.0, 196.0);
+                let slider_r = rect(q.right() - pct_w - 8.0 - slider_w, q.cy() - 14.0, slider_w, 28.0);
+                ui.slider(slider_r, sound_vol, None, tr("Sound volume"), Slide::SoundVolume);
                 let pct = format!("{}%", (sound_vol * 100.0).round() as u32);
                 let col = if sound_on { ui.c.text } else { ui.c.dim };
                 ui.tabular(&pct, rect(q.right() - pct_w, q.y, pct_w, q.h), 12.5, 500, col);
@@ -792,12 +802,13 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             let mft_badge = if mft_on && mft_ready { format!("{mft_count} {}", tr("indexed")) } else { tr("Uses Windows Search").to_string() };
             let mft_ok = mft_on && mft_ready;
             l.row(tr("Instant NTFS search"), tr("Direct MFT file index when running as administrator"), 220.0, move |ui, q| {
+                let pad = row_pad(ui.st);
+                let full_card = q.inset(-pad, 0.0);
                 let bw = (ui.p.measure(&mft_badge, 11.5, 600) + 16.0).clamp(76.0, 164.0);
                 let br = rect(q.right() - 52.0 - bw, q.cy() - 12.0, bw, 24.0);
                 ui.p.fill(br, 8.0, if mft_ok { ui.c.good.alpha(0.2) } else { ui.c.track });
                 ui.center(&mft_badge, br.inset(6.0, 0.0), 11.5, 600, if mft_ok { ui.c.good } else { ui.c.dim });
-                let tr_r = rect(q.right() - 46.0, q.y, 46.0, q.h);
-                ui.toggle(tr_r, 0.0, 12.0, mft_on, tr("Instant NTFS search"), Act::Set(Rc::new(|c| c.general.mft_search ^= true)));
+                ui.toggle(full_card, pad, ROW_RADIUS, mft_on, tr("Instant NTFS search"), Act::Set(Rc::new(|c| c.general.mft_search ^= true)));
             });
             l.section(tr("Snippets"));
             l.toggle(tr("Global text snippets"), tr("Type triggers like ;email anywhere to expand"), cfg.general.snippets, |c| c.general.snippets ^= true);
@@ -1259,7 +1270,16 @@ mod tests {
             assert!(look_out.spots.iter().any(|s| s.label == tr("Spacious")));
             assert!(look_out.spots.iter().any(|s| s.label == tr("Adaptive contrast guard")));
             assert!(look_out.spots.iter().any(|s| s.label == tr("Tactile sound effects")));
-            assert!(look_out.spots.iter().any(|s| s.label.starts_with(tr("Sound volume"))));
+            assert!(look_out.spots.iter().any(|s| matches!(s.act, Act::Slide(Slide::SoundVolume)) && s.role == Role::Slider), "Sound volume must be a real draggable Slide::SoundVolume slider");
+
+            // Verify UI density changes actual Settings layout metrics.
+            let balanced_h = card_h(&st, "");
+            let mut st_compact = State::new(Default::default(), look);
+            st_compact.cfg.look.density = Density::Compact;
+            let mut st_spacious = State::new(Default::default(), look);
+            st_spacious.cfg.look.density = Density::Spacious;
+            assert!(card_h(&st_compact, "") < balanced_h);
+            assert!(card_h(&st_spacious, "") > balanced_h);
 
             let bar_out = render_page(Page::Bar);
             assert!(bar_out.spots.iter().any(|s| s.label == tr("Keep space for the bar")));

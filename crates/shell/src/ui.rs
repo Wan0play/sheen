@@ -15,7 +15,6 @@ pub fn concentric(outer: f32, inset: f32) -> f32 {
 }
 
 /// UI spacing scale factor derived from the active layout density setting.
-#[allow(dead_code)]
 pub fn density_scale(st: &State) -> f32 {
     match st.cfg.look.density {
         Density::Compact => 0.88,

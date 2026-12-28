@@ -312,7 +312,14 @@ fn v121_non_regression_settings_click_and_bar_render() {
         ctx,
         |st| {
             st.ext_widgets.push(ExtWidget { id: "ci".into(), label: "CI ok".into(), detail: "All green".into() });
-            st.live_downloads.push(DownloadActivity { name: "sheen.iso".into(), path: r"C:\Downloads\sheen.iso".into(), bytes: 42_000_000, bytes_per_sec: 12_000_000.0, finished: false });
+            st.live_downloads.push(DownloadActivity {
+                name: "sheen.iso".into(),
+                path: r"C:\Downloads\sheen.iso".into(),
+                bytes: 42_000_000,
+                bytes_per_sec: 12_000_000.0,
+                finished: false,
+                ..Default::default()
+            });
         },
         |st, ui| {
             views::bar::draw(ui, sheen_core::config::Island::Status);
@@ -475,8 +482,46 @@ fn stage3_app_runtime_handlers_and_prior_invariants() {
         assert!(app.st.toast.as_ref().is_some_and(|t| t.note.body.contains("Hello OCR")));
         app.message(Msg::CaptureDone(CaptureOutcome::Color(format_color_codes(0x3b, 0x82, 0xf6), true)));
         assert!(app.st.toast.as_ref().is_some_and(|t| t.note.body.starts_with("oklch(")));
-        app.message(Msg::Download(DownloadActivity { name: "model.bin".into(), path: r"C:\Downloads\model.bin".into(), bytes: 1_000_000, bytes_per_sec: 500_000.0, finished: false }));
+        app.message(Msg::Download(DownloadActivity {
+            name: "model.bin".into(),
+            path: r"C:\Downloads\model.bin".into(),
+            bytes: 1_000_000,
+            bytes_per_sec: 500_000.0,
+            finished: false,
+            ..Default::default()
+        }));
         assert_eq!(app.st.live_downloads.len(), 1);
+        // Unconfirmed browser partial rename must replace the partial (never leave an orphan 0% pill!).
+        app.message(Msg::Download(DownloadActivity {
+            name: "Unconfirmed 48291".into(),
+            path: r"C:\Downloads\Unconfirmed 48291.crdownload".into(),
+            bytes: 2_048,
+            bytes_per_sec: 1_024.0,
+            finished: false,
+            ..Default::default()
+        }));
+        app.message(Msg::Download(DownloadActivity {
+            name: "archive.zip".into(),
+            path: r"C:\Downloads\archive.zip".into(),
+            bytes: 2_048,
+            bytes_per_sec: 1_024.0,
+            finished: true,
+            replaced_path: Some(r"C:\Downloads\Unconfirmed 48291.crdownload".into()),
+            removed: false,
+        }));
+        assert!(!app.st.live_downloads.iter().any(|d| d.name.contains("Unconfirmed")), "renamed Unconfirmed partial must be replaced");
+        assert!(app.st.live_downloads.iter().any(|d| d.name == "archive.zip" && d.finished));
+        // Removed/cancelled download clears immediately, and Dismiss button removes any remaining chip.
+        app.message(Msg::Download(DownloadActivity { name: "model.bin".into(), path: r"C:\Downloads\model.bin".into(), removed: true, ..Default::default() }));
+        assert!(!app.st.live_downloads.iter().any(|d| d.name == "model.bin"));
+        app.act(Act::LiveDownloadDismiss(r"C:\Downloads\archive.zip".into()), at);
+        assert!(app.st.live_downloads.is_empty());
+
+        // Tactile SoundVolume slider drag updates volume and auto-enables sound_fx cleanly.
+        app.st.cfg.look.sound_fx = false;
+        app.slide_to(&Slide::SoundVolume, 0.72);
+        assert!(app.st.cfg.look.sound_fx);
+        assert!((app.st.cfg.look.sound_volume - 0.72).abs() < 0.001);
         app.act(Act::ExtReload, at);
 
         // 9. v1.2.1 Settings multi-strip click + v1.1.1 game mode non-regression

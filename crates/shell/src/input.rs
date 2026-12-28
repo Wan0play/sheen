@@ -705,12 +705,24 @@ impl App {
             Slide::Tint => self.set(|c| c.look.tint = 0.05 + 0.9 * v),
             Slide::Light => self.set(|c| c.look.light = v),
             Slide::IconSize => self.set(|c| c.bar.icon_size = (Bar::ICON_SIZE_MIN + (Bar::ICON_SIZE_MAX - Bar::ICON_SIZE_MIN) * v).round()),
+            Slide::SoundVolume => self.set(|c| {
+                c.look.sound_volume = v;
+                if v > 0.001 {
+                    c.look.sound_fx = true;
+                }
+            }),
         }
     }
     fn slide_end(&mut self, s: &Slide) {
         // A song is moved once, when the finger lifts.
-        if let (Slide::Seek, Some(t)) = (s, &self.st.track) {
-            let _ = self.to.media.send(sheen_platform::media::Cmd::Seek(t.position));
+        match s {
+            Slide::Seek => {
+                if let Some(t) = &self.st.track {
+                    let _ = self.to.media.send(sheen_platform::media::Cmd::Seek(t.position));
+                }
+            }
+            Slide::SoundVolume => self.play_cue_preview(sheen_platform::sound_fx::Cue::Click),
+            _ => {}
         }
     }
 

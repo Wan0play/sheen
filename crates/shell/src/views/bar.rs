@@ -16,6 +16,11 @@ use sheen_core::{rect, Rect};
 pub const H: f32 = 40.0;
 pub const PILL_H: f32 = 46.0;
 pub const SLOT: f32 = 42.0;
+
+#[inline]
+fn slot_w(st: &State) -> f32 {
+    (SLOT * density_scale(st)).round()
+}
 /// The sprite of the mark, among those of the apps.
 const START: &str = "start:";
 /// The picture of a screenshot in the pill.
@@ -427,7 +432,8 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         }
         _ => {}
     }
-    f.gap(10.0);
+    let d = density_scale(st);
+    f.gap((10.0 * d).round());
     match i {
         Island::Memory => {
             let s = &st.stats;
@@ -553,7 +559,8 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         }
         _ => {}
     }
-    f.gap(if st.customize && !i.fixed() { 26.0 } else { 14.0 });
+    let d = density_scale(st);
+    f.gap(if st.customize && !i.fixed() { 26.0 } else { (14.0 * d).round() });
 }
 
 /// Seconds since 1970 in UTC; the state keeps local time.
@@ -570,9 +577,10 @@ pub fn level_color(c: &Palette, level: u8) -> Color {
 fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     let c = f.c;
     let icon = st.cfg.bar.icon_size;
+    let slot = slot_w(st);
     f.gap(5.0);
-    f.add(SLOT, |ui, r| {
-        let a = r.center(36.0, 32.0);
+    f.add(slot, |ui, r| {
+        let a = r.center((slot - 6.0).max(32.0), 32.0);
         ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark, magnify: true });
         let s = ui.spot(a, tr("Start"), 11.0, Act::Toggle(What::Start));
         s.alt = Act::Open(What::Menu(Menu::Power));
@@ -581,12 +589,12 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     let tasks = st.tasks_on(ctx.monitor);
     let n = tasks.len().min(ctx.apps);
     for t in &tasks[..n] {
-        f.add(SLOT, |ui, r| {
+        f.add(slot, |ui, r| {
             let name = st.app_name(&t.id);
             let on = t.windows.contains(&st.active);
             let alert = st.alert(t);
             let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows", ["okno", "okna", "okien"])) };
-            let s = ui.spot(r.center(38.0, 34.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
+            let s = ui.spot(r.center((slot - 4.0).max(34.0), 34.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
             s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
             s.tip = Some(name.clone());
             s.drag = Some(t.id.clone());
@@ -618,10 +626,10 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
         });
     }
     if n < tasks.len() {
-        f.add(SLOT, |ui, r| {
+        f.add(slot, |ui, r| {
             let alert = tasks[n..].iter().any(|t| st.alert(t));
             ui.p.icon(g::MORE, r, 16.0, if alert { c.warn } else { c.dim });
-            ui.spot(r.center(36.0, 32.0), tr("More apps"), 11.0, Act::Toggle(What::Widget(Island::Apps)));
+            ui.spot(r.center((slot - 6.0).max(32.0), 32.0), tr("More apps"), 11.0, Act::Toggle(What::Widget(Island::Apps)));
         });
     }
     f.gap(5.0);
@@ -909,6 +917,7 @@ fn pill(f: &mut Flow, st: &State) {
         }
         Pill::LiveOp => {
             let Some(dl) = st.live_downloads.iter().find(|d| !d.finished).or_else(|| st.live_downloads.first()) else { return };
+            let dismiss_key = if dl.path.is_empty() { dl.name.clone() } else { dl.path.clone() };
             f.gap(12.0);
             if dl.finished {
                 f.icon(g::CHECK, 15.0, c.good);
@@ -928,7 +937,11 @@ fn pill(f: &mut Flow, st: &State) {
                         ui.icon_button(r.center(26.0, 26.0), g::FOLDER, tr("Show in folder"), Act::Reveal(path)).tip = Some(tr("Show in folder").into());
                     });
                 }
-                f.gap(10.0);
+                f.gap(2.0);
+                f.add(26.0, |ui, r| {
+                    ui.icon_button(r.center(24.0, 24.0), g::CLOSE, tr("Dismiss"), Act::LiveDownloadDismiss(dismiss_key)).tip = Some(tr("Dismiss").into());
+                });
+                f.gap(8.0);
             } else {
                 f.icon(g::DOWNLOAD, 15.0, c.accent);
                 f.gap(8.0);
@@ -943,9 +956,13 @@ fn pill(f: &mut Flow, st: &State) {
                     ui.p.fill(rect(bar.x, bar.y, (bar.w * progress).max(6.0), bar.h), 1.25, c.accent);
                 });
                 f.gap(8.0);
-                let rate = speed(dl.bytes_per_sec.max(0.0));
+                let rate = if dl.bytes_per_sec.is_finite() && dl.bytes_per_sec >= 1.0 { speed(dl.bytes_per_sec) } else { "…".into() };
                 f.sized(&rate, "88.8 MB/s", 12.0, 600, c.accent);
-                f.gap(12.0);
+                f.gap(4.0);
+                f.add(26.0, |ui, r| {
+                    ui.icon_button(r.center(24.0, 24.0), g::CLOSE, tr("Dismiss"), Act::LiveDownloadDismiss(dismiss_key)).tip = Some(tr("Dismiss").into());
+                });
+                f.gap(8.0);
             }
         }
         Pill::Runaway => {
@@ -1009,16 +1026,21 @@ fn pill(f: &mut Flow, st: &State) {
         if let Some(done) = st.live_downloads.iter().find(|d| d.finished && !d.path.is_empty()) {
             let chip_txt = done.name.clone();
             let path = done.path.clone();
-            let cw = (f.sh.measure(&chip_txt, 11.5, 600, None).0 + 32.0).clamp(64.0, 148.0);
+            let dismiss_path = path.clone();
+            let cw = (f.sh.measure(&chip_txt, 11.5, 600, None).0 + 50.0).clamp(80.0, 166.0);
             f.add(cw, |ui, r| {
                 let b = r.center(cw, 26.0);
                 ui.p.fill(b, 13.0, c.good.alpha(0.18));
                 let mut q = b.inset(7.0, 0.0);
+                let xr = q.cut_right(16.0).center(16.0, 16.0);
+                q.cut_right(4.0);
                 ui.p.icon(g::CHECK, q.cut_left(13.0), 11.5, c.good);
                 q.cut_left(4.0);
                 ui.text(&chip_txt, q, 11.5, 600, c.good);
                 let s = ui.spot(b, &format!("{}: {chip_txt}", tr("Show in folder")), 13.0, Act::Reveal(path));
                 s.tip = Some(tr("Show in folder").into());
+                ui.p.icon(g::CLOSE, xr, 9.5, c.good);
+                ui.spot(xr, tr("Dismiss"), 8.0, Act::LiveDownloadDismiss(dismiss_path)).tip = Some(tr("Dismiss").into());
             });
             f.gap(8.0);
         }
@@ -1171,21 +1193,36 @@ mod tests {
         render_island(
             Island::Pill,
             |st| {
-                st.live_downloads.push(DownloadActivity { name: "ubuntu.iso".into(), path: r"C:\Downloads\ubuntu.iso".into(), bytes: 50_000_000, bytes_per_sec: 14_500_000.0, finished: false });
+                st.live_downloads.push(DownloadActivity {
+                    name: "ubuntu.iso".into(),
+                    path: r"C:\Downloads\ubuntu.iso".into(),
+                    bytes: 50_000_000,
+                    bytes_per_sec: 14_500_000.0,
+                    finished: false,
+                    ..Default::default()
+                });
             },
             |lw, lh, lspots| {
                 assert!(lw > 120.0 && lh == PILL_H);
-                assert!(!lspots.is_empty());
+                assert!(lspots.iter().any(|s| matches!(&s.act, Act::LiveDownloadDismiss(p) if p.ends_with("ubuntu.iso"))));
             },
         );
 
         render_island(
             Island::Pill,
             |st| {
-                st.live_downloads.push(DownloadActivity { name: "report.pdf".into(), path: r"C:\Downloads\report.pdf".into(), bytes: 1_200_000, bytes_per_sec: 0.0, finished: true });
+                st.live_downloads.push(DownloadActivity {
+                    name: "report.pdf".into(),
+                    path: r"C:\Downloads\report.pdf".into(),
+                    bytes: 1_200_000,
+                    bytes_per_sec: 0.0,
+                    finished: true,
+                    ..Default::default()
+                });
             },
             |_, _, done_spots| {
                 assert!(done_spots.iter().any(|s| matches!(&s.act, Act::Reveal(p) if p.ends_with("report.pdf"))));
+                assert!(done_spots.iter().any(|s| matches!(&s.act, Act::LiveDownloadDismiss(p) if p.ends_with("report.pdf"))));
             },
         );
 

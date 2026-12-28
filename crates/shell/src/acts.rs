@@ -372,6 +372,15 @@ impl App {
             Act::Reveal(p) => {
                 self.expect();
                 self.close(false);
+                // Opening a finished download chip also clears it cleanly from the taskbar pill.
+                let before = self.st.live_downloads.len();
+                self.st.live_downloads.retain(|d| !(d.finished && d.path.eq_ignore_ascii_case(&p)));
+                if self.st.live_downloads.len() != before {
+                    if !self.st.live_downloads.iter().any(|d| d.finished) {
+                        self.finished_dl_until = None;
+                    }
+                    self.dirty |= topic::LIVE_OPS | topic::PILL;
+                }
                 if self.st.cfg.general.files_app {
                     crate::apps::show_in_files(&p);
                 } else {
@@ -1268,6 +1277,10 @@ impl App {
                     self.play_cue(Cue::Click);
                 }
             },
+            Act::LiveDownloadDismiss(key) => {
+                self.dismiss_live_download(&key);
+                self.play_cue(Cue::Click);
+            }
         }
     }
 

@@ -143,6 +143,7 @@ pub enum Slide {
     Tint,
     Light,
     IconSize,
+    SoundVolume,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,6 +355,7 @@ pub enum Act {
     ExtReload,
     ExtOpenFolder,
     ExtRun(sheen_core::extensions::ExtAction),
+    LiveDownloadDismiss(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
