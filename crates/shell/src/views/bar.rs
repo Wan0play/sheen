@@ -85,6 +85,8 @@ pub fn draw(ui: &mut Ui, i: Island) {
                 | topic::CUSTOMIZE
                 | topic::POWER
                 | topic::HEALTH
+                | topic::LIVE_OPS
+                | topic::GUARD
         }
         Island::Status => topic::CLOCK | topic::NET | topic::SOUND | topic::POWER | topic::WEATHER | topic::PRIVACY | topic::VIEW | topic::CUSTOMIZE | topic::HEALTH,
         Island::Tray => topic::TRAY | topic::ICONS | topic::VIEW | topic::CUSTOMIZE,
@@ -872,6 +874,24 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(12.0);
             f.sized(&percent(v), "100%", 13.0, 600, c.text);
             f.gap(16.0);
+        }
+        Pill::LiveOp => {
+            let Some(dl) = st.live_downloads.iter().find(|d| !d.finished) else { return };
+            f.gap(14.0);
+            f.icon(g::DOWNLOAD, 15.0, c.accent);
+            f.gap(8.0);
+            let w = f.sh.measure(&dl.name, 13.0, 600, None).0.clamp(60.0, 180.0).ceil() + 2.0;
+            f.add(w, |ui, r| ui.text(&dl.name, r, 13.0, 600, c.text));
+            f.gap(14.0);
+        }
+        Pill::Runaway => {
+            let Some(ra) = &st.runaway else { return };
+            f.gap(14.0);
+            f.icon(g::BOLT, 15.0, c.warn);
+            f.gap(8.0);
+            let w = f.sh.measure(&ra.name, 13.0, 600, None).0.clamp(60.0, 180.0).ceil() + 2.0;
+            f.add(w, |ui, r| ui.text(&ra.name, r, 13.0, 600, c.warn));
+            f.gap(14.0);
         }
         Pill::Next(i) => {
             let e = &st.events[i];

@@ -124,6 +124,14 @@ pub enum Field {
     SettingsSearch,
     ProfileName,
     Reminder,
+    // Stage 2–3 v2.0 fields
+    SnippetTrigger,
+    SnippetBody,
+    NotifyRuleApp,
+    NotifyRuleKw,
+    WorkspaceName,
+    NotifySearch,
+    ActionFilter,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -308,6 +316,44 @@ pub enum Act {
     // E10: Contextual tips
     DismissTip(String),
     DisableAllTips,
+    // Stage 2–3 v2.0 actions
+    OcrCapture,
+    Eyedropper,
+    OcrClip(u64),
+    PastePlain,
+    ActionPaletteOpen(sheen_core::actions::ActionTarget),
+    ActionPaletteClose,
+    ActionPaletteRun(sheen_core::actions::ActionKind),
+    ShelfZip,
+    ShelfConvert(&'static str),
+    ShelfResize,
+    ShelfStripExif,
+    ShelfCopyPaths,
+    SnippetAdd,
+    SnippetDelete(String),
+    SnippetToggle(String),
+    TileSetMode(isize, sheen_core::config::TileMode),
+    TileScroll(isize, i8),
+    WorkspaceSave,
+    WorkspaceRestore(String),
+    WorkspaceDelete(String),
+    PinTopToggle(isize),
+    PipToggle(isize),
+    PipClose,
+    FocusDimToggle,
+    HudToggle,
+    RunawayDismiss(u32),
+    RunawayEco(u32),
+    RunawayInspect(u32),
+    RunawayEnd(u32),
+    NoteStackToggle(String),
+    NoteSnooze(u32, i64),
+    NoteHistoryToggle,
+    NotifyRuleAdd,
+    NotifyRuleDelete(usize),
+    ExtReload,
+    ExtOpenFolder,
+    ExtRun(sheen_core::extensions::ExtAction),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -480,7 +526,9 @@ pub enum Pill {
     Toast,
     Shot,
     Code,
+    Runaway,
     Timer,
+    LiveOp,
     Media,
     Next(usize),
     Idle,
@@ -619,6 +667,50 @@ pub struct State {
     pub ics_status: Vec<(String, Result<usize, String>)>,
     pub ai_status: AiStatus,
     pub active_tip: Option<(String, String)>,
+
+    // V2.0 Stage 2–3 state contracts
+    #[allow(dead_code)]
+    pub snippets: sheen_core::snippets::SnippetStore,
+    #[allow(dead_code)]
+    pub ext_manifests: Vec<sheen_core::extensions::ExtensionManifest>,
+    #[allow(dead_code)]
+    pub ext_widgets: Vec<sheen_core::extensions::ExtWidget>,
+    #[allow(dead_code)]
+    pub ext_results: Vec<sheen_core::extensions::ExtItem>,
+    #[allow(dead_code)]
+    pub process_rules: sheen_core::rules::RuleStore,
+    #[allow(dead_code)]
+    pub runaway: Option<sheen_core::rules::RunawayAlert>,
+    #[allow(dead_code)]
+    pub live_downloads: Vec<sheen_platform::live_ops::DownloadActivity>,
+    #[allow(dead_code)]
+    pub live_agents_ext: Vec<sheen_platform::live_ops::AgentActivity>,
+    #[allow(dead_code)]
+    pub notify_history: sheen_core::notify_rules::NotifyHistory,
+    #[allow(dead_code)]
+    pub collapsed_stacks: HashSet<String>,
+    #[allow(dead_code)]
+    pub notify_log_open: bool,
+    #[allow(dead_code)]
+    pub action_palette: Option<(sheen_core::actions::ActionTarget, Vec<sheen_core::actions::ContextAction>, usize)>,
+    #[allow(dead_code)]
+    pub tile_modes: HashMap<isize, sheen_core::config::TileMode>,
+    #[allow(dead_code)]
+    pub tile_scroll: HashMap<isize, f32>,
+    #[allow(dead_code)]
+    pub pinned_top: HashSet<isize>,
+    #[allow(dead_code, clippy::type_complexity)]
+    pub pip_win: Option<(isize, Option<(i32, i32, i32, i32)>)>,
+    #[allow(dead_code)]
+    pub hud_open: bool,
+    #[allow(dead_code)]
+    pub focus_dim_active: bool,
+    #[allow(dead_code)]
+    pub backdrop_luma: HashMap<isize, f32>,
+    #[allow(dead_code)]
+    pub mft_ready: bool,
+    #[allow(dead_code)]
+    pub mft_count: usize,
 }
 
 impl State {
@@ -734,6 +826,27 @@ impl State {
             ics_status: vec![],
             ai_status: AiStatus::default(),
             active_tip: None,
+            snippets: Default::default(),
+            ext_manifests: vec![],
+            ext_widgets: vec![],
+            ext_results: vec![],
+            process_rules: Default::default(),
+            runaway: None,
+            live_downloads: vec![],
+            live_agents_ext: vec![],
+            notify_history: Default::default(),
+            collapsed_stacks: Default::default(),
+            notify_log_open: false,
+            action_palette: None,
+            tile_modes: Default::default(),
+            tile_scroll: Default::default(),
+            pinned_top: Default::default(),
+            pip_win: None,
+            hud_open: false,
+            focus_dim_active: false,
+            backdrop_luma: Default::default(),
+            mft_ready: false,
+            mft_count: 0,
         }
     }
 
@@ -861,7 +974,7 @@ impl State {
     }
     pub fn pill(&self) -> Pill {
         use crate::views::topic::*;
-        self.track(PILL | NOTES | TIMER | MEDIA | AGENDA | SOUND | APPS | CLOCK);
+        self.track(PILL | NOTES | TIMER | MEDIA | AGENDA | SOUND | APPS | CLOCK | LIVE_OPS | GUARD);
         let now = Instant::now();
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
@@ -874,8 +987,12 @@ impl State {
             Pill::Toast
         } else if self.code.as_ref().is_some_and(|c| c.until > now) {
             Pill::Code
+        } else if self.runaway.is_some() {
+            Pill::Runaway
         } else if self.timer.is_some() {
             Pill::Timer
+        } else if self.live_downloads.iter().any(|d| !d.finished) {
+            Pill::LiveOp
         } else if self.track.as_ref().is_some_and(|t| t.playing) {
             Pill::Media
         } else if let Some(i) = self.next_event() {

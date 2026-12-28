@@ -806,6 +806,44 @@ impl App {
                 self.set(|c| c.disable_tips());
                 self.dirty |= topic::CUSTOMIZE;
             }
+            // Stage 2–3 v2.0 action placeholders (wired in Stage 3 hub integration)
+            Act::OcrCapture
+            | Act::Eyedropper
+            | Act::OcrClip(_)
+            | Act::PastePlain
+            | Act::ActionPaletteOpen(_)
+            | Act::ActionPaletteClose
+            | Act::ActionPaletteRun(_)
+            | Act::ShelfZip
+            | Act::ShelfConvert(_)
+            | Act::ShelfResize
+            | Act::ShelfStripExif
+            | Act::ShelfCopyPaths
+            | Act::SnippetAdd
+            | Act::SnippetDelete(_)
+            | Act::SnippetToggle(_)
+            | Act::TileSetMode(_, _)
+            | Act::TileScroll(_, _)
+            | Act::WorkspaceSave
+            | Act::WorkspaceRestore(_)
+            | Act::WorkspaceDelete(_)
+            | Act::PinTopToggle(_)
+            | Act::PipToggle(_)
+            | Act::PipClose
+            | Act::FocusDimToggle
+            | Act::HudToggle
+            | Act::RunawayDismiss(_)
+            | Act::RunawayEco(_)
+            | Act::RunawayInspect(_)
+            | Act::RunawayEnd(_)
+            | Act::NoteStackToggle(_)
+            | Act::NoteSnooze(_, _)
+            | Act::NoteHistoryToggle
+            | Act::NotifyRuleAdd
+            | Act::NotifyRuleDelete(_)
+            | Act::ExtReload
+            | Act::ExtOpenFolder
+            | Act::ExtRun(_) => {}
         }
     }
 
@@ -935,7 +973,17 @@ impl App {
             a.dirty |= topic::EDIT;
         };
         match f {
-            Field::Search | Field::Filter | Field::Clips | Field::SettingsSearch => {}
+            Field::Search
+            | Field::Filter
+            | Field::Clips
+            | Field::SettingsSearch
+            | Field::SnippetTrigger
+            | Field::SnippetBody
+            | Field::NotifyRuleApp
+            | Field::NotifyRuleKw
+            | Field::WorkspaceName
+            | Field::NotifySearch
+            | Field::ActionFilter => {}
             Field::ProfileName => {
                 if !text.is_empty() {
                     clear(self);
