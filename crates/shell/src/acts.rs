@@ -5,12 +5,13 @@ use crate::overlay::{grows_from, panel_owner, Slot};
 use crate::state::*;
 use crate::surface::{Poke, STEP};
 use crate::views::topic;
+use sheen_core::config::{Alerts, Bar, Feeds, Games, General, Home, Look, Profile, SearchCfg};
 use sheen_core::edit::TextBox;
 use sheen_core::i18n::tr;
 use sheen_core::removal::Remove;
 use sheen_core::stash::StashKind;
 use sheen_core::store::{OwnEvent, Todo};
-use sheen_core::{quickadd, Rect};
+use sheen_core::{looks, quickadd, Rect};
 use sheen_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,13 @@ impl App {
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
             Act::Open(w) => {
+                if matches!(w, What::Settings(_)) && matches!(self.panel(), Some(What::Settings(_))) && self.panel() != Some(&w) && !self.st.draft(Field::SettingsSearch).is_empty() {
+                    self.st.drafts.remove(&Field::SettingsSearch);
+                    if self.st.field == Some(Field::SettingsSearch) {
+                        self.set_field(None);
+                    }
+                    self.dirty |= topic::EDIT | topic::VIEW;
+                }
                 let from = matches!(w, What::Windows(_)).then_some(at.from);
                 self.open(w, Some(at.monitor), from)
             }
@@ -139,6 +147,7 @@ impl App {
             }
             Act::Timer(s) => self.timer(s, false),
             Act::Focus => self.timer(self.st.cfg.home.focus_minutes * 60, true),
+            Act::FocusSession(mins) => self.timer(mins.max(1) * 60, true),
             Act::TimerPause => {
                 if let Some(t) = &mut self.st.timer {
                     match t.paused.take() {
@@ -150,8 +159,11 @@ impl App {
                 self.dirty |= topic::TIMER;
             }
             Act::TimerStop => {
-                self.st.timer = None;
+                let was_focus = self.st.timer.take().is_some_and(|t| t.focus);
                 self.cancel(Tick::Second);
+                if was_focus {
+                    self.end_focus_dnd();
+                }
                 self.dirty |= topic::TIMER;
             }
 
@@ -165,8 +177,8 @@ impl App {
             Act::Sort(s) => self.sort_clips(s),
             Act::Edit(p) => self.draw_on(p),
             Act::StashPin(id) => {
-                if let Some(i) = self.st.stash.items.iter_mut().find(|i| i.id == id) {
-                    i.pinned ^= true;
+                if let Some(was_pinned) = self.st.stash.get(id).map(|i| i.pinned) {
+                    self.st.stash.pin(id, !was_pinned);
                 }
                 self.forget_pictures(vec![]);
             }
@@ -424,6 +436,352 @@ impl App {
                     util::run("explorer.exe", "", false);
                 }
             }),
+            // F1: Command palette & system commands
+            Act::RestoreTaskbar => {
+                self.set(|c| c.general.replace_taskbar = false);
+                taskbar::give_back(Duration::ZERO);
+                self.say(tr("Restore taskbar"), "");
+            }
+            Act::ToggleHdr => {
+                self.close(true);
+                util::thread("hdr", || {
+                    let _ = toggle_hdr_display();
+                });
+            }
+            Act::ToggleDnd => {
+                self.set(|c| c.alerts.do_not_disturb ^= true);
+            }
+            Act::EmptyRecycleBin => {
+                self.close(false);
+                util::thread("empty-bin", || unsafe {
+                    let _ = windows::Win32::UI::Shell::SHEmptyRecycleBinW(None, None, 0);
+                });
+            }
+            Act::SleepIn(secs) => {
+                self.close(true);
+                self.st.sleep_at = Some(Instant::now() + Duration::from_secs(secs.max(1) as u64));
+                self.after(Tick::SleepTimer, secs.max(1) as u64 * 1000);
+                self.say(tr("Sleep"), &sheen_core::date::exact(secs));
+                self.dirty |= topic::REMINDERS;
+            }
+            // F2: Window snapping & virtual desktops
+            Act::Snap(hwnd, zone) => {
+                let target = if hwnd != 0 { hwnd } else { self.before() };
+                self.close(false);
+                if target != 0 {
+                    wins::snap_window(target, zone);
+                    self.after(Tick::Windows, 120);
+                }
+            }
+            Act::SwitchDesktop(idx) => {
+                self.close(false);
+                util::thread("desktop", move || {
+                    wins::switch_desktop(idx);
+                });
+                self.after(Tick::Desktops, 180);
+            }
+            Act::NewDesktop => {
+                util::thread("desktop", || {
+                    wins::create_desktop();
+                });
+                self.after(Tick::Desktops, 180);
+            }
+            Act::CloseDesktop => {
+                util::thread("desktop", || {
+                    wins::close_current_desktop();
+                });
+                self.after(Tick::Desktops, 180);
+            }
+            Act::MoveToDesktop(hwnd, desk_id) => {
+                let target = if hwnd != 0 { hwnd } else { self.before() };
+                if target != 0 {
+                    util::thread("desktop", move || {
+                        wins::move_to_desktop(target, &desk_id);
+                    });
+                    self.after(Tick::Windows, 180);
+                }
+            }
+            // F4: Audio routing, mic mute & hidden/favorite devices
+            Act::RouteApp { pid, device_id } => {
+                for s in self.st.sound.sessions.iter_mut().filter(|s| s.pid == pid) {
+                    s.output_id = Some(device_id.clone());
+                }
+                let _ = self.to.audio.send(audio::Cmd::RouteApp { pid, device_id });
+                self.dirty |= topic::SOUND;
+            }
+            Act::ToggleMicMute => {
+                self.st.sound.mic_muted ^= true;
+                let _ = self.to.audio.send(audio::Cmd::ToggleMicMute);
+                self.dirty |= topic::SOUND;
+            }
+            Act::HideAudio(id) => self.set(|c| {
+                if let Some(pos) = c.hidden_audio.iter().position(|x| x == &id) {
+                    c.hidden_audio.remove(pos);
+                } else {
+                    c.hidden_audio.push(id);
+                }
+            }),
+            Act::FavoriteAudio(id) => self.set(|c| {
+                if let Some(pos) = c.favorite_audio.iter().position(|x| x == &id) {
+                    c.favorite_audio.remove(pos);
+                } else {
+                    c.favorite_audio.push(id);
+                }
+            }),
+            // F5: Clipboard transforms, reveal & folders
+            Act::PasteTransform(id, t) => self.paste_transform(id, t),
+            Act::StashReveal(id) => {
+                let show = !self.st.stash_revealed.remove(&id);
+                if show {
+                    self.st.stash_revealed.insert(id);
+                }
+                self.st.stash.reveal(id, show);
+                self.dirty |= topic::LISTS;
+            }
+            Act::StashFolder(id, folder) => {
+                self.st.stash.set_folder(id, folder);
+                self.list_clips();
+                self.unsaved.stash = true;
+                self.after(Tick::Save, 500);
+            }
+            Act::ClipFolder(folder) => {
+                self.st.clip_folder = folder;
+                self.first_clip();
+            }
+            // F7: Keep Awake, refresh rate & display topology
+            Act::KeepAwake(mode) => {
+                match mode {
+                    KeepAwakeMode::Off => {
+                        self.st.keep_awake = None;
+                        power::set_keep_awake(false);
+                        self.cancel(Tick::KeepAwake);
+                    }
+                    KeepAwakeMode::Mins(m) => {
+                        power::set_keep_awake(true);
+                        let until = Instant::now() + Duration::from_secs(m as u64 * 60);
+                        self.st.keep_awake = Some(KeepAwake { mode, until: Some(until) });
+                        self.later(Tick::KeepAwake, m as u64 * 60_000);
+                    }
+                    KeepAwakeMode::Indefinite => {
+                        power::set_keep_awake(true);
+                        self.st.keep_awake = Some(KeepAwake { mode, until: None });
+                        self.cancel(Tick::KeepAwake);
+                    }
+                }
+                self.dirty |= topic::POWER | topic::HEALTH;
+            }
+            Act::SetRefreshRate(hz) => {
+                util::thread("refresh-rate", move || {
+                    power::set_refresh_rate(None, hz);
+                });
+                self.after(Tick::DisplayRates, 350);
+            }
+            Act::SetDisplayTopology(topo) => {
+                util::thread("topology", move || {
+                    power::set_display_topology(topo);
+                });
+                self.after(Tick::Display, 500);
+            }
+            // F9: Media player selection & pinning
+            Act::PinPlayer(id) => {
+                self.st.pinned_player = id.clone();
+                let _ = self.to.media.send(media::Cmd::Pin(id));
+                self.dirty |= topic::MEDIA | topic::PLAYERS;
+            }
+            Act::SelectPlayer(id) => {
+                let _ = self.to.media.send(media::Cmd::Select(id));
+                self.dirty |= topic::MEDIA | topic::PLAYERS;
+            }
+            // F10: Profiles
+            Act::ApplyProfile(name) => {
+                self.st.manual_profile_override = true;
+                self.set(|c| {
+                    c.apply_profile(&name);
+                });
+            }
+            Act::SaveProfile(name) => {
+                let trimmed = name.trim().to_string();
+                if !trimmed.is_empty() {
+                    self.set(|c| {
+                        let prof = Profile {
+                            name: trimmed.clone(),
+                            order: Some(c.bar.order.clone()),
+                            edge: Some(c.bar.edge),
+                            hide: Some(c.bar.hide),
+                            glass: Some(c.look.glass),
+                            tint: Some(c.look.tint),
+                            do_not_disturb: Some(c.alerts.do_not_disturb),
+                            trigger: c.profiles.iter().find(|p| p.name.eq_ignore_ascii_case(&trimmed)).and_then(|p| p.trigger.clone()),
+                        };
+                        if let Some(existing) = c.profiles.iter_mut().find(|p| p.name.eq_ignore_ascii_case(&trimmed)) {
+                            *existing = prof;
+                        } else {
+                            c.profiles.push(prof);
+                        }
+                        c.active_profile = Some(trimmed);
+                    });
+                }
+            }
+            Act::DeleteProfile(name) => self.set(|c| {
+                c.profiles.retain(|p| !p.name.eq_ignore_ascii_case(&name));
+                if c.active_profile.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&name)) {
+                    c.active_profile = None;
+                }
+            }),
+            // E1: Bar customization
+            Act::CustomizeToggle => {
+                let on = !self.st.customize;
+                self.st.customize = on;
+                self.dirty |= topic::CUSTOMIZE | topic::VIEW;
+                if on {
+                    self.open(What::Customize, Some(at.monitor), None);
+                } else if self.panel() == Some(&What::Customize) {
+                    self.close(true);
+                }
+            }
+            Act::BarAddIsland(i) => self.set(|c| {
+                if !c.bar.order.contains(&i) {
+                    c.bar.order.push(i);
+                }
+            }),
+            Act::BarRemoveIsland(i) => {
+                if !i.fixed() {
+                    self.set(|c| c.bar.order.retain(|x| *x != i));
+                }
+            }
+            Act::BarReorderIsland(from, to) => self.set(|c| {
+                if from < c.bar.order.len() && to < c.bar.order.len() && from != to {
+                    let item = c.bar.order.remove(from);
+                    c.bar.order.insert(to, item);
+                }
+            }),
+            Act::BarResetLayout => self.set(|c| c.bar.order = Bar::default().order),
+            // E2: Settings search & reset
+            Act::ResetSettingsPage(page) => self.set(|c| match page {
+                Page::General => c.general = General::default(),
+                Page::Look => c.look = Look::default(),
+                Page::Bar => c.bar = Bar::default(),
+                Page::Home => c.home = Home::default(),
+                Page::Search => c.search = SearchCfg::default(),
+                Page::Alerts => c.alerts = Alerts::default(),
+                Page::Keys => c.hotkeys.reset(),
+                Page::Ai => c.ai = Default::default(),
+                Page::Feeds => c.feeds = Feeds::default(),
+                Page::Privacy => {
+                    c.feeds.clipboard = true;
+                    c.games = Games::default();
+                }
+                Page::About => {}
+            }),
+            Act::JumpSetting(page, _label) => {
+                self.st.drafts.remove(&Field::SettingsSearch);
+                if self.st.field == Some(Field::SettingsSearch) {
+                    self.set_field(None);
+                }
+                self.dirty |= topic::VIEW | topic::EDIT;
+                self.open(What::Settings(page), Some(at.monitor), None);
+            }
+            // E3: Look presets
+            Act::ApplyLookPreset(idx) => {
+                if let Some(p) = looks::PRESETS.get(idx) {
+                    self.set(|c| looks::apply_preset(&mut c.look, p));
+                }
+            }
+            // E4: Hotkey recording & reset
+            Act::RecordHotkey(field) => {
+                self.st.recording_hotkey = field;
+                self.dirty |= topic::CUSTOMIZE | topic::VIEW;
+            }
+            Act::ResetHotkeys => self.set(|c| c.hotkeys.reset()),
+            // E5: Revert countdown & shell health/backup
+            Act::ConfirmChange => {
+                self.st.pending_revert = None;
+                self.cancel(Tick::Revert);
+                self.dirty |= topic::CUSTOMIZE | topic::VIEW;
+            }
+            Act::RevertChange => {
+                if let Some(pr) = self.st.pending_revert.take() {
+                    self.cancel(Tick::Revert);
+                    self.set_without_revert(pr.prev);
+                }
+            }
+            Act::ExportBackup => {
+                jobs::export_backup(&self.link, self.st.cfg.clone());
+            }
+            Act::ImportBackup => {
+                jobs::import_backup(&self.link);
+            }
+            Act::ClearIconCache => {
+                self.st.icons.borrow_mut().clear();
+                self.dirty |= topic::ICONS;
+                self.say(tr("Clear icon cache"), "");
+            }
+            Act::RerunTour => {
+                self.set(|c| c.general.welcomed = false);
+                self.open(What::Welcome(0), Some(at.monitor), None);
+            }
+            // E7: Drop shelf
+            Act::ShelfRemove(id) => {
+                self.st.shelf.retain(|s| s.id != id);
+                self.dirty |= topic::SHELF | topic::PILL;
+            }
+            Act::ShelfClear => {
+                self.st.shelf.clear();
+                self.dirty |= topic::SHELF | topic::PILL;
+            }
+            // E8: Reminders & scheduled sleep
+            Act::AddReminder(title, when_at) => {
+                let id = self.st.next_reminder_id;
+                self.st.next_reminder_id += 1;
+                self.st.reminders.push(Reminder { id, title: title.clone(), at: when_at });
+                self.st.reminders.sort_by_key(|r| r.at);
+                self.dirty |= topic::REMINDERS;
+                if self.panel() == Some(&What::Start) {
+                    self.close(true);
+                }
+                self.say(tr("Reminder"), &title);
+            }
+            Act::SnoozeReminder(id, mins) => {
+                let new_at = util::local_now() + mins as i64 * 60;
+                if let Some(pos) = self.st.fired_reminders.iter().position(|r| r.id == id) {
+                    let mut r = self.st.fired_reminders.remove(pos);
+                    r.at = new_at;
+                    self.st.reminders.push(r);
+                    self.st.reminders.sort_by_key(|r| r.at);
+                } else if let Some(r) = self.st.reminders.iter_mut().find(|r| r.id == id) {
+                    r.at = new_at;
+                }
+                self.dirty |= topic::REMINDERS | topic::NOTES;
+            }
+            Act::DismissReminder(id) => {
+                self.st.fired_reminders.retain(|r| r.id != id);
+                self.st.reminders.retain(|r| r.id != id);
+                self.dirty |= topic::REMINDERS;
+            }
+            Act::CancelSleep => {
+                self.st.sleep_at = None;
+                self.cancel(Tick::SleepTimer);
+                self.dirty |= topic::REMINDERS;
+            }
+            // E9: City detect
+            Act::DetectCity => {
+                if !self.st.city_detecting {
+                    self.st.city_detecting = true;
+                    self.dirty |= topic::HEALTH | topic::WEATHER;
+                    jobs::detect_city(&self.link);
+                }
+            }
+            // E10: Contextual tips
+            Act::DismissTip(id) => {
+                self.st.active_tip = None;
+                self.set(|c| c.mark_tip_seen(&id));
+                self.dirty |= topic::CUSTOMIZE;
+            }
+            Act::DisableAllTips => {
+                self.st.active_tip = None;
+                self.set(|c| c.disable_tips());
+                self.dirty |= topic::CUSTOMIZE;
+            }
         }
     }
 
@@ -483,11 +841,26 @@ impl App {
         });
     }
     fn timer(&mut self, secs: i64, focus: bool) {
+        if focus {
+            if self.st.prev_dnd.is_none() {
+                self.st.prev_dnd = Some(self.st.cfg.alerts.do_not_disturb);
+            }
+            self.st.focus_mode = true;
+            self.st.cfg.alerts.do_not_disturb = true;
+            self.dirty |= topic::NOTES;
+        }
         self.st.timer = Some(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs.max(1) as u64), paused: None, focus });
         self.cancel(Tick::Second);
         self.dirty |= topic::TIMER;
         if self.panel() == Some(&What::Start) {
             self.close(true);
+        }
+    }
+    pub fn end_focus_dnd(&mut self) {
+        self.st.focus_mode = false;
+        if let Some(prev) = self.st.prev_dnd.take() {
+            self.st.cfg.alerts.do_not_disturb = prev;
+            self.dirty |= topic::NOTES;
         }
     }
     fn dismiss(&mut self, id: u32) {
@@ -538,7 +911,28 @@ impl App {
             a.dirty |= topic::EDIT;
         };
         match f {
-            Field::Search | Field::Filter | Field::Clips => {}
+            Field::Search | Field::Filter | Field::Clips | Field::SettingsSearch => {}
+            Field::ProfileName => {
+                if !text.is_empty() {
+                    clear(self);
+                    self.set_field(None);
+                    let at = self.keyboard();
+                    self.act(Act::SaveProfile(text), at);
+                }
+            }
+            Field::Reminder => {
+                if !text.is_empty() {
+                    let now_minutes = (self.st.now.rem_euclid(86400) / 60) as u32;
+                    let (title, when_at) = match quickadd::parse_quick_time(&text, now_minutes.into()) {
+                        Some(p) => (if p.title.is_empty() { text.clone() } else { p.title }, self.st.now + p.trigger_in_secs),
+                        None => (text.clone(), self.st.now + 15 * 60),
+                    };
+                    clear(self);
+                    self.set_field(None);
+                    let at = self.keyboard();
+                    self.act(Act::AddReminder(title, when_at), at);
+                }
+            }
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
                 let Some(e) = quickadd::parse(&text, today) else { return };
@@ -652,6 +1046,57 @@ impl App {
         self.st.todos.retain(|t| !(t.done && t.day < today));
         let old = self.st.now - 90 * 86400;
         self.st.own.retain(|e| e.start > old);
+    }
+}
+
+fn toggle_hdr_display() -> bool {
+    use windows::Win32::Devices::Display::*;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    unsafe {
+        let (mut np, mut nm) = (0, 0);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != ERROR_SUCCESS {
+            return false;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None) != ERROR_SUCCESS {
+            return false;
+        }
+        paths.truncate(np as usize);
+        let mut any = false;
+        for p in paths {
+            let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                    size: size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+                    adapterId: p.targetInfo.adapterId,
+                    id: p.targetInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut info.header) != 0 {
+                continue;
+            }
+            let supported = info.Anonymous.value & 1 != 0;
+            if !supported {
+                continue;
+            }
+            let enabled = info.Anonymous.value & 2 != 0;
+            let mut set = DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
+                    size: size_of::<DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>() as u32,
+                    adapterId: p.targetInfo.adapterId,
+                    id: p.targetInfo.id,
+                },
+                ..Default::default()
+            };
+            set.Anonymous.value = if enabled { 0 } else { 1 };
+            if DisplayConfigSetDeviceInfo(&set.header) == 0 {
+                any = true;
+            }
+        }
+        any
     }
 }
 

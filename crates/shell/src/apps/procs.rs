@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 use windows::core::*;
 use windows::Wdk::Graphics::Direct3D::*;
@@ -30,6 +31,7 @@ const VITAL: &[&str] = &["system", "registry", "secure system", "memory compress
 const MAX_NAMES: usize = 2048;
 
 static ECO_DIRTY: AtomicBool = AtomicBool::new(false);
+static SUSPENDED: Mutex<Option<HashSet<(u32, u64)>>> = Mutex::new(None);
 
 /// What stays the same for as long as a process lives (plus incrementally refreshed `eco`).
 #[derive(Clone)]
@@ -386,6 +388,10 @@ impl Sampler {
         let raw = processes();
         let alive: HashSet<u32> = raw.iter().map(|r| r.pid).collect();
         self.known.retain(|p, _| alive.contains(p));
+        let alive_keys: HashSet<(u32, u64)> = raw.iter().map(|r| (r.pid, r.created)).collect();
+        let mut susp_guard = SUSPENDED.lock().unwrap_or_else(|e| e.into_inner());
+        let susp = susp_guard.get_or_insert_default();
+        susp.retain(|k| alive_keys.contains(k));
         let mut was = HashMap::with_capacity(raw.len());
         let mut procs = Vec::with_capacity(raw.len());
         let (mut threads, mut handles) = (0, 0);
@@ -420,8 +426,10 @@ impl Sampler {
                 threads: r.threads,
                 handles: r.handles,
                 eco: k.eco,
+                suspended: susp.contains(&(r.pid, r.created)),
             });
         }
+        drop(susp_guard);
         self.was = was;
         let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
         let mut p = PERFORMANCE_INFORMATION { cb: size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
@@ -656,6 +664,38 @@ pub fn set_priority(pid: u32, to: Priority) -> Result<()> {
     };
     open(pid, PROCESS_SET_INFORMATION, |p| unsafe { SetPriorityClass(p, c) })
 }
+pub fn is_vital(pid: u32) -> bool {
+    if pid <= 4 || pid == std::process::id() {
+        return true;
+    }
+    if let Some(p) = util::process_path(pid) {
+        let name = Path::new(&p).file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+        if VITAL.contains(&name.as_str()) {
+            return true;
+        }
+    }
+    processes().into_iter().any(|r| r.pid == pid && VITAL.contains(&r.name.to_lowercase().as_str()))
+}
+
+pub fn suspend(pid: u32, on: bool) -> std::result::Result<(), String> {
+    if on && is_vital(pid) {
+        return Err("Cannot suspend a vital system process".into());
+    }
+    if !sheen_platform::locker::suspend_process(pid, on) {
+        return Err("Suspending this needs administrator rights".into());
+    }
+    if let Some(created) = processes().into_iter().find(|r| r.pid == pid).map(|r| r.created) {
+        let mut g = SUSPENDED.lock().unwrap_or_else(|e| e.into_inner());
+        let set = g.get_or_insert_default();
+        if on {
+            set.insert((pid, created));
+        } else {
+            set.remove(&(pid, created));
+        }
+    }
+    Ok(())
+}
+
 pub fn end(pid: u32) -> Result<()> {
     open(pid, PROCESS_TERMINATE, |p| unsafe { TerminateProcess(p, 1) })
 }

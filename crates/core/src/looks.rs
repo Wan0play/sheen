@@ -1,4 +1,6 @@
-//! When to look at something that cannot say that it has changed, but leaves a mark somewhere when it does.
+//! When to look at something that cannot say that it has changed, but leaves a mark somewhere when it does,
+//! plus curated Looks Gallery theme presets.
+use crate::config::{Glass, Look, MotionStyle, Theme};
 
 /// So many looks follow a change: the mark may be there a moment before the thing itself.
 const AFTER: u32 = 2;
@@ -37,6 +39,54 @@ impl<M: PartialEq> Looks<M> {
     }
 }
 
+/// Curated one-click appearance preset for Settings -> Appearance (Looks Gallery).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LookPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub theme: Theme,
+    pub glass: Glass,
+    pub tint: f32,
+    pub light: f32,
+    pub style: MotionStyle,
+    pub album_colour: bool,
+    pub accent: &'static str,
+}
+
+pub const PRESETS: [LookPreset; 6] = [
+    LookPreset { id: "smoked-glass", name: "Smoked Glass", theme: Theme::Dark, glass: Glass::Live, tint: 0.24, light: 0.85, style: MotionStyle::Springy, album_colour: true, accent: "" },
+    LookPreset { id: "frosted-daylight", name: "Frosted Daylight", theme: Theme::Light, glass: Glass::Live, tint: 0.34, light: 0.90, style: MotionStyle::Springy, album_colour: true, accent: "" },
+    LookPreset { id: "clear-liquid", name: "Clear Liquid", theme: Theme::Auto, glass: Glass::Mixed, tint: 0.12, light: 1.0, style: MotionStyle::Springy, album_colour: true, accent: "" },
+    LookPreset { id: "oled-minimal", name: "OLED Minimal", theme: Theme::Dark, glass: Glass::Solid, tint: 0.92, light: 0.25, style: MotionStyle::Calm, album_colour: false, accent: "#60a5fa" },
+    LookPreset {
+        id: "vibrant-wallpaper",
+        name: "Vibrant Wallpaper",
+        theme: Theme::Auto,
+        glass: Glass::Wallpaper,
+        tint: 0.38,
+        light: 0.80,
+        style: MotionStyle::Springy,
+        album_colour: true,
+        accent: "",
+    },
+    LookPreset { id: "classic-solid", name: "Classic Solid", theme: Theme::Auto, glass: Glass::Solid, tint: 0.85, light: 0.35, style: MotionStyle::Calm, album_colour: false, accent: "windows" },
+];
+
+pub fn find_preset(id_or_name: &str) -> Option<&'static LookPreset> {
+    let q = id_or_name.trim();
+    PRESETS.iter().find(|p| p.id.eq_ignore_ascii_case(q) || p.name.eq_ignore_ascii_case(q))
+}
+
+pub fn apply_preset(look: &mut Look, preset: &LookPreset) {
+    look.theme = preset.theme;
+    look.glass = preset.glass;
+    look.tint = preset.tint.clamp(0.05, 0.95);
+    look.light = preset.light.clamp(0.0, 1.0);
+    look.style = preset.style;
+    look.album_colour = preset.album_colour;
+    look.accent = preset.accent.to_string();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,5 +118,21 @@ mod tests {
             assert!(l.due(Some(1)));
         }
         assert!(!l.due(Some(1)));
+    }
+    #[test]
+    fn curated_look_presets_apply_cleanly() {
+        assert_eq!(PRESETS.len(), 6);
+        let mut look = Look::default();
+        let oled = find_preset("OLED Minimal").unwrap();
+        apply_preset(&mut look, oled);
+        assert_eq!(look.theme, Theme::Dark);
+        assert_eq!(look.glass, Glass::Solid);
+        assert!(!look.album_colour);
+        assert_eq!(look.accent, "#60a5fa");
+        assert!(find_preset("smoked-glass").is_some());
+        assert!(find_preset("frosted-daylight").is_some());
+        assert!(find_preset("clear-liquid").is_some());
+        assert!(find_preset("vibrant-wallpaper").is_some());
+        assert!(find_preset("classic-solid").is_some());
     }
 }

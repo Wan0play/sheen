@@ -5,7 +5,7 @@ use crate::state::*;
 use crate::ui::*;
 use sheen_core::i18n::tr;
 use sheen_core::{rect, Rect};
-use sheen_platform::power::Mode;
+use sheen_platform::power::{DisplayTopology, Mode};
 use std::rc::Rc;
 
 const W: f32 = 384.0;
@@ -51,10 +51,16 @@ fn brightness_never_controls_a_different_screen() {
     assert_eq!(brightness(&st, ctx).unwrap().level, 0.3);
 }
 
+fn extra_main_h(st: &State) -> f32 {
+    let link = if st.screens.len() > 1 { 34.0 } else { 0.0 };
+    let profs = if st.cfg.profiles.is_empty() { 0.0 } else { 40.0 };
+    link + profs
+}
+
 fn main_full_height(st: &State, ctx: Ctx) -> f32 {
     let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
     let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
-    PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
+    PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + extra_main_h(st) + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
 }
 
 fn main_overflows(st: &State, ctx: Ctx) -> bool {
@@ -63,13 +69,13 @@ fn main_overflows(st: &State, ctx: Ctx) -> bool {
 
 fn main_full_body_height(st: &State, ctx: Ctx) -> f32 {
     let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
-    2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + main_scroll_height(st)
+    2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + extra_main_h(st) + main_scroll_height(st)
 }
 
 fn main_all_in_body(st: &State, ctx: Ctx) -> bool {
     let avail = (ctx.h - 24.0) - PAD * 2.0 - 36.0 - 8.0;
     let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
-    let top_h = 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0;
+    let top_h = 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + extra_main_h(st);
     main_overflows(st, ctx) && avail - top_h < 120.0
 }
 
@@ -79,8 +85,30 @@ fn main_scroll_height(st: &State) -> f32 {
     mid + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 }
 }
 
+fn sound_devices_sorted(st: &State) -> (Vec<&sheen_platform::audio::Device>, Vec<&sheen_platform::audio::Device>) {
+    let mut visible: Vec<_> = st.sound.devices.iter().filter(|d| !st.cfg.hidden_audio.contains(&d.id)).collect();
+    visible.sort_by_key(|d| !st.cfg.favorite_audio.contains(&d.id));
+    let hidden: Vec<_> = st.sound.devices.iter().filter(|d| st.cfg.hidden_audio.contains(&d.id)).collect();
+    (visible, hidden)
+}
+
+fn sound_body_height(st: &State) -> f32 {
+    let (vis, hid) = sound_devices_sorted(st);
+    let hid_h = if hid.is_empty() { 0.0 } else { 28.0 + hid.len() as f32 * 38.0 };
+    46.0 + 28.0 + vis.len().max(1) as f32 * 44.0 + hid_h + 44.0 + session_height(st)
+}
+
 fn power_body_height(st: &State) -> f32 {
-    (if st.battery.is_some() { 76.0 } else { 0.0 }) + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0
+    let rates_n = st.display_rates.iter().filter(|d| !d.rates.is_empty()).count() as f32;
+    (if st.battery.is_some() { 76.0 } else { 0.0 })
+        + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 }
+        + (28.0 + 40.0 + 12.0) // Keep Awake
+        + (44.0 + 38.0 + 12.0) // Night Light
+        + if st.screens.len() > 1 { 44.0 } else { 0.0 }
+        + (28.0 + 40.0 + 12.0) // Display topology
+        + if rates_n > 0.0 { 28.0 + rates_n * 44.0 + 8.0 } else { 0.0 }
+        + 28.0
+        + st.plans.len() as f32 * 42.0
 }
 
 pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
@@ -88,14 +116,14 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
         Quick::Main => main_full_height(st, ctx),
         Quick::Wifi | Quick::Bluetooth => 440.0,
         Quick::Tray => (PAD * 2.0 + 48.0 + tray(st).len().max(1) as f32 * 46.0).min(500.0),
-        Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
-        Quick::Power => PAD * 2.0 + 48.0 + power_body_height(st) + 44.0,
+        Quick::Sound => (PAD * 2.0 + 48.0 + sound_body_height(st)).min(640.0),
+        Quick::Power => (PAD * 2.0 + 48.0 + power_body_height(st) + 44.0).min(640.0),
     };
     (W.min((ctx.w - 24.0).max(260.0)), h.min((ctx.h - 24.0).max(160.0)))
 }
 
 fn track_quick(ui: &mut Ui) {
-    ui.read(topic::SOUND | topic::NET | topic::POWER | topic::TRAY | topic::ICONS | topic::VIEW | topic::EDIT | topic::TIMER | topic::PRIVACY);
+    ui.read(topic::SOUND | topic::NET | topic::POWER | topic::TRAY | topic::ICONS | topic::VIEW | topic::EDIT | topic::TIMER | topic::PRIVACY | topic::HEALTH | topic::CUSTOMIZE);
 }
 
 pub fn draw(ui: &mut Ui, q: Quick) {
@@ -118,8 +146,7 @@ pub fn draw(ui: &mut Ui, q: Quick) {
         Quick::Sound => {
             let mut a = a;
             head(ui, &mut a, tr("Sound"), None);
-            let st = ui.st;
-            ui.out.body = Some((a, 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)));
+            ui.out.body = Some((a, sound_body_height(ui.st)));
         }
         Quick::Power => power(ui, a),
     }
@@ -258,17 +285,47 @@ fn main_controls(ui: &mut Ui, a: &mut Rect) {
     if let Some(s) = brightness(st, ui.ctx) {
         ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
         a.cut_top(10.0);
+        if st.screens.len() > 1 {
+            let lr = a.cut_top(28.0);
+            a.cut_top(6.0);
+            ui.text(tr("Link all monitors"), lr.inset(4.0, 0.0), 12.0, 500, ui.c.dim);
+            ui.toggle(lr, 4.0, 10.0, st.cfg.look.link_brightness, tr("Link all monitors"), Act::Set(Rc::new(|c| c.look.link_brightness ^= true)));
+        }
     }
     let mut volume = a.cut_top(38.0);
     let button = volume.cut_right(38.0);
     volume.cut_right(6.0);
+    let mic_btn = volume.cut_right(38.0);
+    volume.cut_right(6.0);
     ui.slider(volume, if st.sound.muted { 0.0 } else { st.sound.volume }, Some(volume_glyph(st)), tr("Volume"), Slide::Volume);
     a.cut_top(10.0);
+
+    let mic_lbl = if st.sound.mic_muted { tr("Unmute mic") } else { tr("Mute mic") };
+    ui.p.fill(mic_btn, 14.0, if st.sound.mic_muted { ui.c.bad.alpha(0.22) } else { ui.c.card });
+    ui.p.icon(g::MIC, mic_btn, 15.0, if st.sound.mic_muted { ui.c.bad } else { ui.c.text });
+    let ms = ui.spot(mic_btn, mic_lbl, 14.0, Act::ToggleMicMute);
+    ms.role = Role::Toggle(st.sound.mic_muted);
+    ms.tip = Some(mic_lbl.into());
 
     let label = tr("Volume mixer");
     let toggle = ui.icon_button(button, if st.mixer { g::UP } else { g::DOWN }, label, Act::Mixer);
     toggle.role = Role::Toggle(st.mixer);
     toggle.tip = Some(label.into());
+
+    if !st.cfg.profiles.is_empty() {
+        let mut prow = a.cut_top(32.0);
+        a.cut_top(8.0);
+        ui.text(tr("Profiles"), prow.cut_left(64.0).inset(4.0, 0.0), 12.0, 600, ui.c.dim);
+        for p in &st.cfg.profiles {
+            let on = st.cfg.active_profile.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&p.name));
+            let pw = (ui.p.measure(&p.name, 11.5, 600) + 18.0).min(110.0);
+            if prow.w < pw {
+                break;
+            }
+            ui.button(prow.cut_left(pw), None, &p.name, if on { Kind::Primary } else { Kind::Normal }, Act::ApplyProfile(p.name.clone()));
+            prow.cut_left(4.0);
+        }
+    }
 }
 
 fn draw_tray(ui: &mut Ui, a: &mut Rect) {
@@ -319,8 +376,8 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
         }),
         (g::PICTURE, tr("Screenshot"), None, Act::Url("ms-screenclip:".into())),
         (g::PICKER, tr("Colour picker"), None, Act::ColorPicker),
-        (g::NIGHT, tr("Night light"), None, Act::Url("ms-settings:nightlight".into())),
-        (g::CAST, tr("Cast"), None, Act::Url("ms-settings-connectabledevices:devicediscovery".into())),
+        (g::NIGHT, tr("Night light"), Some(st.cfg.look.night_light), Act::Set(Rc::new(|c| c.look.night_light ^= true))),
+        (g::SUN, tr("Keep awake"), Some(st.keep_awake.is_some()), Act::KeepAwake(if st.keep_awake.is_some() { KeepAwakeMode::Off } else { KeepAwakeMode::Mins(60) })),
         (g::ACCESS, tr("Accessibility"), None, Act::Url("ms-settings:easeofaccess".into())),
     ];
     let mut it = tiles.into_iter();
@@ -405,6 +462,77 @@ fn power_body(ui: &mut Ui, mut a: Rect) {
         ui.segments(a.cut_top(40.0), &items);
         a.cut_top(12.0);
     }
+    let ka_title = match &st.keep_awake {
+        Some(ka) => match ka.until {
+            Some(u) => format!("{} ({}m)", tr("Keep awake"), u.saturating_duration_since(std::time::Instant::now()).as_secs().div_ceil(60).max(1)),
+            None => format!("{} (∞)", tr("Keep awake")),
+        },
+        None => tr("Keep awake").to_string(),
+    };
+    ui.text(&ka_title, a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+    let cur_ka = st.keep_awake.map(|k| k.mode).unwrap_or(KeepAwakeMode::Off);
+    let ka_items = vec![
+        (tr("Off").to_string(), cur_ka == KeepAwakeMode::Off, Act::KeepAwake(KeepAwakeMode::Off)),
+        ("30m".to_string(), cur_ka == KeepAwakeMode::Mins(30), Act::KeepAwake(KeepAwakeMode::Mins(30))),
+        ("1h".to_string(), cur_ka == KeepAwakeMode::Mins(60), Act::KeepAwake(KeepAwakeMode::Mins(60))),
+        ("2h".to_string(), cur_ka == KeepAwakeMode::Mins(120), Act::KeepAwake(KeepAwakeMode::Mins(120))),
+        ("∞".to_string(), cur_ka == KeepAwakeMode::Indefinite, Act::KeepAwake(KeepAwakeMode::Indefinite)),
+    ];
+    ui.segments(a.cut_top(40.0), &ka_items);
+    a.cut_top(12.0);
+
+    let nl_r = a.cut_top(42.0).inset(0.0, 2.0);
+    ui.p.fill(nl_r, 12.0, c.card);
+    ui.toggle(nl_r, 12.0, 12.0, st.cfg.look.night_light, tr("Night light"), Act::Set(Rc::new(|c| c.look.night_light ^= true)));
+    ui.text(&format!("{} ({}K)", tr("Night light"), st.cfg.look.night_kelvin), nl_r.inset(12.0, 0.0), 13.0, 500, c.text);
+    a.cut_top(2.0);
+    let kelvin_stops = [2700u16, 3400, 4200, 5000, 6500];
+    let k_items: Vec<_> = kelvin_stops
+        .into_iter()
+        .map(|k| {
+            let on = st.cfg.look.night_light && (st.cfg.look.night_kelvin as i32 - k as i32).abs() <= 400;
+            (
+                format!("{k}K"),
+                on,
+                Act::Set(Rc::new(move |c| {
+                    c.look.night_light = true;
+                    c.look.night_kelvin = k;
+                })),
+            )
+        })
+        .collect();
+    ui.segments(a.cut_top(38.0), &k_items);
+    a.cut_top(12.0);
+
+    if st.screens.len() > 1 {
+        let lr = a.cut_top(42.0).inset(0.0, 2.0);
+        ui.p.fill(lr, 12.0, c.card);
+        ui.toggle(lr, 12.0, 12.0, st.cfg.look.link_brightness, tr("Link all monitors"), Act::Set(Rc::new(|c| c.look.link_brightness ^= true)));
+        ui.text(tr("Link all monitors"), lr.inset(12.0, 0.0), 13.0, 500, c.text);
+        a.cut_top(2.0);
+    }
+
+    ui.text(tr("Display mode"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+    let topo_items = vec![
+        (tr("Extend").to_string(), false, Act::SetDisplayTopology(DisplayTopology::Extend)),
+        (tr("Duplicate").to_string(), false, Act::SetDisplayTopology(DisplayTopology::Duplicate)),
+        (tr("Internal only").to_string(), false, Act::SetDisplayTopology(DisplayTopology::Internal)),
+        (tr("External only").to_string(), false, Act::SetDisplayTopology(DisplayTopology::External)),
+    ];
+    ui.segments(a.cut_top(40.0), &topo_items);
+    a.cut_top(12.0);
+
+    let rated_displays: Vec<_> = st.display_rates.iter().filter(|d| !d.rates.is_empty()).collect();
+    if !rated_displays.is_empty() {
+        ui.text(tr("Refresh rate"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+        for d in rated_displays {
+            let items: Vec<_> = d.rates.iter().take(5).map(|&hz| (format!("{hz} Hz"), hz == d.current_hz, Act::SetRefreshRate(hz))).collect();
+            ui.segments(a.cut_top(40.0), &items);
+            a.cut_top(4.0);
+        }
+        a.cut_top(8.0);
+    }
+
     ui.text(tr("Plan"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
     for p in &st.plans {
         let r = a.cut_top(42.0).inset(0.0, 2.0);
@@ -488,10 +616,42 @@ pub fn body(ui: &mut Ui, q: Quick) {
             }
         }
         Quick::Sound => {
+            let mic_r = a.cut_top(44.0).inset(0.0, 2.0);
+            ui.p.fill(mic_r, 12.0, if st.sound.mic_muted { c.bad.alpha(0.2) } else { c.card });
+            ui.toggle(mic_r, 12.0, 12.0, st.sound.mic_muted, if st.sound.mic_muted { tr("Mic muted") } else { tr("Mute mic") }, Act::ToggleMicMute);
+            let mut mq = mic_r.inset(12.0, 0.0);
+            ui.p.icon(g::MIC, mq.cut_left(20.0), 15.0, if st.sound.mic_muted { c.bad } else { c.text });
+            mq.cut_left(8.0);
+            ui.text(if st.sound.mic_muted { tr("Mic muted") } else { tr("Mute mic") }, mq, 13.0, 600, c.text);
+            a.cut_top(2.0);
+
             ui.text(tr("Play through"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
-            for d in &st.sound.devices {
+            let (vis, hid) = sound_devices_sorted(st);
+            for d in vis {
                 let r = a.cut_top(44.0).inset(0.0, 2.0);
-                choice(ui, r, &d.name, d.id == st.sound.device, Act::Output(d.id.clone()));
+                let on = d.id == st.sound.device;
+                let fav = st.cfg.favorite_audio.contains(&d.id);
+                ui.p.fill(r, 12.0, if on { c.accent.alpha(0.22) } else { c.card });
+                let mut q = r.inset(12.0, 0.0);
+                ui.spot(r, &d.name, 12.0, Act::Output(d.id.clone())).role = Role::Radio(on);
+                ui.icon_button(q.cut_right(28.0).center(26.0, 26.0), g::HIDE, tr("Hide device"), Act::HideAudio(d.id.clone())).tip = Some(tr("Hide device").into());
+                let fav_r = q.cut_right(28.0).center(26.0, 26.0);
+                ui.p.icon(if fav { g::PIN } else { g::UNPIN }, fav_r, 13.0, if fav { c.accent } else { c.faint });
+                ui.spot(fav_r, tr("Favorite device"), 13.0, Act::FavoriteAudio(d.id.clone())).tip = Some(tr("Favorite device").into());
+                if on {
+                    ui.p.icon(g::CHECK, q.cut_right(22.0), 13.0, c.accent);
+                }
+                ui.text(&d.name, q, 13.0, if on { 600 } else { 400 }, c.text);
+            }
+            if !hid.is_empty() {
+                ui.text(tr("Hide device"), a.cut_top(28.0).inset(4.0, 0.0), 12.0, 600, c.faint);
+                for d in hid {
+                    let r = a.cut_top(38.0).inset(0.0, 2.0);
+                    ui.p.fill(r, 10.0, c.well);
+                    let mut q = r.inset(12.0, 0.0);
+                    ui.icon_button(q.cut_right(28.0).center(26.0, 26.0), g::ADD, tr("Show again"), Act::HideAudio(d.id.clone()));
+                    ui.text(&d.name, q, 12.5, 400, c.faint);
+                }
             }
             a.cut_top(12.0);
             ui.text(tr("Apps"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
@@ -546,7 +706,19 @@ fn sessions(ui: &mut Ui, mut a: Rect) {
         ui.spot(i, &format!("{} {name}", if s.muted { tr("Unmute") } else { tr("Mute") }), 9.0, Act::MuteApp(s.exe.clone(), !s.muted)).role = Role::Toggle(s.muted);
         r.cut_left(12.0);
         let mut top = r.cut_top(24.0);
-        ui.right(&if s.muted { tr("Muted").to_string() } else { percent(s.volume) }, top.cut_right(64.0), 11.5, 400, c.dim);
+        ui.right(&if s.muted { tr("Muted").to_string() } else { percent(s.volume) }, top.cut_right(48.0), 11.5, 400, c.dim);
+        let (vis_devs, _) = sound_devices_sorted(st);
+        if s.pid != 0 && vis_devs.len() > 1 {
+            let cur_idx = s.output_id.as_deref().and_then(|id| vis_devs.iter().position(|d| d.id == id));
+            let next_dev = &vis_devs[(cur_idx.map_or(0, |i| i + 1)) % vis_devs.len()];
+            let cur_name = cur_idx.map(|i| vis_devs[i].name.as_str()).unwrap_or_else(|| vis_devs.iter().find(|d| d.id == st.sound.device).map_or(tr("Output device"), |d| d.name.as_str()));
+            let bw = (ui.p.measure(cur_name, 10.5, 500) + 16.0).clamp(56.0, 118.0);
+            let br = top.cut_right(bw).center(bw, 20.0);
+            top.cut_right(6.0);
+            ui.p.fill(br, 7.0, c.track);
+            ui.center(cur_name, br.inset(5.0, 0.0), 10.5, 500, c.dim);
+            ui.spot(br, tr("Output device"), 7.0, Act::RouteApp { pid: s.pid, device_id: next_dev.id.clone() }).tip = Some(cur_name.into());
+        }
         ui.text(&name, top, 12.5, 600, c.text);
         let line = r.cut_top(18.0);
         let v = if s.muted { 0.0 } else { s.volume };
@@ -576,7 +748,7 @@ mod tests {
         st.mixer = true;
         assert_eq!(size(&st, ctx, Quick::Main), closed);
         assert_eq!(session_height(&st), 56.0);
-        st.sound.sessions = vec![sheen_platform::audio::Session { exe: String::new(), volume: 0.5, muted: false, playing: true }; 10];
+        st.sound.sessions = vec![sheen_platform::audio::Session { exe: String::new(), volume: 0.5, muted: false, playing: true, ..Default::default() }; 10];
         assert_eq!(size(&st, ctx, Quick::Main), closed);
         assert_eq!(session_height(&st), 560.0);
     }

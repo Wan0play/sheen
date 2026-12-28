@@ -54,7 +54,7 @@ impl PartialEq for Track {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     /// Sessions came or went; look again.
     Sessions,
@@ -68,6 +68,14 @@ pub enum Cmd {
     Seek(f64),
     /// Follow the next app that has something to play.
     Other,
+    /// Pin a preferred player (`Some(app)`) or unpin (`None`).
+    Pin(Option<String>),
+    /// Select a specific player session by app ID.
+    Select(String),
+    /// Set the active player's audio session volume (`0.0..=1.0`).
+    SessionVolume(f32),
+    /// Adjust the active player's audio session volume by delta (`-1.0..=1.0`).
+    DeltaVolume(f32),
     Players,
     Preview(u64, Button),
 }
@@ -98,6 +106,92 @@ enum Internal {
 }
 
 static MEDIA_ACTOR: Mutex<Option<Actor<Internal>>> = Mutex::new(None);
+static PINNED_PLAYER: Mutex<Option<String>> = Mutex::new(None);
+static ACTIVE_PLAYERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Currently pinned preferred player app ID, if any.
+pub fn pinned() -> Option<String> {
+    PINNED_PLAYER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Currently active SMTC player app IDs.
+pub fn players() -> Vec<String> {
+    ACTIVE_PLAYERS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn app_matches(candidate: &str, target: &str) -> bool {
+    if candidate.eq_ignore_ascii_case(target) {
+        return true;
+    }
+    fn stem(s: &str) -> &str {
+        let s = s.rsplit(['\\', '/']).next().unwrap_or(s);
+        let s = s.split('!').next().unwrap_or(s);
+        s.strip_suffix(".exe").or_else(|| s.strip_suffix(".EXE")).unwrap_or(s)
+    }
+    let a = stem(candidate);
+    let b = stem(target);
+    !a.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+/// Choose which session index to follow: pinned player first (if active), then user-picked,
+/// then OS current session, then first available session.
+pub fn pick_session_index(apps: &[String], pinned: Option<&str>, picked: Option<&str>, current: Option<&str>) -> Option<usize> {
+    if let Some(pin) = pinned.filter(|p| !p.is_empty()) {
+        if let Some(i) = apps.iter().position(|a| app_matches(a, pin)) {
+            return Some(i);
+        }
+    }
+    if let Some(pick) = picked.filter(|p| !p.is_empty()) {
+        if let Some(i) = apps.iter().position(|a| app_matches(a, pick)) {
+            return Some(i);
+        }
+    }
+    if let Some(cur) = current.filter(|c| !c.is_empty()) {
+        if let Some(i) = apps.iter().position(|a| app_matches(a, cur)) {
+            return Some(i);
+        }
+    }
+    (!apps.is_empty()).then_some(0)
+}
+
+fn adjust_session_volume(app: &str, set: Option<f32>, delta: Option<f32>) {
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::*;
+    if app.is_empty() {
+        return;
+    }
+    unsafe {
+        let Ok(e): Result<IMMDeviceEnumerator> = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return };
+        let Ok(d) = e.GetDefaultAudioEndpoint(eRender, eMultimedia) else { return };
+        let Ok(m): Result<IAudioSessionManager2> = d.Activate(CLSCTX_ALL, None) else { return };
+        let Ok(list) = m.GetSessionEnumerator() else { return };
+        let count = list.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = list.GetSession(i) else { continue };
+            let Ok(c2): Result<IAudioSessionControl2> = ctrl.cast() else { continue };
+            if c2.GetState().ok() == Some(AudioSessionStateExpired) {
+                continue;
+            }
+            let pid = c2.GetProcessId().unwrap_or(0);
+            let exe = if pid != 0 { crate::util::process_path(pid).unwrap_or_default() } else { String::new() };
+            if exe.is_empty() || !app_matches(&exe, app) {
+                continue;
+            }
+            let Ok(vol): Result<ISimpleAudioVolume> = c2.cast() else { continue };
+            let next = if let Some(v) = set {
+                v.clamp(0.0, 1.0)
+            } else if let Some(d_vol) = delta {
+                (vol.GetMasterVolume().unwrap_or(1.0) + d_vol).clamp(0.0, 1.0)
+            } else {
+                continue;
+            };
+            let _ = vol.SetMasterVolume(next, std::ptr::null());
+            if next > 0.001 {
+                let _ = vol.SetMute(false, std::ptr::null());
+            }
+        }
+    }
+}
 
 struct Transport {
     key: u64,
@@ -198,7 +292,7 @@ impl Watch {
         let send = |c: Cmd| {
             let tx = tx.clone();
             move || {
-                let _ = tx.send(Some(Internal::User(c)));
+                let _ = tx.send(Some(Internal::User(c.clone())));
                 Ok(())
             }
         };
@@ -260,6 +354,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         let mut ses_token = None;
         let mut watch: Option<Watch> = None;
         let mut picked: Option<String> = None;
+        let mut pinned_player: Option<String> = pinned();
         let mut song: (String, String, Option<Arc<Pixels>>) = (String::new(), String::new(), None);
         let mut song_gen = 0u64;
         let mut last: Option<Track> = None;
@@ -322,7 +417,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
 
             let Some(m) = manager.as_ref() else { continue };
 
-            if cmd == Cmd::Sessions {
+            if matches!(cmd, Cmd::Sessions) {
                 all = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
                 // A stale preview click must never control a replacement session.
                 transports = all
@@ -340,18 +435,35 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             }
             if matches!(cmd, Cmd::Sessions | Cmd::Players) {
                 let next: Vec<_> = transports.iter().filter_map(|p| p.state().ok()).collect();
+                *ACTIVE_PLAYERS.lock().unwrap_or_else(|e| e.into_inner()) = next.iter().map(|p| p.app.clone()).collect();
                 if players != next {
                     players = next;
                     post_players(players.clone());
                 }
             }
             let name = |s: &Session| s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-            if cmd == Cmd::Other && all.len() > 1 {
-                let at = watch.as_ref().and_then(|w| all.iter().position(|s| name(s) == name(&w.session))).unwrap_or(0);
-                picked = Some(name(&all[(at + 1) % all.len()]));
+            match &cmd {
+                Cmd::Other if all.len() > 1 => {
+                    let at = watch.as_ref().and_then(|w| all.iter().position(|s| name(s) == name(&w.session))).unwrap_or(0);
+                    picked = Some(name(&all[(at + 1) % all.len()]));
+                }
+                Cmd::Pin(p) => {
+                    pinned_player = p.clone().filter(|s| !s.trim().is_empty());
+                    *PINNED_PLAYER.lock().unwrap_or_else(|e| e.into_inner()) = pinned_player.clone();
+                    if let Some(p) = &pinned_player {
+                        picked = Some(p.clone());
+                    }
+                }
+                Cmd::Select(app) => {
+                    picked = Some(app.clone());
+                }
+                _ => {}
             }
-            if matches!(cmd, Cmd::Sessions | Cmd::Other) || watch.is_none() {
-                let chosen = picked.as_ref().and_then(|p| all.iter().find(|s| name(s) == *p).cloned()).or_else(|| m.GetCurrentSession().ok());
+            let select_changed = matches!(cmd, Cmd::Sessions | Cmd::Other | Cmd::Pin(_) | Cmd::Select(_));
+            if select_changed || watch.is_none() {
+                let apps: Vec<String> = all.iter().map(name).collect();
+                let cur_name = m.GetCurrentSession().ok().map(|s| name(&s));
+                let chosen = pick_session_index(&apps, pinned_player.as_deref(), picked.as_deref(), cur_name.as_deref()).and_then(|i| all.get(i).cloned());
                 let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c);
                 if !same {
                     watch = chosen.and_then(|c| Watch::new(c, &own).ok());
@@ -367,6 +479,14 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     Cmd::Next => s.TrySkipNextAsync().map(|_| ()),
                     Cmd::Prev => s.TrySkipPreviousAsync().map(|_| ()),
                     Cmd::Seek(t) => s.TryChangePlaybackPositionAsync((t * TICKS) as i64).map(|_| ()),
+                    Cmd::SessionVolume(v) => {
+                        adjust_session_volume(&name(s), Some(v), None);
+                        Ok(())
+                    }
+                    Cmd::DeltaVolume(d) => {
+                        adjust_session_volume(&name(s), None, Some(d));
+                        Ok(())
+                    }
                     _ => Ok(()),
                 };
                 if cmd == Cmd::Song {
@@ -404,5 +524,24 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
 pub fn stop() {
     if let Some(mut a) = MEDIA_ACTOR.lock().unwrap_or_else(|e| e.into_inner()).take() {
         a.stop();
+    }
+    ACTIVE_PLAYERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_player_stays_prioritized_over_transient_browser_tabs() {
+        let apps = vec!["msedge.exe".into(), "Spotify.exe".into(), "chrome.exe".into()];
+        // Even if Edge is OS current and user previously picked chrome, pinned Spotify wins.
+        assert_eq!(pick_session_index(&apps, Some("Spotify.exe"), Some("chrome.exe"), Some("msedge.exe")), Some(1));
+        assert_eq!(pick_session_index(&apps, Some("spotify"), Some("chrome.exe"), Some("msedge.exe")), Some(1));
+        // When pinned player closes, falls back to picked, then OS current.
+        let without_spotify = vec!["msedge.exe".into(), "chrome.exe".into()];
+        assert_eq!(pick_session_index(&without_spotify, Some("Spotify.exe"), Some("chrome.exe"), Some("msedge.exe")), Some(1));
+        assert_eq!(pick_session_index(&without_spotify, None, None, Some("msedge.exe")), Some(0));
+        assert_eq!(pick_session_index(&[], Some("Spotify.exe"), None, None), None);
     }
 }

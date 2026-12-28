@@ -198,6 +198,7 @@ pub enum Kind {
 
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
+        p.set_dark_glass(st.pal.dark);
         Ui { p, st, c: st.pal, out: Out::default(), ctx }
     }
     #[inline]
@@ -222,8 +223,30 @@ impl<'a, 'p> Ui<'a, 'p> {
         self.p.text(s, rect(r.x, r.y, r.w, h.min(r.h) + 1.0), TextStyle { size, weight: 400, align: Align::Left, color, wrap: true });
         h
     }
-    pub fn card(&self, r: Rect) {
+    /// Physical-pixel-snapped 1 px inner top specular sheen clipped cleanly inside rounded corners.
+    pub fn top_sheen(&mut self, r: Rect, radius: f32) {
+        if r.w <= 2.0 || r.h <= 2.0 {
+            return;
+        }
+        let s = if self.p.scale.is_finite() && self.p.scale > 0.0 { self.p.scale } else { 1.0 };
+        let px = 1.0 / s;
+        let x0 = Painter::snap_px(r.x, s);
+        let y0 = Painter::snap_px(r.y, s);
+        let w = (Painter::snap_px(r.right(), s) - x0).max(px);
+        let sheen = Color::WHITE.alpha(if self.c.dark { 0.085 } else { 0.62 });
+        let rad = radius.clamp(0.0, (w * 0.5).min(r.h * 0.5));
+        let band_h = if rad > 1.0 { (rad * 0.42).max(px * 1.5).min(r.h) } else { px.min(r.h) };
+        self.p.clip(rect(x0, y0, w, band_h));
+        if rad > 1.0 {
+            self.p.stroke(rect(x0, y0, w, r.h), rad, px, sheen);
+        } else {
+            self.p.fill(rect(x0, y0, w, px), 0.0, sheen);
+        }
+        self.p.unclip();
+    }
+    pub fn card(&mut self, r: Rect) {
         self.p.fill(r, 16.0, self.c.card);
+        self.top_sheen(r, 16.0);
     }
     /// Make an area clickable.
     pub fn spot(&mut self, r: Rect, label: &str, glow: f32, act: Act) -> &mut Spot {
@@ -255,6 +278,9 @@ impl<'a, 'p> Ui<'a, 'p> {
         };
         let q = (r.h / 2.0).min(14.0);
         self.p.fill(r, q, bg);
+        if kind == Kind::Primary {
+            self.top_sheen(r, q);
+        }
         match glyph {
             Some(gl) if label.is_empty() => self.p.icon(gl, r, 14.0, fg),
             Some(gl) => {
@@ -300,6 +326,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         for ((label, on, act), cell) in items.iter().zip(cells) {
             if *on {
                 self.p.fill(cell, 9.5, self.c.raised);
+                self.top_sheen(cell, 9.5);
             }
             self.center(label, cell.inset(4.0, 0.0), 12.5, if *on { 600 } else { 400 }, if *on { self.c.text } else { self.c.dim });
             let s = self.spot(cell, label, 9.5, act.clone());
@@ -383,6 +410,12 @@ impl<'a, 'p> Ui<'a, 'p> {
         }
         match i {
             IconRef::Glyph(gl) => self.p.icon(*gl, r, r.h * 0.56, self.c.text),
+            IconRef::Swatch(col) => {
+                let s = r.inset(2.0, 2.0);
+                let q = (s.h * 0.28).min(8.0);
+                self.p.fill(s, q, *col);
+                self.p.stroke(s, q, 1.0, self.c.rim);
+            }
             IconRef::App(k) | IconRef::File(k) => match self.st.icon(k) {
                 Some(b) => self.p.image_fit(&b, r, 1.0),
                 None => letter(self.p, &self.c, &self.st.app_name(k), r),

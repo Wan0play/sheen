@@ -43,6 +43,7 @@ pub struct Frame {
     shape: CompositionSpriteShape,
     line: f32,
     at: Cell<Option<Rect>>,
+    radius: Cell<f32>,
 }
 
 impl Frame {
@@ -58,7 +59,7 @@ impl Frame {
             shape.SetStrokeThickness(line)?;
         }
         visual.Shapes()?.Append(&shape)?;
-        let f = Frame { visual, geo, shape, line, at: Cell::new(None) };
+        let f = Frame { visual, geo, shape, line, at: Cell::new(None), radius: Cell::new(0.0) };
         f.color(gfx, col)?;
         Ok(f)
     }
@@ -75,20 +76,21 @@ impl Frame {
     }
     /// Glides when it is already showing, otherwise appears in place.
     pub fn go(&self, r: Rect, radius: f32, on: Option<Spring>, time: Duration) -> Result<()> {
-        let was = self.at.replace(Some(r));
-        if was == Some(r) {
-            return Ok(());
-        }
         let i = self.line / 2.0;
         let a = r.inset(i, i);
         let q = (radius - i).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
-        self.geo.SetCornerRadius(v2(q, q))?;
+        let was = self.at.replace(Some(r));
+        let was_q = self.radius.replace(q);
+        if was == Some(r) && (was_q - q).abs() < 1e-3 {
+            return Ok(());
+        }
         match on.filter(|_| was.is_some()) {
-            Some(k) => self.shape_to(a, k)?,
+            Some(k) => self.shape_to(a, q, k)?,
             None => {
                 self.geo.SetOffset(v2(a.x, a.y))?;
                 self.geo.SetSize(v2(a.w, a.h))?;
-                Self::parts(a).into_iter().try_for_each(|(n, v)| put(&self.geo, n, v))?;
+                self.geo.SetCornerRadius(v2(q, q))?;
+                Self::parts(a, q).into_iter().try_for_each(|(n, v)| put(&self.geo, n, v))?;
             }
         }
         if was.is_none() {
@@ -96,17 +98,21 @@ impl Frame {
         }
         Ok(())
     }
-    fn shape_to(&self, a: Rect, on: Spring) -> Result<()> {
-        Self::parts(a).into_iter().try_for_each(|(n, v)| go(&self.geo, n, None, v, Some(on), Duration::ZERO))
+    fn shape_to(&self, a: Rect, q: f32, on: Spring) -> Result<()> {
+        Self::parts(a, q).into_iter().try_for_each(|(n, v)| go(&self.geo, n, None, v, Some(on), Duration::ZERO))
     }
-    fn parts(a: Rect) -> [(&'static HSTRING, f32); 4] {
-        [(h!("Offset.X"), a.x), (h!("Offset.Y"), a.y), (h!("Size.X"), a.w), (h!("Size.Y"), a.h)]
+    fn parts(a: Rect, q: f32) -> [(&'static HSTRING, f32); 6] {
+        [(h!("Offset.X"), a.x), (h!("Offset.Y"), a.y), (h!("Size.X"), a.w), (h!("Size.Y"), a.h), (h!("CornerRadius.X"), q), (h!("CornerRadius.Y"), q)]
     }
     /// Draw in by `by` under a finger, and out again with 0.
     pub fn squeeze(&self, by: f32, on: Option<Spring>) -> Result<()> {
         let i = self.line / 2.0 + by;
         match (self.at.get(), on) {
-            (Some(r), Some(s)) => self.shape_to(r.inset(i, i), s),
+            (Some(r), Some(s)) => {
+                let a = r.inset(i, i);
+                let q = (self.radius.get() - by).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
+                self.shape_to(a, q, s)
+            }
             _ => Ok(()),
         }
     }

@@ -234,8 +234,12 @@ pub fn resource(n: u16, px: i32) -> Option<Pixels> {
         p
     }
 }
-/// Trim transparent margins, so icons from different sources end up the same size.
+/// Trim transparent margins to a centred square and normalize full-bleed square icons optically.
 pub fn trim(p: Pixels) -> Pixels {
+    normalize_icon(trim_bounds(p))
+}
+
+fn trim_bounds(p: Pixels) -> Pixels {
     let (w, h) = (p.w as usize, p.h as usize);
     if w == 0 || h == 0 || p.bgra.len() < w.saturating_mul(h).saturating_mul(4) {
         return p;
@@ -270,6 +274,89 @@ pub fn trim(p: Pixels) -> Pixels {
         }
     }
     Pixels { w: s as u32, h: s as u32, bgra: out }
+}
+
+/// Compute opaque fill ratio (`0.0..=1.0`) inside the trimmed square bounding box of `p`.
+pub fn icon_fill_ratio(p: &Pixels) -> f32 {
+    icon_metrics(p).0
+}
+
+fn icon_metrics(p: &Pixels) -> (f32, usize, bool) {
+    let (w, h) = (p.w as usize, p.h as usize);
+    if w == 0 || h == 0 || p.bgra.len() < w.saturating_mul(h).saturating_mul(4) {
+        return (0.0, 0, false);
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            if p.bgra[(y * w + x) * 4 + 3] > 12 {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+            }
+        }
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return (0.0, 0, false);
+    }
+    let s = (x1 - x0).max(y1 - y0);
+    let mut alpha_sum = 0.0f64;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            alpha_sum += p.bgra[(y * w + x) * 4 + 3] as f64 / 255.0;
+        }
+    }
+    let ratio = (alpha_sum / (s * s) as f64).clamp(0.0, 1.0) as f32;
+    let empty_corners = (x1 - x0) >= 6 && (y1 - y0) >= 6 && [(x0, y0), (x1 - 1, y0), (x0, y1 - 1), (x1 - 1, y1 - 1)].iter().all(|&(x, y)| p.bgra[(y * w + x) * 4 + 3] <= 12);
+    (ratio, s, empty_corners)
+}
+
+/// Optically normalize app icons once at load time: full-bleed high-fill square icons
+/// (`fill_ratio >= 0.78`, excluding circular silhouettes) are scaled gently down to ~86%
+/// inside their square canvas while circular/irregular silhouettes remain at full size.
+pub fn normalize_icon(p: Pixels) -> Pixels {
+    const HIGH_FILL: f32 = 0.78;
+    const OPTICAL_SCALE: f32 = 0.86;
+    let (w, h) = (p.w as usize, p.h as usize);
+    if w < 4 || h < 4 || p.bgra.len() < w.saturating_mul(h).saturating_mul(4) {
+        return p;
+    }
+    let (ratio, s, empty_corners) = icon_metrics(&p);
+    if (s as f32) <= (w.max(h) as f32 * 0.90) || ratio < HIGH_FILL || (ratio < 0.84 && empty_corners) {
+        return p;
+    }
+    let (wf, hf) = (w as f32, h as f32);
+    let cx = (wf - 1.0) * 0.5;
+    let cy = (hf - 1.0) * 0.5;
+    let inv = 1.0 / OPTICAL_SCALE;
+    let mut out = vec![0u8; w * h * 4];
+    let sample = |ix: isize, iy: isize| -> [f32; 4] {
+        if ix < 0 || iy < 0 || ix >= w as isize || iy >= h as isize {
+            [0.0; 4]
+        } else {
+            let at = (iy as usize * w + ix as usize) * 4;
+            [p.bgra[at] as f32, p.bgra[at + 1] as f32, p.bgra[at + 2] as f32, p.bgra[at + 3] as f32]
+        }
+    };
+    for y in 0..h {
+        let sy = (y as f32 - cy) * inv + cy;
+        let y0 = sy.floor() as isize;
+        let fy = sy - y0 as f32;
+        for x in 0..w {
+            let sx = (x as f32 - cx) * inv + cx;
+            let x0 = sx.floor() as isize;
+            let fx = sx - x0 as f32;
+            let p00 = sample(x0, y0);
+            let p10 = sample(x0 + 1, y0);
+            let p01 = sample(x0, y0 + 1);
+            let p11 = sample(x0 + 1, y0 + 1);
+            let at = (y * w + x) * 4;
+            for c in 0..4 {
+                let top = p00[c] * (1.0 - fx) + p10[c] * fx;
+                let bot = p01[c] * (1.0 - fx) + p11[c] * fx;
+                out[at + c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    Pixels { w: p.w, h: p.h, bgra: out }
 }
 
 #[cfg(test)]
@@ -325,5 +412,36 @@ mod tests {
         assert_eq!((t.w, t.h), (3, 3));
         assert_eq!(t.bgra[3], 0, "left padding outside source must remain transparent");
         assert_eq!(&t.bgra[4..8], &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn optical_normalization_scales_high_fill_square_but_keeps_circle_full_size() {
+        // Full-bleed 64x64 solid square: fill_ratio = 1.0 >= 0.78 -> scaled down to ~86% (~0.74 area).
+        let square = Pixels { w: 64, h: 64, bgra: [200, 120, 40, 255].repeat(64 * 64) };
+        assert!((icon_fill_ratio(&square) - 1.0).abs() < 1e-3);
+        let norm_sq = trim(square.clone());
+        assert_eq!((norm_sq.w, norm_sq.h), (64, 64));
+        assert_eq!(norm_sq.bgra[3], 0, "outer margin of scaled square must be transparent");
+        let after_ratio = icon_fill_ratio(&Pixels { w: norm_sq.w, h: norm_sq.h, bgra: norm_sq.bgra.clone() });
+        // Scaled content occupies ~0.86 of width/height -> ~0.74 of full canvas (and idempotent on second call).
+        let opaque_frac = norm_sq.bgra.as_chunks::<4>().0.iter().filter(|q| q[3] > 128).count() as f32 / (64.0 * 64.0);
+        assert!((0.68..=0.79).contains(&opaque_frac), "expected ~0.74 area, got {opaque_frac}");
+        assert_eq!(normalize_icon(norm_sq.clone()), norm_sq, "normalization must be idempotent");
+        let _ = after_ratio;
+
+        // Circular silhouette in 64x64: stays at full size (not scaled down).
+        let mut circle = Pixels { w: 64, h: 64, bgra: vec![0; 64 * 64 * 4] };
+        let (cx, cy, r) = (31.5f32, 31.5f32, 30.0f32);
+        for y in 0..64 {
+            for x in 0..64 {
+                let d = (x as f32 - cx).hypot(y as f32 - cy);
+                let a = ((r + 0.5 - d).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let at = (y * 64 + x) * 4;
+                circle.bgra[at..at + 4].copy_from_slice(&[a, a, a, a]);
+            }
+        }
+        assert!(icon_fill_ratio(&circle) < 0.80, "circle fill ratio was {}", icon_fill_ratio(&circle));
+        let norm_circle = trim(circle.clone());
+        assert_eq!(norm_circle, circle, "circular silhouette must remain at full size");
     }
 }

@@ -1,14 +1,20 @@
-//! Battery, power modes and plans, screen brightness.
+//! Battery, power modes and plans, screen brightness, awake, night light, and display modes.
 use crate::Post;
+use std::collections::HashMap;
 use std::sync::mpsc::{channel, Sender};
+use std::sync::Mutex;
 use windows::core::*;
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Gdi::{
+    ChangeDisplaySettingsExW, CreateDCW, DeleteDC, EnumDisplayDevicesW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY, DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
+    DISPLAY_DEVICE_PRIMARY_DEVICE, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, HDC, HMONITOR,
+};
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Power::*;
 use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Battery {
@@ -146,6 +152,8 @@ pub struct Screen {
 pub enum Cmd {
     Refresh,
     Set(isize, f32),
+    SetAll(f32),
+    SetLinked(isize, f32),
 }
 
 const QUERY: u32 = 0x23_0498;
@@ -330,6 +338,23 @@ fn level(m: isize, own: Option<isize>, set: Option<f32>) -> Option<f32> {
     (own == Some(m)).then(|| panel(set)).flatten().or_else(|| hdr(m, set)).or_else(|| external(m, set))
 }
 
+/// Compute target brightness levels across all `screens` when `monitor` moves to `new_level`,
+/// preserving relative brightness offsets across monitors.
+pub fn linked_brightness_targets(screens: &[Screen], monitor: isize, new_level: f32) -> Vec<(isize, f32)> {
+    let target = new_level.clamp(0.0, 1.0);
+    if let Some(old) = screens.iter().find(|s| s.monitor == monitor).map(|s| s.level) {
+        let delta = target - old;
+        screens.iter().map(|s| (s.monitor, if s.monitor == monitor { target } else { (s.level + delta).clamp(0.0, 1.0) })).collect()
+    } else {
+        screens.iter().map(|s| (s.monitor, target)).collect()
+    }
+}
+
+/// Set all connected monitors to the given brightness percentage (`0..=100`).
+pub fn set_all_brightness(tx: &Sender<Cmd>, pct: u8) {
+    let _ = tx.send(Cmd::SetAll((pct.min(100) as f32) / 100.0));
+}
+
 pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
     let (tx, rx) = channel::<Cmd>();
     crate::util::thread("brightness", move || {
@@ -338,12 +363,39 @@ pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
         while let Ok(first) = rx.recv() {
             // A dragged slider sends many values; only the last one for each screen matters.
             let (mut look, mut set) = (false, vec![]);
+            let ensure_screens = |screens: &mut Vec<Screen>| {
+                if screens.is_empty() {
+                    let all = crate::util::monitors();
+                    let mine = own(&all);
+                    *screens = all.iter().filter_map(|m| level(m.id, mine, None).map(|level| Screen { monitor: m.id, level })).collect();
+                }
+            };
             for c in std::iter::once(first).chain(rx.try_iter()) {
                 match c {
                     Cmd::Refresh => look = true,
                     Cmd::Set(m, v) => {
                         set.retain(|s: &(isize, f32)| s.0 != m);
                         set.push((m, v.clamp(0.0, 1.0)));
+                    }
+                    Cmd::SetAll(v) => {
+                        ensure_screens(&mut screens);
+                        let target = v.clamp(0.0, 1.0);
+                        for s in &screens {
+                            set.retain(|entry: &(isize, f32)| entry.0 != s.monitor);
+                            set.push((s.monitor, target));
+                        }
+                    }
+                    Cmd::SetLinked(m, v) => {
+                        ensure_screens(&mut screens);
+                        if screens.iter().any(|s| s.monitor == m) {
+                            for (id, lv) in linked_brightness_targets(&screens, m, v) {
+                                set.retain(|entry: &(isize, f32)| entry.0 != id);
+                                set.push((id, lv));
+                            }
+                        } else {
+                            set.retain(|entry: &(isize, f32)| entry.0 != m);
+                            set.push((m, v.clamp(0.0, 1.0)));
+                        }
                     }
                 }
             }
@@ -364,6 +416,178 @@ pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
         }
     });
     tx
+}
+
+/// Prevent system sleep and display off while `on` is true (Caffeine / Keep Awake).
+pub fn set_keep_awake(on: bool) -> bool {
+    let flags = if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED } else { ES_CONTINUOUS };
+    unsafe { SetThreadExecutionState(flags) != EXECUTION_STATE(0) }
+}
+
+/// Compute a 256-entry R/G/B Windows `SetDeviceGammaRamp` table (`[u16; 768]`) for a color
+/// temperature in `2700..=6500` Kelvin. At `6500K`, returns an exact identity ramp.
+pub fn kelvin_gamma_ramp(kelvin: u16) -> [u16; 768] {
+    let k = kelvin.clamp(2700, 6500) as f64;
+    let t = k / 100.0;
+    let raw_g = |temp: f64| ((99.470_802_586_1 * temp.ln() - 161.119_568_166_1) / 255.0).clamp(0.0, 1.0);
+    let raw_b = |temp: f64| if temp <= 19.0 { 0.0 } else { ((138.517_731_223_1 * (temp - 10.0).ln() - 305.044_792_730_7) / 255.0).clamp(0.0, 1.0) };
+    let g_ref = raw_g(65.0).max(1e-6);
+    let b_ref = raw_b(65.0).max(1e-6);
+    let scales = [1.0, (raw_g(t) / g_ref).clamp(0.0, 1.0), (raw_b(t) / b_ref).clamp(0.0, 1.0)];
+    let mut ramp = [0u16; 768];
+    for (ch, &scale) in scales.iter().enumerate() {
+        let base = ch * 256;
+        for i in 0..256 {
+            ramp[base + i] = ((i as f64 * 256.0) * scale).round().clamp(0.0, 65535.0) as u16;
+        }
+    }
+    ramp
+}
+
+struct DcGuard(HDC);
+impl Drop for DcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+static SAVED_RAMPS: Mutex<Option<HashMap<String, [u16; 768]>>> = Mutex::new(None);
+
+fn active_display_devices() -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    unsafe {
+        for i in 0..32u32 {
+            let mut dev = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+            if !EnumDisplayDevicesW(None, i, &mut dev, 0).as_bool() {
+                break;
+            }
+            if (dev.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP).0 == 0 {
+                continue;
+            }
+            let name = crate::util::text(&dev.DeviceName);
+            if !name.is_empty() {
+                out.push((name, (dev.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE).0 != 0));
+            }
+        }
+    }
+    out
+}
+
+/// Enable or disable software Night Light across all active displays using `SetDeviceGammaRamp`,
+/// saving each monitor's initial gamma ramp once and restoring it cleanly on disable.
+pub fn set_night_light(on: bool, kelvin: u16) -> bool {
+    let devs = active_display_devices();
+    if devs.is_empty() {
+        return false;
+    }
+    let mut saved = SAVED_RAMPS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = saved.get_or_insert_with(HashMap::new);
+    let mut any_ok = false;
+    for (name, _) in devs {
+        let wide = HSTRING::from(&name);
+        let hdc = unsafe { CreateDCW(PCWSTR(wide.as_ptr()), PCWSTR(wide.as_ptr()), None, None) };
+        if hdc.is_invalid() {
+            continue;
+        }
+        let _dc = DcGuard(hdc);
+        if on {
+            if !map.contains_key(&name) {
+                let mut orig = [0u16; 768];
+                if unsafe { GetDeviceGammaRamp(hdc, orig.as_mut_ptr() as _) }.as_bool() {
+                    map.insert(name.clone(), orig);
+                }
+            }
+            let ramp = kelvin_gamma_ramp(kelvin);
+            if unsafe { SetDeviceGammaRamp(hdc, ramp.as_ptr() as _) }.as_bool() {
+                any_ok = true;
+            }
+        } else {
+            let restore = map.remove(&name).unwrap_or_else(|| kelvin_gamma_ramp(6500));
+            if unsafe { SetDeviceGammaRamp(hdc, restore.as_ptr() as _) }.as_bool() {
+                any_ok = true;
+            }
+        }
+    }
+    any_ok
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayMode {
+    pub device: String,
+    pub width: u32,
+    pub height: u32,
+    pub current_hz: u32,
+    pub rates: Vec<u32>,
+    pub primary: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayTopology {
+    Extend,
+    Duplicate,
+    Internal,
+    External,
+}
+
+/// Enumerate active displays with their current resolution and available refresh rates.
+pub fn display_rates() -> Vec<DisplayMode> {
+    let mut out = Vec::new();
+    for (device, primary) in active_display_devices() {
+        let dev_w = HSTRING::from(&device);
+        let mut cur = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        if !unsafe { EnumDisplaySettingsW(PCWSTR(dev_w.as_ptr()), ENUM_CURRENT_SETTINGS, &mut cur) }.as_bool() {
+            continue;
+        }
+        let (w, h, bpp) = (cur.dmPelsWidth, cur.dmPelsHeight, cur.dmBitsPerPel);
+        let mut rates = Vec::new();
+        for i in 0.. {
+            let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+            if !unsafe { EnumDisplaySettingsW(PCWSTR(dev_w.as_ptr()), ENUM_DISPLAY_SETTINGS_MODE(i), &mut dm) }.as_bool() {
+                break;
+            }
+            if dm.dmPelsWidth == w && dm.dmPelsHeight == h && dm.dmBitsPerPel == bpp && dm.dmDisplayFrequency >= 1 && !rates.contains(&dm.dmDisplayFrequency) {
+                rates.push(dm.dmDisplayFrequency);
+            }
+        }
+        rates.sort_unstable();
+        out.push(DisplayMode { device, width: w, height: h, current_hz: cur.dmDisplayFrequency, rates, primary });
+    }
+    out
+}
+
+/// Switch the refresh rate (`hz`) of `device` (or primary active display when `None`).
+pub fn set_refresh_rate(device: Option<&str>, hz: u32) -> bool {
+    let devs = active_display_devices();
+    let target = device
+        .and_then(|d| devs.iter().find(|(name, _)| name.eq_ignore_ascii_case(d)).map(|(name, _)| name.clone()))
+        .or_else(|| devs.iter().find(|(_, p)| *p).map(|(n, _)| n.clone()))
+        .or_else(|| devs.into_iter().next().map(|(n, _)| n));
+    let Some(dev_name) = target else {
+        return false;
+    };
+    let dev_w = HSTRING::from(&dev_name);
+    let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    if !unsafe { EnumDisplaySettingsW(PCWSTR(dev_w.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool() {
+        return false;
+    }
+    dm.dmDisplayFrequency = hz;
+    dm.dmFields = DM_DISPLAYFREQUENCY;
+    unsafe { ChangeDisplaySettingsExW(PCWSTR(dev_w.as_ptr()), Some(&dm), None, CDS_UPDATEREGISTRY, None) == DISP_CHANGE_SUCCESSFUL }
+}
+
+/// Switch multi-monitor projection topology (`Extend`, `Duplicate`, `Internal`, `External`).
+pub fn set_display_topology(topology: DisplayTopology) -> bool {
+    let flag = match topology {
+        DisplayTopology::Extend => SDC_TOPOLOGY_EXTEND,
+        DisplayTopology::Duplicate => SDC_TOPOLOGY_CLONE,
+        DisplayTopology::Internal => SDC_TOPOLOGY_INTERNAL,
+        DisplayTopology::External => SDC_TOPOLOGY_EXTERNAL,
+    };
+    unsafe { SetDisplayConfig(None, None, SDC_APPLY | flag) == ERROR_SUCCESS.0 as i32 }
 }
 
 #[cfg(test)]
@@ -392,5 +616,31 @@ mod tests {
     #[test]
     fn structures_have_the_size_windows_expects() {
         assert_eq!((size_of::<ColorInfo>(), size_of::<SetWhite>()), (36, 28));
+    }
+
+    #[test]
+    fn kelvin_gamma_ramp_is_identity_at_6500k_and_warms_at_2700k() {
+        let neutral = kelvin_gamma_ramp(6500);
+        for i in 0..256 {
+            assert_eq!(neutral[i], (i * 256) as u16);
+            assert_eq!(neutral[256 + i], (i * 256) as u16);
+            assert_eq!(neutral[512 + i], (i * 256) as u16);
+        }
+        let warm = kelvin_gamma_ramp(2700);
+        assert!(warm[255] > warm[256 + 255] && warm[256 + 255] > warm[512 + 255]);
+        assert_eq!(kelvin_gamma_ramp(1000), warm, "clamps below 2700K");
+        assert_eq!(kelvin_gamma_ramp(9000), neutral, "clamps above 6500K");
+        // Strictly monotonic non-decreasing per channel.
+        for ch in 0..3 {
+            assert!(warm[ch * 256..(ch + 1) * 256].windows(2).all(|w| w[0] <= w[1]));
+        }
+    }
+
+    #[test]
+    fn linked_brightness_targets_preserves_offsets_and_clamps() {
+        let screens = [Screen { monitor: 1, level: 0.6 }, Screen { monitor: 2, level: 0.3 }];
+        assert_eq!(linked_brightness_targets(&screens, 1, 0.8), vec![(1, 0.8), (2, 0.5)]);
+        assert_eq!(linked_brightness_targets(&screens, 1, 0.1), vec![(1, 0.1), (2, 0.0)]);
+        assert_eq!(linked_brightness_targets(&screens, 99, 0.7), vec![(1, 0.7), (2, 0.7)]);
     }
 }

@@ -1,7 +1,7 @@
 //! Open windows: which there are, whose they are, and what can be done with them.
-use crate::util::{file_stem, hwnd, id, process_path, reg_keys, reg_text, text};
+use crate::util::{file_stem, hwnd, id, process_path, reg_bytes, reg_keys, reg_text, text};
 use crate::Post;
-use sheen_core::layout::land;
+use sheen_core::layout::{land, snap_rect, SnapZone};
 use sheen_core::{rect, Rect};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -13,10 +13,12 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::PropertiesSystem::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -341,6 +343,184 @@ pub fn move_to(h: isize, l: &Landing) -> bool {
         }
         true
     }
+}
+
+/// Snap window `h` cleanly into `zone` on its current monitor's work area (`rcWork`),
+/// restoring minimized/maximized state first if needed.
+pub fn snap_window(h: isize, zone: SnapZone) -> bool {
+    if h == 0 || !exists(h) {
+        return false;
+    }
+    unsafe {
+        let w = hwnd(h);
+        let m = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(m, &mut info).as_bool() {
+            return false;
+        }
+        let work = from(info.rcWork);
+        let seen = snap_rect(work, zone, 0.0);
+        let mut edges = [0.0f32; 4];
+        if !IsIconic(w).as_bool() && !IsZoomed(w).as_bool() {
+            let (mut r, mut q) = (RECT::default(), RECT::default());
+            if GetWindowRect(w, &mut r).is_ok() && DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut q as *mut _ as _, size_of::<RECT>() as u32).is_ok() {
+                edges = [q.left - r.left, q.top - r.top, r.right - q.right, r.bottom - q.bottom].map(|e| e.max(0) as f32);
+            }
+        }
+        let [l, t, r, b] = edges;
+        let place = rect(seen.x - l, seen.y - t, seen.w + l + r, seen.h + t + b);
+        move_to(h, &Landing { monitor: id_of(m), seen, place, maximized: false })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualDesktop {
+    pub id: String,
+    pub name: String,
+    pub active: bool,
+    pub index: usize,
+}
+
+/// Parse a 16-byte Windows binary `GUID` (`REG_BINARY`).
+pub fn parse_guid_bytes(bytes: &[u8]) -> Option<GUID> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    let data1 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let data2 = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let data3 = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let data4 = [bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]];
+    Some(GUID::from_values(data1, data2, data3, data4))
+}
+
+/// Format a `GUID` as `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
+pub fn format_guid(g: &GUID) -> String {
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        g.data1, g.data2, g.data3, g.data4[0], g.data4[1], g.data4[2], g.data4[3], g.data4[4], g.data4[5], g.data4[6], g.data4[7]
+    )
+}
+
+/// Parse a GUID string (`{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` or without braces/hyphens).
+pub fn parse_guid_str(s: &str) -> Option<GUID> {
+    let hex: String = s.trim().trim_start_matches('{').trim_end_matches('}').chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let d1 = u32::from_str_radix(&hex[0..8], 16).ok()?;
+    let d2 = u16::from_str_radix(&hex[8..12], 16).ok()?;
+    let d3 = u16::from_str_radix(&hex[12..16], 16).ok()?;
+    let mut d4 = [0u8; 8];
+    for (i, slot) in d4.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[16 + i * 2..18 + i * 2], 16).ok()?;
+    }
+    Some(GUID::from_values(d1, d2, d3, d4))
+}
+
+/// Parse Windows `VirtualDesktopIDs` `REG_BINARY` blob into ordered `GUID`s.
+pub fn parse_virtual_desktop_ids(bytes: &[u8]) -> Vec<GUID> {
+    bytes.as_chunks::<16>().0.iter().filter_map(|chunk| parse_guid_bytes(chunk)).collect()
+}
+
+/// Enumerate Windows virtual desktops and identify the currently active desktop.
+pub fn virtual_desktops() -> Vec<VirtualDesktop> {
+    const ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops";
+    let mut ids = reg_bytes(HKEY_CURRENT_USER, ROOT, "VirtualDesktopIDs").map(|b| parse_virtual_desktop_ids(&b)).unwrap_or_default();
+    let current = reg_bytes(HKEY_CURRENT_USER, ROOT, "CurrentVirtualDesktop").and_then(|b| parse_guid_bytes(&b));
+    if ids.is_empty() {
+        if let Some(g) = current {
+            ids.push(g);
+        }
+    }
+    ids.into_iter()
+        .enumerate()
+        .map(|(index, g)| {
+            let id = format_guid(&g);
+            let custom = reg_text(HKEY_CURRENT_USER, &format!(r"{ROOT}\Desktops\{id}"), "Name").unwrap_or_default();
+            let name = if custom.trim().is_empty() { format!("Desktop {}", index + 1) } else { custom.trim().to_string() };
+            VirtualDesktop { id, name, active: current == Some(g), index }
+        })
+        .collect()
+}
+
+/// Whether `hwnd` is on the currently active virtual desktop (`IVirtualDesktopManager`).
+pub fn is_on_current_desktop(h: isize) -> bool {
+    if h == 0 || !exists(h) {
+        return false;
+    }
+    unsafe {
+        let Ok(mgr): Result<IVirtualDesktopManager> = CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) else {
+            return true;
+        };
+        mgr.IsWindowOnCurrentVirtualDesktop(hwnd(h)).map(|b| b.as_bool()).unwrap_or(true)
+    }
+}
+
+/// Move `hwnd` to the virtual desktop identified by `desktop_id` (`IVirtualDesktopManager`).
+pub fn move_to_desktop(h: isize, desktop_id: &str) -> bool {
+    if h == 0 || !exists(h) {
+        return false;
+    }
+    let Some(guid) = parse_guid_str(desktop_id) else {
+        return false;
+    };
+    unsafe {
+        let Ok(mgr): Result<IVirtualDesktopManager> = CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) else {
+            return false;
+        };
+        mgr.MoveWindowToDesktop(hwnd(h), &guid).is_ok()
+    }
+}
+
+fn send_ctrl_win(vk: VIRTUAL_KEY) -> bool {
+    const OURS: usize = 0x534d_4f4f;
+    let mk = |k: VIRTUAL_KEY, up: bool| {
+        let scan = unsafe { MapVirtualKeyW(k.0 as u32, MAPVK_VK_TO_VSC) } as u16;
+        let mut flags = KEYBD_EVENT_FLAGS(0);
+        if up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        if matches!(k, VK_LWIN | VK_LEFT | VK_RIGHT) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: k, wScan: scan, dwFlags: flags, dwExtraInfo: OURS, ..Default::default() } } }
+    };
+    let batch = [mk(VK_LCONTROL, false), mk(VK_LWIN, false), mk(vk, false), mk(vk, true), mk(VK_LWIN, true), mk(VK_LCONTROL, true)];
+    unsafe { SendInput(&batch, size_of::<INPUT>() as i32) as usize == batch.len() }
+}
+
+/// Switch virtual desktop by `delta` steps (`< 0`: left, `> 0`: right).
+pub fn switch_desktop_delta(delta: isize) -> bool {
+    if delta == 0 {
+        return true;
+    }
+    let vk = if delta < 0 { VK_LEFT } else { VK_RIGHT };
+    let steps = delta.unsigned_abs().min(32);
+    let mut ok = true;
+    for _ in 0..steps {
+        ok &= send_ctrl_win(vk);
+    }
+    ok
+}
+
+/// Switch to virtual desktop at `target_index`.
+pub fn switch_desktop(target_index: usize) -> bool {
+    let list = virtual_desktops();
+    if target_index >= list.len() {
+        return false;
+    }
+    let cur = list.iter().position(|d| d.active).unwrap_or(0);
+    switch_desktop_delta(target_index as isize - cur as isize)
+}
+
+/// Create a new virtual desktop (`Ctrl+Win+D`).
+pub fn create_desktop() -> bool {
+    send_ctrl_win(VK_D)
+}
+
+/// Close the current virtual desktop (`Ctrl+Win+F4`).
+pub fn close_current_desktop() -> bool {
+    send_ctrl_win(VK_F4)
 }
 fn id_of(m: HMONITOR) -> isize {
     m.0 as isize
@@ -784,5 +964,32 @@ mod tests {
         let g = watch_guarded(std::sync::Arc::new(|_| {}));
         g.stop();
         assert_eq!(WATCH_THREAD.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn virtual_desktop_guid_parser_roundtrips_binary_and_string_forms() {
+        // {11223344-5566-7788-99AA-BBCCDDEEFF00} in Windows REG_BINARY little-endian layout
+        let raw = [
+            0x44, 0x33, 0x22, 0x11, // Data1 LE
+            0x66, 0x55, // Data2 LE
+            0x88, 0x77, // Data3 LE
+            0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, // Data4 BE
+        ];
+        let g = parse_guid_bytes(&raw).unwrap();
+        let s = format_guid(&g);
+        assert_eq!(s, "{11223344-5566-7788-99AA-BBCCDDEEFF00}");
+        assert_eq!(parse_guid_str(&s), Some(g));
+        assert_eq!(parse_guid_str("11223344-5566-7788-99aa-bbccddeeff00"), Some(g));
+        assert_eq!(parse_guid_bytes(&raw[..15]), None);
+        assert_eq!(parse_guid_str("not-a-guid"), None);
+
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&raw);
+        blob.extend_from_slice(&[1, 0, 0, 0, 2, 0, 3, 0, 4, 5, 6, 7, 8, 9, 10, 11]);
+        blob.extend_from_slice(&[0xAA, 0xBB]); // trailing partial bytes ignored safely
+        let list = parse_virtual_desktop_ids(&blob);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0], g);
+        assert_eq!(format_guid(&list[1]), "{00000001-0002-0003-0405-060708090A0B}");
     }
 }

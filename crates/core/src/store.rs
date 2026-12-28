@@ -155,9 +155,13 @@ pub struct OwnEvent {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ScreenTime {
     /// Day → app → seconds.
     pub days: BTreeMap<String, BTreeMap<String, i64>>,
+    /// Day → completed focus session minutes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub focus_minutes: BTreeMap<String, i64>,
 }
 
 fn day_key_buf(day: Date, buf: &mut [u8; 10]) -> Option<&str> {
@@ -224,6 +228,50 @@ impl ScreenTime {
         v.truncate(n);
         v
     }
+    pub fn record_focus(&mut self, day: Date, minutes: i64) {
+        if minutes <= 0 {
+            return;
+        }
+        let mut buf = [0u8; 10];
+        if let Some(day_str) = day_key_buf(day, &mut buf) {
+            if let Some(v) = self.focus_minutes.get_mut(day_str) {
+                *v += minutes;
+            } else {
+                self.focus_minutes.insert(day_str.to_string(), minutes);
+            }
+        } else {
+            *self.focus_minutes.entry(day.key()).or_default() += minutes;
+        }
+        let oldest_day = day.add(-60);
+        let mut old_buf = [0u8; 10];
+        if let Some(oldest) = day_key_buf(oldest_day, &mut old_buf) {
+            while self.focus_minutes.first_key_value().is_some_and(|(k, _)| k.as_str() < oldest) {
+                self.focus_minutes.pop_first();
+            }
+        } else {
+            let oldest = oldest_day.key();
+            self.focus_minutes.retain(|k, _| *k >= oldest);
+        }
+    }
+    pub fn focus_on(&self, day: Date) -> i64 {
+        let mut buf = [0u8; 10];
+        let Some(k) = day_key_buf(day, &mut buf) else {
+            return self.focus_minutes.get(&day.key()).copied().unwrap_or(0);
+        };
+        self.focus_minutes.get(k).copied().unwrap_or(0)
+    }
+    pub fn total_focus(&self) -> i64 {
+        self.focus_minutes.values().sum()
+    }
+    pub fn focus_streak(&self, today: Date) -> u32 {
+        let mut cur = if self.focus_on(today) > 0 { today } else { today.add(-1) };
+        let mut streak = 0u32;
+        while streak < 366 && self.focus_on(cur) > 0 {
+            streak += 1;
+            cur = cur.add(-1);
+        }
+        streak
+    }
 }
 
 #[cfg(test)]
@@ -287,6 +335,12 @@ mod tests {
         s.add(d, "Edge", 60);
         assert_eq!((s.total(d), s.top(d, 1)), (210, vec![("Edge".into(), 120)]));
         assert_eq!(s.days.len(), 1);
+        s.record_focus(d.add(-2), 25);
+        s.record_focus(d.add(-1), 25);
+        s.record_focus(d, 50);
+        assert_eq!(s.focus_on(d), 50);
+        assert_eq!(s.total_focus(), 100);
+        assert_eq!(s.focus_streak(d), 3);
     }
     #[test]
     fn write_atomic_handles_bare_relative_filename() {

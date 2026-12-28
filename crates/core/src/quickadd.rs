@@ -156,6 +156,115 @@ pub fn duration(text: &str) -> Option<i64> {
 }
 const DAY_MAX: i64 = 86_400;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuickTime {
+    Timer { secs: i64, label: String },
+    RelativeReminder { secs: i64, text: String },
+    Alarm { minutes: i64, text: String, next_day: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedReminder {
+    pub kind: QuickTime,
+    pub title: String,
+    pub trigger_in_secs: i64,
+    pub target_minutes: Option<i64>,
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
+}
+
+fn extract_leading_duration(rest: &str) -> Option<(i64, String)> {
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    if toks.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, i64)> = None;
+    for end in 1..=toks.len().min(4) {
+        let joined = toks[..end].join(" ");
+        if let Some(secs) = duration(&joined) {
+            best = Some((end, secs));
+        }
+    }
+    let (used, secs) = best?;
+    let label = toks[used..].join(" ").trim().to_string();
+    Some((secs, label))
+}
+
+fn extract_leading_time(rest: &str) -> Option<(i64, String)> {
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    if toks.is_empty() {
+        return None;
+    }
+    if let Some(next) = toks.get(1).map(|t| t.to_ascii_lowercase()).filter(|t| t == "am" || t == "pm") {
+        if let Some(m) = time(&format!("{}{next}", toks[0])) {
+            return Some((m, toks[2..].join(" ").trim().to_string()));
+        }
+    }
+    let m = time(toks[0])?;
+    Some((m, toks[1..].join(" ").trim().to_string()))
+}
+
+fn alarm_delta_secs(target_mins: i64, now_minutes: i64) -> (i64, bool) {
+    let now_m = now_minutes.rem_euclid(1440);
+    if target_mins > now_m {
+        ((target_mins - now_m) * 60, false)
+    } else {
+        ((1440 - now_m + target_mins) * 60, true)
+    }
+}
+
+/// Parses natural-language timers, relative reminders, and wall-clock alarms:
+/// `"timer 15m pasta"`, `"remind me in 20m check oven"`, `"remind me at 16:30 call Alex"`, `"alarm 7:30am"`.
+pub fn parse_quick_time(input: &str, now_minutes: i64) -> Option<ParsedReminder> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    // 1) Timers: "timer 15m pasta", "minutnik 10m"
+    if let Some(rest) = strip_prefix_ci(s, "timer ").or_else(|| strip_prefix_ci(s, "minutnik ")) {
+        let (secs, label) = extract_leading_duration(rest.trim())?;
+        let title = if label.is_empty() { "Timer".to_string() } else { label.clone() };
+        return Some(ParsedReminder { kind: QuickTime::Timer { secs, label }, title, trigger_in_secs: secs, target_minutes: None });
+    }
+
+    // 2) Relative reminders: "remind me in 20m check oven", "przypomnij mi za 20m ..."
+    if let Some(rest) =
+        strip_prefix_ci(s, "remind me in ").or_else(|| strip_prefix_ci(s, "remind in ")).or_else(|| strip_prefix_ci(s, "przypomnij mi za ")).or_else(|| strip_prefix_ci(s, "przypomnij za "))
+    {
+        let (secs, text) = extract_leading_duration(rest.trim())?;
+        let title = if text.is_empty() { "Reminder".to_string() } else { text.clone() };
+        return Some(ParsedReminder { kind: QuickTime::RelativeReminder { secs, text: title.clone() }, title, trigger_in_secs: secs, target_minutes: None });
+    }
+
+    // 3) Wall-clock reminders: "remind me at 16:30 call Alex", "przypomnij o 16:30 ..."
+    if let Some(rest) = strip_prefix_ci(s, "remind me at ")
+        .or_else(|| strip_prefix_ci(s, "remind at "))
+        .or_else(|| strip_prefix_ci(s, "przypomnij mi o "))
+        .or_else(|| strip_prefix_ci(s, "przypomnij o "))
+        .or_else(|| strip_prefix_ci(s, "remind me "))
+        .or_else(|| strip_prefix_ci(s, "przypomnij mi "))
+    {
+        let (minutes, text) = extract_leading_time(rest.trim())?;
+        let (trigger_in_secs, next_day) = alarm_delta_secs(minutes, now_minutes);
+        let title = if text.is_empty() { "Reminder".to_string() } else { text.clone() };
+        return Some(ParsedReminder { kind: QuickTime::Alarm { minutes, text: title.clone(), next_day }, title, trigger_in_secs, target_minutes: Some(minutes) });
+    }
+
+    // 4) Alarms: "alarm 7:30am", "budzik 7:30"
+    if let Some(rest) = strip_prefix_ci(s, "alarm ").or_else(|| strip_prefix_ci(s, "budzik ")) {
+        let (minutes, text) = extract_leading_time(rest.trim())?;
+        let (trigger_in_secs, next_day) = alarm_delta_secs(minutes, now_minutes);
+        let title = if text.is_empty() { "Alarm".to_string() } else { text.clone() };
+        return Some(ParsedReminder { kind: QuickTime::Alarm { minutes, text: title.clone(), next_day }, title, trigger_in_secs, target_minutes: Some(minutes) });
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,5 +307,24 @@ mod tests {
         ] {
             assert_eq!(duration(s).unwrap_or(0), v, "{s}");
         }
+    }
+
+    #[test]
+    fn parses_natural_language_timers_reminders_and_alarms() {
+        let now_14_00 = 14 * 60;
+        let t1 = parse_quick_time("timer 15m pasta", now_14_00).unwrap();
+        assert_eq!(t1.kind, QuickTime::Timer { secs: 900, label: "pasta".into() });
+        assert_eq!(t1.trigger_in_secs, 900);
+
+        let t2 = parse_quick_time("remind me in 20m check oven", now_14_00).unwrap();
+        assert_eq!(t2.kind, QuickTime::RelativeReminder { secs: 1200, text: "check oven".into() });
+
+        let t3 = parse_quick_time("remind me at 16:30 call Alex", now_14_00).unwrap();
+        assert_eq!(t3.kind, QuickTime::Alarm { minutes: 16 * 60 + 30, text: "call Alex".into(), next_day: false });
+        assert_eq!(t3.trigger_in_secs, 150 * 60);
+
+        let t4 = parse_quick_time("alarm 7:30am", now_14_00).unwrap();
+        assert_eq!(t4.kind, QuickTime::Alarm { minutes: 7 * 60 + 30, text: "Alarm".into(), next_day: true });
+        assert_eq!(t4.target_minutes, Some(7 * 60 + 30));
     }
 }

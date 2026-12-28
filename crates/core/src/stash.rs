@@ -48,6 +48,106 @@ pub struct Picture {
     pub shot: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transform {
+    PlainText,
+    TrimFlatten,
+    PrettyJson,
+    ExtractUrls,
+    UpperLower,
+}
+
+impl Transform {
+    pub const ALL: [Transform; 5] = [Transform::PlainText, Transform::TrimFlatten, Transform::PrettyJson, Transform::ExtractUrls, Transform::UpperLower];
+}
+
+pub fn transform_text(s: &str, t: Transform) -> String {
+    match t {
+        Transform::PlainText => s.replace("\r\n", "\n"),
+        Transform::TrimFlatten => s.split_whitespace().collect::<Vec<_>>().join(" "),
+        Transform::PrettyJson => serde_json::from_str::<serde_json::Value>(s.trim()).and_then(|v| serde_json::to_string_pretty(&v)).unwrap_or_else(|_| s.to_string()),
+        Transform::ExtractUrls => {
+            let mut urls = Vec::new();
+            for tok in s.split_whitespace() {
+                let clean = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';' | '.'));
+                if (clean.starts_with("https://") || clean.starts_with("http://")) && !urls.iter().any(|u| u == clean) {
+                    urls.push(clean.to_string());
+                }
+            }
+            if urls.is_empty() {
+                s.to_string()
+            } else {
+                urls.join("\n")
+            }
+        }
+        Transform::UpperLower => {
+            let letters: Vec<char> = s.chars().filter(|c| c.is_alphabetic()).collect();
+            let mostly_upper = !letters.is_empty() && letters.iter().filter(|c| c.is_uppercase()).count() * 2 >= letters.len();
+            if mostly_upper {
+                s.to_lowercase()
+            } else {
+                s.to_uppercase()
+            }
+        }
+    }
+}
+
+/// Detects OTP codes and password-manager/API high-entropy secrets that should never persist to disk.
+pub fn looks_sensitive(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 256 {
+        return false;
+    }
+    // 6-digit OTP or "123-456" / "123 456"
+    if t.len() == 6 && t.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if t.len() == 7 && (t.as_bytes()[3] == b'-' || t.as_bytes()[3] == b' ') && t[..3].bytes().all(|b| b.is_ascii_digit()) && t[4..].bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    // Known secret/token headers and prefixes.
+    const PREFIXES: [&str; 12] = ["sk-", "sk_live_", "pk_live_", "ghp_", "gho_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "AIza", "AKIA", "Bearer "];
+    if PREFIXES.iter().any(|p| t.starts_with(p)) || t.contains("-----BEGIN ") && t.contains("PRIVATE KEY-----") {
+        return true;
+    }
+    // Single-line high-entropy secret (e.g. generated password), excluding URLs, paths, and #hex.
+    if t.contains(char::is_whitespace) || t.starts_with("http://") || t.starts_with("https://") || t.contains(":\\") || t.starts_with('#') {
+        return false;
+    }
+    if t.len() >= 14 {
+        let has_lower = t.chars().any(|c| c.is_ascii_lowercase());
+        let has_upper = t.chars().any(|c| c.is_ascii_uppercase());
+        let has_digit = t.chars().any(|c| c.is_ascii_digit());
+        let has_sym = t.chars().any(|c| !c.is_ascii_alphanumeric());
+        let classes = has_lower as u8 + has_upper as u8 + has_digit as u8 + has_sym as u8;
+        if classes >= 3 {
+            // Shannon entropy check to reject simple camelCase words like "MySpecialApp12".
+            let mut freq = [0usize; 128];
+            let mut count = 0usize;
+            for b in t.bytes() {
+                if (b as usize) < 128 {
+                    freq[b as usize] += 1;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let entropy: f64 = freq
+                    .iter()
+                    .filter(|&&c| c > 0)
+                    .map(|&c| {
+                        let p = c as f64 / count as f64;
+                        -p * p.log2()
+                    })
+                    .sum();
+                if entropy >= 3.2 || (has_sym && entropy >= 2.8) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StashItem {
     pub id: u64,
@@ -56,13 +156,21 @@ pub struct StashItem {
     pub kind: StashKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<Picture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(skip)]
+    pub sensitive: bool,
+    #[serde(skip)]
+    pub expires_at: Option<i64>,
+    #[serde(skip)]
+    pub revealed: bool,
     #[serde(skip)]
     pub(crate) folded: String,
 }
 
 impl PartialEq for StashItem {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.at == other.at && self.pinned == other.pinned && self.kind == other.kind && self.picture == other.picture
+        self.id == other.id && self.at == other.at && self.pinned == other.pinned && self.folder == other.folder && self.kind == other.kind && self.picture == other.picture
     }
 }
 
@@ -114,6 +222,14 @@ impl StashItem {
         let head: String = t.trim_start().chars().take(400).collect();
         head.split_whitespace().collect::<Vec<_>>().join(" ")
     }
+    /// Masked preview for sensitive items until explicitly revealed.
+    pub fn display_preview(&self) -> String {
+        if self.sensitive && !self.revealed {
+            "••••••••".to_string()
+        } else {
+            self.line()
+        }
+    }
     pub fn is(&self, s: Sort) -> bool {
         match s {
             Sort::All => true,
@@ -133,6 +249,11 @@ impl StashItem {
         let push_folded = |out: &mut String, s: &str| {
             out.extend(s.chars().map(fold));
         };
+        if self.sensitive {
+            out.push_str("sensitive\n");
+            push_folded(&mut out, tr("Sensitive"));
+            return out;
+        }
         match &self.kind {
             StashKind::Text(t) => {
                 out.extend(t.chars().take(FAR).map(fold));
@@ -151,6 +272,10 @@ impl StashItem {
                 push_folded(&mut out, tr("Code"));
             }
             StashKind::Image(_) => {}
+        }
+        if let Some(folder) = &self.folder {
+            out.push('\n');
+            push_folded(&mut out, folder);
         }
         if self.face().is_some() {
             out.push_str("\npicture\n");
@@ -217,10 +342,23 @@ pub fn is_shot(program: &str, keys: Option<u64>) -> bool {
     TAKERS.iter().any(|t| p.starts_with(t)) || HELPERS.contains(&p) && keys.is_some_and(|s| s <= 60)
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default)]
 pub struct Stash {
     pub items: Vec<StashItem>,
     next: u64,
+}
+
+impl Serialize for Stash {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Raw<'a> {
+            items: Vec<&'a StashItem>,
+            next: u64,
+        }
+        // Sensitive and expiring ephemeral items MUST NEVER persist to stash.json.
+        let items: Vec<&StashItem> = self.items.iter().filter(|i| !i.sensitive && i.expires_at.is_none()).collect();
+        Raw { items, next: self.next }.serialize(serializer)
+    }
 }
 
 impl<'de> Deserialize<'de> for Stash {
@@ -245,6 +383,7 @@ impl Stash {
     /// How many are kept, not counting pinned ones: pictures, and everything else.
     pub const PICTURES: usize = 60;
     pub const OTHERS: usize = 150;
+    pub const SENSITIVE_TTL_SECS: i64 = 60;
     /// How much all of them may take.
     const PICTURE_BYTES: u64 = 400_000_000;
     const TEXT_BYTES: u64 = 1_500_000;
@@ -264,25 +403,71 @@ impl Stash {
         let Some(item) = self.items.iter_mut().find(|i| i.id == id) else {
             return false;
         };
+        if item.sensitive || item.expires_at.is_some() {
+            return false;
+        }
         item.pinned = pinned;
         item.hydrate();
         true
     }
 
+    pub fn set_folder(&mut self, id: u64, folder: Option<String>) -> bool {
+        let Some(item) = self.items.iter_mut().find(|i| i.id == id) else {
+            return false;
+        };
+        let clean = folder.map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
+        item.folder = clean;
+        item.hydrate();
+        true
+    }
+
+    pub fn folders(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.items.iter().filter_map(|i| i.folder.clone()).collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    pub fn reveal(&mut self, id: u64, revealed: bool) -> bool {
+        let Some(item) = self.items.iter_mut().find(|i| i.id == id) else {
+            return false;
+        };
+        item.revealed = revealed;
+        true
+    }
+
+    pub fn sweep_expired(&mut self, now: i64) -> Vec<String> {
+        let (gone, keep) = std::mem::take(&mut self.items).into_iter().partition(|i| i.expires_at.is_some_and(|exp| now >= exp));
+        self.items = keep;
+        images(&gone)
+    }
+
     /// The same thing copied again moves up. Returns image files that fell out.
     pub fn push(&mut self, kind: StashKind, at: i64, picture: Option<Picture>) -> Vec<String> {
+        self.push_with_privacy(kind, at, picture, false)
+    }
+
+    /// Inserts an item while marking clipboard-privacy or OTP/password secrets as ephemeral (60s TTL, never saved).
+    pub fn push_with_privacy(&mut self, kind: StashKind, at: i64, picture: Option<Picture>, privacy_flag: bool) -> Vec<String> {
         let max_id = self.items.iter().map(|i| i.id).max().unwrap_or(0);
         if self.next < max_id {
             self.next = max_id;
         }
+        let is_sensitive = privacy_flag || matches!(&kind, StashKind::Text(t) if looks_sensitive(t));
         let mut new = match self.items.iter().position(|x| x.kind == kind) {
             Some(i) => self.items.remove(i),
             None => {
                 self.next += 1;
-                StashItem { id: self.next, at, pinned: false, kind, picture: None, folded: String::new() }
+                StashItem { id: self.next, at, pinned: false, kind, picture: None, folder: None, sensitive: false, expires_at: None, revealed: false, folded: String::new() }
             }
         };
         new.at = at;
+        if is_sensitive {
+            new.sensitive = true;
+            new.expires_at = Some(at + Self::SENSITIVE_TTL_SECS);
+            new.pinned = false;
+            new.revealed = false;
+        }
         if let Some(p) = picture {
             new.picture = Some(Picture { shot: p.shot || new.shot(), ..p });
         }
@@ -335,6 +520,10 @@ impl Stash {
     }
     /// What fits a query, pinned ones first, then the newest. Every word has to be in there somewhere.
     pub fn find(&self, query: &str, sort: Sort) -> Vec<u64> {
+        self.find_in_folder(query, sort, None)
+    }
+
+    pub fn find_in_folder(&self, query: &str, sort: Sort, folder: Option<&str>) -> Vec<u64> {
         let folded_query = fold_str(query);
         let words: Vec<&str> = folded_query.split_whitespace().collect();
         let mut pinned_ids = Vec::new();
@@ -342,6 +531,11 @@ impl Stash {
         for item in &self.items {
             if !item.is(sort) {
                 continue;
+            }
+            if let Some(f) = folder {
+                if item.folder.as_deref() != Some(f) {
+                    continue;
+                }
             }
             if !words.is_empty() {
                 let hay = item.words();
@@ -462,7 +656,7 @@ mod tests {
     }
     #[test]
     fn knows_what_it_is() {
-        let of = |k| StashItem { id: 1, at: 0, pinned: false, kind: k, picture: None, folded: String::new() };
+        let of = |k| StashItem { id: 1, at: 0, pinned: false, kind: k, picture: None, folder: None, sensitive: false, expires_at: None, revealed: false, folded: String::new() };
         assert_eq!(of(text(" https://a.example/x \n")).link(), Some("https://a.example/x"));
         assert_eq!(of(text("see https://a.example/x")).link(), None);
         assert!(of(text("#7aa2f7")).color().is_some() && of(text("#7aa2f")).color().is_none() && of(text("#general")).color().is_none());
@@ -508,5 +702,47 @@ mod tests {
         assert!(s.pin(top_id, true));
         assert!(s.items[0].pinned);
         assert_eq!(s.find("zolc 999", Sort::All), [top_id]);
+    }
+
+    #[test]
+    fn transforms_sensitive_exclusion_expiry_and_folders() {
+        assert_eq!(transform_text("  hello \r\n\t world  ", Transform::TrimFlatten), "hello world");
+        assert_eq!(transform_text("{\"a\":1,\"b\":2}", Transform::PrettyJson), "{\n  \"a\": 1,\n  \"b\": 2\n}");
+        assert_eq!(transform_text("visit https://sheen.dev and http://example.org/x.", Transform::ExtractUrls), "https://sheen.dev\nhttp://example.org/x");
+        assert_eq!(transform_text("hello", Transform::UpperLower), "HELLO");
+        assert_eq!(transform_text("HELLO", Transform::UpperLower), "hello");
+
+        assert!(looks_sensitive("482910"));
+        assert!(looks_sensitive("482-910"));
+        assert!(looks_sensitive("ghp_1234567890abcdefABCDEF"));
+        assert!(looks_sensitive("xK9#mP2$vL8@qR4!"));
+        assert!(!looks_sensitive("https://example.com/plan"));
+        assert!(!looks_sensitive("#7aa2f7"));
+        assert!(!looks_sensitive("hello world"));
+
+        let mut s = Stash::default();
+        s.push(text("keep me"), 100, None);
+        let keep_id = s.items[0].id;
+        s.set_folder(keep_id, Some("Work".into()));
+        assert_eq!(s.folders(), vec!["Work".to_string()]);
+        assert_eq!(s.find_in_folder("", Sort::All, Some("Work")), vec![keep_id]);
+
+        s.push_with_privacy(text("my-secret-password"), 100, None, true);
+        let sec_id = s.items[0].id;
+        assert!(s.items[0].sensitive);
+        assert_eq!(s.items[0].display_preview(), "••••••••");
+        assert!(s.reveal(sec_id, true));
+        assert_eq!(s.items[0].display_preview(), "my-secret-password");
+
+        // Serialization MUST omit sensitive/expiring items.
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("keep me"));
+        assert!(!json.contains("my-secret-password"));
+
+        // Sweep removes expired items at t >= 160.
+        s.sweep_expired(159);
+        assert!(s.get(sec_id).is_some());
+        s.sweep_expired(160);
+        assert!(s.get(sec_id).is_none());
     }
 }

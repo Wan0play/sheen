@@ -24,6 +24,7 @@ const MAX_NAMES: usize = 512;
 
 /// Something that can be shown in a piece of glass.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // Variants constructed by M5 views
 pub enum What {
     Island(Island),
     Home,
@@ -47,6 +48,9 @@ pub enum What {
     Tip(String),
     Settings(Page),
     Welcome(u8),
+    Customize,
+    Shortcuts,
+    Shelf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +104,7 @@ pub enum Tab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[allow(dead_code)] // Variants constructed by M5 views
 pub enum Field {
     Search,
     Todo,
@@ -116,6 +121,9 @@ pub enum Field {
     Filter,
     /// The search in what was copied.
     Clips,
+    SettingsSearch,
+    ProfileName,
+    Reminder,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -143,6 +151,7 @@ pub type Change = Rc<dyn Fn(&mut Config)>;
 
 /// What happens when something is clicked.
 #[derive(Clone)]
+#[allow(dead_code)] // Variants constructed by M5 views
 pub enum Act {
     None,
     Open(What),
@@ -225,6 +234,78 @@ pub enum Act {
     ColorPicker,
     Quit,
     RestartExplorer,
+    // F1: Command palette & system commands
+    RestoreTaskbar,
+    ToggleHdr,
+    ToggleDnd,
+    EmptyRecycleBin,
+    SleepIn(i64),
+    // F2: Window snapping & virtual desktops
+    Snap(isize, sheen_core::layout::SnapZone),
+    SwitchDesktop(usize),
+    NewDesktop,
+    CloseDesktop,
+    MoveToDesktop(isize, String),
+    // F4: Per-app audio routing, mic mute & hidden/favorite devices
+    RouteApp {
+        pid: u32,
+        device_id: String,
+    },
+    ToggleMicMute,
+    HideAudio(String),
+    FavoriteAudio(String),
+    // F5: Clipboard transforms, reveal & folders
+    PasteTransform(u64, sheen_core::stash::Transform),
+    StashReveal(u64),
+    StashFolder(u64, Option<String>),
+    ClipFolder(Option<String>),
+    // F7: Keep Awake, refresh rate & display topology
+    KeepAwake(KeepAwakeMode),
+    SetRefreshRate(u32),
+    SetDisplayTopology(os::power::DisplayTopology),
+    // F8: Focus session
+    FocusSession(i64),
+    // F9: Media player selection & pinning
+    PinPlayer(Option<String>),
+    SelectPlayer(String),
+    // F10: Profiles
+    ApplyProfile(String),
+    SaveProfile(String),
+    DeleteProfile(String),
+    // E1: Bar customization
+    CustomizeToggle,
+    BarAddIsland(Island),
+    BarRemoveIsland(Island),
+    BarReorderIsland(usize, usize),
+    BarResetLayout,
+    // E2: Settings search & reset
+    ResetSettingsPage(Page),
+    JumpSetting(Page, String),
+    // E3: Look presets
+    ApplyLookPreset(usize),
+    // E4: Hotkey recording & reset
+    RecordHotkey(Option<String>),
+    ResetHotkeys,
+    // E5: Revert countdown & shell health/backup
+    ConfirmChange,
+    RevertChange,
+    ExportBackup,
+    ImportBackup,
+    ClearIconCache,
+    RerunTour,
+    // E7: Drop shelf
+    ShelfRemove(u64),
+    ShelfClear,
+    // E8: Reminders & scheduled sleep
+    AddReminder(String, i64),
+    SnoozeReminder(u64, u32),
+    DismissReminder(u64),
+    CancelSleep,
+    // E9: City detect
+    DetectCity,
+    // E10: Contextual tips
+    DismissTip(String),
+    DisableAllTips,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -232,6 +313,70 @@ pub enum IconRef {
     Glyph(char),
     App(String),
     File(String),
+    Swatch(Color),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Variants constructed by M5 views
+pub enum KeepAwakeMode {
+    Off,
+    Mins(u32),
+    Indefinite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeepAwake {
+    pub mode: KeepAwakeMode,
+    pub until: Option<Instant>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShelfKind {
+    Files(Vec<String>),
+    Image(String, Option<Arc<Pixels>>),
+    Text(String),
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // Fields read by M5 views
+pub struct ShelfItem {
+    pub id: u64,
+    pub label: String,
+    pub kind: ShelfKind,
+    pub added: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reminder {
+    pub id: u64,
+    pub title: String,
+    pub at: i64,
+}
+
+#[derive(Clone)]
+#[allow(dead_code)] // Fields read by M5 views
+pub struct PendingRevert {
+    pub label: String,
+    pub until: Instant,
+    pub prev: Config,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // Variants read/constructed by M5 views
+pub enum AiProviderStatus {
+    Connected,
+    NeedsSignIn,
+    #[default]
+    NotInstalled,
+    Offline,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AiStatus {
+    pub claude: AiProviderStatus,
+    pub codex: AiProviderStatus,
+    pub antigravity: AiProviderStatus,
+    pub t3: AiProviderStatus,
 }
 
 #[derive(Clone)]
@@ -441,6 +586,33 @@ pub struct State {
     pub read_topics: Cell<u32>,
     /// Preserved scroll offset for the Settings navigation sidebar when overflowing.
     pub nav_scroll: Cell<f32>,
+
+    // V1.2 state extensions (F2, F5, F7, F8, F9, F10, E1, E4, E5, E7, E8, E9, E10)
+    pub desktops: Vec<os::wins::VirtualDesktop>,
+    pub keep_awake: Option<KeepAwake>,
+    pub display_rates: Vec<os::power::DisplayMode>,
+    pub focus_mode: bool,
+    pub prev_dnd: Option<bool>,
+    pub pinned_player: Option<String>,
+    pub media_hover_secs: Option<f64>,
+    pub pill_hover: bool,
+    pub manual_profile_override: bool,
+    pub last_auto_trigger: Option<String>,
+    pub clip_folder: Option<String>,
+    pub stash_revealed: HashSet<u64>,
+    pub customize: bool,
+    pub recording_hotkey: Option<String>,
+    pub pending_revert: Option<PendingRevert>,
+    pub shelf: Vec<ShelfItem>,
+    pub next_shelf_id: u64,
+    pub reminders: Vec<Reminder>,
+    pub fired_reminders: Vec<Reminder>,
+    pub next_reminder_id: u64,
+    pub sleep_at: Option<Instant>,
+    pub city_detecting: bool,
+    pub ics_status: Vec<(String, Result<usize, String>)>,
+    pub ai_status: AiStatus,
+    pub active_tip: Option<(String, String)>,
 }
 
 impl State {
@@ -529,6 +701,37 @@ impl State {
             tasks_everywhere: false,
             read_topics: Cell::new(0),
             nav_scroll: Cell::new(0.0),
+            desktops: vec![],
+            keep_awake: None,
+            display_rates: vec![],
+            focus_mode: false,
+            prev_dnd: None,
+            pinned_player: None,
+            media_hover_secs: None,
+            pill_hover: false,
+            manual_profile_override: false,
+            last_auto_trigger: None,
+            clip_folder: None,
+            stash_revealed: Default::default(),
+            customize: false,
+            recording_hotkey: None,
+            pending_revert: None,
+            shelf: vec![],
+            next_shelf_id: 1,
+            reminders: vec![],
+            fired_reminders: vec![],
+            next_reminder_id: 1,
+            sleep_at: None,
+            city_detecting: false,
+            ics_status: vec![],
+            ai_status: AiStatus::default(),
+            active_tip: None,
+        }
+    }
+
+    pub fn maybe_show_tip(&mut self, id: &str, text: &str) {
+        if self.cfg.general.tips_enabled && !self.cfg.has_seen_tip(id) && self.active_tip.is_none() {
+            self.active_tip = Some((id.into(), text.into()));
         }
     }
 
@@ -763,7 +966,7 @@ mod tests {
     fn a_holiday_lasts_all_day() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None });
         let d = Date::new(2026, 12, 24);
-        st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true }];
+        st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true, join_url: None }];
         for day in [d, d.add(1)] {
             let v = st.agenda(day);
             assert_eq!((v.len(), v[0].0, v[0].1), (1, day.at(0), day.add(1).at(0)));

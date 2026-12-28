@@ -199,6 +199,7 @@ pub struct Ui<'a> {
     pub m: &'a mut Memory,
     pub p: &'a Palette,
     pub size: (f32, f32),
+    pub scale: f32,
     pub out: Out,
     /// False for everything below an open menu or sheet.
     pub live: bool,
@@ -236,7 +237,11 @@ pub struct Typed {
 
 impl<'a> Ui<'a> {
     pub fn new(c: &'a mut dyn Canvas, i: &'a Input, m: &'a mut Memory, p: &'a Palette, size: (f32, f32)) -> Self {
-        Ui { c, i, m, p, size, out: Out::default(), live: true, clips: vec![] }
+        Ui { c, i, m, p, size, scale: 1.0, out: Out::default(), live: true, clips: vec![] }
+    }
+    pub fn with_scale(mut self, scale: f32) -> Self {
+        self.scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        self
     }
 
     // Motion.
@@ -366,9 +371,32 @@ impl<'a> Ui<'a> {
             self.lit(r, q, 0.9);
         }
     }
+    /// Physical-pixel-snapped 1 px inner top specular sheen clipped cleanly inside the card corner inset.
+    pub fn top_sheen(&mut self, r: Rect, radius: f32) {
+        if r.w <= 2.0 || r.h <= 2.0 {
+            return;
+        }
+        let s = if self.scale.is_finite() && self.scale > 0.0 { self.scale } else { 1.0 };
+        let px = 1.0 / s;
+        let snap = |v: f32| (v * s).round() / s;
+        let x0 = snap(r.x);
+        let y0 = snap(r.y);
+        let w = (snap(r.right()) - x0).max(px);
+        let sheen = Color::WHITE.alpha(if self.p.dark { 0.085 } else { 0.62 });
+        let rad = radius.clamp(0.0, (w * 0.5).min(r.h * 0.5));
+        let band_h = if rad > 1.0 { (rad * 0.42).max(px * 1.5).min(r.h) } else { px.min(r.h) };
+        self.clip(rect(x0, y0, w, band_h));
+        if rad > 1.0 {
+            self.c.stroke(rect(x0, y0, w, r.h), rad, px, sheen);
+        } else {
+            self.c.fill(rect(x0, y0, w, px), 0.0, sheen);
+        }
+        self.unclip();
+    }
     /// The same plate that everything in the panels of the bar lies on.
     pub fn card(&mut self, r: Rect, radius: f32) {
         self.c.fill(r, radius, self.p.card);
+        self.top_sheen(r, radius);
         self.lit(r, radius, 0.4);
     }
     pub fn lit(&mut self, r: Rect, radius: f32, strength: f32) {
@@ -400,6 +428,9 @@ impl<'a> Ui<'a> {
         if a > 0.004 {
             let c = self.p.glow;
             self.c.fill(r, radius, c.alpha(c.a * 1.35 * a));
+            if on {
+                self.top_sheen(r, radius);
+            }
         }
     }
     pub fn icon_button(&mut self, name: &str, r: Rect, glyph: char, tip: &str, on: bool) -> bool {
@@ -429,6 +460,9 @@ impl<'a> Ui<'a> {
         };
         self.c.fill(b, 11.0, fill);
         self.c.stroke(b, 11.0, 1.0, Color::WHITE.alpha(0.07));
+        if on {
+            self.top_sheen(b, 11.0);
+        }
         self.lit(b, 11.0, 0.6);
         self.say_mid(label, b, 13.0, 600, text);
         h.click
@@ -1078,5 +1112,71 @@ mod tests {
             i.now += 0.016;
         }
         assert!(menu.scroll.to > 0.0, "keyboard navigation down must scroll overflowing menu");
+    }
+
+    #[test]
+    fn card_and_active_controls_emit_snapped_top_specular_sheen() {
+        use crate::canvas::Picture;
+        use std::sync::Arc;
+        #[derive(Default)]
+        struct Rec {
+            clips: Vec<Rect>,
+            unclips: usize,
+            strokes: Vec<(Rect, f32, f32, Color)>,
+            fills: Vec<(Rect, f32, Color)>,
+        }
+        impl Canvas for Rec {
+            fn fill(&mut self, r: Rect, rad: f32, c: Color) {
+                self.fills.push((r, rad, c));
+            }
+            fn gradient(&mut self, _: Rect, _: f32, _: &[(f32, Color)], _: bool) {}
+            fn stroke(&mut self, r: Rect, rad: f32, w: f32, c: Color) {
+                self.strokes.push((r, rad, w, c));
+            }
+            fn rim(&mut self, _: Rect, _: f32, _: f32, _: &[(f32, Color)]) {}
+            fn light(&mut self, _: Rect, _: f32, _: (f32, f32), _: f32, _: Color, _: f32) {}
+            fn circle(&mut self, _: f32, _: f32, _: f32, _: Color) {}
+            fn arc(&mut self, _: f32, _: f32, _: f32, _: f32, _: (f32, f32), _: Color) {}
+            fn chart(&mut self, _: Rect, _: &[f32], _: f32, _: Color, _: bool) {}
+            fn text(&mut self, _: &str, _: Rect, _: Text) {}
+            fn paragraph(&mut self, _: &str, _: Rect, _: Text) {}
+            fn measure(&self, s: &str, size: f32, _: u16) -> f32 {
+                s.chars().count() as f32 * size * 0.5
+            }
+            fn char_at(&self, _: &str, _: f32, _: u16, _: f32) -> usize {
+                0
+            }
+            fn icon(&mut self, _: char, _: Rect, _: f32, _: Color) {}
+            fn picture(&mut self, _: &Arc<Picture>, _: Rect, _: f32, _: f32, _: bool) {}
+            fn clip(&mut self, r: Rect) {
+                self.clips.push(r);
+            }
+            fn unclip(&mut self) {
+                self.unclips += 1;
+            }
+            fn layer(&mut self, _: f32) {}
+            fn unlayer(&mut self) {}
+        }
+
+        for (dark, want_alpha, scale) in [(true, 0.085f32, 1.5f32), (false, 0.62f32, 1.25f32)] {
+            let p = Palette::new(dark, Color::from_hsl(210.0, 0.7, 0.6), 0.2);
+            let mut mem = Memory::default();
+            let mut rec = Rec::default();
+            let i = Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() };
+            {
+                let mut ui = Ui::new(&mut rec, &i, &mut mem, &p, (500.0, 400.0)).with_scale(scale);
+                ui.card(rect(10.3, 20.3, 200.0, 120.0), 16.0);
+                ui.button("act_btn", rect(20.0, 160.0, 100.0, 32.0), "Go", true, true);
+                ui.glow(id("act_glow"), rect(20.0, 210.0, 100.0, 32.0), 10.0, Hit::default(), true);
+            }
+            assert_eq!(rec.clips.len(), rec.unclips);
+            assert_eq!(rec.clips.len(), 3, "card, active button, and active glow each clip top sheen");
+            let px = 1.0 / scale;
+            let sheen_strokes: Vec<_> = rec.strokes.iter().filter(|(_, _, w, c)| (*w - px).abs() < 1e-5 && (c.a - want_alpha).abs() < 1e-4 && c.r == 1.0 && c.g == 1.0 && c.b == 1.0).collect();
+            assert_eq!(sheen_strokes.len(), 3, "expected 3 snapped 1px top sheen strokes at scale {scale}");
+            // Verify physical-pixel snapping of the card's y coordinate (20.3 * 1.5 = 30.45 -> 30 / 1.5 = 20.0).
+            assert!((rec.clips[0].y * scale - (rec.clips[0].y * scale).round()).abs() < 1e-4);
+            assert!(rec.clips[0].h < 16.0, "sheen clip must stay inside the top corner inset");
+        }
     }
 }

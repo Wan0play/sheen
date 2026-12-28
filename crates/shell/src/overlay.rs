@@ -9,6 +9,7 @@ use crate::win;
 use sheen_compose::parts::{Frame, Lens};
 use sheen_compose::play::{Away, Carrier, Held, Touch};
 use sheen_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer, Thumbs};
+use sheen_core::color::Color;
 use sheen_core::config::{Edge, Island};
 use sheen_core::{rect, Rect};
 use sheen_motion::Motion;
@@ -56,13 +57,13 @@ pub fn grows_from(st: &State, w: &What) -> Option<Island> {
 /// The island that normally expands, even when the panel is set to float.
 pub fn panel_owner(w: &What) -> Option<Island> {
     match w {
-        What::Home | What::Start | What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
+        What::Home | What::Start | What::Code | What::Clips | What::Shot | What::Update | What::Shelf => Some(Island::Pill),
         What::Quick(_) => Some(Island::Status),
         _ => None,
     }
 }
 pub fn in_the_middle(w: &What) -> bool {
-    matches!(w, What::Settings(_) | What::Welcome(_) | What::Switcher)
+    matches!(w, What::Settings(_) | What::Welcome(_) | What::Switcher | What::Shortcuts)
 }
 
 /// How much of the bar a screen shows.
@@ -210,7 +211,7 @@ impl Overlay {
             bars,
             panels,
             touch,
-            style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st))?,
+            style: GlassStyle::new_styled(gfx, Backdrop::Solid, scale, Self::shadow(st), Self::shadow_tint(st), st.cfg.bar.edge == Edge::Top)?,
             wall: None,
             calm: false,
             calm_at: None,
@@ -246,6 +247,13 @@ impl Overlay {
             1.0
         } else {
             0.55
+        }
+    }
+    fn shadow_tint(st: &State) -> Color {
+        if st.pal.dark {
+            st.pal.solid.mix(Color::BLACK, 0.72)
+        } else {
+            Color { r: 0.06, g: 0.09, b: 0.16, a: 1.0 }.mix(st.pal.accent, 0.12)
         }
     }
     /// The resting app icon, in physical desktop coordinates.
@@ -287,7 +295,7 @@ impl Overlay {
             None if clear => Backdrop::Clear(None),
             None => Backdrop::Live,
         };
-        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
+        self.style = GlassStyle::new_styled(&self.gfx, backdrop, self.scale, Self::shadow(st), Self::shadow_tint(st), st.cfg.bar.edge == Edge::Top)?;
         self.style.recover()?;
         for (s, c) in self.leaving.drain(..) {
             let _ = match c {

@@ -133,9 +133,138 @@ impl Island {
     }
 }
 
+const fn yes() -> bool {
+    true
+}
+const fn default_night_kelvin() -> u16 {
+    3400
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProfileTrigger {
+    OnBattery,
+    OnAc,
+    MultiMonitor,
+    SingleMonitor,
+    App(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<Vec<Island>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<Edge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hide: Option<Hide>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glass: Option<Glass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub do_not_disturb: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<ProfileTrigger>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hotkeys {
+    pub start: String,
+    pub switcher: String,
+    pub clipboard: String,
+    pub files: String,
+    pub tasks: String,
+    pub quick: String,
+    pub home: String,
+    pub search: String,
+    pub shortcuts: String,
+    pub mic_mute: String,
+    pub snap_left: String,
+    pub snap_right: String,
+    pub snap_up: String,
+    pub snap_down: String,
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Self {
+            start: "Win".into(),
+            switcher: "Alt+Tab".into(),
+            clipboard: "Win+V".into(),
+            files: "Win+E".into(),
+            tasks: "Ctrl+Shift+Esc".into(),
+            quick: "Win+A".into(),
+            home: "Win+B".into(),
+            search: "Win+S".into(),
+            shortcuts: "Win+/".into(),
+            mic_mute: "Win+Shift+M".into(),
+            snap_left: "Win+Left".into(),
+            snap_right: "Win+Right".into(),
+            snap_up: "Win+Up".into(),
+            snap_down: "Win+Down".into(),
+        }
+    }
+}
+
+impl Hotkeys {
+    pub fn entries(&self) -> [(&'static str, &str); 14] {
+        [
+            ("start", &self.start),
+            ("switcher", &self.switcher),
+            ("clipboard", &self.clipboard),
+            ("files", &self.files),
+            ("tasks", &self.tasks),
+            ("quick", &self.quick),
+            ("home", &self.home),
+            ("search", &self.search),
+            ("shortcuts", &self.shortcuts),
+            ("mic_mute", &self.mic_mute),
+            ("snap_left", &self.snap_left),
+            ("snap_right", &self.snap_right),
+            ("snap_up", &self.snap_up),
+            ("snap_down", &self.snap_down),
+        ]
+    }
+
+    pub fn conflicts(&self) -> Vec<(&'static str, &'static str, String)> {
+        let items = self.entries();
+        let norm = |s: &str| s.split('+').map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("+");
+        let mut out = Vec::new();
+        for i in 0..items.len() {
+            let a = norm(items[i].1);
+            if a.is_empty() {
+                continue;
+            }
+            for j in (i + 1)..items.len() {
+                let b = norm(items[j].1);
+                if a == b {
+                    out.push((items[i].0, items[j].0, items[i].1.to_string()));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_audio: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorite_audio: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen_tips: Vec<String>,
     pub general: General,
     pub look: Look,
     pub bar: Bar,
@@ -146,6 +275,10 @@ pub struct Config {
     pub games: Games,
     pub feeds: Feeds,
     pub ai: Ai,
+    #[serde(default)]
+    pub hotkeys: Hotkeys,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<Profile>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -175,6 +308,8 @@ pub struct General {
     pub updates: bool,
     /// Put them in place without asking, while nobody uses the computer.
     pub install_updates: bool,
+    #[serde(default = "yes")]
+    pub tips_enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -193,6 +328,12 @@ pub struct Look {
     pub speed: MotionSpeed,
     pub marquee: bool,
     pub album_colour: bool,
+    #[serde(default)]
+    pub night_light: bool,
+    #[serde(default = "default_night_kelvin")]
+    pub night_kelvin: u16,
+    #[serde(default)]
+    pub link_brightness: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -221,6 +362,8 @@ pub struct Bar {
     pub start_pins: Option<Vec<String>>,
     /// Persistent notification icon identities, in the order they were pinned.
     pub tray_pins: Vec<String>,
+    #[serde(default = "yes")]
+    pub bar_gestures: bool,
 }
 
 impl Bar {
@@ -337,6 +480,7 @@ impl Default for General {
             welcomed: false,
             updates: true,
             install_updates: true,
+            tips_enabled: true,
         }
     }
 }
@@ -353,6 +497,9 @@ impl Default for Look {
             speed: MotionSpeed::Normal,
             marquee: true,
             album_colour: true,
+            night_light: false,
+            night_kelvin: 3400,
+            link_brightness: false,
         }
     }
 }
@@ -377,6 +524,7 @@ impl Default for Bar {
             icons: BTreeMap::new(),
             start_pins: None,
             tray_pins: vec![],
+            bar_gestures: true,
         }
     }
 }
@@ -488,7 +636,41 @@ impl Config {
             }
             toml::Value::Table(good).try_into().unwrap_or_default()
         }
+        fn top<T: for<'a> Deserialize<'a> + Default>(t: &toml::Table, k: &str, warnings: &mut Vec<String>) -> T {
+            let Some(v) = t.get(k) else { return T::default() };
+            match v.clone().try_into() {
+                Ok(x) => x,
+                Err(e) => {
+                    warnings.push(format!("{k} ignored: {e}"));
+                    T::default()
+                }
+            }
+        }
+        let profiles = match t.get("profiles") {
+            None => Vec::new(),
+            Some(v) => match v.as_array() {
+                Some(arr) => arr
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, item)| match item.clone().try_into::<Profile>() {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            warnings.push(format!("profiles[{idx}] ignored: {e}"));
+                            None
+                        }
+                    })
+                    .collect(),
+                None => {
+                    warnings.push("profiles is not an array; ignored".into());
+                    Vec::new()
+                }
+            },
+        };
         let mut c = Config {
+            active_profile: top(&t, "active_profile", &mut warnings),
+            hidden_audio: top(&t, "hidden_audio", &mut warnings),
+            favorite_audio: top(&t, "favorite_audio", &mut warnings),
+            seen_tips: top(&t, "seen_tips", &mut warnings),
             general: section(&t, "general", &mut warnings),
             look: section(&t, "look", &mut warnings),
             bar: section(&t, "bar", &mut warnings),
@@ -499,9 +681,48 @@ impl Config {
             games: section(&t, "games", &mut warnings),
             feeds: section(&t, "feeds", &mut warnings),
             ai: section(&t, "ai", &mut warnings),
+            hotkeys: section(&t, "hotkeys", &mut warnings),
+            profiles,
         };
         c.repair();
         (c, warnings)
+    }
+    pub fn has_seen_tip(&self, id: &str) -> bool {
+        !self.general.tips_enabled || self.seen_tips.iter().any(|t| t == id)
+    }
+    pub fn mark_tip_seen(&mut self, id: &str) {
+        if !self.seen_tips.iter().any(|t| t == id) {
+            self.seen_tips.push(id.to_string());
+        }
+    }
+    pub fn disable_tips(&mut self) {
+        self.general.tips_enabled = false;
+    }
+    pub fn apply_profile(&mut self, name: &str) -> bool {
+        let Some(p) = self.profiles.iter().find(|p| p.name.eq_ignore_ascii_case(name)).cloned() else {
+            return false;
+        };
+        if let Some(order) = p.order {
+            self.bar.order = order;
+        }
+        if let Some(edge) = p.edge {
+            self.bar.edge = edge;
+        }
+        if let Some(hide) = p.hide {
+            self.bar.hide = hide;
+        }
+        if let Some(glass) = p.glass {
+            self.look.glass = glass;
+        }
+        if let Some(tint) = p.tint {
+            self.look.tint = tint;
+        }
+        if let Some(dnd) = p.do_not_disturb {
+            self.alerts.do_not_disturb = dnd;
+        }
+        self.active_profile = Some(p.name);
+        self.repair();
+        true
     }
     pub fn repair(&mut self) {
         let mut seen = std::collections::HashSet::new();
@@ -513,12 +734,19 @@ impl Config {
         }
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.05, 0.95) } else { 0.2 };
         self.look.light = if self.look.light.is_finite() { self.look.light.clamp(0.0, 1.0) } else { 0.8 };
+        self.look.night_kelvin = self.look.night_kelvin.clamp(2700, 6500);
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
         }
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
+        self.profiles.retain(|p| !p.name.trim().is_empty());
+        for p in &mut self.profiles {
+            if let Some(t) = p.tint.as_mut() {
+                *t = if t.is_finite() { t.clamp(0.05, 0.95) } else { 0.2 };
+            }
+        }
     }
     pub fn load(path: &Path) -> Config {
         let Some(t) = crate::store::read(path) else { return Config::default() };
@@ -636,5 +864,54 @@ codex = "hidden"
         assert_eq!(warnings.len(), 2);
         assert!(warnings.iter().any(|w| w.contains("bar.icons.broken_app")));
         assert!(warnings.iter().any(|w| w.contains("ai.accounts.bad_acct")));
+    }
+
+    #[test]
+    fn v12_config_fields_round_trip_clamp_and_detect_hotkey_conflicts() {
+        // Legacy config without new fields keeps defaults.
+        let legacy = Config::parse("[general]\nname = \"Alex\"\n[look]\ntint = 0.3\n[bar]\nmagnify = false\n");
+        assert!(legacy.bar.bar_gestures);
+        assert!(legacy.general.tips_enabled);
+        assert_eq!(legacy.look.night_kelvin, 3400);
+        assert_eq!(legacy.hotkeys, Hotkeys::default());
+        assert!(legacy.profiles.is_empty());
+
+        let mut c = Config { hidden_audio: vec!["dev1".into()], favorite_audio: vec!["dev2".into()], ..Default::default() };
+        c.look.night_light = true;
+        c.look.night_kelvin = 1200; // clamped to 2700
+        c.look.link_brightness = true;
+        c.bar.bar_gestures = false;
+        c.mark_tip_seen("shot_drag");
+        c.hotkeys.mic_mute = "Ctrl+Shift+M".into();
+        c.profiles.push(Profile {
+            name: "Focus".into(),
+            edge: Some(Edge::Top),
+            glass: Some(Glass::Solid),
+            tint: Some(2.0), // clamped to 0.95
+            do_not_disturb: Some(true),
+            trigger: Some(ProfileTrigger::App("Code.exe".into())),
+            ..Default::default()
+        });
+        c.repair();
+        assert_eq!(c.look.night_kelvin, 2700);
+        assert_eq!(c.profiles[0].tint, Some(0.95));
+
+        assert!(c.apply_profile("Focus"));
+        assert_eq!(c.active_profile.as_deref(), Some("Focus"));
+        assert_eq!(c.bar.edge, Edge::Top);
+        assert_eq!(c.look.glass, Glass::Solid);
+        assert!(c.alerts.do_not_disturb);
+
+        let saved = toml::to_string_pretty(&c).unwrap();
+        let loaded = Config::parse(&saved);
+        assert_eq!(loaded, c);
+        assert!(loaded.has_seen_tip("shot_drag"));
+        assert!(!loaded.has_seen_tip("media_gestures"));
+
+        let hk = Hotkeys { mic_mute: "win+v".into(), ..Default::default() };
+        let conflicts = hk.conflicts();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].0, "clipboard");
+        assert_eq!(conflicts[0].1, "mic_mute");
     }
 }

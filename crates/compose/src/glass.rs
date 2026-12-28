@@ -50,21 +50,47 @@ pub struct GlassStyle {
     _shadow_layer: Layer,
     scale: f32,
     strength: f32,
+    shadow_tint: Cell<Color>,
+    top_edge: Cell<bool>,
 }
 
 impl GlassStyle {
     pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
+        Self::new_styled(gfx, backdrop, scale, strength, Color::BLACK, false)
+    }
+
+    pub fn new_styled(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32, shadow_tint: Color, top_edge: bool) -> Result<GlassStyle> {
         let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale).round());
         let inset = reach + corner;
         let n = (inset * 2.0) as u32 + 2;
-        let px = shadow_pixels(n, reach, corner, strength);
+        let px = shadow_pixels(n, reach, corner, strength, shadow_tint, top_edge);
         let layer = gfx.layer()?;
         layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
         layer.stretch()?;
         let nine = gfx.compositor.CreateNineGridBrush()?;
         nine.SetInsets(inset)?;
         nine.SetSource(layer.brush())?;
-        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach, _shadow_layer: layer, scale, strength })
+        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach, _shadow_layer: layer, scale, strength, shadow_tint: Cell::new(shadow_tint), top_edge: Cell::new(top_edge) })
+    }
+
+    pub fn with_tint(self, shadow_tint: Color) -> Self {
+        self.shadow_tint.set(shadow_tint);
+        let _ = self.repaint();
+        self
+    }
+
+    pub fn with_top_edge(self, top_edge: bool) -> Self {
+        self.top_edge.set(top_edge);
+        let _ = self.repaint();
+        self
+    }
+
+    pub fn shadow_tint(&self) -> Color {
+        self.shadow_tint.get()
+    }
+
+    pub fn top_edge(&self) -> bool {
+        self.top_edge.get()
     }
 
     pub fn shadow_layer(&self) -> &Layer {
@@ -87,7 +113,7 @@ impl GlassStyle {
         let (reach, corner) = ((34.0 * self.scale).round(), (22.0 * self.scale).round());
         let inset = reach + corner;
         let n = (inset * 2.0) as u32 + 2;
-        let px = shadow_pixels(n, reach, corner, self.strength);
+        let px = shadow_pixels(n, reach, corner, self.strength, self.shadow_tint.get(), self.top_edge.get());
         self._shadow_layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
         self._shadow_layer.stretch()?;
         self.shadow.SetInsets(inset)?;
@@ -95,27 +121,84 @@ impl GlassStyle {
     }
 }
 
-/// The light comes from above, so the shadow lies a little lower than the glass. There is none under the glass itself, or
-/// it would be seen through it.
-fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
+/// Complementary error function `erfc(x)` via Abramowitz & Stegun 7.1.26 (max error < 1.5e-7).
+#[inline]
+fn erfc(x: f32) -> f32 {
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let poly = ((((1.0614054 * t - 1.453152) * t + 1.4214137) * t - 0.28449674) * t + 0.2548296) * t;
+    let res = poly * (-ax * ax).exp();
+    if x >= 0.0 {
+        res
+    } else {
+        2.0 - res
+    }
+}
+
+/// Interleaved-gradient noise in `[0, 1)` for deterministic blue-noise-spectrum dithering.
+#[inline]
+fn ign(x: u32, y: u32) -> f32 {
+    let v = 0.06711056 * x as f32 + 0.00583715 * y as f32;
+    (52.982_918 * v.fract()).fract()
+}
+
+/// The light comes from the open desktop side, so the shadow is offset opposite the edge (`drop > 0`
+/// for bottom-docked, `drop < 0` for top-docked). Uses an `n = 4` superellipse (squircle) SDF,
+/// smooth analytical complementary-erf Gaussian falloff, ambient tinting in premultiplied BGRA, and
+/// deterministic ±1-LSB IGN dithering baked once into the static texture.
+pub(crate) fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32, tint: Color, top_edge: bool) -> Vec<u8> {
     let half = n as f32 / 2.0;
     let edge = half - reach;
     let away = |x: f32, y: f32| {
         let (qx, qy) = (x.abs() - edge + corner, y.abs() - edge + corner);
-        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner
+        let (cx, cy) = (qx.max(0.0), qy.max(0.0));
+        let m = cx.max(cy);
+        let squircle = if m <= 0.0 {
+            0.0
+        } else {
+            let (ux, uy) = (cx / m, cy / m);
+            m * (ux * ux * ux * ux + uy * uy * uy * uy).sqrt().sqrt()
+        };
+        squircle + qx.max(qy).min(0.0) - corner
     };
-    let drop = reach * 0.18;
+    let drop = if top_edge { -reach * 0.14 } else { reach * 0.18 };
+    let max_r = (reach - drop.abs()).max(1.0);
     let mut out = Vec::with_capacity((n * n * 4) as usize);
     for y in 0..n {
         for x in 0..n {
             let (px, py) = (x as f32 + 0.5 - half, y as f32 + 0.5 - half);
-            let d = away(px, py - drop);
-            // A wide soft fall-off plus a tight contact shadow. The wide one ends where the picture does.
-            let soft = (1.0 - (d / (reach - drop) + 0.10).clamp(0.0, 1.0)).powi(3) * 0.50;
-            let tight = (1.0 - (d / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.24;
             let outside = (away(px, py) + 0.5).clamp(0.0, 1.0);
-            let a = ((soft + tight) * strength * outside).clamp(0.0, 1.0);
-            out.extend_from_slice(&[0, 0, 0, (a * 255.0).round() as u8]);
+            if outside <= 0.0 {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let d = away(px, py - drop);
+            let ambient = 0.5 * erfc(d / (max_r * 0.31)) * 0.56;
+            let contact = 0.5 * erfc(d / (reach * 0.085)) * 0.26;
+            let u = (d / max_r).clamp(0.0, 1.0);
+            let t = ((u - 0.80) / 0.20).clamp(0.0, 1.0);
+            let window = 1.0 - t * t * (3.0 - 2.0 * t);
+            let a = ((ambient + contact) * window * strength * outside).clamp(0.0, 1.0);
+            if a <= 0.0 {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let dither = ign(x, y) - ign(x.wrapping_add(17), y.wrapping_add(31));
+            let a_u8 = (a * 255.0 + dither).round().clamp(0.0, 255.0) as u8;
+            if a_u8 == 0 {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let max_c = a_u8 as f32;
+            let premul = |c: f32| -> u8 {
+                let c = c.clamp(0.0, 1.0);
+                if c <= 0.0 {
+                    0
+                } else {
+                    (c * a * 255.0 + dither * c).round().clamp(0.0, max_c) as u8
+                }
+            };
+            out.extend_from_slice(&[premul(tint.b), premul(tint.g), premul(tint.r), a_u8]);
         }
     }
     out
@@ -376,16 +459,22 @@ impl Glass {
         }
         self.tint.SetBrush(&tint)?;
 
+        let top_edge = s.top_edge.get();
+        let mut edge_stops = p.edge();
+        if top_edge {
+            edge_stops = edge_stops.map(|(at, col)| (1.0 - at, col));
+            edge_stops.reverse();
+        }
         let rim = c.CreateLinearGradientBrush()?;
         rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
         rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        for (at, col) in p.edge() {
+        for (at, col) in edge_stops {
             rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(col))?)?;
         }
         self.rim.SetIsVisible(clear)?;
         self.edge.SetIsVisible(!clear)?;
-        self.edge.SetBrush(&down(c, &p.edge())?)?;
-        self.catch_light(s.scale, clear, p)?;
+        self.edge.SetBrush(&down(c, &edge_stops)?)?;
+        self.catch_light(s.scale, clear, top_edge, p)?;
         self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
 
         self.shadow.SetBrush(&s.shadow)?;
@@ -403,14 +492,15 @@ impl Glass {
         }
     }
     /// What makes it look like glass and not like a dark plate: light in the borders, and light that follows the pointer.
-    fn catch_light(&self, k: f32, clear: bool, p: &Palette) -> Result<()> {
+    fn catch_light(&self, k: f32, clear: bool, top_edge: bool, p: &Palette) -> Result<()> {
         let c = &self.gfx.compositor;
         let white = |a: f32| Color::WHITE.alpha(a);
-        let (up, low) = if p.dark { (0.105, 0.040) } else { (0.42, 0.16) };
-        // As thick on a large panel as on the bar.
+        let (strong, weak) = if p.dark { (0.105, 0.040) } else { (0.42, 0.16) };
+        let ((up, up_h), (low, low_h)) = if top_edge { ((weak, 12.0 * k), (strong, 20.0 * k)) } else { ((strong, 20.0 * k), (weak, 12.0 * k)) };
+        // As thick on a large panel as on the bar; bevel dominance mirrors when docked at top edge.
         for (v, h, y, stops) in [
-            (&self.bevel[0], 20.0 * k, "", [(0.0, white(up)), (0.35, white(up * 0.38)), (1.0, white(0.0))]),
-            (&self.bevel[1], 12.0 * k, "+ Max(g.h - b, 0)", [(0.0, white(0.0)), (0.6, white(low * 0.35)), (1.0, white(low))]),
+            (&self.bevel[0], up_h, "", [(0.0, white(up)), (0.35, white(up * 0.38)), (1.0, white(0.0))]),
+            (&self.bevel[1], low_h, "+ Max(g.h - b, 0)", [(0.0, white(0.0)), (0.65, white(low * 0.38)), (1.0, white(low))]),
         ] {
             let place = |e: String| -> Result<ExpressionAnimation> {
                 let e = self.expr(&HSTRING::from(e))?;

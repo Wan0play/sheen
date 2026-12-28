@@ -3,9 +3,11 @@ use crate::canvas::{Align, Picture, Text};
 use crate::raw;
 use crate::text::{self as words, bytes, ext_of, items, join, name_of, natural, parent_of, when};
 use crate::ui::{ease, g, id, nth, Cmd, Cursor, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
+pub use crate::LockInfo as LockerInfo;
 use crate::{rect, Canvas, Color, Palette, Rect};
 use serde::{Deserialize, Serialize};
 use sheen_core::edit::TextBox;
+use sheen_core::rename::{has_collisions, preview_batch_with_existing, CaseTransform, RenamePreview, RenameSpec};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -92,6 +94,10 @@ pub enum Op {
     Rename {
         path: String,
         name: String,
+    },
+    /// Batch rename pairs of `(old_full_path, new_filename)`.
+    RenameBatch {
+        pairs: Vec<(String, String)>,
     },
     Delete {
         paths: Vec<String>,
@@ -190,6 +196,11 @@ pub enum Ask {
     Drag(Vec<String>),
     EmptyBin,
     Glance(String),
+    Checksums(String),
+    FolderSizes(String),
+    Lockers(String),
+    OpenTasksLock(String),
+    EndLocker(u32),
     Save(String),
     ClearClip,
     /// For the program that asked for files. The window closes then.
@@ -275,6 +286,16 @@ pub enum Msg {
         error: Option<String>,
     },
     Glance(String, Glance),
+    Checksums {
+        path: String,
+        sha256: String,
+        sha512: String,
+    },
+    FolderSizes {
+        path: String,
+        sizes: Vec<(String, u64)>,
+    },
+    Lockers(String, Vec<LockerInfo>),
     /// What the clipboard holds: whether files, and which of them were cut.
     Clip {
         files: bool,
@@ -323,6 +344,7 @@ pub struct Kept {
     pub pins: Vec<String>,
     pub hidden: bool,
     pub pane: bool,
+    pub split: bool,
     /// Widths of the columns after the name.
     pub columns: [f32; 3],
     pub side: f32,
@@ -331,7 +353,7 @@ pub struct Kept {
 }
 impl Default for Kept {
     fn default() -> Self {
-        Kept { view: View::default(), views: BTreeMap::new(), pins: vec![], hidden: false, pane: false, columns: [150.0, 150.0, 92.0], side: 212.0, asked: String::new() }
+        Kept { view: View::default(), views: BTreeMap::new(), pins: vec![], hidden: false, pane: false, split: false, columns: [150.0, 150.0, 92.0], side: 212.0, asked: String::new() }
     }
 }
 
@@ -367,6 +389,12 @@ enum Do {
     All,
     Refresh,
     Show,
+    ToggleSplit,
+    CopyToOther,
+    MoveToOther,
+    Checksums(String),
+    FolderSizes(String),
+    Lockers(String),
     /// Show another of the kinds a program offers.
     Of(usize),
     Go(Place),
@@ -468,9 +496,29 @@ struct ConflictPrompt {
     born: f64,
 }
 
+#[derive(Clone, Debug)]
+struct BatchRenameModal {
+    paths: Vec<String>,
+    names: Vec<String>,
+    other_existing: Vec<String>,
+    spec: RenameSpec,
+    born: f64,
+    scroll: Scroll,
+}
+
+#[derive(Clone, Debug)]
+struct LockerModal {
+    path: String,
+    lockers: Vec<LockerInfo>,
+    born: f64,
+    scroll: Scroll,
+}
+
 pub struct Files {
     tabs: Vec<Tab>,
     on: usize,
+    right: Option<Tab>,
+    active_pane: u8,
     ids: u64,
     pub kept: Kept,
     spots: Vec<Spot>,
@@ -483,16 +531,27 @@ pub struct Files {
     menu: Option<(Menu<Do>, String)>,
     held: Held,
     rename: Option<(String, bool)>,
+    batch_rename: Option<BatchRenameModal>,
+    locker_modal: Option<LockerModal>,
     /// A name that was clicked alone waits to be renamed.
     slow: Option<(String, f64)>,
     glance: Option<(String, f64)>,
     glance_scroll: Scroll,
     texts: HashMap<String, Option<String>>,
     text_use: VecDeque<String>,
+    checksums: HashMap<String, (String, String)>,
+    checksum_use: VecDeque<String>,
+    checksum_pending: HashSet<String>,
+    folder_sizes: HashMap<String, Vec<(String, u64)>>,
+    folder_size_use: VecDeque<String>,
+    size_scanning: Option<String>,
+    show_sizes: Option<String>,
+    sizes_scroll: Scroll,
     undo: Vec<Op>,
     redo: Vec<Op>,
     next_op_id: u64,
     op_modes: HashMap<OpId, OpMode>,
+    op_paths: HashMap<OpId, Vec<String>>,
     active_ops: Vec<ActiveOp>,
     conflict: Option<ConflictPrompt>,
     cut_paste: bool,
@@ -521,8 +580,16 @@ const SEARCH: &str = "search";
 const PATH: &str = "path";
 const NAME: &str = "rename";
 const SAVE_NAME: &str = "save_name";
+const COMPARE_HASH: &str = "compare_hash";
+const BR_FIND: &str = "br_find";
+const BR_REPLACE: &str = "br_replace";
+const BR_PREFIX: &str = "br_prefix";
+const BR_SUFFIX: &str = "br_suffix";
+const BR_PATTERN: &str = "br_pattern";
 const MAX_PICS: usize = 512;
 const MAX_TEXTS: usize = 64;
+const MAX_CHECKSUMS: usize = 32;
+const MAX_FOLDER_SIZES: usize = 16;
 /// Files whose picture says more than the icon of their kind.
 const SEEN: &[&str] = &[
     "png", "jpg", "jpeg", "jfif", "gif", "bmp", "webp", "avif", "heic", "heif", "tif", "tiff", "ico", "svg", "psd", "raw", "arw", "cr2", "cr3", "nef", "dng", "mp4", "mov", "mkv", "avi", "webm",
@@ -580,6 +647,17 @@ const PACKED: &[&str] = &["zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "
 impl Files {
     /// `keep` is what `Ask::Save` handed out last time.
     pub fn new(keep: &str, place: Place, choose: Option<String>) -> Files {
+        Self::new_inner(keep, place, choose, None)
+    }
+    /// A window that chooses files for another program.
+    pub fn asking(keep: &str, place: Place) -> Files {
+        Self::asking_wish(keep, place, Wish::default())
+    }
+    /// A window that chooses files/folders/save-targets with an upfront `Wish`.
+    pub fn asking_wish(keep: &str, place: Place, wish: Wish) -> Files {
+        Self::new_inner(keep, place, None, Some(wish))
+    }
+    fn new_inner(keep: &str, place: Place, choose: Option<String>, wish: Option<Wish>) -> Files {
         let place = match place {
             Place::Folder(p) => Place::Folder(raw::display_path(&p)),
             other => other,
@@ -587,6 +665,8 @@ impl Files {
         let mut f = Files {
             tabs: vec![],
             on: 0,
+            right: None,
+            active_pane: 0,
             ids: 0,
             kept: serde_json::from_str(keep).unwrap_or_default(),
             spots: vec![],
@@ -599,15 +679,26 @@ impl Files {
             menu: None,
             held: Held::No,
             rename: None,
+            batch_rename: None,
+            locker_modal: None,
             slow: None,
             glance: None,
             glance_scroll: Scroll::default(),
             texts: HashMap::new(),
             text_use: VecDeque::new(),
+            checksums: HashMap::new(),
+            checksum_use: VecDeque::new(),
+            checksum_pending: HashSet::new(),
+            folder_sizes: HashMap::new(),
+            folder_size_use: VecDeque::new(),
+            size_scanning: None,
+            show_sizes: None,
+            sizes_scroll: Scroll::default(),
             undo: vec![],
             redo: vec![],
             next_op_id: 1,
             op_modes: HashMap::new(),
+            op_paths: HashMap::new(),
             active_ops: vec![],
             conflict: None,
             cut_paste: false,
@@ -625,21 +716,15 @@ impl Files {
             now: 0,
             scale: 1.0,
             asks: vec![Ask::Sides],
-            wish: None,
+            wish,
         };
-        f.add_tab(place, 0.0);
-        f.tabs[0].want.extend(choose.map(|c| raw::display_path(&c)));
-        f
-    }
-    /// A window that chooses files for another program.
-    pub fn asking(keep: &str, place: Place) -> Files {
-        Self::asking_wish(keep, place, Wish::default())
-    }
-    /// A window that chooses files/folders/save-targets with an upfront `Wish`.
-    pub fn asking_wish(keep: &str, place: Place, wish: Wish) -> Files {
-        let mut f = Files { wish: Some(wish), ..Files::new(keep, place, None) };
         if f.wish.as_ref().is_some_and(|w| w.mode == WishKind::Save) {
             f.mem.boxes.entry(id(SAVE_NAME)).or_default();
+        }
+        f.add_tab(place.clone(), 0.0);
+        f.tabs[0].want.extend(choose.map(|c| raw::display_path(&c)));
+        if f.wish.is_none() && f.kept.split {
+            f.open_right_pane(place);
         }
         f
     }
@@ -649,6 +734,16 @@ impl Files {
     fn emit_op(&mut self, op: Op, mode: OpMode, label: &'static str, now: f64) -> OpId {
         let op_id = OpId(self.next_op_id);
         self.next_op_id += 1;
+        let paths = match &op {
+            Op::Delete { paths, .. } => paths.clone(),
+            Op::Move { from, .. } => from.clone(),
+            Op::Rename { path, .. } | Op::Unzip { path, .. } => vec![path.clone()],
+            Op::RenameBatch { pairs } => pairs.iter().map(|(p, _)| p.clone()).collect(),
+            _ => vec![],
+        };
+        if !paths.is_empty() {
+            self.op_paths.insert(op_id, paths);
+        }
         self.op_modes.insert(op_id, mode);
         self.active_ops.push(ActiveOp { id: op_id, label, started: now, done: 0, total: 0, current: String::new() });
         self.asks.push(Ask::Op(op_id, op));
@@ -715,6 +810,11 @@ impl Files {
             }
             .into();
         }
+        if self.active_pane == 1 {
+            if let Some(r) = &self.right {
+                return r.place.name();
+            }
+        }
         self.tabs.get(self.on).map_or("Files".into(), |t| t.place.name())
     }
     pub fn asks(&mut self) -> Vec<Ask> {
@@ -724,22 +824,32 @@ impl Files {
         self.mem.focus.is_some()
     }
     fn tab(&mut self) -> &mut Tab {
+        if self.active_pane == 1 {
+            if let Some(r) = self.right.as_mut() {
+                return r;
+            }
+        }
         &mut self.tabs[self.on]
     }
     fn t(&self) -> &Tab {
+        if self.active_pane == 1 {
+            if let Some(r) = &self.right {
+                return r;
+            }
+        }
         &self.tabs[self.on]
     }
-    fn view_of(&self, p: &Place) -> View {
-        match p {
-            Place::Bin => View { by: By::Date, down: true, look: Look::Details, ..self.kept.view },
-            Place::Folder(p) => self.kept.views.get(&p.to_lowercase()).copied().unwrap_or(self.kept.view),
-            _ => self.kept.view,
-        }
+    fn other_tab(&self) -> Option<&Tab> {
+        let r = self.right.as_ref()?;
+        Some(if self.active_pane == 0 { r } else { &self.tabs[self.on] })
     }
-    fn add_tab(&mut self, place: Place, now: f64) {
+    fn other_dir(&self) -> Option<String> {
+        self.other_tab()?.place.path().map(str::to_string)
+    }
+    fn make_tab(&mut self, place: Place, now: f64) -> Tab {
         self.ids += 1;
         let view = self.view_of(&place);
-        let t = Tab {
+        Tab {
             id: self.ids,
             place,
             back: vec![],
@@ -760,7 +870,54 @@ impl Files {
             side: 0.0,
             want: vec![],
             rename: false,
-        };
+        }
+    }
+    fn open_right_pane(&mut self, place: Place) {
+        let mut t = self.make_tab(place.clone(), 0.0);
+        t.gen += 1;
+        let (tab, gen) = (t.id, t.gen);
+        match place {
+            Place::Home | Place::Pc => {
+                t.loading = false;
+            }
+            _ => self.asks.push(Ask::List { tab, gen, place }),
+        }
+        self.right = Some(t);
+    }
+    pub fn toggle_split(&mut self, _now: f64) {
+        if self.wish.is_some() {
+            return;
+        }
+        if self.right.is_some() {
+            self.right = None;
+            self.active_pane = 0;
+            self.kept.split = false;
+            self.arrive_again();
+        } else {
+            let place = self.t().place.clone();
+            self.open_right_pane(place);
+            self.kept.split = true;
+            self.active_pane = 0;
+        }
+        self.save();
+    }
+    fn switch_pane(&mut self, to: u8) {
+        if self.right.is_none() || self.active_pane == to {
+            return;
+        }
+        self.active_pane = to;
+        self.arrive_again();
+    }
+    fn view_of(&self, p: &Place) -> View {
+        match p {
+            Place::Bin => View { by: By::Date, down: true, look: Look::Details, ..self.kept.view },
+            Place::Folder(p) => self.kept.views.get(&p.to_lowercase()).copied().unwrap_or(self.kept.view),
+            _ => self.kept.view,
+        }
+    }
+    fn add_tab(&mut self, place: Place, now: f64) {
+        self.active_pane = 0;
+        let t = self.make_tab(place, now);
         let at = if self.tabs.is_empty() { 0 } else { self.on + 1 };
         self.tabs.insert(at, t);
         self.on = at;
@@ -775,16 +932,19 @@ impl Files {
         if self.on > n || self.on >= self.tabs.len() {
             self.on -= 1;
         }
+        self.active_pane = 0;
         self.arrive_again();
     }
     /// The tab that is on shows a new place.
     fn arrive(&mut self) {
         self.leave_fields();
-        let t = &mut self.tabs[self.on];
-        t.gen += 1;
-        (t.loading, t.searching, t.error) = (true, false, None);
-        t.query.clear();
-        let (tab, gen, place) = (t.id, t.gen, t.place.clone());
+        let (tab, gen, place) = {
+            let t = self.tab();
+            t.gen += 1;
+            (t.loading, t.searching, t.error) = (true, false, None);
+            t.query.clear();
+            (t.id, t.gen, t.place.clone())
+        };
         self.mem.boxes.insert(id(SEARCH), TextBox::default());
         self.pics.retain(|_, p| p.1);
         self.asks.push(Ask::Forget);
@@ -816,15 +976,41 @@ impl Files {
         self.held = Held::No;
     }
     pub fn refresh(&mut self) {
-        let t = &mut self.tabs[self.on];
-        if !t.query.is_empty() {
+        let (tab, gen, place, empty_q) = {
+            let t = self.tab();
+            if !t.query.is_empty() {
+                (t.id, t.gen, t.place.clone(), false)
+            } else {
+                t.gen += 1;
+                (t.id, t.gen, t.place.clone(), true)
+            }
+        };
+        if !empty_q {
             return self.search();
         }
-        t.gen += 1;
-        let (tab, gen, place) = (t.id, t.gen, t.place.clone());
         match place {
             Place::Home | Place::Pc => self.asks.push(Ask::Sides),
             _ => self.asks.push(Ask::List { tab, gen, place }),
+        }
+    }
+    fn refresh_inactive(&mut self) {
+        let (tab, gen, place) = if self.active_pane == 0 {
+            let Some(r) = self.right.as_mut() else { return };
+            if !r.query.is_empty() {
+                return;
+            }
+            r.gen += 1;
+            (r.id, r.gen, r.place.clone())
+        } else {
+            let t = &mut self.tabs[self.on];
+            if !t.query.is_empty() {
+                return;
+            }
+            t.gen += 1;
+            (t.id, t.gen, t.place.clone())
+        };
+        if let Place::Folder(_) | Place::Bin = place {
+            self.asks.push(Ask::List { tab, gen, place });
         }
     }
     pub fn go(&mut self, to: Place, now: f64) {
@@ -836,7 +1022,7 @@ impl Files {
             return self.refresh();
         }
         let view = self.view_of(&to);
-        let t = &mut self.tabs[self.on];
+        let t = self.tab();
         // Coming up from a folder, it is the one that is chosen.
         let from = t.place.path().filter(|p| parent_of(p).as_deref() == to.path()).map(str::to_string);
         let was = std::mem::replace(&mut t.place, to);
@@ -846,7 +1032,7 @@ impl Files {
         self.moved(view, now, 1.0);
     }
     fn moved(&mut self, view: View, now: f64, side: f32) {
-        let t = &mut self.tabs[self.on];
+        let t = self.tab();
         t.view = view;
         t.all.clear();
         t.shown.clear();
@@ -856,23 +1042,23 @@ impl Files {
         self.arrive();
     }
     fn back(&mut self, now: f64) {
-        let t = &mut self.tabs[self.on];
-        if let Some((p, y)) = t.back.pop() {
-            let was = std::mem::replace(&mut t.place, p);
+        if let Some((p, y)) = self.tab().back.pop() {
+            let t = self.tab();
+            let was = std::mem::replace(&mut t.place, p.clone());
             t.want = was.path().map(str::to_string).into_iter().collect();
             t.forward.push(was);
-            let view = self.view_of(&self.t().place.clone());
+            let view = self.view_of(&p);
             self.moved(view, now, -1.0);
             self.tab().scroll.jump(y);
         }
     }
     fn forward(&mut self, now: f64) {
-        let t = &mut self.tabs[self.on];
-        if let Some(p) = t.forward.pop() {
+        if let Some(p) = self.tab().forward.pop() {
+            let t = self.tab();
             let y = t.scroll.at;
-            let was = std::mem::replace(&mut t.place, p);
+            let was = std::mem::replace(&mut t.place, p.clone());
             t.back.push((was, y));
-            let view = self.view_of(&self.t().place.clone());
+            let view = self.view_of(&p);
             self.moved(view, now, 1.0);
         }
     }
@@ -892,7 +1078,7 @@ impl Files {
             Place::Home | Place::Pc => String::new(),
             Place::Bin => return self.arrange(),
         };
-        let t = &mut self.tabs[self.on];
+        let t = self.tab();
         t.gen += 1;
         t.searching = true;
         t.all.clear();
@@ -905,10 +1091,13 @@ impl Files {
     /// Sort and filter what the tab that is on has.
     fn arrange(&mut self) {
         let hidden = self.kept.hidden;
-        let bin = self.t().place == Place::Bin;
         let ends = self.wish.as_ref().and_then(Wish::ends);
-        let fits = |e: &Entry| e.dir || ends.as_ref().is_none_or(|v| v.iter().any(|x| e.name.to_lowercase().ends_with(x)));
-        let t = &mut self.tabs[self.on];
+        let t = self.tab();
+        Self::arrange_tab(t, hidden, ends.as_deref());
+    }
+    fn arrange_tab(t: &mut Tab, hidden: bool, ends: Option<&[String]>) {
+        let bin = t.place == Place::Bin;
+        let fits = |e: &Entry| e.dir || ends.is_none_or(|v| v.iter().any(|x| e.name.to_lowercase().ends_with(x)));
         let at = t.at.and_then(|n| t.entry(n)).map(|e| e.path.clone());
         let q = if bin { t.query.to_lowercase() } else { String::new() };
         let mut v: Vec<usize> = (0..t.all.len()).filter(|i| (hidden || !t.all[*i].hidden) && fits(&t.all[*i]) && (q.is_empty() || t.all[*i].name.to_lowercase().contains(&q))).collect();
@@ -953,40 +1142,67 @@ impl Files {
     pub fn hear(&mut self, m: Msg, now: f64) {
         match m {
             Msg::Listed { tab, gen, result } => {
-                let Some(n) = self.tabs.iter().position(|t| t.id == tab && t.gen == gen) else { return };
-                let on = std::mem::replace(&mut self.on, n);
-                let t = &mut self.tabs[n];
-                t.loading = false;
-                match result {
-                    Ok(v) => {
-                        if t.all.is_empty() {
-                            t.came = now;
+                let is_left = self.tabs.iter().position(|t| t.id == tab && t.gen == gen);
+                let is_right = self.right.as_ref().is_some_and(|t| t.id == tab && t.gen == gen);
+                if is_left.is_none() && !is_right {
+                    return;
+                }
+                let (prev_on, prev_pane) = (self.on, self.active_pane);
+                let active_tab = if let Some(n) = is_left {
+                    self.on = n;
+                    self.active_pane = 0;
+                    prev_pane == 0 && n == prev_on
+                } else {
+                    self.active_pane = 1;
+                    prev_pane == 1
+                };
+                let other = {
+                    let t = self.tab();
+                    t.loading = false;
+                    match result {
+                        Ok(v) => {
+                            if t.all.is_empty() {
+                                t.came = now;
+                            }
+                            let same: HashMap<&str, (i64, u64)> = v.iter().map(|e| (e.path.as_str(), (e.modified, e.size))).collect();
+                            let other: HashSet<String> = t.all.iter().filter(|e| same.get(e.path.as_str()).is_some_and(|x| *x != (e.modified, e.size))).map(|e| e.path.clone()).collect();
+                            (t.all, t.error) = (v, None);
+                            other
                         }
-                        // Only what is different now needs another picture. A folder with a download in it changes all
-                        // the time, and drawing everything there again each time is what makes a computer slow.
-                        let same: HashMap<&str, (i64, u64)> = v.iter().map(|e| (e.path.as_str(), (e.modified, e.size))).collect();
-                        let other: HashSet<String> = t.all.iter().filter(|e| same.get(e.path.as_str()).is_some_and(|x| *x != (e.modified, e.size))).map(|e| e.path.clone()).collect();
-                        if !other.is_empty() {
-                            self.pics.retain(|k, _| !other.contains(&k.of));
+                        Err(e) => {
+                            t.all.clear();
+                            t.error = Some(e);
+                            HashSet::new()
                         }
-                        (t.all, t.error) = (v, None);
                     }
-                    Err(e) => {
-                        t.all.clear();
-                        t.error = Some(e);
-                    }
+                };
+                if !other.is_empty() {
+                    self.pics.retain(|k, _| !other.contains(&k.of));
                 }
                 self.arrange();
-                self.choose_wanted(now, n == on);
-                self.on = on.min(self.tabs.len() - 1);
+                self.choose_wanted(now, active_tab);
+                self.on = prev_on.min(self.tabs.len() - 1);
+                self.active_pane = if self.right.is_some() { prev_pane } else { 0 };
             }
             Msg::Found { tab, gen, found, done } => {
-                let Some(n) = self.tabs.iter().position(|t| t.id == tab && t.gen == gen) else { return };
-                let on = std::mem::replace(&mut self.on, n);
-                self.tabs[n].all.extend(found);
-                self.tabs[n].searching = !done;
+                let is_left = self.tabs.iter().position(|t| t.id == tab && t.gen == gen);
+                let is_right = self.right.as_ref().is_some_and(|t| t.id == tab && t.gen == gen);
+                if is_left.is_none() && !is_right {
+                    return;
+                }
+                let (prev_on, prev_pane) = (self.on, self.active_pane);
+                if let Some(n) = is_left {
+                    self.on = n;
+                    self.active_pane = 0;
+                } else {
+                    self.active_pane = 1;
+                }
+                let t = self.tab();
+                t.all.extend(found);
+                t.searching = !done;
                 self.arrange();
-                self.on = on;
+                self.on = prev_on.min(self.tabs.len() - 1);
+                self.active_pane = if self.right.is_some() { prev_pane } else { 0 };
             }
             Msg::Picture(k, p) => {
                 self.pics.insert(k, (p, true));
@@ -999,6 +1215,9 @@ impl Files {
                 self.text_use.clear();
                 if self.t().place.path().is_some_and(|x| x.eq_ignore_ascii_case(&p)) && self.t().query.is_empty() {
                     self.refresh();
+                }
+                if self.other_tab().is_some_and(|t| t.place.path().is_some_and(|x| x.eq_ignore_ascii_case(&p)) && t.query.is_empty()) {
+                    self.refresh_inactive();
                 }
             }
             Msg::Progress { id, done, total, current } => {
@@ -1018,6 +1237,7 @@ impl Files {
                 if self.conflict.as_ref().is_some_and(|c| c.id == id) {
                     self.conflict = None;
                 }
+                let src_paths = self.op_paths.remove(&id).unwrap_or_default();
                 let mode = self.op_modes.remove(&id).unwrap_or(OpMode::Normal { cut_paste: std::mem::take(&mut self.cut_paste) });
                 match mode {
                     OpMode::Normal { cut_paste } => {
@@ -1042,12 +1262,18 @@ impl Files {
                     }
                 }
                 if let Some(e) = error {
+                    if is_sharing_violation(&e) {
+                        if let Some(locked) = src_paths.into_iter().next() {
+                            self.asks.push(Ask::Lockers(locked));
+                        }
+                    }
                     self.say = Some((e, now, true));
                 }
                 if !made.is_empty() {
                     self.tab().want = made;
                 }
                 self.refresh();
+                self.refresh_inactive();
                 self.asks.push(Ask::Sides);
             }
             Msg::Glance(p, t) => {
@@ -1064,6 +1290,65 @@ impl Files {
                 self.text_use.push_back(p.clone());
                 self.texts.insert(p, t);
             }
+            Msg::Checksums { path, sha256, sha512 } => {
+                self.checksum_pending.remove(&path);
+                if let Some(pos) = self.checksum_use.iter().position(|x| x == &path) {
+                    self.checksum_use.remove(pos);
+                }
+                while self.checksums.len() >= MAX_CHECKSUMS {
+                    if let Some(old) = self.checksum_use.pop_front() {
+                        self.checksums.remove(&old);
+                    } else {
+                        break;
+                    }
+                }
+                self.checksum_use.push_back(path.clone());
+                self.checksums.insert(path, (sha256, sha512));
+            }
+            Msg::FolderSizes { path, mut sizes } => {
+                sizes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| natural(&a.0, &b.0)));
+                if self.size_scanning.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&path)) {
+                    self.size_scanning = None;
+                }
+                if let Some(pos) = self.folder_size_use.iter().position(|x| x.eq_ignore_ascii_case(&path)) {
+                    self.folder_size_use.remove(pos);
+                }
+                while self.folder_sizes.len() >= MAX_FOLDER_SIZES {
+                    if let Some(old) = self.folder_size_use.pop_front() {
+                        self.folder_sizes.remove(&old);
+                    } else {
+                        break;
+                    }
+                }
+                let key = path.to_lowercase();
+                self.folder_size_use.push_back(key.clone());
+                self.folder_sizes.insert(key, sizes.clone());
+                self.show_sizes = Some(path.clone());
+                // Also update matching folder entry sizes in visible tabs.
+                let hidden = self.kept.hidden;
+                let ends = self.wish.as_ref().and_then(Wish::ends);
+                let apply_sizes = |t: &mut Tab| {
+                    if t.place.path().is_some_and(|p| p.eq_ignore_ascii_case(&path)) {
+                        for e in &mut t.all {
+                            if e.dir {
+                                if let Some((_, sz)) = sizes.iter().find(|(n, _)| n.eq_ignore_ascii_case(&e.name) || n.eq_ignore_ascii_case(&e.path)) {
+                                    e.size = *sz;
+                                }
+                            }
+                        }
+                        Self::arrange_tab(t, hidden, ends.as_deref());
+                    }
+                };
+                for t in &mut self.tabs {
+                    apply_sizes(t);
+                }
+                if let Some(r) = &mut self.right {
+                    apply_sizes(r);
+                }
+            }
+            Msg::Lockers(path, lockers) => {
+                self.locker_modal = Some(LockerModal { path, lockers, born: now, scroll: Scroll::default() });
+            }
             Msg::Wish(w) => {
                 if w.mode == WishKind::Save {
                     self.mem.boxes.entry(id(SAVE_NAME)).or_default();
@@ -1075,7 +1360,7 @@ impl Files {
         }
     }
     fn choose_wanted(&mut self, now: f64, active: bool) {
-        let t = &mut self.tabs[self.on];
+        let t = self.tab();
         let want = std::mem::take(&mut t.want);
         if want.is_empty() {
             return;
@@ -1106,6 +1391,20 @@ impl Files {
                 Place::Folder(p) => Some(p),
                 _ => None,
             });
+        }
+        if let Some(right_tab) = &self.right {
+            let (left_tab, right_list, left_list) = (&self.tabs[self.on], l.right_list, l.left_list);
+            for (tab, list) in [(left_tab, left_list), (right_tab, right_list)] {
+                if list.contains(x, y) {
+                    if let Some(n) = self.item_at_in(list, tab, x, y) {
+                        if let Some(e) = tab.entry(n).filter(|e| e.dir && !tab.chosen.contains(&e.path)) {
+                            return Some(e.path.clone());
+                        }
+                    }
+                    return tab.place.path().map(str::to_string);
+                }
+            }
+            return None;
         }
         if let Some(n) = self.item_at(&l, x, y) {
             if let Some(e) = self.t().entry(n).filter(|e| e.dir && !self.t().chosen.contains(&e.path)) {
@@ -1266,14 +1565,49 @@ impl Files {
             }
             Do::Go(p) => self.go(p, now),
             Do::TabOf(p) => self.add_tab(p, now),
+            Do::ToggleSplit => self.toggle_split(now),
+            Do::CopyToOther => {
+                if let Some(into) = self.other_dir() {
+                    if !paths.is_empty() && place != Place::Bin {
+                        self.cut_paste = false;
+                        self.emit_op(Op::Copy { from: paths, into }, OpMode::Normal { cut_paste: false }, "Copying…", now);
+                    }
+                }
+            }
+            Do::MoveToOther => {
+                if let Some(into) = self.other_dir() {
+                    if !paths.is_empty() && place != Place::Bin {
+                        self.cut_paste = false;
+                        self.emit_op(Op::Move { from: paths, into }, OpMode::Normal { cut_paste: false }, "Moving…", now);
+                    }
+                }
+            }
+            Do::Checksums(path) => {
+                self.kept.pane = true;
+                self.save();
+                self.request_checksums(&path);
+            }
+            Do::FolderSizes(path) => {
+                self.size_scanning = Some(path.clone());
+                self.asks.push(Ask::FolderSizes(path));
+            }
+            Do::Lockers(path) => {
+                self.asks.push(Ask::Lockers(path));
+            }
             Do::CloseTab(n) => self.close_tab(n, &mut ui.out.cmds),
             Do::CloseOthers(n) => {
                 let t = self.tabs.remove(n);
                 self.tabs = vec![t];
                 self.on = 0;
+                self.active_pane = 0;
                 self.arrive_again();
             }
             _ => {}
+        }
+    }
+    fn request_checksums(&mut self, path: &str) {
+        if !self.checksums.contains_key(path) && self.checksum_pending.insert(path.to_string()) {
+            self.asks.push(Ask::Checksums(path.to_string()));
         }
     }
     fn open(&mut self, tab: bool, now: f64, cmds: &mut Vec<Cmd>) {
@@ -1302,10 +1636,23 @@ impl Files {
         }
     }
     fn start_rename(&mut self) {
-        if self.wish.is_some() {
+        if self.wish.is_some() || self.t().place == Place::Bin {
             return;
         }
-        let Some(e) = self.t().chosen().first().map(|e| (*e).clone()).filter(|_| self.t().place != Place::Bin) else { return };
+        let chosen: Vec<Entry> = self.t().chosen().into_iter().cloned().collect();
+        if chosen.len() > 1 {
+            let selected_set: HashSet<&str> = chosen.iter().map(|e| e.path.as_str()).collect();
+            let other_existing: Vec<String> = self.t().all.iter().filter(|e| !selected_set.contains(e.path.as_str())).map(|e| e.name.clone()).collect();
+            let names: Vec<String> = chosen.iter().map(|e| e.name.clone()).collect();
+            let paths: Vec<String> = chosen.into_iter().map(|e| e.path).collect();
+            for k in [BR_FIND, BR_REPLACE, BR_PREFIX, BR_SUFFIX, BR_PATTERN] {
+                self.mem.boxes.insert(id(k), TextBox::default());
+            }
+            self.mem.focus = Some(id(BR_FIND));
+            self.batch_rename = Some(BatchRenameModal { paths, names, other_existing, spec: RenameSpec::default(), born: -1.0, scroll: Scroll::default() });
+            return;
+        }
+        let Some(e) = chosen.into_iter().next() else { return };
         let stem = if e.dir { e.name.chars().count() } else { e.name.rfind('.').filter(|i| *i > 0).map_or(e.name.chars().count(), |i| e.name[..i].chars().count()) };
         let mut b = TextBox::new(&e.name);
         (b.anchor, b.caret) = (0, stem);
@@ -1362,13 +1709,23 @@ impl Files {
             m.push(Item::new(g::COPY, "Copy", Do::Copy).keys("Ctrl+C").apart());
             m.push(Item::new(g::LINK, "Copy as path", Do::CopyPath).keys("Ctrl+Shift+C"));
             if !picker {
-                m.push(Item::new(g::RENAME, "Rename", Do::Rename).keys("F2").apart());
+                m.push(Item::new(g::RENAME, if n > 1 { "Batch rename…" } else { "Rename" }, Do::Rename).keys("F2").apart());
                 m.push(Item::new(g::DELETE, "Delete", Do::Delete).keys("Del").alarm());
+                if self.right.is_some() && self.other_dir().is_some() {
+                    m.push(Item::new(g::COPY, "Copy to other pane", Do::CopyToOther).apart());
+                    m.push(Item::new(g::FORWARD, "Move to other pane", Do::MoveToOther));
+                }
                 if !e.dir && n == 1 && PACKED.contains(&ext_of(&e.name).as_str()) {
                     m.push(Item::new(g::ZIP, "Extract here", Do::Unzip).apart());
                 } else {
                     m.push(Item::new(g::ZIP, "Compress to a ZIP file", Do::Zip).apart());
                 }
+            }
+            if !e.dir && n == 1 {
+                m.push(Item::new(g::INFO, "Checksums (SHA-256 / SHA-512)", Do::Checksums(e.path.clone())).apart());
+            }
+            if !picker && n == 1 {
+                m.push(Item::new(g::LINK, "Who locks this?", Do::Lockers(e.path.clone())));
             }
             if e.dir && n == 1 {
                 m.push(if self.kept.pins.iter().any(|p| p.eq_ignore_ascii_case(&e.path)) {
@@ -1389,6 +1746,9 @@ impl Files {
                 m.push(Item::new(g::FORWARD, "Redo", Do::Redo).keys("Ctrl+Y").when(!self.redo.is_empty()));
             }
             m.push(Item::new(g::REFRESH, "Refresh", Do::Refresh).keys("F5").apart());
+            if let Some(d) = &dir {
+                m.push(Item::new(g::SPEED, "Scan folder sizes", Do::FolderSizes(d.clone())));
+            }
             m.push(Item::new(g::EYE, if self.kept.hidden { "Hide hidden files" } else { "Show hidden files" }, Do::Hidden).keys("Ctrl+H"));
             m.push(Item::new(g::TERMINAL, "Open in Terminal", Do::Terminal(false)).apart());
             m.push(Item::new(g::SHIELD, "Terminal as administrator", Do::Terminal(true)));
@@ -1419,15 +1779,48 @@ impl Files {
         let card = a;
         let mut b = a;
         let tools = b.cut_top(46.0);
-        let v = self.t().view;
-        let special = matches!(self.t().place, Place::Home | Place::Pc) && self.t().query.is_empty();
-        let head = if v.look == Look::Details && !special { b.cut_top(30.0) } else { rect(b.x, b.y, b.w, 0.0) };
-        Layout { tabs, bar, side, card, tools, head, list: b, pane, status }
+        if let Some(rt) = &self.right {
+            let gap = 8.0;
+            let hw = ((b.w - gap) * 0.5).max(80.0);
+            let left_box = rect(b.x, b.y, hw, b.h);
+            let right_box = rect(b.x + hw + gap, b.y, (b.w - hw - gap).max(80.0), b.h);
+            let (left_head, left_list) = Self::pane_inner(left_box, &self.tabs[self.on]);
+            let (right_head, right_list) = Self::pane_inner(right_box, rt);
+            let (head, list) = if self.active_pane == 1 { (right_head, right_list) } else { (left_head, left_list) };
+            Layout { tabs, bar, side, card, tools, head, list, left_box, left_head, left_list, right_box, right_head, right_list, pane, status }
+        } else {
+            let v = self.tabs[self.on].view;
+            let special = matches!(self.tabs[self.on].place, Place::Home | Place::Pc) && self.tabs[self.on].query.is_empty();
+            let head = if v.look == Look::Details && !special { b.cut_top(30.0) } else { rect(b.x, b.y, b.w, 0.0) };
+            Layout {
+                tabs,
+                bar,
+                side,
+                card,
+                tools,
+                head,
+                list: b,
+                left_box: card,
+                left_head: head,
+                left_list: b,
+                right_box: rect(card.right(), card.y, 0.0, card.h),
+                right_head: rect(card.right(), card.y, 0.0, 0.0),
+                right_list: rect(card.right(), card.y, 0.0, 0.0),
+                pane,
+                status,
+            }
+        }
+    }
+    fn pane_inner(mut box_r: Rect, t: &Tab) -> (Rect, Rect) {
+        box_r.cut_top(28.0); // split-pane header bar
+        let special = matches!(t.place, Place::Home | Place::Pc) && t.query.is_empty();
+        let head = if t.view.look == Look::Details && !special { box_r.cut_top(30.0) } else { rect(box_r.x, box_r.y, box_r.w, 0.0) };
+        (head, box_r)
     }
     /// Columns, and the size of a cell.
-    fn grid(&self, list: Rect) -> (usize, f32, f32) {
-        let v = self.t().view;
-        let room = list.w - 22.0;
+    fn grid_of(&self, list: Rect, t: &Tab) -> (usize, f32, f32) {
+        let v = t.view;
+        let room = (list.w - 22.0).max(40.0);
         let (w, h) = match v.look {
             Look::Details => (room, ROW),
             Look::Tiles => (248.0, 66.0),
@@ -1436,23 +1829,32 @@ impl Files {
         let n = if v.look == Look::Details { 1 } else { ((room / w) as usize).max(1) };
         (n, room / n as f32, h)
     }
-    fn cell(&self, list: Rect, n: usize) -> Rect {
-        let (cols, w, h) = self.grid(list);
-        rect(list.x + 8.0 + (n % cols) as f32 * w, list.y + 6.0 + (n / cols) as f32 * h - self.t().scroll.at, w, h)
+    fn grid(&self, list: Rect) -> (usize, f32, f32) {
+        self.grid_of(list, self.t())
     }
-    fn item_at(&self, l: &Layout, x: f32, y: f32) -> Option<usize> {
-        if !l.list.contains(x, y) {
+    fn cell_in(&self, list: Rect, t: &Tab, n: usize) -> Rect {
+        let (cols, w, h) = self.grid_of(list, t);
+        rect(list.x + 8.0 + (n % cols) as f32 * w, list.y + 6.0 + (n / cols) as f32 * h - t.scroll.at, w, h)
+    }
+    fn cell(&self, list: Rect, n: usize) -> Rect {
+        self.cell_in(list, self.t(), n)
+    }
+    fn item_at_in(&self, list: Rect, t: &Tab, x: f32, y: f32) -> Option<usize> {
+        if !list.contains(x, y) {
             return None;
         }
-        let (cols, w, h) = self.grid(l.list);
-        let (cx, cy) = (((x - l.list.x - 8.0) / w).floor(), ((y - l.list.y - 6.0 + self.t().scroll.at) / h).floor());
+        let (cols, w, h) = self.grid_of(list, t);
+        let (cx, cy) = (((x - list.x - 8.0) / w).floor(), ((y - list.y - 6.0 + t.scroll.at) / h).floor());
         if cx < 0.0 || cy < 0.0 || cx as usize >= cols {
             return None;
         }
         let n = cy as usize * cols + cx as usize;
         // Next to an icon is not on it.
-        let q = if self.t().view.look == Look::Details { 0.0 } else { 4.0 };
-        (n < self.t().shown.len() && self.cell(l.list, n).inset(q, q.min(3.0)).contains(x, y)).then_some(n)
+        let q = if t.view.look == Look::Details { 0.0 } else { 4.0 };
+        (n < t.shown.len() && self.cell_in(list, t, n).inset(q, q.min(3.0)).contains(x, y)).then_some(n)
+    }
+    fn item_at(&self, l: &Layout, x: f32, y: f32) -> Option<usize> {
+        self.item_at_in(l.list, self.t(), x, y)
     }
     fn bring(&mut self, n: usize) {
         self.tab().at = Some(n);
@@ -1488,10 +1890,20 @@ impl Files {
     pub fn frame(&mut self, c: &mut dyn Canvas, i: &Input, p: &Palette, size: (f32, f32), scale: f32, now: i64) -> Out {
         (self.now, self.scale) = (now, scale);
         let mut mem = std::mem::take(&mut self.mem);
-        let mut ui = Ui::new(c, i, &mut mem, p, size);
-        let above = self.menu.is_some() || self.glance.is_some() || self.conflict.is_some();
+        let mut ui = Ui::new(c, i, &mut mem, p, size).with_scale(scale);
+        let above = self.menu.is_some() || self.glance.is_some() || self.conflict.is_some() || self.batch_rename.is_some() || self.locker_modal.is_some();
         // Fields are part of `mem`, which is away while we draw; what starts a rename puts it back by hand.
         ui.live = !above;
+        if !above && self.right.is_some() && (i.press[0] || i.release[1]) {
+            let pre_l = self.layout(size);
+            if self.active_pane == 0 && pre_l.right_box.contains(i.mouse.0, i.mouse.1) {
+                self.switch_pane(1);
+                ui.m.focus = None;
+            } else if self.active_pane == 1 && pre_l.left_box.contains(i.mouse.0, i.mouse.1) {
+                self.switch_pane(0);
+                ui.m.focus = None;
+            }
+        }
         if !above {
             self.keys(&mut ui);
         }
@@ -1503,10 +1915,22 @@ impl Files {
         ui.card(l.card, 16.0);
         self.draw_tools(&mut ui, l.tools);
         ui.c.fill(rect(l.card.x + 1.0, l.tools.bottom() - 1.0, l.card.w - 2.0, 1.0), 0.0, p.line.alpha(p.line.a * 0.7));
-        match (&self.t().place, self.t().query.is_empty()) {
-            (Place::Home, true) => self.draw_home(&mut ui, l.list),
-            (Place::Pc, true) => self.draw_pc(&mut ui, l.list),
-            _ => self.draw_list(&mut ui, &l),
+        if self.right.is_some() {
+            ui.c.fill(rect((l.left_box.right() + l.right_box.x) * 0.5, l.left_box.y + 4.0, 1.0, l.left_box.h - 8.0), 0.0, p.line.alpha(p.line.a * 0.7));
+            self.draw_pane_slot(&mut ui, &l, 0);
+            self.draw_pane_slot(&mut ui, &l, 1);
+        } else {
+            let sizes_r = self.split_sizes_rect(l.list, self.t());
+            let list_r = sizes_r.0;
+            let l_adj = Layout { list: list_r, ..l };
+            match (&self.t().place, self.t().query.is_empty()) {
+                (Place::Home, true) => self.draw_home(&mut ui, list_r),
+                (Place::Pc, true) => self.draw_pc(&mut ui, list_r),
+                _ => self.draw_list_in(&mut ui, &l_adj, 0, true),
+            }
+            if let Some(sr) = sizes_r.1 {
+                self.draw_folder_sizes(&mut ui, sr);
+            }
         }
         if l.pane.w > 0.0 {
             self.draw_pane(&mut ui, l.pane);
@@ -1516,12 +1940,20 @@ impl Files {
             self.drag_side(&mut ui, l.side);
         }
         if self.glance.is_some() {
-            ui.live = self.menu.is_none() && self.conflict.is_none();
+            ui.live = self.menu.is_none() && self.conflict.is_none() && self.batch_rename.is_none() && self.locker_modal.is_none();
             self.draw_glance(&mut ui, size);
         }
         if self.conflict.is_some() {
             ui.live = self.menu.is_none();
             self.draw_conflict(&mut ui, size);
+        }
+        if self.batch_rename.is_some() {
+            ui.live = self.menu.is_none();
+            self.draw_batch_rename(&mut ui, size);
+        }
+        if self.locker_modal.is_some() {
+            ui.live = self.menu.is_none();
+            self.draw_lockers(&mut ui, size);
         }
         if let Some((mut m, of)) = self.menu.take() {
             ui.live = true;
@@ -1593,14 +2025,20 @@ impl Files {
                 Key::Tab if ctrl => {
                     let n = self.tabs.len();
                     self.on = (self.on + if shift { n - 1 } else { 1 }) % n;
+                    self.active_pane = 0;
                     self.arrive_again();
                     ui.m.focus = None;
+                    continue;
+                }
+                Key::Tab if !ctrl && !typing && self.right.is_some() => {
+                    self.switch_pane(if self.active_pane == 0 { 1 } else { 0 });
                     continue;
                 }
                 Key::Char(c @ '1'..='9') if ctrl && !shift => {
                     let n = c as usize - '1' as usize;
                     if n < self.tabs.len() {
                         self.on = n;
+                        self.active_pane = 0;
                         self.arrive_again();
                     }
                     continue;
@@ -1610,7 +2048,7 @@ impl Files {
                     continue;
                 }
                 Key::F(3) => {
-                    ui.m.focus = Some(id(SEARCH));
+                    self.toggle_split(now);
                     continue;
                 }
                 Key::Char('L') if ctrl => {
@@ -2228,12 +2666,30 @@ impl Files {
                 }
                 x += 35.0;
             }
+            if self.right.is_some() && some && !picker && self.other_dir().is_some() {
+                if ui.icon_button("copy_other", rect(x, y, 34.0, 32.0), g::RIGHT, "Copy to other pane", true) {
+                    act = Some(Do::CopyToOther);
+                }
+                x += 35.0;
+                if ui.icon_button("move_other", rect(x, y, 34.0, 32.0), g::FORWARD, "Move to other pane", true) {
+                    act = Some(Do::MoveToOther);
+                }
+                x += 35.0;
+            }
         }
         let v = self.t().view;
         let mut q = rect(r.x, y, r.w - 8.0, 32.0);
         if ui.icon_button("pane", q.cut_right(34.0), g::PANE, "Details (Alt+P)", ui.size.0 > 860.0) {
             self.kept.pane ^= true;
             self.save();
+        }
+        if !picker && ui.icon_button("split", q.cut_right(34.0), g::WINDOW, "Split view (F3)", ui.size.0 > 520.0) {
+            act = Some(Do::ToggleSplit);
+        }
+        if let Some(d_path) = self.t().place.path().map(str::to_string) {
+            if ui.icon_button("sizes", q.cut_right(34.0), g::SPEED, "Scan folder sizes", true) {
+                act = Some(Do::FolderSizes(d_path));
+            }
         }
         if q.right() - 210.0 > x {
             let lw = 43.0 + ui.width("View", 12.5, 500) + 17.0;
@@ -2342,20 +2798,57 @@ impl Files {
         }
     }
 
-    fn draw_list(&mut self, ui: &mut Ui, l: &Layout) {
+    fn split_sizes_rect(&self, list: Rect, t: &Tab) -> (Rect, Option<Rect>) {
+        if let Some(dir) = t.place.path() {
+            if (self.show_sizes.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(dir)) || self.size_scanning.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(dir))) && list.h > 250.0 {
+                let mut rem = list;
+                let panel = rem.cut_bottom((list.h * 0.36).clamp(130.0, 210.0));
+                rem.cut_bottom(6.0);
+                return (rem, Some(panel));
+            }
+        }
+        (list, None)
+    }
+    fn draw_pane_slot(&mut self, ui: &mut Ui, l: &Layout, pane: u8) {
+        let (box_r, head_r, list_r) = if pane == 0 { (l.left_box, l.left_head, l.left_list) } else { (l.right_box, l.right_head, l.right_list) };
+        let prev = self.active_pane;
+        self.active_pane = pane;
+        let active = prev == pane;
+        let hdr = rect(box_r.x + 8.0, box_r.y + 4.0, (box_r.w - 16.0).max(20.0), 22.0);
+        ui.c.fill(hdr, 7.0, if active { ui.p.accent.alpha(0.16) } else { ui.p.well });
+        if active {
+            ui.c.stroke(hdr, 7.0, 1.0, ui.p.accent.alpha(0.45));
+        }
+        let label = self.t().place.path().map_or_else(|| self.t().place.name(), str::to_string);
+        ui.say(&label, hdr.inset(10.0, 0.0), 11.5, if active { 600 } else { 400 }, if active { ui.p.text } else { ui.p.dim });
+        let (list_adj, sizes_r) = self.split_sizes_rect(list_r, self.t());
+        let l_slot = Layout { head: head_r, list: list_adj, ..*l };
+        match (&self.t().place, self.t().query.is_empty()) {
+            (Place::Home, true) => self.draw_home(ui, list_adj),
+            (Place::Pc, true) => self.draw_pc(ui, list_adj),
+            _ => self.draw_list_in(ui, &l_slot, pane, active),
+        }
+        if let Some(sr) = sizes_r {
+            self.draw_folder_sizes(ui, sr);
+        }
+        self.active_pane = prev;
+    }
+    fn draw_list_in(&mut self, ui: &mut Ui, l: &Layout, pane: u8, active: bool) {
         let list = l.list;
         let n = self.t().shown.len();
-        if let Some(k) = self.bring.take() {
-            let c = self.cell(list, k);
-            let y = c.y - list.y + self.t().scroll.at;
-            self.tab().scroll.show(y - 6.0, c.h + 12.0, list.h);
+        if active {
+            if let Some(k) = self.bring.take() {
+                let c = self.cell(list, k);
+                let y = c.y - list.y + self.t().scroll.at;
+                self.tab().scroll.show(y - 6.0, c.h + 12.0, list.h);
+            }
         }
         if l.head.h > 0.0 {
             self.draw_head(ui, l.head);
         }
         let (cols, _, h) = self.grid(list);
         let total = (n.div_ceil(cols)) as f32 * h + 16.0;
-        if ui.over(list) && ui.i.ctrl && ui.i.wheel != 0.0 {
+        if active && ui.over(list) && ui.i.ctrl && ui.i.wheel != 0.0 {
             let (v, up) = (self.t().view, ui.i.wheel > 0.0);
             const STEPS: [f32; 6] = [56.0, 76.0, 96.0, 144.0, 192.0, 256.0];
             self.set_view(|v| match (v.look, up) {
@@ -2383,23 +2876,27 @@ impl Files {
         for k in first..last.min(n) {
             let r = self.cell(list, k).offset(dx, 0.0);
             let Some(e) = self.t().entry(k).cloned() else { continue };
-            hits.push((k, self.draw_item(ui, &e, k, r)));
+            hits.push((k, self.draw_item(ui, &e, k, r, pane)));
         }
         ui.c.unlayer();
         if n == 0 {
             self.draw_nothing(ui, list, t);
         }
-        self.mouse(ui, l, &hits);
-        if let Some(b) = self.around {
-            let b = b.offset(0.0, -self.t().scroll.at);
-            ui.c.fill(b, 6.0, ui.p.accent.alpha(0.16));
-            ui.c.stroke(b, 6.0, 1.0, ui.p.accent.alpha(0.75));
+        if active {
+            self.mouse(ui, l, &hits);
+        }
+        if active {
+            if let Some(b) = self.around {
+                let b = b.offset(0.0, -self.t().scroll.at);
+                ui.c.fill(b, 6.0, ui.p.accent.alpha(0.16));
+                ui.c.stroke(b, 6.0, 1.0, ui.p.accent.alpha(0.75));
+            }
         }
         if self.over.is_some() && self.over.as_deref() == self.t().place.path() {
             ui.c.stroke(list.inset(5.0, 4.0), 12.0, 2.0, ui.p.accent);
         }
         let mut s = self.t().scroll;
-        s.run(ui, "list", list, total);
+        s.run(ui, if pane == 0 { "list" } else { "list_r" }, list, total);
         self.tab().scroll = s;
         ui.unclip();
     }
@@ -2487,10 +2984,10 @@ impl Files {
         out[0] = a;
         out
     }
-    fn draw_item(&mut self, ui: &mut Ui, e: &Entry, k: usize, r: Rect) -> Hit {
+    fn draw_item(&mut self, ui: &mut Ui, e: &Entry, k: usize, r: Rect, pane: u8) -> Hit {
         let v = self.t().view;
-        let (on, at) = (self.t().chosen.contains(&e.path), self.t().at == Some(k) && ui.i.focused);
-        let i = nth(id("item"), id(&e.path) as usize);
+        let (on, at) = (self.t().chosen.contains(&e.path), self.t().at == Some(k) && ui.i.focused && pane == self.active_pane);
+        let i = nth(id(if pane == 0 { "item" } else { "item_r" }), id(&e.path) as usize);
         let b = if v.look == Look::Details { rect(r.x, r.y + 1.0, r.w, r.h - 2.0) } else { r.inset(4.0, 3.0) };
         let q = if v.look == Look::Details { 9.0 } else { 14.0 };
         let over = ui.over(b) && matches!(self.held, Held::No | Held::Thing { .. });
@@ -2756,6 +3253,7 @@ impl Files {
             let h = ui.hit(i, c);
             let o = ui.go(i, if h.held { 1.6 } else { h.over as u8 as f32 }, 20.0);
             ui.c.fill(c, 16.0, ui.p.card.alpha(ui.p.card.a * (1.0 + 0.9 * o)));
+            ui.top_sheen(c, 16.0);
             ui.c.stroke(c, 16.0, 1.0, Color::WHITE.alpha(0.05));
             ui.lit(c, 16.0, 0.7);
             let up = ui.go(nth(i, 1), if h.over { 3.0 } else { 0.0 }, 16.0);
@@ -2826,6 +3324,7 @@ impl Files {
             let h = ui.hit(i, c);
             let o = ui.go(i, h.over as u8 as f32, 20.0);
             ui.c.fill(c, 18.0, ui.p.card.alpha(ui.p.card.a * (1.0 + 0.8 * o)));
+            ui.top_sheen(c, 18.0);
             ui.c.stroke(c, 18.0, 1.0, Color::WHITE.alpha(0.05));
             ui.lit(c, 18.0, 0.7);
             let mut q = c.inset(18.0, 0.0);
@@ -2915,6 +3414,10 @@ impl Files {
                     ui.say(k, a.cut_top(17.0), 11.5, 500, ui.p.faint);
                     ui.say(&s, a.cut_top(20.0), 12.5, 400, ui.p.text);
                     a.cut_top(6.0);
+                }
+                if !e.dir && a.h >= 72.0 {
+                    a.cut_top(6.0);
+                    self.draw_checksums_block(ui, a, &e.path);
                 }
             }
             v => {
@@ -3189,6 +3692,7 @@ impl Files {
             self.glance = None;
         }
         a.cut_top(8.0);
+        let checksum_bar = if !e.dir && a.h > 220.0 { Some(a.cut_bottom(76.0)) } else { None };
         a.cut_bottom(6.0);
         let text = self.texts.get(&path).cloned().flatten();
         if let Some(s) = text {
@@ -3222,11 +3726,418 @@ impl Files {
                 1.0,
             );
         }
+        if let Some(cb) = checksum_bar {
+            self.draw_glance_checksums(ui, cb, &path);
+        }
         ui.c.unlayer();
         if ui.i.press[0] && !r.contains(ui.i.mouse.0, ui.i.mouse.1) {
             self.glance = None;
         }
     }
+    fn draw_checksums_block(&mut self, ui: &mut Ui, mut a: Rect, path: &str) {
+        ui.c.fill(rect(a.x, a.y, a.w, 1.0), 0.0, ui.p.line);
+        a.cut_top(8.0);
+        let head = a.cut_top(26.0);
+        ui.say("Checksums", rect(head.x, head.y, 110.0, head.h), 12.0, 600, ui.p.dim);
+        let pending = self.checksum_pending.contains(path);
+        let computed = self.checksums.get(path).cloned();
+        if let Some((sha256, sha512)) = computed {
+            if ui.icon_button("cs_re", head.right_part(24.0), g::REFRESH, "Recompute checksums", true) {
+                self.checksums.remove(path);
+                self.request_checksums(path);
+            }
+            a.cut_top(4.0);
+            for (label, val, btn_id) in [("SHA-256", &sha256, "cs_cp256"), ("SHA-512", &sha512, "cs_cp512")] {
+                if a.h < 36.0 {
+                    break;
+                }
+                let row = a.cut_top(18.0);
+                ui.say(label, rect(row.x, row.y, 80.0, row.h), 11.0, 600, ui.p.faint);
+                if ui.icon_button(btn_id, rect(row.right() - 22.0, row.y - 2.0, 22.0, 22.0), g::COPY, "Copy", true) {
+                    self.asks.push(Ask::Say(val.clone()));
+                }
+                let short = if val.len() > 22 { format!("{}…{}", &val[..10], &val[val.len() - 8..]) } else { val.clone() };
+                ui.say(&short, a.cut_top(18.0), 11.5, 400, ui.p.text);
+                a.cut_top(4.0);
+            }
+            if a.h >= 54.0 {
+                let fbox = a.cut_top(30.0);
+                ui.c.fill(fbox, 8.0, ui.p.well);
+                ui.c.stroke(fbox, 8.0, 1.0, ui.p.line);
+                ui.field(id(COMPARE_HASH), fbox.inset(8.0, 0.0), "Compare hash…", 11.5);
+                let cmp = ui.typed(id(COMPARE_HASH)).trim().to_ascii_lowercase();
+                if !cmp.is_empty() {
+                    let (msg, col) = if !sha256.is_empty() && cmp == sha256.to_ascii_lowercase() {
+                        ("Matches SHA-256", ui.p.good)
+                    } else if !sha512.is_empty() && cmp == sha512.to_ascii_lowercase() {
+                        ("Matches SHA-512", ui.p.good)
+                    } else {
+                        ("Mismatch", ui.p.bad)
+                    };
+                    a.cut_top(4.0);
+                    ui.say(msg, a.cut_top(18.0), 11.5, 600, col);
+                }
+            }
+        } else if pending {
+            ui.say("Computing…", a.cut_top(22.0), 12.0, 400, ui.p.faint);
+        } else if ui.button("cs_go", a.cut_top(30.0), "Compute SHA-256 / 512", false, true) {
+            self.request_checksums(path);
+        }
+    }
+    fn draw_glance_checksums(&mut self, ui: &mut Ui, r: Rect, path: &str) {
+        ui.c.fill(r, 12.0, ui.p.well);
+        ui.top_sheen(r, 12.0);
+        let mut a = r.inset(14.0, 8.0);
+        let pending = self.checksum_pending.contains(path);
+        if let Some((sha256, sha512)) = self.checksums.get(path).cloned() {
+            let mut top = a.cut_top(26.0);
+            if ui.button("gl_cp512", top.cut_right(94.0), "Copy 512", false, !sha512.is_empty()) {
+                self.asks.push(Ask::Say(sha512.clone()));
+            }
+            top.cut_right(6.0);
+            if ui.button("gl_cp256", top.cut_right(94.0), "Copy 256", false, !sha256.is_empty()) {
+                self.asks.push(Ask::Say(sha256.clone()));
+            }
+            top.cut_right(8.0);
+            ui.say(&format!("SHA-256: {sha256}"), top, 11.5, 400, ui.p.text);
+            a.cut_top(6.0);
+            let mut bot = a.cut_top(28.0);
+            let cmp = ui.typed(id(COMPARE_HASH)).trim().to_ascii_lowercase();
+            let badge_w = if cmp.is_empty() { 0.0 } else { 130.0 };
+            if badge_w > 0.0 {
+                let b = bot.cut_right(badge_w);
+                let (msg, col) = if !sha256.is_empty() && cmp == sha256.to_ascii_lowercase() {
+                    ("Matches SHA-256", ui.p.good)
+                } else if !sha512.is_empty() && cmp == sha512.to_ascii_lowercase() {
+                    ("Matches SHA-512", ui.p.good)
+                } else {
+                    ("Mismatch", ui.p.bad)
+                };
+                ui.say_right(msg, b, 12.0, 600, col);
+                bot.cut_right(8.0);
+            }
+            ui.c.fill(bot, 8.0, ui.p.card);
+            ui.field(id(COMPARE_HASH), bot.inset(10.0, 0.0), "Paste hash to compare…", 12.0);
+        } else {
+            let mut row = a.center(a.w, 32.0);
+            ui.say(if pending { "Computing SHA-256 & SHA-512…" } else { "File integrity checksums" }, rect(row.x, row.y, row.w - 170.0, row.h), 12.5, 400, ui.p.dim);
+            if !pending && ui.button("gl_cs", row.cut_right(160.0), "Compute checksums", false, true) {
+                self.request_checksums(path);
+            }
+        }
+    }
+    fn draw_folder_sizes(&mut self, ui: &mut Ui, r: Rect) {
+        let Some(dir) = self.t().place.path().map(str::to_string) else { return };
+        let box_r = r.inset(8.0, 4.0);
+        ui.c.fill(box_r, 12.0, ui.p.well);
+        ui.c.stroke(box_r, 12.0, 1.0, ui.p.line);
+        ui.top_sheen(box_r, 12.0);
+        let mut a = box_r.inset(12.0, 8.0);
+        let mut head = a.cut_top(26.0);
+        ui.say("Folder size analyzer", rect(head.x, head.y, 180.0, head.h), 12.5, 600, ui.p.text);
+        if ui.icon_button("sizes_close", head.cut_right(26.0), g::CLOSE, "Close", true) {
+            self.show_sizes = None;
+            if self.size_scanning.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&dir)) {
+                self.size_scanning = None;
+            }
+            return;
+        }
+        if ui.icon_button("sizes_refresh", head.cut_right(28.0), g::REFRESH, "Rescan", true) {
+            self.size_scanning = Some(dir.clone());
+            self.asks.push(Ask::FolderSizes(dir.clone()));
+        }
+        let scanning = self.size_scanning.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&dir));
+        let key = dir.to_lowercase();
+        let entries = self.folder_sizes.get(&key).cloned().unwrap_or_default();
+        let total_bytes: u64 = entries.iter().map(|(_, s)| *s).sum();
+        if !entries.is_empty() {
+            ui.say_right(&format!("Total: {}", bytes(total_bytes)), head, 11.5, 400, ui.p.dim);
+        }
+        ui.clip(a);
+        if scanning && entries.is_empty() {
+            ui.say_mid("Scanning folder sizes…", a, 12.5, 400, ui.p.dim);
+        } else if entries.is_empty() {
+            ui.say_mid("No items measured", a, 12.5, 400, ui.p.faint);
+        } else {
+            let max_sz = entries.iter().map(|(_, s)| *s).max().unwrap_or(1).max(1);
+            const SH: f32 = 26.0;
+            let total_h = entries.len() as f32 * SH + 4.0;
+            let at = self.sizes_scroll.at;
+            let mut nav: Option<String> = None;
+            for (idx, (name, sz)) in entries.iter().enumerate() {
+                let row = rect(a.x, a.y + idx as f32 * SH - at, a.w - 14.0, SH).inset(0.0, 2.0);
+                if row.bottom() < a.y || row.y > a.bottom() {
+                    continue;
+                }
+                let hit_id = nth(id("sz_row"), idx);
+                let h = ui.hit(hit_id, row);
+                ui.glow(hit_id, row, 7.0, h, false);
+                let frac = (*sz as f32 / max_sz as f32).clamp(0.0, 1.0);
+                let pct_share = if total_bytes > 0 { (*sz as f64 / total_bytes as f64) * 100.0 } else { 0.0 };
+                let bar_area = rect(row.x + 150.0, row.cy() - 4.0, (row.w - 280.0).max(40.0), 8.0);
+                ui.c.fill(bar_area, 4.0, ui.p.track);
+                ui.c.fill(rect(bar_area.x, bar_area.y, (bar_area.w * frac).max(3.0), 8.0), 4.0, ui.p.accent.alpha(0.85));
+                ui.say(name_of(name), rect(row.x + 6.0, row.y, 138.0, row.h), 12.0, 500, ui.p.text);
+                ui.say_right(&format!("{} ({pct_share:.0}%)", bytes(*sz)), rect(row.right() - 122.0, row.y, 116.0, row.h), 11.5, 400, ui.p.dim);
+                if h.click {
+                    let target_path = if name.contains('\\') || name.contains('/') { name.clone() } else { join(&dir, name) };
+                    if self.t().all.iter().any(|e| e.dir && (e.path.eq_ignore_ascii_case(&target_path) || e.name.eq_ignore_ascii_case(name))) {
+                        nav = Some(target_path);
+                    }
+                }
+            }
+            let mut sc = self.sizes_scroll;
+            sc.run(ui, "sizes_scroll", a, total_h);
+            self.sizes_scroll = sc;
+            if let Some(p) = nav {
+                self.go(Place::Folder(p), ui.i.now);
+            }
+        }
+        ui.unclip();
+    }
+    fn draw_batch_rename(&mut self, ui: &mut Ui, size: (f32, f32)) {
+        let Some(mut modal) = self.batch_rename.clone() else { return };
+        if modal.born < 0.0 {
+            modal.born = ui.i.now;
+        }
+        let br_fields = [BR_FIND, BR_REPLACE, BR_PREFIX, BR_SUFFIX, BR_PATTERN];
+        for fk in br_fields {
+            let fid = id(fk);
+            if let Some(b) = self.mem.boxes.remove(&fid) {
+                ui.m.boxes.insert(fid, b);
+            }
+            if self.mem.focus == Some(fid) {
+                self.mem.focus = None;
+                ui.m.focus = Some(fid);
+            }
+        }
+        for k in &ui.i.keys {
+            match k {
+                Key::Escape => {
+                    self.batch_rename = None;
+                    ui.m.focus = None;
+                    return;
+                }
+                Key::Tab => {
+                    let cur = br_fields.iter().position(|f| ui.m.focus == Some(id(f))).unwrap_or(0);
+                    let next = if ui.i.shift { (cur + br_fields.len() - 1) % br_fields.len() } else { (cur + 1) % br_fields.len() };
+                    ui.m.focus = Some(id(br_fields[next]));
+                }
+                _ => {}
+            }
+        }
+        let t = ui.since(modal.born, 0.2);
+        ui.c.fill(rect(0.0, 0.0, size.0, size.1), 0.0, Color::BLACK.alpha(0.42 * t));
+        let (w, h) = ((size.0 - 40.0).min(680.0), (size.1 - 40.0).min(540.0));
+        let r = rect((size.0 - w) / 2.0, (size.1 - h) / 2.0 + (1.0 - t) * 12.0, w, h);
+        ui.c.layer(t);
+        ui.float(r, 20.0);
+        let mut a = r.inset(22.0, 18.0);
+        let head = a.cut_top(30.0);
+        ui.say(&format!("Batch rename ({} items)", modal.names.len()), rect(head.x, head.y, head.w - 36.0, head.h), 16.0, 600, ui.p.text);
+        let mut close = false;
+        if ui.icon_button("br_close", head.right_part(28.0), g::CLOSE, "Close", true) {
+            close = true;
+        }
+        a.cut_top(8.0);
+        // Row 1: Find & Replace
+        let row1 = a.cut_top(32.0);
+        let half = (row1.w - 10.0) * 0.5;
+        for (fid, hint, xr) in [(BR_FIND, "Find in name…", rect(row1.x, row1.y, half, row1.h)), (BR_REPLACE, "Replace with…", rect(row1.x + half + 10.0, row1.y, half, row1.h))] {
+            ui.c.fill(xr, 9.0, ui.p.well);
+            ui.c.stroke(xr, 9.0, 1.0, ui.p.line);
+            ui.field(id(fid), xr.inset(10.0, 0.0), hint, 12.5);
+        }
+        a.cut_top(8.0);
+        // Row 2: Prefix & Suffix
+        let row2 = a.cut_top(32.0);
+        for (fid, hint, xr) in [(BR_PREFIX, "Prefix…", rect(row2.x, row2.y, half, row2.h)), (BR_SUFFIX, "Suffix…", rect(row2.x + half + 10.0, row2.y, half, row2.h))] {
+            ui.c.fill(xr, 9.0, ui.p.well);
+            ui.c.stroke(xr, 9.0, 1.0, ui.p.line);
+            ui.field(id(fid), xr.inset(10.0, 0.0), hint, 12.5);
+        }
+        a.cut_top(8.0);
+        // Row 3: Pattern ({n}, {name}, {ext}) + Case + Start/Pad
+        let mut row3 = a.cut_top(32.0);
+        let case_label = match modal.spec.case {
+            CaseTransform::Keep => "Case: Keep",
+            CaseTransform::Lower => "Case: lower",
+            CaseTransform::Upper => "Case: UPPER",
+            CaseTransform::Title => "Case: Title",
+        };
+        if ui.button("br_case", row3.cut_right(110.0), case_label, false, true) {
+            modal.spec.case = match modal.spec.case {
+                CaseTransform::Keep => CaseTransform::Lower,
+                CaseTransform::Lower => CaseTransform::Upper,
+                CaseTransform::Upper => CaseTransform::Title,
+                CaseTransform::Title => CaseTransform::Keep,
+            };
+        }
+        row3.cut_right(8.0);
+        if ui.button("br_pad", row3.cut_right(76.0), &format!("Pad: {}", modal.spec.pad_width), false, true) {
+            modal.spec.pad_width = (modal.spec.pad_width % 4) + 1;
+        }
+        row3.cut_right(8.0);
+        if ui.button("br_start", row3.cut_right(78.0), &format!("Start: {}", modal.spec.start_index), false, true) {
+            modal.spec.start_index = if modal.spec.start_index == 1 { 0 } else { 1 };
+        }
+        row3.cut_right(8.0);
+        ui.c.fill(row3, 9.0, ui.p.well);
+        ui.c.stroke(row3, 9.0, 1.0, ui.p.line);
+        ui.field(id(BR_PATTERN), row3.inset(10.0, 0.0), "Pattern ({n}, {name}, {ext})…", 12.5);
+
+        modal.spec.find = ui.typed(id(BR_FIND)).to_string();
+        modal.spec.replace = ui.typed(id(BR_REPLACE)).to_string();
+        modal.spec.prefix = ui.typed(id(BR_PREFIX)).to_string();
+        modal.spec.suffix = ui.typed(id(BR_SUFFIX)).to_string();
+        modal.spec.pattern = ui.typed(id(BR_PATTERN)).to_string();
+
+        let name_refs: Vec<&str> = modal.names.iter().map(String::as_str).collect();
+        let existing_refs: Vec<&str> = modal.other_existing.iter().map(String::as_str).collect();
+        let previews: Vec<RenamePreview> = preview_batch_with_existing(&name_refs, &existing_refs, &modal.spec);
+        let collided = has_collisions(&previews);
+        let any_changed = previews.iter().any(|p| p.renamed != p.original);
+
+        a.cut_top(10.0);
+        let mut foot = a.cut_bottom(36.0);
+        a.cut_bottom(10.0);
+        let apply = ui.button("br_apply", foot.cut_right(112.0), "Apply", true, !collided && any_changed);
+        foot.cut_right(8.0);
+        if ui.button("br_cancel", foot.cut_right(88.0), "Cancel", false, true) {
+            close = true;
+        }
+        if collided {
+            ui.say("Collision or invalid filename detected", foot, 12.0, 600, ui.p.bad);
+        } else {
+            ui.say("Tokens: {n} number, {name} stem, {ext} extension", foot, 11.5, 400, ui.p.faint);
+        }
+
+        ui.c.fill(a, 10.0, ui.p.well);
+        ui.clip(a);
+        const PRH: f32 = 28.0;
+        let total = previews.len() as f32 * PRH + 8.0;
+        let at = modal.scroll.at;
+        let pw = ((a.w - 44.0) * 0.45).max(80.0);
+        for (idx, pv) in previews.iter().enumerate() {
+            let row = rect(a.x + 10.0, a.y + 4.0 + idx as f32 * PRH - at, a.w - 28.0, PRH);
+            if row.bottom() < a.y || row.y > a.bottom() {
+                continue;
+            }
+            ui.say(&pv.original, rect(row.x, row.y, pw, row.h), 12.0, 400, ui.p.dim);
+            ui.c.icon(g::RIGHT, rect(row.x + pw + 4.0, row.y, 16.0, row.h), 9.0, ui.p.faint);
+            let bad = pv.collision || !pv.valid;
+            let col = if bad {
+                ui.p.bad
+            } else if pv.renamed != pv.original {
+                ui.p.text
+            } else {
+                ui.p.faint
+            };
+            ui.say(&pv.renamed, rect(row.x + pw + 24.0, row.y, pw, row.h), 12.0, if bad { 600 } else { 400 }, col);
+        }
+        modal.scroll.run(ui, "br_scroll", a, total);
+        ui.unclip();
+        ui.c.unlayer();
+
+        if apply {
+            let pairs: Vec<(String, String)> = modal.paths.iter().zip(previews.iter()).filter(|(_, pv)| pv.renamed != pv.original).map(|(p, pv)| (p.clone(), pv.renamed.clone())).collect();
+            if !pairs.is_empty() {
+                self.cut_paste = false;
+                self.emit_op(Op::RenameBatch { pairs }, OpMode::Normal { cut_paste: false }, "Renaming…", ui.i.now);
+            }
+            self.batch_rename = None;
+            ui.m.focus = None;
+        } else if close || (ui.i.press[0] && !r.contains(ui.i.mouse.0, ui.i.mouse.1)) {
+            self.batch_rename = None;
+            ui.m.focus = None;
+        } else {
+            self.batch_rename = Some(modal);
+        }
+    }
+    fn draw_lockers(&mut self, ui: &mut Ui, size: (f32, f32)) {
+        let Some(mut modal) = self.locker_modal.clone() else { return };
+        for k in &ui.i.keys {
+            if *k == Key::Escape {
+                self.locker_modal = None;
+                return;
+            }
+        }
+        let t = ui.since(modal.born, 0.2);
+        ui.c.fill(rect(0.0, 0.0, size.0, size.1), 0.0, Color::BLACK.alpha(0.42 * t));
+        let (w, h) = ((size.0 - 40.0).min(560.0), (size.1 - 40.0).min(380.0));
+        let r = rect((size.0 - w) / 2.0, (size.1 - h) / 2.0 + (1.0 - t) * 12.0, w, h);
+        ui.c.layer(t);
+        ui.float(r, 20.0);
+        let mut a = r.inset(22.0, 18.0);
+        let head = a.cut_top(28.0);
+        ui.say("File in use", rect(head.x, head.y, head.w - 34.0, head.h), 16.0, 600, ui.p.text);
+        let mut close = false;
+        if ui.icon_button("lk_close", head.right_part(28.0), g::CLOSE, "Close", true) {
+            close = true;
+        }
+        a.cut_top(4.0);
+        ui.say(&modal.path, a.cut_top(20.0), 12.0, 400, ui.p.dim);
+        a.cut_top(10.0);
+        let mut foot = a.cut_bottom(34.0);
+        a.cut_bottom(10.0);
+        if ui.button("lk_ok", foot.cut_right(88.0), "Close", false, true) {
+            close = true;
+        }
+        foot.cut_right(8.0);
+        if ui.button("lk_recheck", foot.cut_right(96.0), "Re-check", false, true) {
+            self.asks.push(Ask::Lockers(modal.path.clone()));
+        }
+        foot.cut_right(8.0);
+        if ui.button("lk_tm", foot.cut_right(148.0), "Find in Task Manager", true, true) {
+            self.asks.push(Ask::OpenTasksLock(modal.path.clone()));
+            close = true;
+        }
+        ui.c.fill(a, 10.0, ui.p.well);
+        ui.clip(a);
+        if modal.lockers.is_empty() {
+            ui.say_mid("No locking process found (handle may be held by the kernel or already released)", a.inset(12.0, 0.0), 12.5, 400, ui.p.dim);
+        } else {
+            const LH: f32 = 52.0;
+            let total = modal.lockers.len() as f32 * LH + 8.0;
+            let at = modal.scroll.at;
+            for (idx, lk) in modal.lockers.iter().enumerate() {
+                let row = rect(a.x + 6.0, a.y + 4.0 + idx as f32 * LH - at, a.w - 22.0, LH).inset(0.0, 2.0);
+                if row.bottom() < a.y || row.y > a.bottom() {
+                    continue;
+                }
+                let mut q = row.inset(10.0, 0.0);
+                let end_r = q.cut_right(96.0).center(96.0, 28.0);
+                q.cut_right(8.0);
+                let title = if lk.kind.is_empty() { format!("{} (PID {})", lk.name, lk.pid) } else { format!("{} (PID {} · {})", lk.name, lk.pid, lk.kind) };
+                ui.say(&title, rect(q.x, row.y + 6.0, q.w, 19.0), 13.0, 600, ui.p.text);
+                ui.say(&lk.exe, rect(q.x, row.y + 25.0, q.w, 17.0), 11.5, 400, ui.p.faint);
+                let can_end = !lk.vital && lk.pid > 4;
+                if ui.button(&format!("lk_end_{idx}"), end_r, if can_end { "End process" } else { "Critical" }, false, can_end) {
+                    self.asks.push(Ask::EndLocker(lk.pid));
+                    self.asks.push(Ask::Lockers(modal.path.clone()));
+                }
+            }
+            modal.scroll.run(ui, "lk_scroll", a, total);
+        }
+        ui.unclip();
+        ui.c.unlayer();
+        if close || (ui.i.press[0] && !r.contains(ui.i.mouse.0, ui.i.mouse.1)) {
+            self.locker_modal = None;
+        } else {
+            self.locker_modal = Some(modal);
+        }
+    }
+}
+
+fn is_sharing_violation(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("sharing violation")
+        || e.contains("lock violation")
+        || e.contains("being used by another process")
+        || e.contains("used by another process")
+        || e.contains("0x80070020")
+        || e.contains("0x80070021")
+        || e.contains("cannot access the file")
 }
 
 fn wrap_lines<'a>(s: &'a str, max_w: f32, size: f32, ui: &Ui) -> Vec<&'a str> {
@@ -3284,6 +4195,12 @@ struct Layout {
     tools: Rect,
     head: Rect,
     list: Rect,
+    left_box: Rect,
+    left_head: Rect,
+    left_list: Rect,
+    right_box: Rect,
+    right_head: Rect,
+    right_list: Rect,
     pane: Rect,
     status: Rect,
 }

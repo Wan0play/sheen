@@ -3,6 +3,44 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 1.2.0
+
+### Better Looks (Zero Extra Overhead)
+
+- **OKLab / OKLCH colour harmonies & crisp glass lighting:** Accent colours and dark/light glass tints are now derived perceptually so
+  blues stay rich and yellows stay clean. Shadows use continuous-curvature squircles, smooth Gaussian falloff, subtle ambient tinting,
+  and static blue-noise dithering to eliminate gradient banding.
+- **Sharper edges, text & icons:** Hairline dividers and strokes snap cleanly to physical pixels at 125%–175% DPI, DirectWrite text uses
+  tuned dark/light glass contrast parameters, interior cards carry a subtle 1 px top specular rim, bar lighting adapts when docked to the
+  top edge, icons are optically balanced on load, and highlight corners & active-app indicators morph smoothly on GPU springs.
+
+### New
+
+- **Smarter Start launcher:** Convert units (`180 cm in ft`), currencies (`120 usd to eur`), timezones (`3pm est in warsaw`), and colour
+  codes (`#3b82f6` with live swatch), search with `!yt` / `!gh` / `!w` / `!maps` bangs, and run `>` system commands (`> keep awake`,
+  `> toggle hdr`, `> sleep in 30m`, `> empty recycle bin`, `> kill <app>`).
+- **Window snapping & Virtual Desktops:** Snap windows into 14 layouts (halves, quarters, and ultrawide thirds) and switch, create, or
+  move windows across Virtual Desktops directly from the Switcher.
+- **Files & Task Manager power tools:** Dual-pane split view (`F3`), Batch Rename with live preview and undo, inline SHA-256/512
+  checksums, on-demand folder size analysis, a Restart Manager file-lock finder (callable right from Files when a file is in use),
+  per-process open TCP/UDP ports, and process Suspend/Resume.
+- **Audio, hardware & calendar upgrades:** Per-app audio output routing, global Mic Mute (`Win+Shift+M`) with a status indicator, timed
+  Keep Awake (Caffeine), Night Light colour warmth, linked multi-monitor brightness, quick display/refresh switching, one-click meeting
+  Join buttons in the Pill and Home, Focus Sessions with automatic Do Not Disturb, preferred media player pinning with hover scrubbing
+  and inline Pill playback buttons, and named Bar Profiles with automatic context switching.
+
+### Easier to Use
+
+- **Customize Bar mode & Looks Gallery:** Rearrange, add, or remove bar islands visually with drag handles and a live drawer, or pick
+  from 6 curated one-click appearance presets.
+- **Settings search, Shortcut Cheat Sheet & Safe Revert:** Search across all 11 settings pages with per-page Reset buttons, press `Win+/`
+  for the visual shortcut cheat sheet, click-to-rebind custom hotkeys with conflict detection, export/import settings backups, and get a
+  10-second auto-revert confirmation on big layout changes.
+- **Everyday speedups:** Scroll-wheel and middle-click gestures directly on bar islands (volume, brightness, play/pause, DND), a Pill
+  Drop Shelf for temporarily parking dragged files/images/text, natural-language timers/alarms/reminders (`timer 15m pasta`, `remind me at
+  16:30 call Alex`) with `+5m`/`+10m` Pill snooze, one-click city detection & setup status badges for Weather/Calendars/AI limits, and
+  dismissable single-use discovery tips.
+
 ## 1.1.2
 
 ### Fixed

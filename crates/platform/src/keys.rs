@@ -30,6 +30,12 @@ pub enum Key {
     Files,
     /// Ctrl+Shift+Esc.
     Tasks,
+    /// Win+/: shortcut cheat sheet.
+    Shortcuts,
+    /// Win+Shift+M: toggle global microphone mute.
+    MicMute,
+    /// Window snap hotkey.
+    Snap(sheen_core::layout::SnapZone),
     /// Alt+Tab pressed; true goes backwards.
     Switch(bool),
     /// Alt released: go to the chosen window.
@@ -52,6 +58,151 @@ pub static SWITCHING: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 /// When keys for a screenshot were pressed last, in milliseconds since the start of Windows; 0 for never.
 static SNIP: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Combo {
+    pub vk: u16,
+    pub win: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+fn parse_vk(token: &str) -> Option<u16> {
+    let lower = token.trim().to_ascii_lowercase();
+    if lower.len() == 1 {
+        let b = lower.as_bytes()[0];
+        if b.is_ascii_alphabetic() {
+            return Some((b - b'a' + b'A') as u16);
+        }
+        if b.is_ascii_digit() {
+            return Some(b as u16);
+        }
+    }
+    if let Some(rest) = lower.strip_prefix('f') {
+        if let Ok(n) = rest.parse::<u16>() {
+            if (1..=24).contains(&n) {
+                return Some(VK_F1.0 + n - 1);
+            }
+        }
+    }
+    Some(match lower.as_str() {
+        "esc" | "escape" => VK_ESCAPE.0,
+        "tab" => VK_TAB.0,
+        "space" => VK_SPACE.0,
+        "enter" | "return" => VK_RETURN.0,
+        "backspace" | "back" => VK_BACK.0,
+        "delete" | "del" => VK_DELETE.0,
+        "insert" | "ins" => VK_INSERT.0,
+        "home" => VK_HOME.0,
+        "end" => VK_END.0,
+        "pageup" | "pgup" => VK_PRIOR.0,
+        "pagedown" | "pgdn" => VK_NEXT.0,
+        "left" => VK_LEFT.0,
+        "right" => VK_RIGHT.0,
+        "up" => VK_UP.0,
+        "down" => VK_DOWN.0,
+        "/" | "slash" => VK_OEM_2.0,
+        "." | "period" => VK_OEM_PERIOD.0,
+        "," | "comma" => VK_OEM_COMMA.0,
+        ";" | "semicolon" => VK_OEM_1.0,
+        "-" | "minus" => VK_OEM_MINUS.0,
+        "=" | "equal" => VK_OEM_PLUS.0,
+        "[" => VK_OEM_4.0,
+        "]" => VK_OEM_6.0,
+        "\\" | "backslash" => VK_OEM_5.0,
+        "'" | "quote" => VK_OEM_7.0,
+        "`" | "grave" | "tilde" => VK_OEM_3.0,
+        _ => return None,
+    })
+}
+
+/// Parse a hotkey string such as `"Win+Shift+M"`, `"Ctrl+Shift+Esc"`, or `"Win+/"`.
+/// Returns `None` for empty strings or bare modifier-only bindings (like `"Win"`).
+pub fn parse_combo(s: &str) -> Option<Combo> {
+    let mut win = false;
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut vk = None;
+    for part in s.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "win" | "super" | "meta" | "lwin" | "rwin" => win = true,
+            "ctrl" | "control" | "lctrl" | "rctrl" => ctrl = true,
+            "alt" | "menu" | "lalt" | "ralt" => alt = true,
+            "shift" | "lshift" | "rshift" => shift = true,
+            other => {
+                if vk.is_some() {
+                    return None;
+                }
+                vk = Some(parse_vk(other)?);
+            }
+        }
+    }
+    vk.map(|vk| Combo { vk, win, ctrl, alt, shift })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bindings {
+    pub start: Option<Combo>,
+    pub clipboard: Option<Combo>,
+    pub files: Option<Combo>,
+    pub tasks: Option<Combo>,
+    pub quick: Option<Combo>,
+    pub home: Option<Combo>,
+    pub search: Option<Combo>,
+    pub search_alt: Option<Combo>,
+    pub shortcuts: Option<Combo>,
+    pub mic_mute: Option<Combo>,
+    pub snap_left: Option<Combo>,
+    pub snap_right: Option<Combo>,
+    pub snap_up: Option<Combo>,
+    pub snap_down: Option<Combo>,
+}
+
+impl Default for Bindings {
+    fn default() -> Self {
+        Self::from_hotkeys(&sheen_core::config::Hotkeys::default())
+    }
+}
+
+impl Bindings {
+    pub fn from_hotkeys(h: &sheen_core::config::Hotkeys) -> Self {
+        let search = parse_combo(&h.search);
+        let default_search = parse_combo("Win+S");
+        Self {
+            start: parse_combo(&h.start),
+            clipboard: parse_combo(&h.clipboard),
+            files: parse_combo(&h.files),
+            tasks: parse_combo(&h.tasks),
+            quick: parse_combo(&h.quick),
+            home: parse_combo(&h.home),
+            search,
+            search_alt: (search == default_search).then_some(Combo { vk: 0x51, win: true, ctrl: false, alt: false, shift: false }),
+            shortcuts: parse_combo(&h.shortcuts),
+            mic_mute: parse_combo(&h.mic_mute),
+            snap_left: parse_combo(&h.snap_left),
+            snap_right: parse_combo(&h.snap_right),
+            snap_up: parse_combo(&h.snap_up),
+            snap_down: parse_combo(&h.snap_down),
+        }
+    }
+}
+
+static BINDINGS: Mutex<Option<Bindings>> = Mutex::new(None);
+static BINDINGS_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Update the active hotkey bindings from `sheen_core::config::Hotkeys`.
+/// Takes effect immediately on the keyboard hook thread without allocations on key events.
+pub fn set_hotkeys(h: &sheen_core::config::Hotkeys) {
+    let b = Bindings::from_hotkeys(h);
+    *BINDINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(b);
+    BINDINGS_GEN.fetch_add(1, Release);
+}
+
+fn current_bindings() -> Bindings {
+    BINDINGS.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default()
+}
 
 /// Seconds since keys for a screenshot were pressed: Print Screen or Win+Shift+S.
 pub fn since_snip() -> Option<u64> {
@@ -131,10 +282,10 @@ impl Machine {
     }
     /// A release has to go where the press went. If Windows saw one and not the other, the key
     /// would stay down for every program.
-    fn step(&mut self, vk: u16, down: bool, on: &On) -> Verdict {
+    fn step(&mut self, vk: u16, down: bool, on: &On, bindings: &Bindings) -> Verdict {
         let i = vk as usize & 255;
         let was = std::mem::replace(&mut self.down[i], down);
-        let mut out = self.decide(vk, down, was, on);
+        let mut out = self.decide(vk, down, was, on, bindings);
         if !down {
             out.swallow = std::mem::take(&mut self.eaten[i]);
         } else if !out.swallow {
@@ -144,7 +295,7 @@ impl Machine {
         }
         out
     }
-    fn decide(&mut self, vk: u16, down: bool, was: bool, on: &On) -> Verdict {
+    fn decide(&mut self, vk: u16, down: bool, was: bool, on: &On, bindings: &Bindings) -> Verdict {
         let v = VIRTUAL_KEY(vk);
         let mut out = Verdict::default();
         match v {
@@ -208,26 +359,50 @@ impl Machine {
             self.alt_kept = true;
             return Verdict { swallow: true, mask: false, key: down.then_some(Key::SwitchKey(vk)) };
         }
-        if v == VK_ESCAPE && on.tasks && ctrl && self.shift && !self.alt && !self.win {
-            return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::Tasks) };
+        let cur = Combo { vk, win: self.win, ctrl, alt: self.alt, shift: self.shift };
+        let matches = |c: Option<Combo>| c == Some(cur);
+        let configured = if on.clips && matches(bindings.clipboard) {
+            Some(Key::Clips)
+        } else if on.files && matches(bindings.files) {
+            Some(Key::Files)
+        } else if on.tasks && matches(bindings.tasks) {
+            Some(Key::Tasks)
+        } else if on.win && matches(bindings.start) {
+            Some(Key::Win)
+        } else if on.win && matches(bindings.quick) {
+            Some(Key::Quick)
+        } else if on.win && matches(bindings.home) {
+            Some(Key::Tray)
+        } else if on.win && (matches(bindings.search) || matches(bindings.search_alt)) {
+            Some(Key::Search)
+        } else if on.win && matches(bindings.shortcuts) {
+            Some(Key::Shortcuts)
+        } else if on.win && matches(bindings.mic_mute) {
+            Some(Key::MicMute)
+        } else if on.win && matches(bindings.snap_left) {
+            Some(Key::Snap(sheen_core::layout::SnapZone::HalfLeft))
+        } else if on.win && matches(bindings.snap_right) {
+            Some(Key::Snap(sheen_core::layout::SnapZone::HalfRight))
+        } else if on.win && matches(bindings.snap_up) {
+            Some(Key::Snap(sheen_core::layout::SnapZone::TopHalf))
+        } else if on.win && matches(bindings.snap_down) {
+            Some(Key::Snap(sheen_core::layout::SnapZone::BottomHalf))
+        } else {
+            None
+        };
+        if let Some(k) = configured {
+            if self.win {
+                self.kept = true;
+            }
+            if self.alt {
+                self.alt_kept = true;
+            }
+            return Verdict { swallow: true, mask: false, key: (down && !was).then_some(k) };
         }
         if self.win {
-            if !self.alt && !ctrl {
-                let k = match vk {
-                    0x56 if on.clips && !self.shift => Some(Key::Clips),
-                    0x45 if on.files && !self.shift => Some(Key::Files),
-                    _ if !on.win => None,
-                    0x31..=0x39 => Some(Key::App(vk as usize - 0x31, self.shift)),
-                    0x41 if !self.shift => Some(Key::Quick),
-                    0x42 if !self.shift => Some(Key::Tray),
-                    // Win+Shift+S is a screenshot and stays with Windows.
-                    0x53 | 0x51 if !self.shift => Some(Key::Search),
-                    _ => None,
-                };
-                if let Some(k) = k {
-                    self.kept = true;
-                    return Verdict { swallow: true, mask: false, key: (down && !was).then_some(k) };
-                }
+            if !self.alt && !ctrl && on.win && matches!(vk, 0x31..=0x39) {
+                self.kept = true;
+                return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::App(vk as usize - 0x31, self.shift)) };
             }
             if down {
                 self.used = true;
@@ -299,7 +474,7 @@ impl KeySender {
 }
 
 thread_local! {
-    static STATE: RefCell<(Machine, Option<KeySender>)> = RefCell::new((Machine::default(), None));
+    static STATE: RefCell<(Machine, Option<KeySender>, u64, Bindings)> = RefCell::new((Machine::default(), None, 0, Bindings::default()));
 }
 static LOCK: Mutex<()> = Mutex::new(());
 static RUN: Mutex<Option<Running>> = Mutex::new(None);
@@ -389,7 +564,12 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     tasks: TASKS.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
                 };
-                let (v, tx) = STATE.with_borrow_mut(|(m, post)| {
+                let (v, tx) = STATE.with_borrow_mut(|(m, post, cached_gen, bindings)| {
+                    let g = BINDINGS_GEN.load(Acquire);
+                    if g != *cached_gen {
+                        *bindings = current_bindings();
+                        *cached_gen = g;
+                    }
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
                     let v = VIRTUAL_KEY(k.vkCode as u16);
                     if v == VK_SNAPSHOT || down && v == VK_S && held(VK_SHIFT) && (held(VK_LWIN) || held(VK_RWIN)) {
@@ -403,7 +583,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                             tx.send(Key::SwitchDone);
                         }
                     }
-                    (m.step(k.vkCode as u16, down, &on), post.clone())
+                    (m.step(k.vkCode as u16, down, &on, bindings), post.clone())
                 });
                 let (key, swallow) = resolve_verdict(&v, down, k.vkCode as u16, mask_release);
                 if let (Some(key), Some(tx)) = (key, tx.as_ref()) {
@@ -472,12 +652,12 @@ pub fn start(post: Post<Key>) {
         // Force Win32 message-queue creation before publishing `tid` so rapid `PostThreadMessageW(WM_QUIT)` never fails.
         let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
         let tid = GetCurrentThreadId();
-        STATE.set((Machine::default(), Some(hook_sender)));
+        STATE.set((Machine::default(), Some(hook_sender), BINDINGS_GEN.load(Acquire), current_bindings()));
         THREAD.store(tid, Relaxed);
         let _ = tx.send(tid);
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {}
         let _ = UnhookWindowsHookEx(h);
-        STATE.set((Machine::default(), None));
+        STATE.set((Machine::default(), None, 0, Bindings::default()));
         THREAD.store(0, Relaxed);
     }) else {
         let _ = stop_evt.set();
@@ -532,7 +712,8 @@ mod tests {
     use super::*;
     const ALL: On = On { win: true, alt_tab: true, volume: true, clips: true, files: false, tasks: false, switching: false };
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
-        keys.iter().map(|k| m.step(k.0, k.1, on)).collect()
+        let b = Bindings::default();
+        keys.iter().map(|k| m.step(k.0, k.1, on, &b)).collect()
     }
     const LWIN: u16 = VK_LWIN.0;
     const ALT: u16 = VK_LMENU.0;
@@ -626,7 +807,7 @@ mod tests {
         // Win+L; Win is let go on the lock screen.
         run(&mut m, &ALL, &[(LWIN, true), (0x4C, true)]);
         m.agree(0x41, Held { win: false, alt: false, shift: false, ctrl: false });
-        assert_eq!(m.step(0x41, true, &ALL), Verdict::default(), "just the letter a");
+        assert_eq!(m.step(0x41, true, &ALL, &Bindings::default()), Verdict::default(), "just the letter a");
     }
     #[test]
     fn first_win_after_win_l_still_opens_start() {
@@ -654,7 +835,7 @@ mod tests {
         let mut m = Machine::default();
         run(&mut m, &ALL, &[(ALT, true)]);
         m.agree(TAB, Held { win: false, alt: true, shift: false, ctrl: true });
-        assert_eq!(m.step(TAB, true, &ALL), Verdict::default());
+        assert_eq!(m.step(TAB, true, &ALL, &Bindings::default()), Verdict::default());
     }
     #[test]
     fn everything_off_changes_nothing() {
@@ -719,5 +900,52 @@ mod tests {
         let alt_up = Verdict { swallow: false, mask: true, key: Some(Key::SwitchDone) };
         assert_eq!(resolve_verdict(&alt_up, false, ALT, |_| false), (Some(Key::SwitchDone), false));
         assert_eq!(resolve_verdict(&alt_up, false, ALT, |_| true), (Some(Key::SwitchDone), true));
+    }
+
+    #[test]
+    fn configurable_hotkeys_match_and_preserve_win_mask_state_machine() {
+        // Default shortcuts: Win+/, Win+Shift+M, Win+Left
+        let mut m = Machine::default();
+        let b = Bindings::default();
+        assert_eq!(m.step(LWIN, true, &ALL, &b), Verdict::default());
+        assert_eq!(m.step(VK_OEM_2.0, true, &ALL, &b), Verdict { swallow: true, mask: false, key: Some(Key::Shortcuts) });
+        assert_eq!(m.step(VK_OEM_2.0, false, &ALL, &b), Verdict { swallow: true, mask: false, key: None });
+        assert_eq!(m.step(LWIN, false, &ALL, &b), Verdict { swallow: false, mask: true, key: None });
+
+        let mut m = Machine::default();
+        let v = [
+            m.step(LWIN, true, &ALL, &b),
+            m.step(VK_LSHIFT.0, true, &ALL, &b),
+            m.step(0x4D, true, &ALL, &b),
+            m.step(0x4D, false, &ALL, &b),
+            m.step(VK_LSHIFT.0, false, &ALL, &b),
+            m.step(LWIN, false, &ALL, &b),
+        ];
+        assert_eq!(v[2].key, Some(Key::MicMute));
+        assert_eq!(v[5], Verdict { swallow: false, mask: true, key: None });
+
+        let mut m = Machine::default();
+        assert_eq!(m.step(LWIN, true, &ALL, &b).key, None);
+        assert_eq!(m.step(VK_LEFT.0, true, &ALL, &b).key, Some(Key::Snap(sheen_core::layout::SnapZone::HalfLeft)));
+        assert!(m.step(VK_LEFT.0, false, &ALL, &b).swallow);
+        assert_eq!(m.step(LWIN, false, &ALL, &b), Verdict { swallow: false, mask: true, key: None });
+
+        // Custom rebind: rebind clipboard to Ctrl+Shift+V and verify Win+V passes through while Ctrl+Shift+V emits Clips.
+        let hk = sheen_core::config::Hotkeys { clipboard: "Ctrl+Shift+V".into(), ..Default::default() };
+        let custom = Bindings::from_hotkeys(&hk);
+        set_hotkeys(&hk);
+        let mut m = Machine::default();
+        assert_eq!(m.step(LWIN, true, &ALL, &custom), Verdict::default());
+        assert_eq!(m.step(0x56, true, &ALL, &custom), Verdict::default(), "Win+V no longer intercepted when rebound");
+        assert_eq!(m.step(0x56, false, &ALL, &custom), Verdict::default());
+        assert_eq!(m.step(LWIN, false, &ALL, &custom), Verdict::default());
+
+        let mut m = Machine::default();
+        assert_eq!(m.step(VK_LCONTROL.0, true, &ALL, &custom), Verdict::default());
+        assert_eq!(m.step(VK_LSHIFT.0, true, &ALL, &custom), Verdict::default());
+        assert_eq!(m.step(0x56, true, &ALL, &custom), Verdict { swallow: true, mask: false, key: Some(Key::Clips) });
+        assert_eq!(m.step(0x56, false, &ALL, &custom), Verdict { swallow: true, mask: false, key: None });
+        // Reset back to defaults.
+        set_hotkeys(&sheen_core::config::Hotkeys::default());
     }
 }

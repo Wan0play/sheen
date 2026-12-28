@@ -258,6 +258,182 @@ pub fn lookup(tzid: &str) -> Option<TzSpec> {
     None
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TzConversion {
+    pub from_zone: String,
+    pub to_zone: String,
+    pub from_minutes: i32,
+    pub to_minutes: i32,
+    pub day_delta: i32,
+    pub formatted: String,
+}
+
+/// Resolves a city name, common timezone abbreviation, or IANA/Windows TZID to a canonical zone name.
+pub fn resolve_zone(query: &str) -> Option<&'static str> {
+    let key = query.trim().trim_matches('"');
+    if key.is_empty() {
+        return None;
+    }
+    if let Some((name, _)) = ZONES.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)) {
+        return Some(name);
+    }
+    let low = key.to_ascii_lowercase();
+    let canonical = match low.as_str() {
+        "utc" | "gmt" | "z" => "UTC",
+        "est" => "Etc/GMT+5",
+        "edt" => "Etc/GMT+4",
+        "et" | "eastern" | "new york" | "nyc" | "boston" | "miami" | "atlanta" | "toronto" => "America/New_York",
+        "cst" => "Etc/GMT+6",
+        "cdt" => "Etc/GMT+5",
+        "ct" | "central" | "chicago" | "dallas" | "houston" | "winnipeg" => "America/Chicago",
+        "mst" => "Etc/GMT+7",
+        "mdt" => "Etc/GMT+6",
+        "mt" | "mountain" | "denver" | "edmonton" => "America/Denver",
+        "phoenix" | "arizona" => "America/Phoenix",
+        "pst" => "Etc/GMT+8",
+        "pdt" => "Etc/GMT+7",
+        "pt" | "pacific" | "los angeles" | "la" | "san francisco" | "sf" | "seattle" | "vancouver" => "America/Los_Angeles",
+        "akst" | "anchorage" | "alaska" => "America/Anchorage",
+        "hst" | "honolulu" | "hawaii" => "Pacific/Honolulu",
+        "warsaw" | "warszawa" | "pl" | "poland" => "Europe/Warsaw",
+        "berlin" | "munich" | "frankfurt" | "germany" => "Europe/Berlin",
+        "paris" | "france" => "Europe/Paris",
+        "rome" | "milan" | "italy" => "Europe/Rome",
+        "madrid" | "barcelona" | "spain" => "Europe/Madrid",
+        "amsterdam" | "netherlands" => "Europe/Amsterdam",
+        "brussels" | "belgium" => "Europe/Brussels",
+        "vienna" | "austria" => "Europe/Vienna",
+        "zurich" | "geneva" | "switzerland" => "Europe/Zurich",
+        "prague" | "czech" | "czechia" => "Europe/Prague",
+        "budapest" | "hungary" => "Europe/Budapest",
+        "stockholm" | "sweden" => "Europe/Stockholm",
+        "oslo" | "norway" => "Europe/Oslo",
+        "copenhagen" | "denmark" => "Europe/Copenhagen",
+        "cest" => "Etc/GMT-2",
+        "london" | "uk" | "britain" | "england" => "Europe/London",
+        "bst" => "Etc/GMT-1",
+        "dublin" | "ireland" => "Europe/Dublin",
+        "lisbon" | "portugal" => "Europe/Lisbon",
+        "athens" | "greece" => "Europe/Athens",
+        "bucharest" | "romania" => "Europe/Bucharest",
+        "helsinki" | "finland" => "Europe/Helsinki",
+        "kyiv" | "kiev" | "ukraine" => "Europe/Kyiv",
+        "moscow" | "russia" => "Europe/Moscow",
+        "istanbul" | "turkey" => "Europe/Istanbul",
+        "jerusalem" | "tel aviv" | "israel" => "Asia/Jerusalem",
+        "cairo" | "egypt" => "Africa/Cairo",
+        "johannesburg" | "south africa" => "Africa/Johannesburg",
+        "dubai" | "uae" => "Asia/Dubai",
+        "riyadh" => "Asia/Riyadh",
+        "tehran" | "iran" => "Asia/Tehran",
+        "karachi" => "Asia/Karachi",
+        "ist" | "india" | "mumbai" | "delhi" | "kolkata" | "bangalore" => "Asia/Kolkata",
+        "bangkok" | "thailand" => "Asia/Bangkok",
+        "jakarta" | "indonesia" => "Asia/Jakarta",
+        "singapore" | "sgt" => "Asia/Singapore",
+        "hong kong" | "hkt" => "Asia/Hong_Kong",
+        "shanghai" | "beijing" | "china" => "Asia/Shanghai",
+        "taipei" | "taiwan" => "Asia/Taipei",
+        "tokyo" | "japan" => "Asia/Tokyo",
+        "seoul" | "kst" | "korea" => "Asia/Seoul",
+        "sydney" | "melbourne" | "aest" => "Australia/Sydney",
+        "brisbane" => "Australia/Brisbane",
+        "perth" => "Australia/Perth",
+        "auckland" | "nz" | "nzst" => "Pacific/Auckland",
+        "mexico city" => "America/Mexico_City",
+        "sao paulo" | "brazil" => "America/Sao_Paulo",
+        "buenos aires" | "argentina" => "America/Argentina/Buenos_Aires",
+        _ => return None,
+    };
+    Some(canonical)
+}
+
+fn parse_clock_tokens(s: &str) -> Option<(i32, &str)> {
+    let s = s.trim();
+    let mut split_at = None;
+    let bytes = s.as_bytes();
+    // Handle "3 pm est" vs "3pm est" vs "14:00 utc"
+    if let Some((first, rest)) = s.split_once(char::is_whitespace) {
+        let rest_trim = rest.trim_start();
+        if let Some((ampm, tail)) = rest_trim.split_once(char::is_whitespace) {
+            if ampm.eq_ignore_ascii_case("am") || ampm.eq_ignore_ascii_case("pm") {
+                if let Some(m) = parse_single_clock(&format!("{first}{ampm}")) {
+                    return Some((m, tail.trim()));
+                }
+            }
+        }
+        if let Some(m) = parse_single_clock(first) {
+            split_at = Some((m, rest_trim));
+        }
+    }
+    if split_at.is_none() && !bytes.is_empty() {
+        return None;
+    }
+    split_at
+}
+
+fn parse_single_clock(tok: &str) -> Option<i32> {
+    let t = tok.trim().to_ascii_lowercase();
+    let (body, pm) = if let Some(b) = t.strip_suffix("pm") {
+        (b, Some(true))
+    } else if let Some(b) = t.strip_suffix("am") {
+        (b, Some(false))
+    } else {
+        (t.as_str(), None)
+    };
+    let (h, m) = match body.split_once(':') {
+        Some((h, m)) if m.len() == 2 => (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?),
+        Some(_) => return None,
+        None if pm.is_some() => (body.parse::<i32>().ok()?, 0),
+        None => return None,
+    };
+    let h = match pm {
+        Some(p) if (1..=12).contains(&h) => h % 12 + if p { 12 } else { 0 },
+        Some(_) => return None,
+        None => h,
+    };
+    ((0..24).contains(&h) && (0..60).contains(&m)).then_some(h * 60 + m)
+}
+
+/// Converts `"3pm est in warsaw"`, `"now in tokyo"`, `"14:00 utc in pst"`, `"9:30am london to nyc"`.
+pub fn parse_query(query: &str, now_utc: i64) -> Option<TzConversion> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let lower = q.to_ascii_lowercase();
+    let (lhs, rhs) = lower.rfind(" in ").map(|i| (&q[..i], &q[i + 4..])).or_else(|| lower.rfind(" to ").map(|i| (&q[..i], &q[i + 4..])))?;
+    let to_zone = resolve_zone(rhs)?;
+    let lhs_trim = lhs.trim();
+
+    let (from_zone, utc_secs, from_minutes) = if lhs_trim.eq_ignore_ascii_case("now") || lhs_trim.eq_ignore_ascii_case("time") || lhs_trim.eq_ignore_ascii_case("current time") {
+        let mins = (now_utc.rem_euclid(DAY) / 60) as i32;
+        ("UTC", now_utc, mins)
+    } else {
+        let (mins, from_str) = parse_clock_tokens(lhs_trim)?;
+        let from_zone = resolve_zone(from_str)?;
+        let from_local = from_utc(from_zone, now_utc)?;
+        let from_date = Date::of(from_local);
+        let wall_secs = from_date.at(mins as i64);
+        let utc_secs = to_utc(from_zone, wall_secs)?;
+        (from_zone, utc_secs, mins)
+    };
+
+    let to_local = from_utc(to_zone, utc_secs)?;
+    let from_local_ref = from_utc(from_zone, utc_secs)?;
+    let day_delta = (Date::of(to_local).days() - Date::of(from_local_ref).days()) as i32;
+    let to_minutes = (to_local.rem_euclid(DAY) / 60) as i32;
+    let h = to_minutes / 60;
+    let m = to_minutes % 60;
+    let delta_suffix = match day_delta {
+        d if d > 0 => format!(" +{d}d"),
+        d if d < 0 => format!(" {d}d"),
+        _ => String::new(),
+    };
+    let formatted = format!("{h:02}:{m:02}{delta_suffix} ({to_zone})");
+    Some(TzConversion { from_zone: from_zone.to_string(), to_zone: to_zone.to_string(), from_minutes, to_minutes, day_delta, formatted })
+}
+
 fn rule_date(y: i32, r: DstRule) -> Date {
     let base = if r.nth > 0 {
         let first = Date::new(y, r.month, 1);
@@ -350,5 +526,26 @@ mod tests {
 
         // Unknown returns None.
         assert_eq!(lookup("Mars/Olympus_Mons"), None);
+    }
+
+    #[test]
+    fn parses_natural_timezone_queries() {
+        let now_winter = Date::new(2026, 1, 15).at(12 * 60); // 12:00 UTC
+        let q1 = parse_query("3pm est in warsaw", now_winter).unwrap();
+        assert_eq!(q1.to_zone, "Europe/Warsaw");
+        assert_eq!(q1.to_minutes, 21 * 60); // 15:00 EST (UTC-5) = 20:00 UTC = 21:00 CET (UTC+1)
+
+        let q2 = parse_query("now in tokyo", now_winter).unwrap();
+        assert_eq!(q2.to_zone, "Asia/Tokyo");
+        assert_eq!(q2.to_minutes, 21 * 60); // 12:00 UTC = 21:00 JST
+
+        let q3 = parse_query("14:00 utc in pst", now_winter).unwrap();
+        assert_eq!(q3.to_minutes, 6 * 60);
+
+        let q4 = parse_query("10pm warsaw in tokyo", now_winter).unwrap();
+        assert_eq!(q4.day_delta, 1);
+        assert_eq!(q4.to_minutes, 6 * 60);
+
+        assert_eq!(parse_query("hello world", now_winter), None);
     }
 }

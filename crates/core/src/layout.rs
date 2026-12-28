@@ -94,6 +94,96 @@ pub fn land(size: (f32, f32), at: (f32, f32), work: Rect) -> Rect {
     rect(within(at.0 - w / 2.0, work.x, work.right() - w), within(at.1 - h / 2.0, work.y, work.bottom() - h), w, h)
 }
 
+/// All 14 built-in window tiling/snapping zones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SnapZone {
+    HalfLeft,
+    HalfRight,
+    TopHalf,
+    BottomHalf,
+    QuarterTL,
+    QuarterTR,
+    QuarterBL,
+    QuarterBR,
+    ThirdLeft,
+    ThirdCenter,
+    ThirdRight,
+    TwoThirdsLeft,
+    TwoThirdsRight,
+    CenterFocus,
+}
+
+impl SnapZone {
+    pub const ALL: [SnapZone; 14] = [
+        SnapZone::HalfLeft,
+        SnapZone::HalfRight,
+        SnapZone::TopHalf,
+        SnapZone::BottomHalf,
+        SnapZone::QuarterTL,
+        SnapZone::QuarterTR,
+        SnapZone::QuarterBL,
+        SnapZone::QuarterBR,
+        SnapZone::ThirdLeft,
+        SnapZone::ThirdCenter,
+        SnapZone::ThirdRight,
+        SnapZone::TwoThirdsLeft,
+        SnapZone::TwoThirdsRight,
+        SnapZone::CenterFocus,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            SnapZone::HalfLeft => "Left half",
+            SnapZone::HalfRight => "Right half",
+            SnapZone::TopHalf => "Top half",
+            SnapZone::BottomHalf => "Bottom half",
+            SnapZone::QuarterTL => "Top-left quarter",
+            SnapZone::QuarterTR => "Top-right quarter",
+            SnapZone::QuarterBL => "Bottom-left quarter",
+            SnapZone::QuarterBR => "Bottom-right quarter",
+            SnapZone::ThirdLeft => "Left third",
+            SnapZone::ThirdCenter => "Center third",
+            SnapZone::ThirdRight => "Right third",
+            SnapZone::TwoThirdsLeft => "Left two-thirds",
+            SnapZone::TwoThirdsRight => "Right two-thirds",
+            SnapZone::CenterFocus => "Center focus",
+        }
+    }
+}
+
+/// Computes the snapped window rectangle inside `work` with `gap` spacing.
+pub fn snap_rect(work: Rect, zone: SnapZone, gap: f32) -> Rect {
+    let g = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
+    let wx = work.x + g;
+    let wy = work.y + g;
+    let ww = (work.w - 2.0 * g).max(0.0);
+    let wh = (work.h - 2.0 * g).max(0.0);
+    let half_w = ((ww - g) / 2.0).max(0.0);
+    let half_h = ((wh - g) / 2.0).max(0.0);
+    let third_w = ((ww - 2.0 * g) / 3.0).max(0.0);
+    let r = match zone {
+        SnapZone::HalfLeft => rect(wx, wy, half_w, wh),
+        SnapZone::HalfRight => rect(wx + half_w + g, wy, ww - half_w - g, wh),
+        SnapZone::TopHalf => rect(wx, wy, ww, half_h),
+        SnapZone::BottomHalf => rect(wx, wy + half_h + g, ww, wh - half_h - g),
+        SnapZone::QuarterTL => rect(wx, wy, half_w, half_h),
+        SnapZone::QuarterTR => rect(wx + half_w + g, wy, ww - half_w - g, half_h),
+        SnapZone::QuarterBL => rect(wx, wy + half_h + g, half_w, wh - half_h - g),
+        SnapZone::QuarterBR => rect(wx + half_w + g, wy + half_h + g, ww - half_w - g, wh - half_h - g),
+        SnapZone::ThirdLeft => rect(wx, wy, third_w, wh),
+        SnapZone::ThirdCenter => rect(wx + third_w + g, wy, third_w, wh),
+        SnapZone::ThirdRight => rect(wx + 2.0 * (third_w + g), wy, (ww - 2.0 * (third_w + g)).max(0.0), wh),
+        SnapZone::TwoThirdsLeft => rect(wx, wy, (2.0 * third_w + g).min(ww), wh),
+        SnapZone::TwoThirdsRight => rect(wx + third_w + g, wy, (ww - third_w - g).max(0.0), wh),
+        SnapZone::CenterFocus => {
+            let cw = (ww * 0.72).round();
+            let ch = (wh * 0.86).round();
+            rect(wx + (ww - cw) / 2.0, wy + (wh - ch) / 2.0, cw, ch)
+        }
+    };
+    rect(r.x.round(), r.y.round(), r.w.round().max(0.0), r.h.round().max(0.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +246,18 @@ mod tests {
         let mut v = vec![1, 2, 3, 4];
         move_item(&mut v, 0, 2);
         assert_eq!(v, [2, 3, 1, 4]);
+    }
+    #[test]
+    fn snap_rect_covers_all_14_zones() {
+        let work = rect(0.0, 0.0, 1920.0, 1080.0);
+        for zone in SnapZone::ALL {
+            let r = snap_rect(work, zone, 8.0);
+            assert!(r.x >= work.x && r.y >= work.y && r.right() <= work.right() && r.bottom() <= work.bottom(), "{zone:?}: {r:?}");
+            assert!(r.w > 100.0 && r.h > 100.0, "{zone:?}: {r:?}");
+        }
+        let l = snap_rect(work, SnapZone::HalfLeft, 0.0);
+        let r = snap_rect(work, SnapZone::HalfRight, 0.0);
+        assert_eq!(l.w + r.w, 1920.0);
+        assert_eq!(l.right(), r.x);
     }
 }

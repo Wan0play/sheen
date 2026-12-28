@@ -69,15 +69,31 @@ pub fn pill_height(st: &State) -> f32 {
 }
 pub fn draw(ui: &mut Ui, i: Island) {
     ui.read(match i {
-        Island::Pill => topic::PILL | topic::MEDIA | topic::TIMER | topic::NOTES | topic::ICONS | topic::AGENDA | topic::CLOCK | topic::SOUND | topic::LISTS | topic::VIEW,
-        Island::Status => topic::CLOCK | topic::NET | topic::SOUND | topic::POWER | topic::WEATHER | topic::PRIVACY | topic::VIEW,
-        Island::Tray => topic::TRAY | topic::ICONS | topic::VIEW,
-        Island::Apps => topic::APPS | topic::ICONS | topic::VIEW,
-        Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network => topic::STATS | topic::VIEW,
-        Island::Ai => topic::LIMITS | topic::CLOCK | topic::VIEW,
-        Island::Github => topic::GITHUB | topic::CLOCK | topic::VIEW,
-        Island::ScreenTime => topic::SCREEN | topic::ICONS | topic::VIEW | topic::CLOCK | topic::APPS,
-        Island::Wallpaper => topic::WALL | topic::ICONS | topic::VIEW,
+        Island::Pill => {
+            topic::PILL
+                | topic::MEDIA
+                | topic::TIMER
+                | topic::NOTES
+                | topic::ICONS
+                | topic::AGENDA
+                | topic::CLOCK
+                | topic::SOUND
+                | topic::LISTS
+                | topic::VIEW
+                | topic::REMINDERS
+                | topic::SHELF
+                | topic::CUSTOMIZE
+                | topic::POWER
+                | topic::HEALTH
+        }
+        Island::Status => topic::CLOCK | topic::NET | topic::SOUND | topic::POWER | topic::WEATHER | topic::PRIVACY | topic::VIEW | topic::CUSTOMIZE | topic::HEALTH,
+        Island::Tray => topic::TRAY | topic::ICONS | topic::VIEW | topic::CUSTOMIZE,
+        Island::Apps => topic::APPS | topic::ICONS | topic::VIEW | topic::CUSTOMIZE,
+        Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network => topic::STATS | topic::VIEW | topic::CUSTOMIZE,
+        Island::Ai => topic::LIMITS | topic::CLOCK | topic::VIEW | topic::CUSTOMIZE,
+        Island::Github => topic::GITHUB | topic::CLOCK | topic::VIEW | topic::CUSTOMIZE,
+        Island::ScreenTime => topic::SCREEN | topic::ICONS | topic::VIEW | topic::CLOCK | topic::APPS | topic::CUSTOMIZE,
+        Island::Wallpaper => topic::WALL | topic::ICONS | topic::VIEW | topic::CUSTOMIZE,
     });
     let (st, ctx, c, h) = (ui.st, ui.ctx, ui.c, ui.p.area().h);
     let sh = ui.p.shared();
@@ -91,6 +107,13 @@ pub fn draw(ui: &mut Ui, i: Island) {
         s.tip = (i == Island::Ai && st.cfg.ai.detail == Detail::Rings && !s.detail.is_empty()).then(|| s.detail.clone());
     }
     island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st, ctx, i);
+    if st.customize && !i.fixed() {
+        let a = ui.p.area();
+        let rm = rect((a.right() - 24.0).max(a.x), a.cy() - 11.0, 22.0, 22.0);
+        ui.p.fill(rm, 11.0, c.track);
+        ui.p.icon(g::CLOSE, rm, 11.0, c.text);
+        ui.spot(rm, tr("Remove"), 11.0, Act::BarRemoveIsland(i));
+    }
 }
 
 /// What an island says, in words.
@@ -273,10 +296,26 @@ fn tray(f: &mut Flow, st: &State, ctx: Ctx) {
 fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
     let c = f.c;
     let day = Date::of(st.now);
+    if st.customize && i != Island::Pill {
+        f.gap(6.0);
+        f.icon(g::MORE, 12.0, c.faint);
+    }
     match i {
         Island::Pill => return pill(f, st),
-        Island::Apps => return apps(f, st, ctx),
-        Island::Tray => return tray(f, st, ctx),
+        Island::Apps => {
+            apps(f, st, ctx);
+            if st.customize && !i.fixed() {
+                f.gap(22.0);
+            }
+            return;
+        }
+        Island::Tray => {
+            tray(f, st, ctx);
+            if st.customize {
+                f.gap(22.0);
+            }
+            return;
+        }
         Island::Status => {
             f.gap(6.0);
             let chunk = |f: &mut Flow, label: &str, detail: String, act: Act, draw: &mut dyn FnMut(&mut Flow)| {
@@ -301,12 +340,36 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             }
             let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
             chunk(f, tr("Quick settings"), now, Act::Toggle(What::Quick(Quick::Main)), &mut |f| {
-                if !st.in_use.microphone.is_empty() {
+                if st.sound.mic_muted {
+                    f.add(20.0, |ui, r| {
+                        let b = r.center(18.0, 18.0);
+                        ui.p.fill(b, 9.0, c.bad.alpha(0.22));
+                        ui.p.icon(g::MIC, b, 11.5, c.bad);
+                        ui.p.fill(rect(b.x + 3.0, b.cy() - 0.8, b.w - 6.0, 1.6), 0.8, c.bad);
+                        if let Some(s) = ui.out.spots.last_mut() {
+                            s.tip = Some(tr("Mic muted").into());
+                        }
+                    });
+                    f.gap(7.0);
+                } else if !st.in_use.microphone.is_empty() {
                     f.icon(g::MIC, 13.0, c.warn);
                     f.gap(7.0);
                 }
                 if !st.in_use.camera.is_empty() {
                     f.icon(g::CAMERA, 13.0, c.good);
+                    f.gap(7.0);
+                }
+                if let Some(ka) = &st.keep_awake {
+                    let txt = match ka.until {
+                        Some(u) => {
+                            let mins = u.saturating_duration_since(std::time::Instant::now()).as_secs().div_ceil(60).max(1);
+                            format!("{mins}m")
+                        }
+                        None => "∞".into(),
+                    };
+                    f.icon(g::SUN, 13.0, c.warn);
+                    f.gap(3.0);
+                    f.text(&txt, 11.5, 600, c.warn);
                     f.gap(7.0);
                 }
                 f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
@@ -451,12 +514,12 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     None => ui.p.fill(r, r.h / 2.0, c.track),
                 }
             });
-            f.gap(5.0);
+            f.gap(if st.customize { 26.0 } else { 5.0 });
             return;
         }
         _ => {}
     }
-    f.gap(14.0);
+    f.gap(if st.customize && !i.fixed() { 26.0 } else { 14.0 });
 }
 
 /// Seconds since 1970 in UTC; the state keeps local time.
@@ -502,12 +565,12 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             };
             ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, magnify: true });
             if !t.windows.is_empty() {
-                let w = if on {
-                    16.0
+                let (w, h) = if on {
+                    (18.0, 3.6)
                 } else if t.windows.len() > 1 {
-                    9.0
+                    (9.0, 3.4)
                 } else {
-                    4.0
+                    (4.0, 4.0)
                 };
                 let col = if alert {
                     c.warn
@@ -516,7 +579,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 } else {
                     c.faint
                 };
-                ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 6.0, w, 3.4), draw: Drawn::Dot(col), magnify: false });
+                ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 6.0, w, h), draw: Drawn::Dot(col), magnify: false });
             }
         });
     }
@@ -568,13 +631,61 @@ pub fn shot_place(st: &State) -> Option<Rect> {
 
 fn pill(f: &mut Flow, st: &State) {
     let c = f.c;
+    if let Some(pr) = &st.pending_revert {
+        let secs = pr.until.saturating_duration_since(std::time::Instant::now()).as_secs().max(1);
+        f.gap(14.0);
+        f.icon(g::INFO, 14.0, c.warn);
+        f.gap(8.0);
+        f.text(&format!("{} ({secs}s)", tr("Keep these changes?")), 12.5, 600, c.text);
+        f.gap(10.0);
+        let kw = (f.sh.measure(tr("Keep"), 12.0, 600, None).0 + 20.0).max(56.0);
+        f.add(kw, |ui, r| {
+            ui.button(r.center(kw, 28.0), None, tr("Keep"), Kind::Primary, Act::ConfirmChange);
+        });
+        f.gap(6.0);
+        let rw = (f.sh.measure(tr("Revert"), 12.0, 600, None).0 + 20.0).max(60.0);
+        f.add(rw, |ui, r| {
+            ui.button(r.center(rw, 28.0), None, tr("Revert"), Kind::Normal, Act::RevertChange);
+        });
+        f.gap(12.0);
+        return;
+    }
+    if let Some(rem) = st.fired_reminders.first().filter(|_| st.pill() != Pill::Volume) {
+        f.gap(14.0);
+        f.icon(g::BELL, 15.0, c.accent);
+        f.gap(8.0);
+        let tw = f.sh.measure(&rem.title, 13.0, 600, None).0.clamp(40.0, 180.0).ceil() + 2.0;
+        f.add(tw, |ui, r| ui.text(&rem.title, r, 13.0, 600, c.text));
+        f.gap(8.0);
+        let s5 = tr("Snooze +5m");
+        let w5 = (f.sh.measure(s5, 11.5, 600, None).0 + 16.0).max(68.0);
+        f.add(w5, |ui, r| {
+            ui.button(r.center(w5, 26.0), None, s5, Kind::Normal, Act::SnoozeReminder(rem.id, 5));
+        });
+        f.gap(4.0);
+        let s10 = tr("Snooze +10m");
+        let w10 = (f.sh.measure(s10, 11.5, 600, None).0 + 16.0).max(74.0);
+        f.add(w10, |ui, r| {
+            ui.button(r.center(w10, 26.0), None, s10, Kind::Normal, Act::SnoozeReminder(rem.id, 10));
+        });
+        f.gap(4.0);
+        f.add(28.0, |ui, r| {
+            ui.icon_button(r.center(26.0, 26.0), g::CLOSE, tr("Dismiss"), Act::DismissReminder(rem.id));
+        });
+        f.gap(10.0);
+        return;
+    }
     match st.pill() {
         Pill::Idle => {
-            f.gap(18.0);
-            f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
-            f.gap(9.0);
-            f.text(&greeting(st), 13.5, 600, c.text);
-            f.gap(20.0);
+            if let Some((tip_id, tip_text)) = st.active_tip.as_ref().filter(|(id, _)| matches!(id.as_str(), "shot_drag" | "media_gestures" | "customize_bar")) {
+                pill_tip(f, tip_id, tip_text);
+            } else {
+                f.gap(18.0);
+                f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
+                f.gap(9.0);
+                f.text(&greeting(st), 13.5, 600, c.text);
+                f.gap(if st.shelf.is_empty() { 20.0 } else { 10.0 });
+            }
         }
         Pill::Agents => {
             let list = st.busy_agents();
@@ -628,9 +739,30 @@ fn pill(f: &mut Flow, st: &State) {
                     ui.text(&t.artist, a, 11.5, 400, c.dim);
                 }
             });
-            f.gap(14.0);
+            if st.pill_hover {
+                use sheen_platform::media::Cmd;
+                f.gap(8.0);
+                if t.can_prev {
+                    f.add(24.0, |ui, r| {
+                        ui.icon_button(r.center(24.0, 24.0), g::PREV, tr("Previous"), Act::Media(Cmd::Prev));
+                    });
+                }
+                f.add(26.0, |ui, r| {
+                    let (gl, lbl) = if t.playing { (g::PAUSE, tr("Pause")) } else { (g::PLAY, tr("Play")) };
+                    ui.icon_button(r.center(26.0, 26.0), gl, lbl, Act::Media(Cmd::Toggle));
+                });
+                if t.can_next {
+                    f.add(24.0, |ui, r| {
+                        ui.icon_button(r.center(24.0, 24.0), g::NEXT, tr("Next"), Act::Media(Cmd::Next));
+                    });
+                }
+            }
+            f.gap(12.0);
             f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
-            f.gap(16.0);
+            f.gap(14.0);
+            if let Some((tip_id, tip_text)) = st.active_tip.as_ref().filter(|(id, _)| id == "media_gestures") {
+                pill_tip(f, tip_id, tip_text);
+            }
         }
         Pill::Timer => {
             let Some(t) = &st.timer else { return };
@@ -710,7 +842,12 @@ fn pill(f: &mut Flow, st: &State) {
                 ui.text(title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
                 ui.text(sub, rect(r.x, 23.0, r.w, 16.0), 11.5, 400, c.dim);
             });
-            f.gap(20.0);
+            if let Some((tip_id, tip_text)) = st.active_tip.as_ref().filter(|(id, _)| id == "shot_drag") {
+                f.gap(8.0);
+                pill_tip(f, tip_id, tip_text);
+            } else {
+                f.gap(20.0);
+            }
         }
         Pill::Code => {
             let Some(k) = &st.code else { return };
@@ -746,9 +883,52 @@ fn pill(f: &mut Flow, st: &State) {
             f.add(w, |ui, r| ui.text(&e.title, r, 13.0, 600, c.text));
             f.gap(8.0);
             f.text(&if min > 0 { format!("{} {min} min", tr("in")) } else { tr("now").to_string() }, 12.5, 400, c.dim);
-            f.gap(18.0);
+            if let Some(url) = e.join_url.as_ref().filter(|_| !e.all_day && st.now >= e.start - 600 && st.now <= e.end.max(e.start)) {
+                let join_lbl = tr("Join");
+                let jw = (f.sh.measure(join_lbl, 12.0, 600, None).0 + 22.0).max(54.0);
+                let url = url.clone();
+                f.gap(8.0);
+                f.add(jw, |ui, r| {
+                    ui.button(r.center(jw, 26.0), None, join_lbl, Kind::Primary, Act::Url(url));
+                });
+            }
+            f.gap(16.0);
         }
     }
+    if !st.shelf.is_empty() {
+        let label = format!("{}", st.shelf.len());
+        let bw = (f.sh.measure(&label, 11.5, 600, None).0 + 26.0).max(38.0);
+        f.add(bw, |ui, r| {
+            let b = r.center(bw, 26.0);
+            ui.p.fill(b, 13.0, c.accent.alpha(0.22));
+            let mut q = b.inset(7.0, 0.0);
+            ui.p.icon(g::STASH, q.cut_left(13.0), 12.0, c.accent);
+            ui.right(&label, q, 11.5, 600, c.accent);
+            ui.spot(b, tr("Drop shelf"), 13.0, Act::Open(What::Shelf));
+        });
+        f.gap(10.0);
+    }
+}
+
+fn pill_tip(f: &mut Flow, id: &str, text: &str) {
+    let c = f.c;
+    f.gap(14.0);
+    f.icon(g::INFO, 14.0, c.accent);
+    f.gap(8.0);
+    let tw = f.sh.measure(text, 12.0, 500, None).0.clamp(80.0, 260.0).ceil() + 2.0;
+    f.add(tw, |ui, r| ui.text(text, r, 12.0, 500, c.text));
+    f.gap(8.0);
+    let no_tips = tr("Don't show tips");
+    let ntw = (f.sh.measure(no_tips, 11.0, 600, None).0 + 16.0).max(86.0);
+    f.add(ntw, |ui, r| {
+        ui.button(r.center(ntw, 24.0), None, no_tips, Kind::Normal, Act::DisableAllTips);
+    });
+    f.gap(4.0);
+    let tip_id = id.to_string();
+    f.add(26.0, |ui, r| {
+        ui.icon_button(r.center(24.0, 24.0), g::CLOSE, tr("Dismiss"), Act::DismissTip(tip_id));
+    });
+    f.gap(12.0);
 }
 
 /// `482913` → `482 913`.

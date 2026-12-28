@@ -2,7 +2,7 @@
 use crate::date::{Date, DAY};
 use crate::tz;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Event {
     pub title: String,
     pub place: String,
@@ -10,12 +10,15 @@ pub struct Event {
     pub start: i64,
     pub end: i64,
     pub all_day: bool,
+    pub join_url: Option<String>,
 }
 
 #[derive(Default, Clone)]
 struct Raw {
     title: String,
     place: String,
+    url: String,
+    desc: String,
     /// By the clocks of its zone. The other times are local seconds.
     start: Option<(i64, bool, Option<usize>)>,
     end: Option<i64>,
@@ -33,6 +36,26 @@ struct Raw {
 
 fn unescape(s: &str) -> String {
     s.replace("\\n", " ").replace("\\N", " ").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\").trim().to_string()
+}
+
+/// Extracts the first supported video-meeting URL (`meet.google.com`, `zoom.us`, `teams.microsoft.com`, `discord.gg`, `webex.com`).
+pub fn extract_meeting_url(text: &str) -> Option<String> {
+    const HOSTS: [&str; 5] = ["meet.google.com", "zoom.us", "teams.microsoft.com", "discord.gg", "webex.com"];
+    let mut rest = text;
+    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+        let slice = &rest[pos..];
+        let end = slice.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ')' | ']' | ',' | ';')).unwrap_or(slice.len());
+        let candidate = slice[..end].trim_end_matches('.');
+        if let Some(after_scheme) = candidate.split_once("://").map(|(_, a)| a) {
+            let host = after_scheme.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase();
+            let host = host.split(':').next().unwrap_or("");
+            if HOSTS.iter().any(|h| host == *h || host.ends_with(&format!(".{h}"))) {
+                return Some(candidate.to_string());
+            }
+        }
+        rest = &slice[end.max(1)..];
+    }
+    None
 }
 
 /// A line as name, parameters and value. A colon in quotes belongs to a parameter.
@@ -227,6 +250,8 @@ pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -
         match name.as_str() {
             "SUMMARY" => r.title = unescape(val),
             "LOCATION" => r.place = unescape(val),
+            "URL" => r.url = unescape(val),
+            "DESCRIPTION" => r.desc = unescape(val),
             "DTSTART" => r.start = read(&mut zones, params, val),
             "DTEND" => r.end = local(&mut zones, params, val),
             "DURATION" => r.length = length(val),
@@ -274,6 +299,7 @@ pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -
         }
         let start = here(&zones, first, z_idx);
         let len = (r.end.or(r.length.map(|l| start + l)).unwrap_or(start + if all_day { DAY } else { 0 }) - start).max(0);
+        let join_url = extract_meeting_url(&r.url).or_else(|| extract_meeting_url(&r.place)).or_else(|| extract_meeting_url(&r.desc));
         let mut emitted: Vec<i64> = Vec::new();
         let mut emit_local = |s: i64| {
             let gone = r.skip.contains(&s)
@@ -283,7 +309,7 @@ pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -
                 || r.recurrence_id.is_none() && moved.iter().any(|m| m.0 == r.uid && m.1 == s);
             if !gone && s < hi && (s + len > lo || s >= lo) && !emitted.contains(&s) {
                 emitted.push(s);
-                out.push(Event { title: r.title.clone(), place: r.place.clone(), start: s, end: s + len, all_day });
+                out.push(Event { title: r.title.clone(), place: r.place.clone(), start: s, end: s + len, all_day, join_url: join_url.clone() });
             }
         };
         if r.rule.is_empty() || r.recurrence_id.is_some() {
@@ -676,5 +702,26 @@ mod tests {
             5,
         );
         assert_eq!(exdate_tzid_date.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), ["2026-12-26 2:00", "2026-12-27 2:00"]);
+    }
+
+    #[test]
+    fn extracts_meeting_urls_from_url_location_and_description() {
+        let cal = concat!(
+            "BEGIN:VCALENDAR\r\n",
+            "BEGIN:VEVENT\r\nSUMMARY:Meet\r\nDTSTART:20261224T100000\r\nURL:https://meet.google.com/abc-defg-hij\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nSUMMARY:Zoom\r\nDTSTART:20261224T110000\r\nLOCATION:https://us05web.zoom.us/j/123456?pwd=xyz\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nSUMMARY:Teams\r\nDTSTART:20261224T120000\r\nDESCRIPTION:Join here: <https://teams.microsoft.com/l/meetup-join/19%3aabc>\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nSUMMARY:Discord\r\nDTSTART:20261224T130000\r\nDESCRIPTION:https://discord.gg/sheen\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nSUMMARY:Webex\r\nDTSTART:20261224T140000\r\nLOCATION:https://company.webex.com/meet/alex\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nSUMMARY:None\r\nDTSTART:20261224T150000\r\nDESCRIPTION:See https://example.com\r\nEND:VEVENT\r\n",
+            "END:VCALENDAR\r\n",
+        );
+        let evs = events(cal, Date::new(2026, 12, 24), Date::new(2026, 12, 25), &|u| u);
+        assert_eq!(evs[0].join_url.as_deref(), Some("https://meet.google.com/abc-defg-hij"));
+        assert_eq!(evs[1].join_url.as_deref(), Some("https://us05web.zoom.us/j/123456?pwd=xyz"));
+        assert_eq!(evs[2].join_url.as_deref(), Some("https://teams.microsoft.com/l/meetup-join/19%3aabc"));
+        assert_eq!(evs[3].join_url.as_deref(), Some("https://discord.gg/sheen"));
+        assert_eq!(evs[4].join_url.as_deref(), Some("https://company.webex.com/meet/alex"));
+        assert_eq!(evs[5].join_url, None);
     }
 }

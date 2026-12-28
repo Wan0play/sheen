@@ -464,6 +464,52 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
                 Err(e) => bad(e.message()),
             }
         }
+        Op::RenameBatch { pairs } => {
+            let mut plan: Vec<(String, String)> = Vec::with_capacity(pairs.len());
+            let mut flags = FILEOPERATION_FLAGS::default();
+            for (path, mut name) in pairs {
+                if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    return cancelled();
+                }
+                if name.is_empty() || name_of(&path) == name {
+                    continue;
+                }
+                if let Some(dir) = parent_of(&path) {
+                    let dest = join(&dir, &name);
+                    if link.is_some() && !dest.eq_ignore_ascii_case(&path) && Path::new(&raw::long_path(&dest)).exists() {
+                        let is_dir = Path::new(&raw::long_path(&path)).is_dir();
+                        match conflicts.decide(link.as_ref(), ctrl.as_ref(), id, dest.clone(), is_dir) {
+                            ConflictChoice::Skip => continue,
+                            ConflictChoice::Cancel => return cancelled(),
+                            ConflictChoice::Replace => flags |= FOF_NOCONFIRMATION,
+                            ConflictChoice::KeepBoth => {
+                                let free = raw::free_name(&dest, is_dir, |p| Path::new(&raw::long_path(p)).exists());
+                                name = name_of(&free).to_string();
+                            }
+                        }
+                    }
+                }
+                plan.push((path, name));
+            }
+            if plan.is_empty() {
+                return cancelled();
+            }
+            let src_paths: Vec<String> = plan.iter().map(|(p, _)| p.clone()).collect();
+            match engine(owner, flags, id, link.as_ref(), ctrl.as_ref(), |op| {
+                for (path, name) in &plan {
+                    unsafe { op.RenameItem(&item(path)?, &HSTRING::from(name), None)? };
+                }
+                Ok(())
+            }) {
+                Ok(v) => {
+                    let v = asked(v, &src_paths);
+                    let undo_pairs: Vec<(String, String)> = v.iter().map(|(old, new)| (new.clone(), name_of(old).to_string())).collect();
+                    let made: Vec<String> = v.into_iter().map(|(_, new)| new).collect();
+                    fine(made, (!undo_pairs.is_empty()).then_some(Op::RenameBatch { pairs: undo_pairs }))
+                }
+                Err(e) => bad(e.message()),
+            }
+        }
         Op::Delete { paths, forever } => {
             if paths.iter().all(|p| p.to_lowercase().contains("\\$recycle.bin\\")) {
                 return empty_some(owner, id, paths);

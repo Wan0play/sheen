@@ -49,16 +49,41 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
 }
 
 fn track_start(ui: &mut Ui) {
-    ui.read(topic::SEARCH | topic::APPS | topic::ICONS | topic::EDIT | topic::VIEW);
+    ui.read(topic::SEARCH | topic::APPS | topic::ICONS | topic::EDIT | topic::VIEW | topic::CUSTOMIZE | topic::REMINDERS | topic::CLOCK);
+}
+
+fn active_start_tip(st: &State) -> Option<(&str, &str)> {
+    st.active_tip.as_ref().filter(|(id, _)| id == "search_plugins").map(|(id, t)| (id.as_str(), t.as_str()))
 }
 
 pub fn draw(ui: &mut Ui) {
     track_start(ui);
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
-    let top = a.cut_top(48.0);
+    let mut top = a.cut_top(48.0);
+    let q_btn = top.cut_right(42.0);
+    top.cut_right(8.0);
     ui.field(top, Field::Search, tr("Search apps, files and the web"), Some(g::SEARCH), 15.0);
-    a.cut_top(12.0);
+    let q_r = q_btn.center(38.0, 38.0);
+    ui.p.fill(q_r, 12.0, c.card);
+    ui.center("?", q_r, 15.0, 600, c.dim);
+    ui.spot(q_r, tr("Shortcuts"), 12.0, Act::Open(What::Shortcuts)).tip = Some(tr("Shortcuts").into());
+    a.cut_top(10.0);
+    if let Some((tip_id, tip_text)) = active_start_tip(st) {
+        let mut tip_r = a.cut_top(34.0);
+        a.cut_top(8.0);
+        ui.p.fill(tip_r, 10.0, c.accent.alpha(0.14));
+        tip_r = tip_r.inset(10.0, 0.0);
+        ui.p.icon(g::INFO, tip_r.cut_left(18.0), 14.0, c.accent);
+        tip_r.cut_left(8.0);
+        ui.icon_button(tip_r.cut_right(26.0).center(24.0, 24.0), g::CLOSE, tr("Dismiss"), Act::DismissTip(tip_id.to_string()));
+        tip_r.cut_right(6.0);
+        let no_tips = tr("Don't show tips");
+        let ntw = (ui.p.measure(no_tips, 11.5, 600) + 18.0).max(90.0);
+        ui.button(tip_r.cut_right(ntw).center(ntw, 24.0), None, no_tips, Kind::Normal, Act::DisableAllTips);
+        tip_r.cut_right(8.0);
+        ui.text(tip_text, tip_r, 12.0, 500, c.text);
+    }
     if searching(st) {
         return results(ui, a);
     }
@@ -179,16 +204,33 @@ fn results(ui: &mut Ui, mut a: Rect) {
     ui.card(side);
     side = side.inset(14.0, 16.0);
     let file = matches!(h.icon, IconRef::File(_));
-    let pic = side.cut_top(if file { 76.0 } else { 62.0 });
+    let swatch = match h.icon {
+        IconRef::Swatch(col) => Some(col),
+        _ => None,
+    };
+    let pic = side.cut_top(if file || swatch.is_some() { 76.0 } else { 62.0 });
     match &h.icon {
         IconRef::File(p) => ui.picture(&IconRef::File(format!("preview:{p}")), pic.center(110.0, 72.0)),
+        IconRef::Swatch(col) => {
+            let sw = pic.center(150.0, 68.0);
+            ui.p.fill(sw, 14.0, *col);
+            ui.p.stroke(sw, 14.0, 1.0, c.rim);
+            let ink = if col.luminance() > 0.42 { sheen_core::color::Color::BLACK } else { sheen_core::color::Color::WHITE };
+            ui.center(&h.title, sw, 14.5, 600, ink);
+        }
         i => ui.picture(i, pic.center(58.0, 58.0)),
     }
     side.cut_top(10.0);
     ui.center(&h.title, side.cut_top(24.0), 16.0, 600, c.text);
-    ui.center(if h.sub.is_empty() { h.kind } else { &h.sub }, side.cut_top(20.0), 12.0, 400, c.dim);
+    let sub_text = if h.sub.is_empty() { h.kind.to_string() } else { format!("{} · {}", h.kind, h.sub) };
+    ui.center(&sub_text, side.cut_top(20.0), 12.0, 400, c.dim);
     side.cut_top(12.0);
-    ui.button(side.cut_top(36.0), None, tr("Open"), Kind::Primary, Act::Result(st.selected));
+    let primary_label = match &h.act {
+        Act::AddReminder(..) => tr("Add"),
+        Act::Copy(_) => tr("Copy"),
+        _ => tr("Open"),
+    };
+    ui.button(side.cut_top(36.0), None, primary_label, Kind::Primary, Act::Result(st.selected));
     for (gl, l, act) in &h.more {
         if side.h < LINE {
             break;

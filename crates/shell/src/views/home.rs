@@ -6,12 +6,21 @@ use crate::ui::*;
 use sheen_compose::Align;
 use sheen_core::date::{clock, countdown, minutes};
 use sheen_core::i18n::{capital, long_date, month, tr, weekday_short};
+use sheen_core::quickadd;
 use sheen_core::stash::StashKind;
 use sheen_core::{rect, Rect};
 
 const W: f32 = 456.0;
 const PAD: f32 = 18.0;
 const LIST: f32 = 186.0;
+const TIMER_BASE: f32 = 68.0;
+
+fn timer_section_height(st: &State) -> f32 {
+    let now_m = st.now.rem_euclid(86400) / 60;
+    let has_preview = quickadd::parse_quick_time(st.draft(Field::Reminder), now_m).is_some() || quickadd::parse_quick_time(st.draft(Field::Timer), now_m).is_some();
+    let rem_rows = st.reminders.len().min(3) as f32 * 30.0;
+    TIMER_BASE + if has_preview { 28.0 } else { 0.0 } + rem_rows
+}
 
 fn tabs(st: &State) -> Vec<Tab> {
     let h = &st.cfg.home;
@@ -50,7 +59,7 @@ fn min_total_height(st: &State) -> f32 {
         y += 116.0 + 10.0;
     }
     if h.timer {
-        y += 52.0 + 10.0;
+        y += timer_section_height(st) + 10.0;
     }
     if tab(st).is_some() {
         y += 36.0 + 10.0 + 68.0 + 10.0;
@@ -82,7 +91,7 @@ fn below_head_height(st: &State) -> f32 {
         y += 116.0 + 10.0;
     }
     if h.timer {
-        y += 52.0 + 10.0;
+        y += timer_section_height(st) + 10.0;
     }
     if let Some(on) = tab(st) {
         y += 36.0 + 10.0 + list_natural_height(st, on) + 10.0;
@@ -103,7 +112,7 @@ fn list_height(st: &State, ctx: Ctx) -> f32 {
         y += 116.0 + 10.0;
     }
     if h.timer {
-        y += 52.0 + 10.0;
+        y += timer_section_height(st) + 10.0;
     }
     if h.calendar {
         y += calendar_height(st);
@@ -119,7 +128,7 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
         y += 116.0 + 10.0;
     }
     if h.timer {
-        y += 52.0 + 10.0;
+        y += timer_section_height(st) + 10.0;
     }
     if tab(st).is_some() {
         y += 36.0 + 10.0 + list_height(st, ctx) + 10.0;
@@ -131,7 +140,21 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
 }
 
 fn track_home(ui: &mut Ui) {
-    ui.read(topic::MEDIA | topic::TIMER | topic::NOTES | topic::ICONS | topic::AGENDA | topic::CLOCK | topic::LISTS | topic::EDIT | topic::VIEW | topic::UPDATE);
+    ui.read(
+        topic::MEDIA
+            | topic::TIMER
+            | topic::NOTES
+            | topic::ICONS
+            | topic::AGENDA
+            | topic::CLOCK
+            | topic::LISTS
+            | topic::EDIT
+            | topic::VIEW
+            | topic::UPDATE
+            | topic::PLAYERS
+            | topic::SCREEN
+            | topic::REMINDERS,
+    );
 }
 
 pub fn draw(ui: &mut Ui) {
@@ -167,7 +190,7 @@ pub fn draw(ui: &mut Ui) {
         a.cut_top(10.0);
     }
     if h.timer {
-        timer(ui, a.cut_top(52.0));
+        timer(ui, a.cut_top(timer_section_height(st)));
         a.cut_top(10.0);
     }
     if let Some(on) = tab(st) {
@@ -236,7 +259,30 @@ fn media(ui: &mut Ui, r: Rect) {
     }
     a.cut_left(14.0);
     let mut top = a.cut_top(40.0);
-    if t.sources > 1 {
+    let is_pinned = st.pinned_player.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&t.app));
+    let pin_b = top.cut_right(30.0);
+    let pin_lbl = if is_pinned { tr("Unpin player") } else { tr("Pin player") };
+    let pin_r = rect(pin_b.x, pin_b.y, 28.0, 28.0);
+    if is_pinned {
+        ui.p.fill(pin_r, 9.0, c.accent.alpha(0.24));
+    }
+    ui.p.icon(if is_pinned { g::UNPIN } else { g::PIN }, pin_r, 14.0, if is_pinned { c.accent } else { c.dim });
+    ui.spot(pin_r, pin_lbl, 9.0, Act::PinPlayer(if is_pinned { None } else { Some(t.app.clone()) })).tip = Some(pin_lbl.into());
+
+    if st.players.len() > 1 {
+        for p in st.players.iter().take(2) {
+            let active = p.app.eq_ignore_ascii_case(&t.app);
+            let name = st.app_name(&p.app);
+            let pw = (ui.p.measure(&name, 10.5, 600) + 14.0).clamp(36.0, 74.0);
+            if top.w > pw + 80.0 {
+                let pr = rect(top.right() - pw, top.y + 3.0, pw, 22.0);
+                top.cut_right(pw + 4.0);
+                ui.p.fill(pr, 7.0, if active { c.accent.alpha(0.25) } else { c.track });
+                ui.center(&name, pr.inset(4.0, 0.0), 10.5, 600, if active { c.text } else { c.dim });
+                ui.spot(pr, &name, 7.0, Act::SelectPlayer(p.app.clone()));
+            }
+        }
+    } else if t.sources > 1 {
         let b = top.cut_right(30.0);
         ui.icon_button(rect(b.x, b.y, 28.0, 28.0), g::CAST, tr("Another player"), Act::Media(sheen_platform::media::Cmd::Other));
     }
@@ -257,6 +303,16 @@ fn media(ui: &mut Ui, r: Rect) {
             s.role = Role::Slider;
             s.glow = None;
             s.value = v;
+            if let Some(hover_secs) = st.media_hover_secs {
+                let hfrac = (hover_secs / t.duration).clamp(0.0, 1.0) as f32;
+                let hlabel = countdown(hover_secs.round() as i64);
+                let hw = ui.p.measure(&hlabel, 10.5, 600) + 12.0;
+                let hx = (bar.x + bar.w * hfrac - hw / 2.0).clamp(bar.x, (bar.right() - hw).max(bar.x));
+                let hr = rect(hx, bar.y - 20.0, hw, 18.0);
+                ui.p.fill(hr, 6.0, c.raised);
+                ui.p.stroke(hr, 6.0, 1.0, c.rim);
+                ui.center(&hlabel, hr, 10.5, 600, c.text);
+            }
         }
         let w = 56.0;
         ui.text(&countdown(now as i64), keys.cut_left(w), 11.5, 400, c.dim);
@@ -284,35 +340,86 @@ pub(super) fn transport_keys(ui: &mut Ui, keys: Rect, playing: bool, prev: Optio
     }
 }
 
-fn timer(ui: &mut Ui, r: Rect) {
+fn timer(ui: &mut Ui, mut r: Rect) {
     let (st, c) = (ui.st, ui.c);
-    ui.card(r);
-    let mut a = r.inset(10.0, 9.0);
+    let card_r = r.cut_top(TIMER_BASE);
+    ui.card(card_r);
+    let mut a = card_r.inset(10.0, 7.0);
+    let mut top = a.cut_top(32.0);
     if let Some(t) = &st.timer {
         let left = t.left().as_secs_f32();
-        let ring = a.cut_left(34.0);
-        ui.p.ring(ring.cx(), ring.cy(), 13.0, 3.2, left / t.total.max(1) as f32, c.accent, c.track);
-        a.cut_left(10.0);
-        ui.text(&countdown(left.ceil() as i64), a.cut_left(86.0), 20.0, 600, c.text);
-        ui.icon_button(a.cut_right(34.0), g::CLOSE, tr("End"), Act::TimerStop);
-        a.cut_right(4.0);
+        let ring = top.cut_left(32.0);
+        ui.p.ring(ring.cx(), ring.cy(), 12.5, 3.0, left / t.total.max(1) as f32, c.accent, c.track);
+        top.cut_left(10.0);
+        ui.text(&countdown(left.ceil() as i64), top.cut_left(86.0), 19.0, 600, c.text);
+        ui.icon_button(top.cut_right(32.0), g::CLOSE, tr("End"), Act::TimerStop);
+        top.cut_right(4.0);
         let (gl, l) = if t.paused.is_some() { (g::PLAY, tr("Resume")) } else { (g::PAUSE, tr("Pause")) };
-        ui.icon_button(a.cut_right(34.0), gl, l, Act::TimerPause);
-        ui.text(if t.focus { tr("Focus: alerts are quiet") } else { tr("Timer") }, a, 12.5, 400, c.dim);
-        return;
+        ui.icon_button(top.cut_right(32.0), gl, l, Act::TimerPause);
+        ui.text(if t.focus { tr("Focus: alerts are quiet") } else { tr("Timer") }, top, 12.5, 400, c.dim);
+    } else {
+        let focus = top.cut_right(110.0);
+        let m = st.cfg.home.focus_minutes;
+        ui.button(focus, Some(g::FOCUS), &format!("{} {m}", tr("Focus")), Kind::Primary, Act::FocusSession(m));
+        top.cut_right(6.0);
+        for n in [15, 5] {
+            ui.button(top.cut_right(if n > 9 { 58.0 } else { 52.0 }), None, &format!("{n} min"), Kind::Normal, Act::Timer(n * 60)).label = format!("{} {n} min", tr("Timer"));
+            top.cut_right(5.0);
+        }
+        ui.spot(top, tr("Set a timer"), 10.0, Act::Field(Field::Timer)).role = Role::Field;
+        ui.p.icon(g::TIMER, top.cut_left(18.0), 14.0, c.dim);
+        top.cut_left(6.0);
+        ui.edit(top, Field::Timer, tr("Timer: 1h 30…"), 12.5);
     }
-    let focus = a.cut_right(118.0);
-    let m = st.cfg.home.focus_minutes;
-    ui.button(focus, Some(g::FOCUS), &format!("{} {m}", tr("Focus")), Kind::Primary, Act::Focus);
-    a.cut_right(8.0);
-    for n in [15, 5] {
-        ui.button(a.cut_right(if n > 9 { 62.0 } else { 55.0 }), None, &format!("{n} min"), Kind::Normal, Act::Timer(n * 60)).label = format!("{} {n} min", tr("Timer"));
-        a.cut_right(6.0);
+
+    a.cut_top(4.0);
+    let mut sub = a.cut_top(20.0);
+    let today = st.today();
+    let fmins = st.screen.focus_on(today);
+    let fstreak = st.screen.focus_streak(today);
+    let streak_txt = format!("{}: {fmins}m · {fstreak}d", tr("Focus streak"));
+    let sw = ui.p.measure(&streak_txt, 11.0, 500) + 8.0;
+    ui.right(&streak_txt, sub.cut_right(sw), 11.0, 500, c.dim);
+    sub.cut_right(6.0);
+
+    let dnd_lbl = tr("Focus mode (DND)");
+    let dnd_w = (ui.p.measure(dnd_lbl, 11.0, 600) + 16.0).min(145.0);
+    let dnd_r = sub.cut_left(dnd_w);
+    ui.p.fill(dnd_r, 7.0, if st.cfg.alerts.do_not_disturb || st.focus_mode { c.accent.alpha(0.22) } else { c.track });
+    ui.center(dnd_lbl, dnd_r.inset(4.0, 0.0), 11.0, 600, if st.cfg.alerts.do_not_disturb || st.focus_mode { c.accent } else { c.dim });
+    ui.spot(dnd_r, dnd_lbl, 7.0, Act::ToggleDnd).role = Role::Toggle(st.cfg.alerts.do_not_disturb);
+    sub.cut_left(8.0);
+    ui.spot(sub, tr("Reminder"), 7.0, Act::Field(Field::Reminder)).role = Role::Field;
+    ui.p.icon(g::BELL, sub.cut_left(14.0), 11.5, c.dim);
+    sub.cut_left(4.0);
+    ui.edit(sub, Field::Reminder, tr("Reminder"), 11.5);
+
+    let now_m = st.now.rem_euclid(86400) / 60;
+    let draft_rem = if !st.draft(Field::Reminder).is_empty() { st.draft(Field::Reminder) } else { st.draft(Field::Timer) };
+    if let Some(parsed) = quickadd::parse_quick_time(draft_rem, now_m) {
+        r.cut_top(4.0);
+        let mut pr = r.cut_top(24.0);
+        ui.p.fill(pr, 8.0, c.accent.alpha(0.14));
+        pr = pr.inset(8.0, 0.0);
+        let add_at = st.now + parsed.trigger_in_secs;
+        let preview = format!("{} · {}", parsed.title, sheen_core::date::exact(parsed.trigger_in_secs));
+        let bw = (ui.p.measure(tr("Add"), 11.0, 600) + 16.0).max(48.0);
+        ui.button(pr.cut_right(bw), None, tr("Add"), Kind::Primary, Act::AddReminder(parsed.title, add_at));
+        ui.text(&preview, pr, 11.5, 500, c.text);
     }
-    ui.spot(a, tr("Set a timer"), 10.0, Act::Field(Field::Timer)).role = Role::Field;
-    ui.p.icon(g::TIMER, a.cut_left(20.0), 15.0, c.dim);
-    a.cut_left(6.0);
-    ui.edit(a, Field::Timer, tr("Timer: 1h 30…"), 13.0);
+    for rem in st.reminders.iter().take(3) {
+        r.cut_top(4.0);
+        let mut rr = r.cut_top(26.0);
+        ui.p.fill(rr, 8.0, c.card);
+        rr = rr.inset(8.0, 0.0);
+        ui.icon_button(rr.cut_right(24.0).center(22.0, 22.0), g::CLOSE, tr("Dismiss"), Act::DismissReminder(rem.id));
+        let left = (rem.at - st.now).max(0);
+        let lw = ui.p.measure(&sheen_core::date::exact(left), 11.0, 600) + 10.0;
+        ui.right(&sheen_core::date::exact(left), rr.cut_right(lw), 11.0, 600, c.accent);
+        ui.p.icon(g::BELL, rr.cut_left(14.0), 11.5, c.accent);
+        rr.cut_left(6.0);
+        ui.text(&rem.title, rr, 12.0, 500, c.text);
+    }
 }
 
 fn rows(st: &State, t: Tab) -> usize {
@@ -350,7 +457,7 @@ pub fn body(ui: &mut Ui) {
             a.cut_top(10.0);
         }
         if h.timer {
-            timer(ui, a.cut_top(52.0));
+            timer(ui, a.cut_top(timer_section_height(st)));
             a.cut_top(10.0);
         }
         if let Some(on) = tab(st) {
@@ -517,6 +624,12 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
         ui.text(&when, r.cut_left(62.0), 12.5, 600, c.dim);
         if let Some(k) = own {
             ui.icon_button(r.cut_right(32.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::EventDelete(*k));
+        } else if !all_day && st.now >= *start - 600 && st.now <= *end.max(start) {
+            if let Some(url) = st.events.iter().find(|e| e.start == *start && e.title == *title).and_then(|e| e.join_url.clone()) {
+                let jw = (ui.p.measure(tr("Join"), 11.5, 600) + 18.0).max(52.0);
+                ui.button(r.cut_right(jw).center(jw, 24.0), None, tr("Join"), Kind::Primary, Act::Url(url));
+                r.cut_right(6.0);
+            }
         }
         if i + 1 == show && list.len() > show {
             ui.right(&format!("+{}", list.len() - show), r.cut_right(34.0).inset(6.0, 0.0), 12.0, 600, c.dim);

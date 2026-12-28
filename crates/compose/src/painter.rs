@@ -237,6 +237,10 @@ pub struct Shared {
     pub round: ID2D1StrokeStyle,
     /// Figures of equal width, so clocks and percentages do not wobble.
     pub tabular: IDWriteTypography,
+    /// Cached DirectWrite rendering params: `text_dark` for light text on dark glass,
+    /// `text_light` for dark text on light glass.
+    pub(crate) text_dark: IDWriteRenderingParams,
+    pub(crate) text_light: IDWriteRenderingParams,
     widths: RefCell<Lru<WidthKey, (f32, f32)>>,
     layouts: RefCell<Lru<LayoutKey, IDWriteTextLayout>>,
 }
@@ -248,9 +252,13 @@ impl Shared {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let tabular = dwrite.CreateTypography()?;
             tabular.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
+            let text_dark = dwrite.CreateCustomRenderingParams(1.4, 0.5, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC)?;
+            let text_light = dwrite.CreateCustomRenderingParams(1.9, 0.75, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC)?;
             Ok(Self {
                 dwrite,
                 tabular,
+                text_dark,
+                text_light,
                 widths: RefCell::new(Lru::new(WIDTH_CACHE_CAP)),
                 layouts: RefCell::new(Lru::new(LAYOUT_CACHE_CAP)),
                 formats: Default::default(),
@@ -426,9 +434,31 @@ impl<'a> Painter<'a> {
         unsafe {
             dc.SetTransform(&base);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            dc.SetTextRenderingParams(&gfx.shared.text_dark);
         }
         let solid = gfx.solid_brush(dc);
         Self { dc, gfx, base, scale, size, seen: rect(0.0, 0.0, size.0, size.1), clips: vec![], solid }
+    }
+    /// Apply cached DirectWrite rendering parameters tuned for light text on dark glass (`true`)
+    /// or dark text on light glass (`false`) with zero allocations.
+    pub fn set_dark_glass(&self, dark: bool) {
+        let params = if dark { &self.gfx.shared.text_dark } else { &self.gfx.shared.text_light };
+        unsafe { self.dc.SetTextRenderingParams(params) }
+    }
+    /// Snap a DIP coordinate to the nearest physical pixel boundary.
+    #[inline]
+    pub fn snap_px(v: f32, scale: f32) -> f32 {
+        let s = if scale.is_finite() && scale > 0.0 { scale.max(1.0) } else { 1.0 };
+        (v * s).round() / s
+    }
+    /// Snap a hairline / stroke thickness in DIPs to whole physical pixels (at least 1 px when positive).
+    #[inline]
+    pub fn snap_stroke(w: f32, scale: f32) -> f32 {
+        if !w.is_finite() || w <= 0.0 {
+            return 0.0;
+        }
+        let s = if scale.is_finite() && scale > 0.0 { scale.max(1.0) } else { 1.0 };
+        (w * s).round().max(1.0) / s
     }
     pub fn shared(&self) -> &'a Shared {
         &self.gfx.shared
@@ -452,9 +482,17 @@ impl<'a> Painter<'a> {
             self.dc.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(a.0, a.1), endPoint: v2(b.0, b.1) }, None, &col).ok()
         }
     }
-    pub fn fill(&self, a: Rect, radius: f32, col: Color) {
+    pub fn fill(&self, mut a: Rect, radius: f32, col: Color) {
         if col.a <= 0.0 || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
             return;
+        }
+        if a.w <= 1.5 {
+            a.x = Self::snap_px(a.x, self.scale);
+            a.w = Self::snap_stroke(a.w, self.scale);
+        }
+        if a.h <= 1.5 {
+            a.y = Self::snap_px(a.y, self.scale);
+            a.h = Self::snap_stroke(a.h, self.scale);
         }
         let q = radius.min(a.w / 2.0).min(a.h / 2.0);
         if let Some(b) = self.brush(col) {
@@ -469,10 +507,21 @@ impl<'a> Painter<'a> {
         }
     }
     pub fn stroke(&self, a: Rect, radius: f32, width: f32, col: Color) {
-        let a = a.inset(width / 2.0, width / 2.0);
-        let q = (radius - width / 2.0).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
+        if col.a <= 0.0 || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
+            return;
+        }
+        let width = Self::snap_stroke(width, self.scale);
+        if width <= 0.0 {
+            return;
+        }
+        let l = Self::snap_px(a.x, self.scale);
+        let t = Self::snap_px(a.y, self.scale);
+        let r_edge = Self::snap_px(a.right(), self.scale);
+        let b_edge = Self::snap_px(a.bottom(), self.scale);
+        let snapped = rect(l, t, (r_edge - l).max(width), (b_edge - t).max(width)).inset(width / 2.0, width / 2.0);
+        let q = (radius - width / 2.0).max(0.0).min(snapped.w / 2.0).min(snapped.h / 2.0);
         if let Some(b) = self.brush(col) {
-            unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, b, width, None) }
+            unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(snapped), radiusX: q, radiusY: q }, b, width, None) }
         }
     }
     pub fn circle(&self, x: f32, y: f32, radius: f32, col: Color) {

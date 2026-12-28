@@ -1,17 +1,31 @@
-//! Alt+Tab: live pictures of every window, numbered, filtered by typing.
+//! Alt+Tab: live pictures of every window, numbered, filtered by typing, plus virtual desktops & snap zones.
 use super::topic;
 use crate::state::*;
 use crate::ui::*;
 use sheen_core::i18n::tr;
+use sheen_core::layout::SnapZone;
 use sheen_core::{rect, Rect};
 
 const PAD: f32 = 16.0;
 const HEAD: f32 = 32.0;
+const DESK_BAR: f32 = 36.0;
+const SNAP_BAR: f32 = 38.0;
+
+fn extra_chrome_h(st: &State, ctx: Ctx, has_windows: bool) -> (f32, f32, f32) {
+    let filter = if st.draft(Field::Filter).is_empty() { 0.0 } else { 40.0 };
+    let desk = if ctx.h >= 220.0 { DESK_BAR } else { 0.0 };
+    let snap = if has_windows && ctx.h >= 260.0 { SNAP_BAR } else { 0.0 };
+    (desk, filter, snap)
+}
 
 /// Columns and tile size for `n` windows on this screen.
+#[cfg(test)]
 fn grid(n: usize, ctx: Ctx) -> (usize, f32, f32) {
+    grid_in(n, (ctx.w * 0.86 - 2.0 * PAD, ctx.h * 0.74 - 2.0 * PAD))
+}
+
+fn grid_in(n: usize, room: (f32, f32)) -> (usize, f32, f32) {
     let n = n.max(1);
-    let room = (ctx.w * 0.86 - 2.0 * PAD, ctx.h * 0.74 - 2.0 * PAD);
     let tile = |cols: usize| (room.0 / cols as f32).min(330.0).min((room.1 / n.div_ceil(cols) as f32 - HEAD) * 1.6);
     // As big as possible while everything fits. Several ways to do that: rather wide than tall, and full rows.
     let most = (1..=n.min(9)).map(tile).fold(0.0, f32::max);
@@ -25,17 +39,18 @@ fn grid(n: usize, ctx: Ctx) -> (usize, f32, f32) {
 }
 
 /// Layout for `n` windows on screen: paginates when tiles would shrink below a usable thumbnail.
-fn layout(n: usize, ctx: Ctx) -> (usize, usize, f32, f32) {
+fn layout(n: usize, ctx: Ctx, chrome_h: f32) -> (usize, usize, f32, f32) {
     let n = n.max(1);
-    let room = (ctx.w * 0.86 - 2.0 * PAD, ctx.h * 0.74 - 2.0 * PAD);
-    let (cols, w, h) = grid(n, ctx);
+    let room_h = (ctx.h * 0.74 - 2.0 * PAD).max(HEAD + 24.0).min((ctx.h - 24.0 - 2.0 * PAD - chrome_h).max(HEAD + 24.0));
+    let room = (ctx.w * 0.86 - 2.0 * PAD, room_h);
+    let (cols, w, h) = grid_in(n, room);
     if h >= HEAD + 24.0 && w > 40.0 {
         return (cols, n, w, h);
     }
     let max_rows = ((room.1 / (HEAD + 24.0)).floor() as usize).max(1);
     let max_cols = ((room.0 / 80.0).floor() as usize).clamp(1, 9);
     let cap = (max_cols * max_rows).min(n);
-    let (cols, w, _) = grid(cap, ctx);
+    let (cols, w, _) = grid_in(cap, room);
     let rows = cap.div_ceil(cols).min(max_rows);
     let th = (room.1 / rows as f32).max(HEAD + 24.0);
     let tw = w.max(41.0).min(room.0 / cols as f32);
@@ -44,56 +59,172 @@ fn layout(n: usize, ctx: Ctx) -> (usize, usize, f32, f32) {
 
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     let n = st.switch.iter().filter(|h| st.wins.iter().any(|w| w.hwnd == **h)).count();
-    let filter = if st.draft(Field::Filter).is_empty() { 0.0 } else { 40.0 };
+    let (desk, filter, snap) = extra_chrome_h(st, ctx, n > 0);
+    let chrome_h = desk + filter + snap;
     if n == 0 {
-        return (380.0f32.min((ctx.w - 24.0).max(240.0)), (130.0f32 + filter).min((ctx.h - 24.0).max(110.0)));
+        return (460.0f32.min((ctx.w - 24.0).max(240.0)), (130.0f32 + chrome_h).min((ctx.h - 24.0).max(110.0)));
     }
-    let (cols, cap, w, h) = layout(n, ctx);
+    let (cols, cap, w, h) = layout(n, ctx, chrome_h);
     let shown = n.min(cap);
-    ((cols as f32 * w + 2.0 * PAD).max(260.0).min((ctx.w - 24.0).max(240.0)), (shown.div_ceil(cols) as f32 * h + 2.0 * PAD + filter).min((ctx.h - 24.0).max(120.0)))
+    ((cols as f32 * w + 2.0 * PAD).max(520.0f32.min(ctx.w - 24.0)).min((ctx.w - 24.0).max(240.0)), (shown.div_ceil(cols) as f32 * h + 2.0 * PAD + chrome_h).min((ctx.h - 24.0).max(120.0)))
 }
 
 pub fn draw(ui: &mut Ui) {
-    ui.read(topic::VIEW | topic::ICONS | topic::EDIT | topic::APPS);
+    ui.read(topic::VIEW | topic::ICONS | topic::EDIT | topic::APPS | topic::DESKTOPS);
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
-    if !st.draft(Field::Filter).is_empty() {
+    let visible = visible_wins(st);
+    let (desk_h, filter_h, snap_h) = extra_chrome_h(st, ui.ctx, !visible.is_empty());
+    let desk_rect = if desk_h > 0.0 { Some(a.cut_top(desk_h)) } else { None };
+    if filter_h > 0.0 {
         let mut f = a.cut_top(34.0);
         a.cut_top(6.0);
         ui.p.icon(g::SEARCH, f.cut_left(28.0), 14.0, c.dim);
         ui.edit(f, Field::Filter, "", 14.0);
     }
-    let visible = visible_wins(st);
+    let snap_rect = if snap_h > 0.0 { Some(a.cut_bottom(snap_h)) } else { None };
+
     if visible.is_empty() {
-        return ui.empty(a, g::WINDOW, tr("No windows"), if st.draft(Field::Filter).is_empty() { "" } else { tr("Nothing matches") });
+        ui.empty(a, g::WINDOW, tr("No windows"), if st.draft(Field::Filter).is_empty() { "" } else { tr("Nothing matches") });
+    } else {
+        let (cols, cap, w, h) = layout(visible.len(), ui.ctx, desk_h + filter_h + snap_h);
+        let sel_pos = visible.iter().position(|(i, _, _)| *i == st.selected).unwrap_or(0);
+        let page = sel_pos / cap.max(1);
+        let start = page * cap;
+        let end = (start + cap).min(visible.len());
+        let rows = (end - start).div_ceil(cols).max(1) as f32;
+        let total_h = rows * h;
+        if total_h > a.h + 0.5 {
+            ui.out.body = Some((a, total_h));
+        } else {
+            // Emit tile spots first so `out.spots[selected]` matches `go_switcher`.
+            draw_tiles(ui, a, &visible[start..end], cols, w, h);
+        }
     }
-    let (cols, cap, w, h) = layout(visible.len(), ui.ctx);
-    let sel_pos = visible.iter().position(|(i, _, _)| *i == st.selected).unwrap_or(0);
-    let page = sel_pos / cap.max(1);
-    let start = page * cap;
-    let end = (start + cap).min(visible.len());
-    let rows = (end - start).div_ceil(cols).max(1) as f32;
-    let total_h = rows * h;
-    if total_h > a.h + 0.5 {
-        ui.out.body = Some((a, total_h));
-        return;
+
+    let sel_hwnd = visible.iter().find(|(i, _, _)| *i == st.selected).or_else(|| visible.first()).map(|(_, h, _)| *h);
+    if let Some(dr) = desk_rect {
+        draw_desktops(ui, dr, sel_hwnd);
     }
-    draw_tiles(ui, a, &visible[start..end], cols, w, h);
+    if let (Some(sr), Some(hwnd)) = (snap_rect, sel_hwnd) {
+        draw_snap_bar(ui, sr, hwnd);
+    }
 }
 
 pub fn body(ui: &mut Ui) {
-    ui.read(topic::VIEW | topic::ICONS | topic::EDIT | topic::APPS);
+    ui.read(topic::VIEW | topic::ICONS | topic::EDIT | topic::APPS | topic::DESKTOPS);
     let st = ui.st;
     let visible = visible_wins(st);
     if visible.is_empty() {
         return;
     }
-    let (cols, cap, w, h) = layout(visible.len(), ui.ctx);
+    let (desk_h, filter_h, snap_h) = extra_chrome_h(st, ui.ctx, true);
+    let (cols, cap, w, h) = layout(visible.len(), ui.ctx, desk_h + filter_h + snap_h);
     let sel_pos = visible.iter().position(|(i, _, _)| *i == st.selected).unwrap_or(0);
     let page = sel_pos / cap.max(1);
     let start = page * cap;
     let end = (start + cap).min(visible.len());
     draw_tiles(ui, ui.p.area(), &visible[start..end], cols, w, h);
+}
+
+fn draw_desktops(ui: &mut Ui, mut r: Rect, sel_hwnd: Option<isize>) {
+    let (st, c) = (ui.st, ui.c);
+    r = r.inset(0.0, 2.0);
+    r.cut_bottom(6.0);
+    let add_w = (ui.p.measure(tr("New desktop"), 11.5, 600) + 32.0).max(106.0);
+    ui.button(r.cut_right(add_w), Some(g::ADD), tr("New desktop"), Kind::Normal, Act::NewDesktop);
+    if let Some(hwnd) = sel_hwnd {
+        if let Some(other) = st.desktops.iter().find(|d| !d.active) {
+            r.cut_right(6.0);
+            let mv_lbl = format!("{} → {}", tr("Move to desktop"), other.index + 1);
+            let mw = (ui.p.measure(&mv_lbl, 11.5, 600) + 18.0).min(170.0);
+            ui.button(r.cut_right(mw), None, &mv_lbl, Kind::Normal, Act::MoveToDesktop(hwnd, other.id.clone()));
+        }
+    }
+    r.cut_right(8.0);
+    if st.desktops.is_empty() {
+        ui.text(tr("Virtual desktops"), r, 12.0, 600, c.dim);
+        return;
+    }
+    for d in &st.desktops {
+        let close_extra = if st.desktops.len() > 1 && d.active { 22.0 } else { 0.0 };
+        let lw = (ui.p.measure(&d.name, 12.0, 600) + 22.0 + close_extra).min(150.0);
+        if r.w < lw {
+            break;
+        }
+        let pill = r.cut_left(lw);
+        ui.p.fill(pill, 10.0, if d.active { c.accent.alpha(0.24) } else { c.card });
+        if d.active {
+            ui.p.stroke(pill, 10.0, 1.0, c.accent);
+        }
+        let label_r = rect(pill.x + 10.0, pill.y, pill.w - 14.0 - close_extra, pill.h);
+        ui.text(&d.name, label_r, 12.0, if d.active { 600 } else { 400 }, if d.active { c.text } else { c.dim });
+        ui.spot(pill, &d.name, 10.0, Act::SwitchDesktop(d.index));
+        if close_extra > 0.0 {
+            let xr = rect(pill.right() - 22.0, pill.cy() - 10.0, 20.0, 20.0);
+            ui.icon_button(xr, g::CLOSE, tr("Close"), Act::CloseDesktop);
+        }
+        r.cut_left(6.0);
+    }
+}
+
+fn draw_snap_bar(ui: &mut Ui, mut r: Rect, hwnd: isize) {
+    let c = ui.c;
+    r.cut_top(8.0);
+    let lbl = tr("Snap");
+    let lw = ui.p.measure(lbl, 12.0, 600) + 12.0;
+    ui.text(lbl, r.cut_left(lw), 12.0, 600, c.dim);
+    let zones: &[SnapZone] = &[
+        SnapZone::HalfLeft,
+        SnapZone::HalfRight,
+        SnapZone::TopHalf,
+        SnapZone::BottomHalf,
+        SnapZone::QuarterTL,
+        SnapZone::QuarterTR,
+        SnapZone::QuarterBL,
+        SnapZone::QuarterBR,
+        SnapZone::ThirdLeft,
+        SnapZone::ThirdCenter,
+        SnapZone::ThirdRight,
+        SnapZone::CenterFocus,
+    ];
+    for &zone in zones {
+        if r.w < 28.0 {
+            break;
+        }
+        let cell = r.cut_left(28.0);
+        r.cut_left(4.0);
+        ui.p.fill(cell, 7.0, c.card);
+        draw_snap_glyph(ui, cell.inset(5.0, 5.0), zone);
+        let tip = tr(zone.label());
+        ui.spot(cell, tip, 7.0, Act::Snap(hwnd, zone)).tip = Some(tip.into());
+    }
+}
+
+fn draw_snap_glyph(ui: &Ui, b: Rect, zone: SnapZone) {
+    let c = ui.c;
+    ui.p.stroke(b, 2.0, 1.0, c.faint);
+    let inner = b.inset(2.0, 2.0);
+    let hw = inner.w / 2.0;
+    let hh = inner.h / 2.0;
+    let tw = inner.w / 3.0;
+    let hi = match zone {
+        SnapZone::HalfLeft => rect(inner.x, inner.y, hw - 0.5, inner.h),
+        SnapZone::HalfRight => rect(inner.x + hw + 0.5, inner.y, hw - 0.5, inner.h),
+        SnapZone::TopHalf => rect(inner.x, inner.y, inner.w, hh - 0.5),
+        SnapZone::BottomHalf => rect(inner.x, inner.y + hh + 0.5, inner.w, hh - 0.5),
+        SnapZone::QuarterTL => rect(inner.x, inner.y, hw - 0.5, hh - 0.5),
+        SnapZone::QuarterTR => rect(inner.x + hw + 0.5, inner.y, hw - 0.5, hh - 0.5),
+        SnapZone::QuarterBL => rect(inner.x, inner.y + hh + 0.5, hw - 0.5, hh - 0.5),
+        SnapZone::QuarterBR => rect(inner.x + hw + 0.5, inner.y + hh + 0.5, hw - 0.5, hh - 0.5),
+        SnapZone::ThirdLeft => rect(inner.x, inner.y, tw - 0.5, inner.h),
+        SnapZone::ThirdCenter => rect(inner.x + tw + 0.5, inner.y, tw - 1.0, inner.h),
+        SnapZone::ThirdRight => rect(inner.x + 2.0 * tw + 0.5, inner.y, tw - 0.5, inner.h),
+        SnapZone::TwoThirdsLeft => rect(inner.x, inner.y, 2.0 * tw, inner.h),
+        SnapZone::TwoThirdsRight => rect(inner.x + tw, inner.y, 2.0 * tw, inner.h),
+        SnapZone::CenterFocus => inner.inset(inner.w * 0.16, inner.h * 0.12),
+    };
+    ui.p.fill(hi, 1.0, c.accent);
 }
 
 fn visible_wins(st: &State) -> Vec<(usize, isize, &sheen_platform::wins::Win)> {

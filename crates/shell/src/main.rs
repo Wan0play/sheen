@@ -163,6 +163,9 @@ fn run(trial: bool, ready_event: Option<String>) {
 }
 
 #[cfg(test)]
+mod v12_tests;
+
+#[cfg(test)]
 mod tests {
     use super::parse_launch_flags;
 

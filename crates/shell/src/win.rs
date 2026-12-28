@@ -121,17 +121,23 @@ pub const WAKE: u32 = WM_APP + 1;
 pub const STRIP: u32 = WM_APP + 2;
 
 pub fn push(e: Ev) {
-    QUEUE.with_borrow_mut(|q| {
-        if let (Ev::Move(a, ..), Some(Ev::Move(b, ..))) = (&e, q.back()) {
-            if a == b {
-                q.pop_back();
+    let ok = QUEUE
+        .try_with(|q| {
+            let mut q = q.borrow_mut();
+            if let (Ev::Move(a, ..), Some(Ev::Move(b, ..))) = (&e, q.back()) {
+                if a == b {
+                    q.pop_back();
+                }
             }
-        }
-        q.push_back(e);
-    });
+            q.push_back(e);
+        })
+        .is_ok();
+    if !ok {
+        return;
+    }
     // Many messages are sent, not posted, and `GetMessageW` handles those without returning. A
     // posted one makes it return, so that the event is not left until something else happens.
-    if !CALLED.replace(true) {
+    if CALLED.try_with(|c| !c.replace(true)).unwrap_or(false) {
         unsafe {
             let _ = PostThreadMessageW(GetCurrentThreadId(), WM_NULL, WPARAM(0), LPARAM(0));
         }
@@ -161,12 +167,16 @@ fn call_message() -> u32 {
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
+        // Guard TLS reads/writes so late teardown messages (e.g. WM_NCDESTROY during thread exit)
+        // can never panic across the Win32 FFI boundary.
+        let Ok([shell, explorer, call]) = IDS.try_with(Cell::get) else {
+            return DefWindowProcW(h, m, w, l);
+        };
         let me = id(h);
         let (x, y) = ((l.0 & 0xffff) as i16 as i32, (l.0 >> 16 & 0xffff) as i16 as i32);
-        let [shell, explorer, call] = IDS.get();
         match m {
             WM_MOUSEMOVE => {
-                if WATCHED.replace(me) != me {
+                if WATCHED.try_with(|c| c.replace(me) != me).unwrap_or(false) {
                     let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                     let _ = TrackMouseEvent(&mut t);
                 }
@@ -174,7 +184,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             // WM_MOUSELEAVE
             0x02A3 => {
-                WATCHED.set(0);
+                let _ = WATCHED.try_with(|c| c.set(0));
                 push(Ev::Leave(me));
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => push(Ev::Press(me, Button::Left, x, y)),
@@ -190,7 +200,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 push(Ev::Wheel(me, (w.0 >> 16) as i16 as i32, p.x, p.y));
             }
             WM_SETCURSOR => {
-                if let Ok(c) = LoadCursorW(None, if TEXT_CURSOR.get() { IDC_IBEAM } else { IDC_ARROW }) {
+                let text = TEXT_CURSOR.try_with(Cell::get).unwrap_or(false);
+                if let Ok(c) = LoadCursorW(None, if text { IDC_IBEAM } else { IDC_ARROW }) {
                     SetCursor(Some(c));
                 }
                 return LRESULT(1);
@@ -207,9 +218,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_CHAR => {
                 let u = w.0 as u16;
                 if (0xD800..0xDC00).contains(&u) {
-                    HIGH.set(u);
+                    let _ = HIGH.try_with(|c| c.set(u));
                 } else {
-                    let pair = [HIGH.take(), u];
+                    let pair = [HIGH.try_with(Cell::take).unwrap_or(0), u];
                     let s = if (0xDC00..0xE000).contains(&u) { &pair[..] } else { &pair[1..] };
                     if let Some(Ok(c)) = char::decode_utf16(s.iter().copied()).next() {
                         push(Ev::Char(c));

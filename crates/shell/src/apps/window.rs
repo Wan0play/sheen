@@ -18,6 +18,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
@@ -45,6 +46,7 @@ pub trait App {
         None
     }
     fn shown(&mut self, _on: bool) {}
+    fn copy_data(&mut self, _dw_data: usize, _bytes: &[u8]) {}
 }
 
 /// What makes one kind of window different from another.
@@ -292,9 +294,9 @@ impl Host {
             let mut v = vec![];
             if pictures {
                 for m in all {
-                    let mut p = pixels(&current(m.x + m.w / 2, m.y + m.h / 2), (m.w / 8).max(1) as u32, (m.h / 8).max(1) as u32);
-                    p.blur(11);
-                    v.push((m, p));
+                    if let Some(p) = sheen_platform::wallpaper::blurred(&current(m.x + m.w / 2, m.y + m.h / 2), (m.w / 8).max(1) as u32, (m.h / 8).max(1) as u32, 11, false) {
+                        v.push((m, p));
+                    }
                 }
             }
             let _ = tell.send(Walls { accent, pictures: v });
@@ -725,6 +727,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_CLIPBOARDUPDATE => {
                 CLIPBOARD.set(true);
                 dirty();
+            }
+            WM_COPYDATA => {
+                let cds = &*(l.0 as *const COPYDATASTRUCT);
+                let bytes = if !cds.lpData.is_null() && cds.cbData > 0 { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) } else { &[] };
+                with(|x| x.app.copy_data(cds.dwData, bytes));
+                dirty();
+                return LRESULT(1);
             }
             WAKE => dirty(),
             WM_SETCURSOR if l.0 & 0xffff == HTCLIENT as isize => {

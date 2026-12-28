@@ -89,44 +89,71 @@ pub fn read(owner: isize) -> Option<Clip> {
 /// Several notifications may refer to the same clipboard contents. Check while
 /// open, before copying or decoding a potentially large bitmap. Zero is unknown.
 pub fn read_changed(owner: isize, last: &mut u32) -> Option<Clip> {
+    read_changed_inner(owner, last, false).map(|(clip, _)| clip)
+}
+
+/// Like `read_changed`, but also reads clipboard items marked with Windows privacy formats
+/// (`ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, or
+/// `CanIncludeInClipboardHistory == 0`), returning `(clip, is_private)` so callers can keep
+/// sensitive clips ephemerally without persisting them to disk.
+pub fn read_changed_with_privacy(owner: isize, last: &mut u32) -> Option<(Clip, bool)> {
+    read_changed_inner(owner, last, true)
+}
+
+fn read_changed_inner(owner: isize, last: &mut u32, allow_private: bool) -> Option<(Clip, bool)> {
     unsafe {
         let _open = Open::new(owner)?;
         let sequence = GetClipboardSequenceNumber();
         if sequence != 0 && sequence == *last {
             return None;
         }
-        let clip = read_open()?;
+        let result = read_open(allow_private)?;
         *last = GetClipboardSequenceNumber();
-        Some(clip)
+        Some(result)
     }
 }
 
-fn read_open() -> Option<Clip> {
+fn is_history_disabled_bytes(b: &[u8]) -> bool {
+    if b.len() >= 4 {
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0
+    } else {
+        b.first() == Some(&0)
+    }
+}
+
+fn read_open(allow_private: bool) -> Option<(Clip, bool)> {
     unsafe {
         let has = |f: u32| IsClipboardFormatAvailable(f).is_ok();
+        let mut private = false;
         for name in [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("Clipboard Viewer Ignore")] {
             if has(RegisterClipboardFormatW(name)) {
-                return None;
+                private = true;
+                break;
             }
         }
-        let history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
-        if has(history) && bytes(history).is_some_and(|b| b.first() == Some(&0)) {
+        if !private {
+            let history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+            if has(history) && bytes(history).is_some_and(|b| is_history_disabled_bytes(&b)) {
+                private = true;
+            }
+        }
+        if private && !allow_private {
             return None;
         }
         if has(CF_HDROP.0 as u32) {
             let d = HDROP(GetClipboardData(CF_HDROP.0 as u32).ok()?.0);
-            return Some(Clip::Files(dropped(d))).filter(|c| *c != Clip::Files(vec![]));
+            return Some((Clip::Files(dropped(d)), private)).filter(|(c, _)| *c != Clip::Files(vec![]));
         }
         if has(CF_UNICODETEXT.0 as u32) {
-            return text_in(HGLOBAL(GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?.0)).map(Clip::Text);
+            return text_in(HGLOBAL(GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?.0)).map(|t| (Clip::Text(t), private));
         }
         // The usual bitmap knows nothing of transparency.
         let png = RegisterClipboardFormatW(PNG);
         if let Some(b) = has(png).then(|| bytes(png)).flatten().filter(|b| b.starts_with(b"\x89PNG\r\n\x1a\n")) {
-            return Some(Clip::Png(b));
+            return Some((Clip::Png(b), private));
         }
         if has(CF_DIB.0 as u32) {
-            return dib(&bytes(CF_DIB.0 as u32)?).map(Clip::Image);
+            return dib(&bytes(CF_DIB.0 as u32)?).map(|p| (Clip::Image(p), private));
         }
         None
     }
@@ -298,5 +325,15 @@ mod tests {
 
         buf.pop();
         assert!(dib_layout(&buf).is_none());
+    }
+
+    #[test]
+    fn history_disabled_bytes_checks_dword_and_single_byte() {
+        assert!(is_history_disabled_bytes(&[0, 0, 0, 0]));
+        assert!(!is_history_disabled_bytes(&[1, 0, 0, 0]));
+        assert!(!is_history_disabled_bytes(&[0, 1, 0, 0]));
+        assert!(is_history_disabled_bytes(&[0]));
+        assert!(!is_history_disabled_bytes(&[1]));
+        assert!(!is_history_disabled_bytes(&[]));
     }
 }

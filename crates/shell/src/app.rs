@@ -89,6 +89,11 @@ pub enum Tick {
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
+    SleepTimer,
+    Desktops,
+    KeepAwake,
+    DisplayRates,
+    Revert,
 }
 
 struct TrayMenu {
@@ -256,6 +261,8 @@ pub struct App {
     /// Cached per-monitor `wins::behind` state updated on window events.
     behind: HashMap<isize, bool>,
     behind_dirty: bool,
+    pub drop_on_pill: bool,
+    night_light_applied: bool,
     quit: bool,
 }
 
@@ -357,8 +364,15 @@ impl App {
             watchers: vec![],
             behind: HashMap::new(),
             behind_dirty: true,
+            drop_on_pill: false,
+            night_light_applied: false,
             quit: false,
         };
+        keys::set_hotkeys(&a.st.cfg.hotkeys);
+        if a.st.cfg.look.night_light {
+            power::set_night_light(true, a.st.cfg.look.night_kelvin);
+            a.night_light_applied = true;
+        }
         a.tidy();
         a.look();
         a.windows();
@@ -369,6 +383,8 @@ impl App {
         a.refresh_apps();
         a.wallpaper();
         a.power();
+        jobs::virtual_desktops(&a.link);
+        jobs::display_rates(&a.link);
         let now = Instant::now();
         for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
             a.at(t, now);
@@ -572,7 +588,9 @@ impl App {
         let now = Instant::now();
         let secs = Duration::from_secs(self.st.cfg.alerts.seconds as u64);
         let code_at = self.st.code.as_ref().and_then(|c| code_pill_deadline(c, now, secs));
-        let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), code_at, self.st.shot.map(|s| s.until)];
+        let now_unix = util::now();
+        let stash_exp = self.st.stash.items.iter().filter_map(|i| i.expires_at).min().map(|e| now + Duration::from_secs((e - now_unix).max(1) as u64));
+        let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), code_at, self.st.shot.map(|s| s.until), stash_exp];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
@@ -600,6 +618,8 @@ impl App {
                 self.dirty |= topic::CLOCK | topic::AGENDA;
                 self.power();
                 self.screen_time();
+                self.sweep_stash_expired();
+                self.fire_due_reminders();
                 self.after(Tick::Minute, (60 - self.st.now.rem_euclid(60)) as u64 * 1000 + 20);
             }
             Tick::Second => {
@@ -643,6 +663,7 @@ impl App {
                     }
                 }
                 self.shot_expires();
+                self.sweep_stash_expired();
                 self.dirty |= topic::PILL | topic::NOTES;
             }
             Tick::Paste => self.go_on_pasting(),
@@ -773,6 +794,24 @@ impl App {
             }
             Tick::TrayClick => self.tray_click = None,
             Tick::TrayMenu => self.tray_foreground(true),
+            Tick::SleepTimer => {
+                if self.st.sleep_at.take().is_some() {
+                    self.save();
+                    util::session::sleep();
+                }
+            }
+            Tick::Desktops => jobs::virtual_desktops(&self.link),
+            Tick::KeepAwake => {
+                self.st.keep_awake = None;
+                power::set_keep_awake(false);
+                self.dirty |= topic::POWER | topic::HEALTH;
+            }
+            Tick::DisplayRates => jobs::display_rates(&self.link),
+            Tick::Revert => {
+                if let Some(pr) = self.st.pending_revert.take() {
+                    self.set_without_revert(pr.prev);
+                }
+            }
         }
     }
 
@@ -835,6 +874,7 @@ impl App {
                 taskbar::invalidate_bars();
                 self.behind_dirty = true;
                 self.after(Tick::Display, 400);
+                self.after(Tick::DisplayRates, 500);
             }
             Ev::Resumed => {
                 self.behind_dirty = true;
@@ -987,6 +1027,7 @@ impl App {
             self.dirty |= topic::APPS;
         }
         self.used.0 = self.st.owner.get(&h).cloned().unwrap_or_default();
+        self.evaluate_profile_triggers();
     }
 
     pub fn message(&mut self, m: Msg) {
@@ -1210,21 +1251,50 @@ impl App {
                 st.towns = v;
                 self.dirty |= topic::VIEW;
             }
-            Msg::Events(v) => {
+            Msg::Events(v, status) => {
                 st.events = v;
-                self.dirty |= topic::AGENDA;
+                st.ics_status = status;
+                self.dirty |= topic::AGENDA | topic::HEALTH;
             }
             Msg::Github(v) => {
                 st.github = v;
                 self.dirty |= topic::GITHUB;
             }
-            Msg::Limits(accounts, found) => {
-                if st.accounts != accounts || st.found != found {
-                    (st.accounts, st.found) = (accounts, found);
-                    self.dirty |= topic::LIMITS;
+            Msg::Limits(accounts, found, ai_status) => {
+                if st.accounts != accounts || st.found != found || st.ai_status != ai_status {
+                    (st.accounts, st.found, st.ai_status) = (accounts, found, ai_status);
+                    self.dirty |= topic::LIMITS | topic::HEALTH;
                 }
                 self.limits();
             }
+            Msg::CityDetected(town) => {
+                st.city_detecting = false;
+                if let Some(t) = town {
+                    self.set(|c| c.weather.town = Some(t));
+                } else {
+                    self.say(tr("That did not work"), "");
+                }
+                self.dirty |= topic::HEALTH | topic::WEATHER;
+            }
+            Msg::VirtualDesktops(v) => {
+                st.desktops = v;
+                self.dirty |= topic::DESKTOPS;
+            }
+            Msg::DisplayRates(v) => {
+                st.display_rates = v;
+                self.dirty |= topic::HEALTH;
+            }
+            Msg::ExportedBackup(res) => match res {
+                Ok(p) => self.say(tr("Export backup"), &p),
+                Err(e) => self.say(tr("That did not work"), &e),
+            },
+            Msg::ImportedConfig(res) => match *res {
+                Ok(cfg) => {
+                    self.set_without_revert(cfg);
+                    self.say(tr("Import backup"), "");
+                }
+                Err(e) => self.say(tr("That did not work"), &e),
+            },
             Msg::Release(a) => self.newest(a),
             Msg::Fetched(v) => {
                 if st.update.busy() {
@@ -1881,6 +1951,52 @@ impl App {
             self.st.battery = b;
             self.dirty |= topic::POWER;
         }
+        self.evaluate_profile_triggers();
+    }
+    fn fire_due_reminders(&mut self) {
+        let now = self.st.now;
+        let mut i = 0;
+        while i < self.st.reminders.len() {
+            if self.st.reminders[i].at <= now {
+                let r = self.st.reminders.remove(i);
+                let title = r.title.clone();
+                self.st.fired_reminders.push(r);
+                self.say(tr("Reminder"), &title);
+                self.dirty |= topic::REMINDERS | topic::NOTES;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    fn evaluate_profile_triggers(&mut self) {
+        use sheen_core::config::ProfileTrigger;
+        if self.st.cfg.profiles.is_empty() {
+            return;
+        }
+        let active_exe = self.st.wins.iter().find(|w| w.hwnd == self.st.active).and_then(|w| std::path::Path::new(&w.exe).file_name().and_then(|n| n.to_str())).unwrap_or("").to_lowercase();
+        let on_battery = self.st.battery.as_ref().is_some_and(|b| !b.plugged && !b.charging);
+        let on_ac = self.st.battery.as_ref().is_some_and(|b| b.plugged || b.charging);
+        let multi = self.screens.len() > 1;
+        let matched = self.st.cfg.profiles.iter().find_map(|p| {
+            let trig = p.trigger.as_ref()?;
+            let ok = match trig {
+                ProfileTrigger::OnBattery => on_battery,
+                ProfileTrigger::OnAc => on_ac,
+                ProfileTrigger::MultiMonitor => multi,
+                ProfileTrigger::SingleMonitor => !multi && !self.screens.is_empty(),
+                ProfileTrigger::App(exe) => !active_exe.is_empty() && active_exe.eq_ignore_ascii_case(exe.trim()),
+            };
+            ok.then(|| (format!("{trig:?}:{}", p.name), p.name.clone()))
+        });
+        if matched.as_ref().map(|m| &m.0) != self.st.last_auto_trigger.as_ref() {
+            self.st.last_auto_trigger = matched.as_ref().map(|m| m.0.clone());
+            self.st.manual_profile_override = false;
+            if let Some((_, name)) = matched {
+                self.set(|c| {
+                    c.apply_profile(&name);
+                });
+            }
+        }
     }
     /// Give the time since the last look to the app that was in front, unless nobody was there.
     fn screen_time(&mut self) {
@@ -1996,6 +2112,7 @@ impl App {
                 if self.st.cfg.search.recent {
                     jobs::recent(&self.link);
                 }
+                self.st.maybe_show_tip("search_plugins", tr("Tip: try math, unit conversions, or '>' commands"));
             }
             What::Clips => self.open_clips(),
             What::Home => {
@@ -2027,7 +2144,7 @@ impl App {
                 self.st.top.clear();
                 self.later(Tick::Stats, 0);
             }
-            What::Settings(_) => {
+            What::Settings(page) => {
                 let c = &self.st.cfg;
                 for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                     self.st.drafts.insert(f, TextBox::new(t));
@@ -2035,6 +2152,14 @@ impl App {
                 self.st.tasks_everywhere = crate::install::tasks_everywhere();
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
+                jobs::display_rates(&self.link);
+                if *page == Page::Bar {
+                    self.st.maybe_show_tip("customize_bar", tr("Tip: choose Customize Bar to drag or add islands"));
+                }
+            }
+            What::Customize => {
+                self.st.customize = true;
+                self.dirty |= topic::CUSTOMIZE;
             }
             _ => {}
         }
@@ -2047,6 +2172,10 @@ impl App {
         self.instead = None;
         self.shown.tip = None;
         let Some(p) = self.shown.panel.take() else { return };
+        if matches!(p.what, What::Customize) && self.st.customize {
+            self.st.customize = false;
+            self.dirty |= topic::CUSTOMIZE;
+        }
         self.commit_field();
         self.set_field(None);
         self.forget_password();
@@ -2086,6 +2215,9 @@ impl App {
         self.shown.tip = None;
         self.cancel(Tick::Tip);
         self.focus = None;
+        if matches!(what, What::Menu(Menu::Bar)) {
+            self.st.maybe_show_tip("customize_bar", tr("Tip: choose Customize Bar to drag or add islands"));
+        }
         self.shown.menu = Some(Panel { what, monitor, from: rect(x, y, 0.0, 0.0) });
         self.dirty |= topic::VIEW;
         if !self.run.hands_off {
@@ -2408,6 +2540,15 @@ impl App {
         unsafe {
             let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
         }
+        if t.focus {
+            self.end_focus_dnd();
+            let mins = (t.total / 60).max(1);
+            let today = self.st.today();
+            usage::record_focus(&mut self.st.screen, today, mins);
+            self.unsaved.screen = true;
+            self.after(Tick::Save, 500);
+            self.dirty |= topic::SCREEN;
+        }
         let len = sheen_core::date::exact(t.total);
         self.say(if t.focus { tr("Focus is over") } else { tr("Time is up") }, &len);
         self.dirty |= topic::TIMER;
@@ -2424,8 +2565,33 @@ impl App {
         if was == now {
             return;
         }
+        if was.general.replace_taskbar != now.general.replace_taskbar || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens {
+            self.st.pending_revert = Some(PendingRevert { label: tr("Keep these changes?").into(), until: Instant::now() + Duration::from_secs(10), prev: was.clone() });
+            self.later(Tick::Revert, 10_000);
+        }
+        self.apply_config_diff(&was, &now);
+    }
+
+    pub fn set_without_revert(&mut self, mut next: Config) {
+        let was = self.st.cfg.clone();
+        next.repair();
+        self.st.cfg = next;
+        let now = self.st.cfg.clone();
+        if was != now {
+            self.apply_config_diff(&was, &now);
+        }
+    }
+
+    fn apply_config_diff(&mut self, was: &Config, now: &Config) {
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
+        if was.hotkeys != now.hotkeys {
+            keys::set_hotkeys(&now.hotkeys);
+        }
+        if was.look.night_light != now.look.night_light || (now.look.night_light && was.look.night_kelvin != now.look.night_kelvin) {
+            power::set_night_light(now.look.night_light, now.look.night_kelvin);
+            self.night_light_applied = now.look.night_light;
+        }
         if was.look != now.look || was.general.language != now.general.language {
             if was.look.font != now.look.font {
                 self.gfx.shared.set_family(&now.look.font);
@@ -2450,7 +2616,7 @@ impl App {
             let g = &c.general;
             (g.replace_taskbar, g.win_key, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, c.bar.reserve_space, c.bar.hide)
         };
-        if g(&was) != g(&now) {
+        if g(was) != g(now) {
             self.take_over();
             self.look_around();
         }
@@ -2528,6 +2694,16 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
+        if self.st.focus_mode {
+            self.end_focus_dnd();
+        }
+        if self.night_light_applied || self.st.cfg.look.night_light {
+            power::set_night_light(false, 6500);
+            self.night_light_applied = false;
+        }
+        if self.st.keep_awake.take().is_some() {
+            power::set_keep_awake(false);
+        }
         self.screen_time();
         self.save();
         self.watchers.clear();

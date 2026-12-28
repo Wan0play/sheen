@@ -452,6 +452,21 @@ pub fn antigravity(json: &str, seen: i64) -> Vec<Plan> {
     out
 }
 
+/// Records completed focus minutes into `ScreenTime`.
+pub fn record_focus(screen: &mut crate::store::ScreenTime, day: Date, minutes: i64) {
+    screen.record_focus(day, minutes);
+}
+
+/// Returns completed focus minutes for `day`.
+pub fn focus_minutes(screen: &crate::store::ScreenTime, day: Date) -> i64 {
+    screen.focus_on(day)
+}
+
+/// Returns the consecutive-day focus streak ending at `today` (or yesterday if `today` has none yet).
+pub fn focus_streak(screen: &crate::store::ScreenTime, today: Date) -> u32 {
+    screen.focus_streak(today)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -125,9 +125,14 @@ pub enum Msg {
     Files(String, Vec<os::files::Hit>),
     Weather(Option<Weather>),
     Towns(Vec<Town>),
-    Events(Vec<Event>),
+    Events(Vec<Event>, Vec<(String, Result<usize, String>)>),
     Github(Vec<(Date, u8, u32)>),
-    Limits(Vec<Plan>, Found),
+    Limits(Vec<Plan>, Found, crate::state::AiStatus),
+    CityDetected(Option<Town>),
+    VirtualDesktops(Vec<os::wins::VirtualDesktop>),
+    DisplayRates(Vec<os::power::DisplayMode>),
+    ExportedBackup(Result<String, String>),
+    ImportedConfig(Box<Result<sheen_core::config::Config, String>>),
     Release(crate::update::Answer),
     /// How much of the new version is here, 0–1.
     Fetched(f32),
@@ -202,6 +207,7 @@ pub struct Copied {
     pub picture: Option<Picture>,
     /// A small version of a screenshot, to show at once.
     pub small: Option<Pixels>,
+    pub sensitive: bool,
 }
 
 /// Reads what was copied, when told that something was. Programs may take their time to hand it over,
@@ -227,15 +233,21 @@ pub fn clips(link: &Link) -> Sender<()> {
             }
             // Asked first: the program may be gone once its picture has been read.
             let from = os::clipboard::owner_program().unwrap_or_default();
-            let plain = |kind| Some(Copied { kind, picture: None, small: None });
+            let plain = |kind, sensitive| Some(Copied { kind, picture: None, small: None, sensitive });
             let mut sequence = *seq.lock().unwrap_or_else(|e| e.into_inner());
-            let clip = os::clipboard::read_changed(0, &mut sequence);
+            let clip = os::clipboard::read_changed_with_privacy(0, &mut sequence);
             *seq.lock().unwrap_or_else(|e| e.into_inner()) = sequence;
-            let c = clip.and_then(|c| match c {
-                os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
-                os::clipboard::Clip::Files(f) => plain(StashKind::Files(f)),
-                os::clipboard::Clip::Image(p) => keep_picture(&p, None, &from),
-                os::clipboard::Clip::Png(b) => keep_picture(&os::image::decode(&b, 0).ok()?, Some(&b), &from),
+            let c = clip.and_then(|(c, priv_flag)| match c {
+                os::clipboard::Clip::Text(t) => plain(StashKind::Text(t), priv_flag),
+                os::clipboard::Clip::Files(f) => plain(StashKind::Files(f), priv_flag),
+                os::clipboard::Clip::Image(p) => keep_picture(&p, None, &from).map(|mut cp| {
+                    cp.sensitive = priv_flag;
+                    cp
+                }),
+                os::clipboard::Clip::Png(b) => keep_picture(&os::image::decode(&b, 0).ok()?, Some(&b), &from).map(|mut cp| {
+                    cp.sensitive = priv_flag;
+                    cp
+                }),
             });
             if let Some(c) = c {
                 link.send(Msg::Copied(c));
@@ -286,6 +298,7 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
         picture: Some(Picture { w: p.w, h: p.h, bytes: path.metadata().map_or(0, |m| m.len()), shot }),
         small: shot.then(|| p.shrink((p.w as f32 * k) as u32, (p.h as f32 * k) as u32)),
         kind: StashKind::Image(path.to_string_lossy().into_owned()),
+        sensitive: false,
     })
 }
 
@@ -444,19 +457,32 @@ pub fn calendars(link: &Link, urls: Vec<String>) {
         let dir = data_dir().join("calendars");
         let _ = std::fs::create_dir_all(&dir);
         let mut all = vec![];
+        let mut status = Vec::with_capacity(urls.len());
         for u in &urls {
             let copy = dir.join(format!("{:016x}.ics", hash(u)));
-            let text = match os::web::get(u) {
+            let st = match os::web::get(u) {
                 Ok(t) if t.contains("BEGIN:VCALENDAR") => {
                     let _ = sheen_core::store::write_atomic(&copy, t.as_bytes());
-                    t
+                    let evs = ics::events(&t, today.add(-60), today.add(370), &to_local);
+                    let n = evs.len();
+                    all.extend(evs);
+                    Ok(n)
                 }
-                _ => std::fs::read_to_string(&copy).unwrap_or_default(),
+                Ok(_) => {
+                    let cached = std::fs::read_to_string(&copy).unwrap_or_default();
+                    all.extend(ics::events(&cached, today.add(-60), today.add(370), &to_local));
+                    Err("Invalid ICS feed".to_string())
+                }
+                Err(e) => {
+                    let cached = std::fs::read_to_string(&copy).unwrap_or_default();
+                    all.extend(ics::events(&cached, today.add(-60), today.add(370), &to_local));
+                    Err(e.to_string())
+                }
             };
-            all.extend(ics::events(&text, today.add(-60), today.add(370), &to_local));
+            status.push((u.clone(), st));
         }
         all.sort_by_key(|e| e.start);
-        link.send(Msg::Events(all));
+        link.send(Msg::Events(all, status));
     });
 }
 fn hash(s: &str) -> u64 {
@@ -512,18 +538,22 @@ pub fn limits(link: &Link, cfg: &sheen_core::config::Ai) {
     let (link, cfg) = (link.clone(), cfg.clone());
     pool_spawn(move || {
         let f = claude_file();
-        let mut all: Vec<Plan> = std::fs::read_to_string(&f).ok().and_then(|t| usage::claude(&t, age(&f)?)).into_iter().collect();
-        if cfg.codex {
-            all.extend(codex());
+        let claude_plan = std::fs::read_to_string(&f).ok().and_then(|t| usage::claude(&t, age(&f)?));
+        let mut all: Vec<Plan> = claude_plan.clone().into_iter().collect();
+        let codex_plan = if cfg.codex { codex() } else { None };
+        if let Some(p) = &codex_plan {
+            all.push(p.clone());
         }
         let files = t3_files();
         let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
         // It reads all accounts together, so one that stayed behind was removed there.
         let newest = t3.iter().map(|p| p.seen).max().unwrap_or(0);
         t3.retain(|p| p.seen > newest - 86400);
-        let agy = if cfg.antigravity { agy().map(|exe| antigravity(&exe)) } else { None };
-        let mut found = Found { t3: files.map(|_| t3.len()), antigravity: agy.as_ref().map(|a| a.len()), own: vec![] };
-        all.extend(agy.into_iter().flatten());
+        let agy_exe = agy();
+        let agy = if cfg.antigravity { agy_exe.as_ref().map(|exe| antigravity(exe)) } else { None };
+        let mut found = Found { t3: files.as_ref().map(|_| t3.len()), antigravity: agy.as_ref().map(|a| a.len()), own: vec![] };
+        let t3_len = t3.len();
+        all.extend(agy.as_ref().into_iter().flatten().cloned());
         if cfg.t3 {
             all.extend(t3);
         }
@@ -545,7 +575,40 @@ pub fn limits(link: &Link, cfg: &sheen_core::config::Ai) {
             "codex" => 3,
             _ => 4 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
         });
-        link.send(Msg::Limits(all, found));
+        use crate::state::AiProviderStatus as S;
+        let claude_dir = std::env::var_os("USERPROFILE").map(PathBuf::from).is_some_and(|u| u.join(".claude").is_dir());
+        let codex_dir = std::env::var_os("USERPROFILE").map(PathBuf::from).is_some_and(|u| u.join(".codex").is_dir());
+        let ai_status = crate::state::AiStatus {
+            claude: if claude_plan.is_some() {
+                S::Connected
+            } else if claude_dir || crate::install::claude_ready() {
+                S::NeedsSignIn
+            } else {
+                S::NotInstalled
+            },
+            codex: if codex_plan.is_some() {
+                S::Connected
+            } else if codex_dir {
+                S::NeedsSignIn
+            } else {
+                S::NotInstalled
+            },
+            antigravity: if agy.as_ref().is_some_and(|a| !a.is_empty()) {
+                S::Connected
+            } else if agy_exe.is_some() {
+                S::NeedsSignIn
+            } else {
+                S::NotInstalled
+            },
+            t3: if t3_len > 0 {
+                S::Connected
+            } else if os::agents::root().is_some() {
+                S::NeedsSignIn
+            } else {
+                S::NotInstalled
+            },
+        };
+        link.send(Msg::Limits(all, found, ai_status));
     });
 }
 
@@ -685,9 +748,8 @@ pub fn wallpaper(link: &Link, main: (i32, i32), screens: Vec<(isize, i32, i32, i
             .into_iter()
             .filter_map(|(id, x, y, w, h)| {
                 let (picture, w, h) = (os::wallpaper::current(x + w / 2, y + h / 2), (w / 8).max(1) as u32, (h / 8).max(1) as u32);
-                let mut p = if exact { os::wallpaper::exact(&picture, w, h)? } else { os::wallpaper::pixels(&picture, w, h) };
                 // Three is what the compositor's own blur looks like, which it takes turns with.
-                p.blur(if exact { 3 } else { 9 });
+                let p = os::wallpaper::blurred(&picture, w, h, if exact { 3 } else { 9 }, exact)?;
                 Some((id, p))
             })
             .collect();
@@ -701,6 +763,87 @@ pub fn choose_icon(link: &Link, id: String) {
     sheen_platform::util::thread("icon", move || {
         if let Some(p) = crate::pick::file() {
             link.send(Msg::ChosenIcon(id, p));
+        }
+    });
+}
+
+/// Explicit user-triggered HTTPS geolocation lookup (`ipwho.is`). Never called automatically in background.
+pub fn detect_city(link: &Link) {
+    let link = link.clone();
+    pool_spawn(move || {
+        let town = os::web::get("https://ipwho.is/").ok().and_then(|body| {
+            let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+            if v.get("success").and_then(|s| s.as_bool()) == Some(false) {
+                return None;
+            }
+            let name = v.get("city")?.as_str()?.trim().to_string();
+            let region = v.get("country").and_then(|c| c.as_str()).unwrap_or("").trim().to_string();
+            let lat = v.get("latitude")?.as_f64()?;
+            let lon = v.get("longitude")?.as_f64()?;
+            (!name.is_empty()).then_some(Town { name, region, lat, lon })
+        });
+        link.send(Msg::CityDetected(town));
+    });
+}
+
+pub fn virtual_desktops(link: &Link) {
+    let link = link.clone();
+    pool_spawn(move || link.send(Msg::VirtualDesktops(os::wins::virtual_desktops())));
+}
+
+pub fn display_rates(link: &Link) {
+    let link = link.clone();
+    pool_spawn(move || link.send(Msg::DisplayRates(os::power::display_rates())));
+}
+
+pub fn export_backup(link: &Link, cfg: sheen_core::config::Config) {
+    let link = link.clone();
+    os::util::thread("export-backup", move || {
+        use windows::core::{w, HSTRING, PCWSTR};
+        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+        use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH};
+        let picked = unsafe {
+            CoUninitialize();
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            (|| -> Option<String> {
+                let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL).ok()?;
+                let name = HSTRING::from("TOML");
+                d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: w!("*.toml") }]).ok()?;
+                d.SetDefaultExtension(w!("toml")).ok()?;
+                d.SetFileName(w!("sheen-backup.toml")).ok()?;
+                d.Show(None).ok()?;
+                d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(os::util::take)
+            })()
+        };
+        if let Some(p) = picked {
+            let res = cfg.save(std::path::Path::new(&p)).map(|_| p).map_err(|e| e.to_string());
+            link.send(Msg::ExportedBackup(res));
+        }
+    });
+}
+
+pub fn import_backup(link: &Link) {
+    let link = link.clone();
+    os::util::thread("import-backup", move || {
+        use windows::core::{w, HSTRING, PCWSTR};
+        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+        use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+        let picked = unsafe {
+            CoUninitialize();
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            (|| -> Option<String> {
+                let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+                let name = HSTRING::from("TOML");
+                d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: w!("*.toml") }]).ok()?;
+                d.Show(None).ok()?;
+                d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(os::util::take)
+            })()
+        };
+        if let Some(p) = picked {
+            let res = std::fs::read_to_string(&p).map_err(|e| e.to_string()).map(|t| sheen_core::config::Config::parse(&t));
+            link.send(Msg::ImportedConfig(Box::new(res)));
         }
     });
 }

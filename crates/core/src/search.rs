@@ -192,20 +192,23 @@ fn word_score(q: &[char], name: &str, fold_name_chars: bool, dp: &mut [i32]) -> 
     (None, i)
 }
 
-/// `yt lofi` and friends. Returns the label and the address.
+/// `yt lofi`, `!yt lofi`, `!g rust` and friends. Returns the label and the address.
 pub fn shortcut(query: &str) -> Option<(&'static str, String)> {
     let (key, rest) = query.trim().split_once(' ')?;
     let rest = rest.trim();
     if rest.is_empty() {
         return None;
     }
-    let (name, base) = match key.to_lowercase().as_str() {
-        "yt" => ("YouTube", "https://www.youtube.com/results?search_query="),
-        "gh" => ("GitHub", "https://github.com/search?q="),
-        "wiki" | "w" => ("Wikipedia", "https://en.wikipedia.org/w/index.php?search="),
-        "maps" => ("Google Maps", "https://www.google.com/maps/search/"),
-        "so" => ("Stack Overflow", "https://stackoverflow.com/search?q="),
-        "crates" => ("crates.io", "https://crates.io/search?q="),
+    let key = key.to_ascii_lowercase();
+    let (name, base) = match key.as_str() {
+        "yt" | "!yt" => ("YouTube", "https://www.youtube.com/results?search_query="),
+        "gh" | "!gh" => ("GitHub", "https://github.com/search?q="),
+        "wiki" | "w" | "!wiki" | "!w" => ("Wikipedia", "https://en.wikipedia.org/w/index.php?search="),
+        "!g" => ("Google", "https://www.google.com/search?q="),
+        "!ddg" => ("DuckDuckGo", "https://duckduckgo.com/?q="),
+        "maps" | "!maps" => ("Google Maps", "https://www.google.com/maps/search/"),
+        "so" | "!so" => ("Stack Overflow", "https://stackoverflow.com/search?q="),
+        "crates" | "!crates" => ("crates.io", "https://crates.io/search?q="),
         _ => return None,
     };
     Some((name, format!("{base}{}", encode(rest))))
@@ -296,6 +299,13 @@ mod tests {
         assert_eq!(as_url("example.com."), None);
         assert_eq!(as_url("https://"), None);
         assert_eq!(shortcut("yt lo fi").unwrap().1, "https://www.youtube.com/results?search_query=lo%20fi");
+        assert_eq!(shortcut("!yt lo fi").unwrap().1, "https://www.youtube.com/results?search_query=lo%20fi");
+        assert_eq!(shortcut("!gh sheen").unwrap().1, "https://github.com/search?q=sheen");
+        assert_eq!(shortcut("!w rust").unwrap().1, "https://en.wikipedia.org/w/index.php?search=rust");
+        assert_eq!(shortcut("!g rust").unwrap().1, "https://www.google.com/search?q=rust");
+        assert_eq!(shortcut("!ddg rust").unwrap().1, "https://duckduckgo.com/?q=rust");
+        assert_eq!(shortcut("!maps warsaw").unwrap().1, "https://www.google.com/maps/search/warsaw");
+        assert_eq!(shortcut("g rust"), None);
         assert_eq!(encode("zażółć"), "za%C5%BC%C3%B3%C5%82%C4%87");
     }
 }

@@ -16,8 +16,10 @@ pub use thumbs::Thumbs;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sheen_shapes::color::Color;
+    use sheen_motion::Spring;
+    use sheen_shapes::color::{rgb, Color, Palette};
     use sheen_shapes::rect;
+    use std::time::Duration;
     use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
 
     fn with_gfx<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -105,5 +107,156 @@ mod tests {
         t.show(&[(1, rect(0.0, 0.0, 0.0, 100.0)), (2, rect(0.0, 0.0, 100.0, 0.0))], 8.0);
         assert!(!t.any(&[(1, rect(0.0, 0.0, 10.0, 10.0))]));
         assert!(!t.any(&[(2, rect(0.0, 0.0, 10.0, 10.0))]));
+    }
+
+    #[test]
+    fn painter_pixel_snapping_produces_crisp_physical_lines() {
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            for v in [0.0f32, 1.3, 4.2, 10.7, 33.33] {
+                let p = Painter::snap_px(v, scale);
+                let phys = p * scale;
+                assert!((phys - phys.round()).abs() < 1e-4, "snap_px({v}, {scale}) = {p} -> {phys}");
+            }
+            assert_eq!(Painter::snap_stroke(0.0, scale), 0.0);
+            assert_eq!(Painter::snap_stroke(-1.0, scale), 0.0);
+            let s1 = Painter::snap_stroke(1.0 / scale, scale);
+            assert!((s1 * scale - 1.0).abs() < 1e-4, "1 physical px stroke at {scale}: {s1}");
+        }
+
+        with_gfx(|| {
+            let gfx = Gfx::new().expect("gfx");
+            // At 125% DPI (scale = 1.25), 0.8 DIP == 1.0 physical pixel.
+            // 50x50 physical pixels = 40x40 DIPs.
+            let px = gfx
+                .offscreen(50, 50, 1.25, |p| {
+                    p.fill(rect(4.2, 10.3, 24.0, 0.8), 0.0, Color::WHITE);
+                    p.stroke(rect(4.2, 16.3, 16.0, 12.0), 0.0, 0.8, Color::WHITE);
+                })
+                .expect("offscreen snap");
+            let row_alpha = |y: usize| -> u8 { (0..50).map(|x| px[(y * 50 + x) * 4 + 3]).max().unwrap_or(0) };
+            // Snapped horizontal 1-px divider: exactly one physical row is solid 255, neighbors are 0.
+            let solid_divider_rows: Vec<_> = (10..=16).filter(|&y| row_alpha(y) == 255).collect();
+            assert_eq!(solid_divider_rows.len(), 1, "expected single crisp physical divider row, got {solid_divider_rows:?}");
+            let r = solid_divider_rows[0];
+            assert_eq!(row_alpha(r - 1), 0);
+            assert_eq!(row_alpha(r + 1), 0);
+
+            // Snapped stroke must also produce solid 255 alpha edges with no half-pixel smear.
+            assert!(row_alpha(20) == 255 || row_alpha(21) == 255);
+        });
+    }
+
+    #[test]
+    fn shadow_pixels_squircle_dither_tint_gaussian_and_top_edge() {
+        let (reach, corner) = (34.0f32, 22.0f32);
+        let n = ((reach + corner) * 2.0) as u32 + 2;
+        let half = n as f32 / 2.0;
+        let edge = half - reach;
+
+        // V2 + V4 + V5 + V6: tinted cool blue shadow, bottom-docked vs top-docked.
+        let tint = rgb(0x183060);
+        let bot = glass::shadow_pixels(n, reach, corner, 1.0, tint, false);
+        let top = glass::shadow_pixels(n, reach, corner, 1.0, tint, true);
+        assert_eq!(bot.len(), (n * n * 4) as usize);
+        assert_eq!(bot, glass::shadow_pixels(n, reach, corner, 1.0, tint, false), "dither must be deterministic");
+
+        // Premultiplied BGRA invariant and interior zero-alpha invariant.
+        for chunk in bot.as_chunks::<4>().0 {
+            let [b, g, r, a] = [chunk[0], chunk[1], chunk[2], chunk[3]];
+            assert!(b <= a && g <= a && r <= a, "invalid premultiplied BGRA: [{b}, {g}, {r}, {a}]");
+            if a > 20 {
+                assert!(b >= g && g >= r, "cool blue tint should preserve B >= G >= R, got [{b}, {g}, {r}, {a}]");
+            }
+        }
+        // Center pixel inside glass has zero alpha.
+        let c_idx = ((n / 2) * n + (n / 2)) as usize * 4;
+        assert_eq!(&bot[c_idx..c_idx + 4], &[0, 0, 0, 0]);
+
+        // V4 Squircle SDF check: at 45° diagonal at distance 0.78 * corner from corner center,
+        // circle SDF (0.707 * corner) is outside, whereas p=4 squircle (0.841 * corner) is still inside -> alpha == 0.
+        let diag = (edge - corner) + 0.78 * corner;
+        let sq_x = (half + diag).floor() as u32;
+        let sq_y = (half + diag).floor() as u32;
+        let sq_idx = (sq_y * n + sq_x) as usize * 4;
+        assert_eq!(bot[sq_idx + 3], 0, "p=4 squircle corner should still be inside at 0.78*corner diagonal");
+
+        // V6 Smooth monotonic Gaussian/erfc falloff along centerline below bottom edge.
+        let cx = n / 2;
+        let start_y = (half + edge + 1.0).ceil() as u32;
+        let mut prev_a = u8::MAX;
+        let mut diffs = 0u32;
+        for y in start_y..n {
+            let a = bot[(y * n + cx) as usize * 4 + 3];
+            assert!(a <= prev_a.saturating_add(1), "non-monotonic jump at y={y}: {prev_a} -> {a}");
+            if a != prev_a {
+                diffs += 1;
+            }
+            prev_a = a;
+        }
+        assert!(diffs > 8, "expected smooth multi-step Gaussian falloff");
+
+        // V6 Top-edge mirroring: bottom-docked casts stronger shadow below; top-docked casts stronger shadow above.
+        let probe_off = (edge + 4.0) as u32;
+        let bot_below = bot[((n / 2 + probe_off) * n + cx) as usize * 4 + 3];
+        let bot_above = bot[((n / 2 - probe_off) * n + cx) as usize * 4 + 3];
+        let top_below = top[((n / 2 + probe_off) * n + cx) as usize * 4 + 3];
+        let top_above = top[((n / 2 - probe_off) * n + cx) as usize * 4 + 3];
+        assert!(bot_below > bot_above, "bottom-docked shadow must favor downward drop: {bot_below} vs {bot_above}");
+        assert!(top_above > top_below, "top-docked shadow must favor upward drop: {top_above} vs {top_below}");
+    }
+
+    #[test]
+    fn glass_style_builder_dwrite_params_and_frame_radius_spring_warp() {
+        with_gfx(|| {
+            let gfx = Gfx::new().expect("gfx");
+            let pal_dark = Palette::new(true, rgb(0x3b82f6), 0.7);
+            let pal_light = Palette::new(false, rgb(0x3b82f6), 0.7);
+            let lens = parts::Lens::new(&gfx).expect("lens");
+
+            // V5 & V6: GlassStyle::new preserves neutral defaults; new_styled & builders update tint/top_edge.
+            let base = GlassStyle::new(&gfx, Backdrop::Solid, 1.25, 1.0).expect("base style");
+            assert_eq!(base.shadow_tint(), Color::BLACK);
+            assert!(!base.top_edge());
+
+            let styled = GlassStyle::new_styled(&gfx, Backdrop::Live, 1.25, 0.9, rgb(0x102040), true);
+            let styled = styled.expect("styled");
+            assert_eq!(styled.shadow_tint(), rgb(0x102040));
+            assert!(styled.top_edge());
+
+            let built = GlassStyle::new(&gfx, Backdrop::Solid, 1.0, 0.8).expect("built").with_tint(rgb(0x1a2a44)).with_top_edge(true);
+            assert_eq!(built.shadow_tint(), rgb(0x1a2a44));
+            assert!(built.top_edge());
+            built.repaint().expect("repaint");
+
+            let glass = Glass::new(&gfx, (400.0, 200.0), &lens, 1.0).expect("glass");
+            glass.style(&base, &pal_dark).expect("style bottom");
+            glass.style(&styled, &pal_light).expect("style top");
+
+            // V7: Custom DirectWrite rendering params on dark & light glass.
+            let style_text = TextStyle { size: 14.0, weight: 500, align: Align::Left, color: Color::WHITE, wrap: false };
+            let px_dark = gfx
+                .offscreen(120, 40, 1.25, |p| {
+                    p.set_dark_glass(true);
+                    p.text("Sheen Glass", rect(4.0, 4.0, 110.0, 30.0), style_text);
+                })
+                .expect("dark glass text");
+            let px_light = gfx
+                .offscreen(120, 40, 1.25, |p| {
+                    p.set_dark_glass(false);
+                    p.text("Sheen Glass", rect(4.0, 4.0, 110.0, 30.0), TextStyle { color: Color::BLACK, ..style_text });
+                })
+                .expect("light glass text");
+            assert!(px_dark.as_chunks::<4>().0.iter().any(|c| c[3] > 0));
+            assert!(px_light.as_chunks::<4>().0.iter().any(|c| c[3] > 0));
+
+            // V10: Frame GPU spring CornerRadius.X / CornerRadius.Y morphing.
+            let frame = parts::Frame::new(&gfx, (300.0, 100.0), 0.0, rgb(0x3b82f6)).expect("frame");
+            let spring = Some(Spring::new(14.0, 0.85));
+            frame.go(rect(10.0, 10.0, 12.0, 12.0), 6.0, None, Duration::ZERO).expect("initial dot");
+            frame.go(rect(24.0, 10.0, 44.0, 12.0), 6.0, spring, Duration::from_millis(80)).expect("morph to pill");
+            frame.go(rect(24.0, 10.0, 44.0, 12.0), 2.0, spring, Duration::ZERO).expect("morph radius only");
+            frame.squeeze(1.5, spring).expect("squeeze");
+            frame.hide(Duration::from_millis(80)).expect("hide");
+        });
     }
 }

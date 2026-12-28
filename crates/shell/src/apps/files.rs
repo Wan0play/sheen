@@ -1,17 +1,20 @@
 //! The file manager as a window: it passes the questions of `sheen_apps::files` on to whoever can answer them.
 use super::window::{self, App, Errand, Kind};
-use super::{disk, hand, ops, Link};
-use sheen_apps::files::{Answer, Ask, Files, Kept, Msg, Op, OpId, Pic, Place, Wish, WishKind};
+use super::{disk, hand, ops, procs, Link};
+use sheen_apps::files::{Answer, Ask, Files, Kept, LockerInfo, Msg, Op, OpId, Pic, Place, Wish, WishKind};
 use sheen_apps::raw;
 use sheen_apps::ui::{Input, Out};
 use sheen_apps::{Canvas, Palette, Picture};
-use sheen_platform::{asking, util};
+use sheen_platform::{asking, locker, util, wins};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
-use windows::core::w;
+use windows::core::{w, HSTRING};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Com::*;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageW, WM_COPYDATA};
 
 pub const ID: &str = "Sheen.Files";
 const KEPT: &str = "files.json";
@@ -189,6 +192,48 @@ impl FilesApp {
                 let t = disk::glance(&p);
                 link.send(Msg::Glance(p, t));
             }),
+            Ask::Checksums(p) => util::thread("checksums", move || match disk::checksums(&p) {
+                Ok((sha256, sha512)) => link.send(Msg::Checksums { path: p, sha256, sha512 }),
+                Err(e) => link.send(Msg::Done { id: next_op_id(), made: vec![], undo: None, error: Some(e) }),
+            }),
+            Ask::FolderSizes(p) => util::thread("folder-sizes", move || {
+                let sizes = disk::folder_sizes(&p);
+                link.send(Msg::FolderSizes { path: p, sizes });
+            }),
+            Ask::Lockers(p) => util::thread("lockers", move || {
+                let list = match locker::who_locks(&p) {
+                    Ok(v) => v.into_iter().map(|l| LockerInfo { vital: procs::is_vital(l.pid), pid: l.pid, name: l.name, exe: l.exe, kind: l.app_type }).collect(),
+                    Err(e) => {
+                        link.send(Msg::Done { id: next_op_id(), made: vec![], undo: None, error: Some(e) });
+                        vec![]
+                    }
+                };
+                link.send(Msg::Lockers(p, list));
+            }),
+            Ask::OpenTasksLock(p) => util::thread("open-tasks-lock", move || {
+                if let Ok(h) = unsafe { FindWindowW(w!("SheenTasks"), &HSTRING::from("Task Manager")) } {
+                    let bytes = p.as_bytes();
+                    let cds = COPYDATASTRUCT { dwData: super::tasks::LOCK_COPYDATA, cbData: bytes.len() as u32, lpData: bytes.as_ptr() as _ };
+                    unsafe {
+                        let _ = SendMessageW(h, WM_COPYDATA, Some(WPARAM(0)), Some(LPARAM((&raw const cds) as isize)));
+                    }
+                    wins::activate(util::id(h));
+                } else if let Ok(me) = std::env::current_exe() {
+                    let escaped = p.replace('"', "\\\"");
+                    let _ = util::run(&me.to_string_lossy(), &format!("--tasks --locks \"{escaped}\""), false);
+                }
+            }),
+            Ask::EndLocker(pid) => {
+                if procs::is_vital(pid) {
+                    link.send(Msg::Done { id: next_op_id(), made: vec![], undo: None, error: Some("Cannot end a vital system process".into()) });
+                } else {
+                    util::thread("end-locker", move || {
+                        if let Err(e) = procs::end(pid) {
+                            link.send(Msg::Done { id: next_op_id(), made: vec![], undo: None, error: Some(e.message()) });
+                        }
+                    });
+                }
+            }
             Ask::Answer(a) => *ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(a),
             Ask::Save(s) => {
                 let _ = std::fs::write(crate::app::file(KEPT), s);

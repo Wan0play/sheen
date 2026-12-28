@@ -304,3 +304,88 @@ fn power_user_suite_cmdline_affinity_dump_service_mode_gpu_and_persistence() {
     }
     assert!(t.pics.len() <= MAX_PICS);
 }
+
+#[test]
+fn suspend_resume_respects_vital_protection_and_context_menu() {
+    let mut t = Tasks::default();
+    let v = vec![proc(101, "back", 0.5, 10, false), proc(102, "web", 0.01, 300, true), proc(104, "edit", 0.1, 50, true), Proc { pid: 5, name: "System".into(), vital: true, ..Default::default() }];
+    t.hear(Msg::Now(Box::new(Now { procs: v, memory: 1, memory_total: 2, ..Default::default() })), 1.0);
+    let mut i = input();
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let (mut c, mut mem) = (Nothing, Memory::default());
+
+    {
+        let ui = Ui::new(&mut c, &i, &mut mem, &pal, SIZE);
+        // Vital process (System, pid 5) cannot be suspended
+        t.chosen = Some(("System".into(), 0));
+        t.asks();
+        t.act(Do::Suspend(5), &ui);
+        assert!(!t.asks().iter().any(|a| matches!(a, Ask::Suspend(_))));
+        assert!(t.say.is_some());
+
+        // Normal process (edit, pid 104) can be suspended and resumed
+        t.chosen = Some((r"c:\edit.exe".into(), 0));
+        t.asks();
+        t.act(Do::Suspend(104), &ui);
+        assert_eq!(t.asks(), [Ask::Suspend(104)]);
+    }
+
+    // When Proc::suspended is true, context menu offers Resume instead of Suspend
+    let mut n = Now::clone(&t.now);
+    n.procs.iter_mut().find(|x| x.pid == 104).unwrap().suspended = true;
+    t.hear(Msg::Now(Box::new(n)), 2.0);
+    frame(&mut t, &mut i);
+    // Right-click on the first app row ("edit": 56 top + 48 bar + 50 head + 4 pad + 34 Apps head + 19 mid = 211)
+    i.mouse = (400.0, 211.0);
+    i.release[1] = true;
+    frame(&mut t, &mut i);
+    let menu = t.menu.as_ref().expect("context menu opened");
+    assert!(menu.items.iter().any(|it| it.act == Some(Do::Resume(104))));
+    assert!(!menu.items.iter().any(|it| matches!(it.act, Some(Do::Suspend(_)))));
+    t.menu = None;
+    t.asks();
+    let ui = Ui::new(&mut c, &i, &mut mem, &pal, SIZE);
+    t.act(Do::Resume(104), &ui);
+    assert_eq!(t.asks(), [Ask::Resume(104)]);
+}
+
+#[test]
+fn find_file_locks_and_per_process_network_connections() {
+    let (mut t, mut i) = (some(), input());
+    t.asks();
+
+    // Find file locks emits Ask::FindLocks and switches to Page::Locks
+    t.find_locks(r"C:\work\locked.db", 1.5);
+    assert_eq!(t.page, Page::Locks);
+    assert!(t.asks().contains(&Ask::FindLocks(r"C:\work\locked.db".into())));
+
+    t.hear(
+        Msg::Locks(
+            r"C:\work\locked.db".into(),
+            vec![
+                LockInfo { pid: 3, name: "web".into(), exe: r"C:\web.exe".into(), kind: "Other".into(), vital: false },
+                LockInfo { pid: 5, name: "System".into(), exe: String::new(), kind: "Critical".into(), vital: true },
+            ],
+        ),
+        1.6,
+    );
+    frame(&mut t, &mut i);
+    assert_eq!(t.locks.as_ref().map(|v| v.len()), Some(2));
+
+    // Jumping to PID 3 switches back to Page::Procs, expands group, and selects pid 3
+    t.focus_pid(3, 1.7);
+    assert_eq!(t.page, Page::Procs);
+    assert_eq!(t.pids(), [3]);
+
+    // Network connections query and display
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let (mut c, mut mem) = (Nothing, Memory::default());
+    let ui = Ui::new(&mut c, &i, &mut mem, &pal, SIZE);
+    t.asks();
+    t.act(Do::Connections(3), &ui);
+    assert_eq!(t.asks(), [Ask::Connections(3)]);
+    t.hear(Msg::Connections(3, vec![ProcConn { proto: "TCP".into(), local: "127.0.0.1:8080".into(), remote: "0.0.0.0:0".into(), state: "LISTEN".into() }]), 1.8);
+    assert_eq!(t.conns_open, Some(3));
+    assert_eq!(t.conns.get(&3).map(|v| v.len()), Some(1));
+    frame(&mut t, &mut i);
+}

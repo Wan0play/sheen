@@ -64,6 +64,51 @@ pub fn pixels(p: &Picture, w: u32, h: u32) -> Pixels {
 pub fn exact(p: &Picture, w: u32, h: u32) -> Option<Pixels> {
     (matches!(p, Picture::Colour(..)) || fills()).then(|| read(p, w, h)).flatten()
 }
+
+/// Interleaved gradient noise in `[0, 1)` for deterministic spatial blue-noise dithering.
+#[inline]
+fn ign(x: u32, y: u32) -> f32 {
+    (52.982_918_f32 * (0.067_110_56_f32 * x as f32 + 0.005_837_15_f32 * y as f32).fract()).fract()
+}
+
+/// Bake deterministic ±1-LSB interleaved-gradient dithering directly into a premultiplied BGRA
+/// bitmap once at generation time so 8-bit gradient banding vanishes with zero per-frame cost.
+pub fn dither(p: &mut Pixels) {
+    let expected = (p.w as usize).saturating_mul(p.h as usize).saturating_mul(4);
+    if p.w == 0 || p.h == 0 || p.bgra.len() < expected {
+        return;
+    }
+    let w = p.w as usize;
+    for y in 0..p.h {
+        let row = (y as usize) * w * 4;
+        for x in 0..p.w {
+            let n = ign(x, y);
+            let delta = if n < 0.25 {
+                -1i16
+            } else if n >= 0.75 {
+                1i16
+            } else {
+                0i16
+            };
+            if delta == 0 {
+                continue;
+            }
+            let at = row + (x as usize) * 4;
+            let max_c = p.bgra[at + 3] as i16;
+            for c in 0..3 {
+                p.bgra[at + c] = (p.bgra[at + c] as i16 + delta).clamp(0, max_c) as u8;
+            }
+        }
+    }
+}
+
+/// Generate a blurred and dithered static wallpaper bitmap once at generation time.
+pub fn blurred(p: &Picture, w: u32, h: u32, radius: usize, exact_only: bool) -> Option<Pixels> {
+    let mut pix = if exact_only { exact(p, w, h)? } else { pixels(p, w, h) };
+    pix.blur(radius);
+    dither(&mut pix);
+    Some(pix)
+}
 fn read(p: &Picture, w: u32, h: u32) -> Option<Pixels> {
     match p {
         Picture::Colour(r, g, b) => Some(plain((*r, *g, *b), w, h)),
@@ -149,5 +194,25 @@ mod tests {
         assert_eq!(crop(&Pixels { w: 10, h: 0, bgra: vec![] }, 4, 4), None);
         assert_eq!(crop(&Pixels { w: 2, h: 2, bgra: vec![0; 16] }, 0, 4), None);
         assert_eq!(crop(&Pixels { w: 2, h: 2, bgra: vec![0; 16] }, 4, 0), None);
+    }
+
+    #[test]
+    fn dither_is_deterministic_within_one_lsb_and_preserves_alpha() {
+        let mut a = Pixels { w: 16, h: 16, bgra: (0..256).flat_map(|i| [(i / 2) as u8, (i / 3) as u8, 128, if i < 16 { 128 } else { 255 }]).collect() };
+        let orig = a.clone();
+        let mut b = a.clone();
+        dither(&mut a);
+        dither(&mut b);
+        assert_eq!(a, b, "dithering must be deterministic");
+        assert_ne!(a.bgra, orig.bgra, "dithering must perturb pixels");
+        for (before, after) in orig.bgra.as_chunks::<4>().0.iter().zip(a.bgra.as_chunks::<4>().0) {
+            assert_eq!(before[3], after[3], "alpha must remain unchanged");
+            for c in 0..3 {
+                assert!((after[c] as i16 - before[c] as i16).abs() <= 1, "at most +/-1 LSB");
+                assert!(after[c] <= after[3], "premultiplied BGRA bound respected");
+            }
+        }
+        let g = blurred(&Picture::Colour(40, 80, 120), 16, 16, 3, true).unwrap();
+        assert_eq!((g.w, g.h), (16, 16));
     }
 }

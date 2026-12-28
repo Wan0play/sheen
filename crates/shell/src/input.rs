@@ -13,7 +13,7 @@ use sheen_core::edit::{Move, TextBox};
 use sheen_core::i18n::tr;
 use sheen_core::layout::{drop_index, move_item};
 use sheen_core::{rect, Rect};
-use sheen_platform::{audio, clipboard, keys, util, wins};
+use sheen_platform::{audio, clipboard, keys, media, power, util, wins};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::Relaxed;
@@ -88,17 +88,19 @@ pub fn detach_ime(win: isize) {
 
 unsafe extern "system" fn ime_wndproc(h: windows::Win32::Foundation::HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let win = util::id(h);
-    let prev = IME_PROCS.with_borrow(|procs| procs.get(&win).copied().flatten());
+    let Ok(prev) = IME_PROCS.try_with(|procs| procs.borrow().get(&win).copied().flatten()) else {
+        return unsafe { DefWindowProcW(h, m, w, l) };
+    };
     match m {
         WM_IME_STARTCOMPOSITION => {
-            if let Some((x, y, ch)) = IME_CARETS.with_borrow(|c| c.get(&win).copied()) {
+            if let Ok(Some((x, y, ch))) = IME_CARETS.try_with(|c| c.borrow().get(&win).copied()) {
                 unsafe { util::ime_place(win, x, y, ch) };
             }
         }
         WM_IME_COMPOSITION => {
             let ev = unsafe { util::ime_composition(win, l.0) };
-            IME_EVENTS.with_borrow_mut(|q| q.push_back(ev));
-            let host = IME_HOST.get();
+            let _ = IME_EVENTS.try_with(|q| q.borrow_mut().push_back(ev));
+            let host = IME_HOST.try_with(Cell::get).unwrap_or(0);
             if host != 0 {
                 unsafe {
                     let _ = PostMessageW(Some(util::hwnd(host)), crate::win::WAKE, WPARAM(0), LPARAM(0));
@@ -109,8 +111,8 @@ unsafe extern "system" fn ime_wndproc(h: windows::Win32::Foundation::HWND, m: u3
             }
         }
         WM_IME_ENDCOMPOSITION => {
-            IME_EVENTS.with_borrow_mut(|q| q.push_back(util::ImeEvent { preedit: Some(String::new()), caret: 0, commit: None }));
-            let host = IME_HOST.get();
+            let _ = IME_EVENTS.try_with(|q| q.borrow_mut().push_back(util::ImeEvent { preedit: Some(String::new()), caret: 0, commit: None }));
+            let host = IME_HOST.try_with(Cell::get).unwrap_or(0);
             if host != 0 {
                 unsafe {
                     let _ = PostMessageW(Some(util::hwnd(host)), crate::win::WAKE, WPARAM(0), LPARAM(0));
@@ -118,8 +120,8 @@ unsafe extern "system" fn ime_wndproc(h: windows::Win32::Foundation::HWND, m: u3
             }
         }
         WM_NCDESTROY => {
-            IME_PROCS.with_borrow_mut(|procs| procs.remove(&win));
-            IME_CARETS.with_borrow_mut(|c| c.remove(&win));
+            let _ = IME_PROCS.try_with(|procs| procs.borrow_mut().remove(&win));
+            let _ = IME_CARETS.try_with(|c| c.borrow_mut().remove(&win));
         }
         _ => {}
     }
@@ -203,11 +205,16 @@ impl App {
             Grab::Press { slot, place, x: px, y: py, take: Some(id), button: Button::Left, .. } => {
                 if (x - px).hypot(y - py) > TAKE_DRAG {
                     let (id, slot, place, scale) = (*id, *slot, *place, self.screens[n].scale);
+                    let is_shelf = self.panel() == Some(&What::Shelf);
                     self.grab = Grab::None;
                     self.squeeze(n, slot, false);
                     self.feel(n, slot, place, None);
                     self.point(n, None);
-                    self.take_out(id, scale);
+                    if is_shelf {
+                        self.take_shelf(id, scale);
+                    } else {
+                        self.take_out(id, scale);
+                    }
                 }
             }
             Grab::Press { slot, place, x: px, y: py, drag, button, .. } => {
@@ -223,7 +230,7 @@ impl App {
                         self.grab = Grab::App(key, h);
                         self.drag_app(n, x);
                     }
-                    (Slot::Bar(i), None) if far > ISLAND_DRAG && *i != Island::Pill && self.shown.panel.is_none() => {
+                    (Slot::Bar(i), None) if far > ISLAND_DRAG && *i != Island::Pill && (self.shown.panel.is_none() || self.st.customize) => {
                         let i = *i;
                         let place = *place;
                         self.hide_tip();
@@ -312,6 +319,23 @@ impl App {
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).filter(|(s, _)| self.shown.menu.is_none() || *s == Slot::Menu).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
         self.screens[n].shine(at.filter(|_| hit.is_some()), self.motion);
+        let pill_hovered = matches!(hit, Some((_, Slot::Bar(Island::Pill), _)));
+        if self.st.pill_hover != pill_hovered {
+            self.st.pill_hover = pill_hovered;
+            if pill_hovered && self.st.pill() == Pill::Media {
+                self.st.maybe_show_tip("media_gestures", tr("Tip: middle-click to play/pause, scroll to adjust volume"));
+            }
+            self.dirty |= topic::PILL | topic::CUSTOMIZE;
+        }
+        let spot_and_rect = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, r)| (s.clone(), r));
+        let hover_secs = match (&spot_and_rect, at, &self.st.track) {
+            (Some((sp, r)), Some((ax, _)), Some(tr)) if matches!(sp.act, Act::Slide(Slide::Seek)) && r.w > 1.0 && tr.duration > 0.0 => Some(((ax - r.x) / r.w).clamp(0.0, 1.0) as f64 * tr.duration),
+            _ => None,
+        };
+        if self.st.media_hover_secs != hover_secs {
+            self.st.media_hover_secs = hover_secs;
+            self.dirty |= topic::MEDIA;
+        }
         let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
         if hit == self.hover {
             if let (true, Some((x, _))) = (over_apps, at) {
@@ -341,7 +365,7 @@ impl App {
                 self.screens[n].magnify(at.map(|a| a.0), self.motion);
             }
         }
-        let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
+        let spot = spot_and_rect.map(|(s, _)| s);
         win::text_cursor(spot.as_ref().is_some_and(|s| s.role == Role::Field));
         // Pointing chooses in the switcher only after the cursor has moved.
         if let (Some(What::Switcher), Some(Act::Window(w))) = (self.panel(), spot.as_ref().map(|s| &s.act)) {
@@ -562,6 +586,10 @@ impl App {
                         Act::App(id) if slot == Slot::Bar(Island::Apps) && self.st.cfg.bar.middle_click_closes => self.act(Act::CloseApp(id), at),
                         Act::App(id) => self.act(Act::NewWindow(id), at),
                         Act::Window(w) => self.act(Act::CloseWindow(w), at),
+                        _ if self.st.cfg.bar.bar_gestures && slot == Slot::Bar(Island::Status) => self.act(Act::ToggleDnd, at),
+                        _ if self.st.cfg.bar.bar_gestures && slot == Slot::Bar(Island::Pill) && self.st.pill() == Pill::Media => {
+                            self.act(Act::Media(media::Cmd::Toggle), at);
+                        }
                         _ => {}
                     },
                 }
@@ -634,10 +662,20 @@ impl App {
                 self.dirty |= topic::SOUND;
             }
             Slide::Brightness(m) => {
-                for x in self.st.screens.iter_mut().filter(|x| x.monitor == *m) {
-                    x.level = v;
+                if self.st.cfg.look.link_brightness {
+                    let targets = power::linked_brightness_targets(&self.st.screens, *m, v);
+                    for (id, lv) in targets {
+                        if let Some(x) = self.st.screens.iter_mut().find(|x| x.monitor == id) {
+                            x.level = lv;
+                        }
+                    }
+                    let _ = self.to.light.send(power::Cmd::SetLinked(*m, v));
+                } else {
+                    for x in self.st.screens.iter_mut().filter(|x| x.monitor == *m) {
+                        x.level = v;
+                    }
+                    let _ = self.to.light.send(power::Cmd::Set(*m, v));
                 }
-                let _ = self.to.light.send(sheen_platform::power::Cmd::Set(*m, v));
                 self.dirty |= topic::SOUND;
             }
             Slide::Seek => {
@@ -705,14 +743,44 @@ impl App {
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].point(x, y);
         let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
-        let bar = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(Island::Pill | Island::Status)));
-        if bar {
-            // Fine wheels send many small steps.
+        let bar_island = match self.screens[n].surface(slot).map(|s| &s.what) {
+            Some(What::Island(i @ (Island::Pill | Island::Status))) => Some(*i),
+            _ => None,
+        };
+        if let Some(island) = bar_island {
+            if !self.st.cfg.bar.bar_gestures {
+                return;
+            }
+            let shift = win::held(VK_SHIFT);
             self.turned += delta;
+            let notches = self.turned / 120;
             let steps = self.turned / 60;
-            if steps != 0 {
-                self.turned -= steps * 60;
-                self.volume(steps);
+            match island {
+                Island::Status if shift && notches != 0 => {
+                    self.turned -= notches * 120;
+                    let mon = self.screens[n].m.id;
+                    let cur = self.st.screens.iter().find(|s| s.monitor == mon).map_or(0.5, |s| s.level);
+                    let next = (cur + notches as f32 * 0.05).clamp(0.0, 1.0);
+                    self.slide_to(&Slide::Brightness(mon), next);
+                }
+                Island::Status if !shift && notches != 0 => {
+                    self.turned -= notches * 120;
+                    self.volume(notches * 2);
+                }
+                Island::Pill if self.st.pill() == Pill::Media && shift && notches != 0 => {
+                    self.turned -= notches * 120;
+                    let cmd = if notches > 0 { media::Cmd::Prev } else { media::Cmd::Next };
+                    let _ = self.to.media.send(cmd);
+                }
+                Island::Pill if self.st.pill() == Pill::Media && !shift && steps != 0 => {
+                    self.turned -= steps * 60;
+                    let _ = self.to.media.send(media::Cmd::DeltaVolume(steps as f32 * 0.05));
+                }
+                Island::Pill if notches != 0 => {
+                    self.turned -= notches * 120;
+                    self.volume(notches * 2);
+                }
+                _ => {}
             }
             return;
         }
@@ -886,6 +954,39 @@ impl App {
     fn key_down(&mut self, k: u16) {
         let k = VIRTUAL_KEY(k);
         let (ctrl, shift) = (win::held(VK_CONTROL), win::held(VK_SHIFT));
+        if let Some(slot_name) = self.st.recording_hotkey.clone() {
+            if k == VK_ESCAPE {
+                self.st.recording_hotkey = None;
+                self.dirty |= topic::CUSTOMIZE | topic::VIEW;
+                return;
+            }
+            if !matches!(k, VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN) {
+                if let Some(combo) = format_hotkey(k, ctrl, shift, win::held(VK_MENU), win::held(VK_LWIN) || win::held(VK_RWIN)) {
+                    self.st.recording_hotkey = None;
+                    self.set(move |c| {
+                        let hk = &mut c.hotkeys;
+                        match slot_name.as_str() {
+                            "start" => hk.start = combo,
+                            "switcher" => hk.switcher = combo,
+                            "clipboard" => hk.clipboard = combo,
+                            "files" => hk.files = combo,
+                            "tasks" => hk.tasks = combo,
+                            "quick" => hk.quick = combo,
+                            "home" => hk.home = combo,
+                            "search" => hk.search = combo,
+                            "shortcuts" => hk.shortcuts = combo,
+                            "mic_mute" => hk.mic_mute = combo,
+                            "snap_left" => hk.snap_left = combo,
+                            "snap_right" => hk.snap_right = combo,
+                            "snap_up" => hk.snap_up = combo,
+                            "snap_down" => hk.snap_down = combo,
+                            _ => {}
+                        }
+                    });
+                }
+            }
+            return;
+        }
         if self.shown.panel.is_none() && self.shown.menu.is_none() {
             return;
         }
@@ -1140,6 +1241,19 @@ impl App {
             Key::Files => crate::apps::open_files("home"),
             Key::Tasks => crate::apps::open_tasks(),
             Key::Quick => toggle(self, What::Quick(Quick::Main)),
+            Key::Shortcuts => toggle(self, What::Shortcuts),
+            Key::MicMute => {
+                let _ = self.to.audio.send(audio::Cmd::ToggleMicMute);
+                self.st.sound.mic_muted ^= true;
+                self.dirty |= topic::SOUND;
+            }
+            Key::Snap(zone) => {
+                let front = wins::foreground();
+                if front != 0 && !self.screens.iter().any(|s| s.input == front) {
+                    wins::snap_window(front, zone);
+                    self.after(Tick::Windows, 120);
+                }
+            }
             Key::Tray => {
                 self.open(What::Quick(Quick::Main), Some(self.here()), None);
                 // The icons only have places once Quick settings has been painted.
@@ -1284,10 +1398,10 @@ impl App {
                 self.at_the_edge(n);
                 let (x, y) = self.screens[n].point(x, y);
                 let on_pill = matches!(self.screens[n].hit(&self.st, x, y), Some((Slot::Bar(Island::Pill), _)));
-                if on_pill && self.shown.panel.is_none() && self.st.cfg.home.stash {
-                    (self.st.tab, self.st.day) = (Tab::Stash, self.st.today());
+                self.drop_on_pill = on_pill || self.panel() == Some(&What::Shelf);
+                if on_pill && self.shown.panel.is_none() {
                     if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
-                        self.open_soft(What::Home, m, r);
+                        self.open_soft(What::Shelf, m, r);
                     }
                 }
                 self.cancel(Tick::Unhover);
@@ -1297,12 +1411,36 @@ impl App {
     }
     pub fn dropped(&mut self, _h: isize, files: Vec<String>, text: Option<String>) {
         use sheen_core::stash::StashKind;
+        let to_shelf = std::mem::take(&mut self.drop_on_pill) || self.panel() == Some(&What::Shelf);
+        if to_shelf {
+            self.park_shelf(files.clone(), text.clone());
+        }
         if !files.is_empty() {
             self.keep(StashKind::Files(files));
         } else if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
             self.keep(StashKind::Text(t));
         }
         self.after(Tick::Unhover, 1200);
+    }
+    fn park_shelf(&mut self, files: Vec<String>, text: Option<String>) {
+        let (label, kind) = if !files.is_empty() {
+            let lbl = if files.len() == 1 { std::path::Path::new(&files[0]).file_name().and_then(|n| n.to_str()).unwrap_or(&files[0]).to_string() } else { format!("{} items", files.len()) };
+            let is_img = files.len() == 1 && sheen_core::stash::is_picture(&files[0]);
+            let kind = if is_img { ShelfKind::Image(files[0].clone(), None) } else { ShelfKind::Files(files) };
+            (lbl, kind)
+        } else if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
+            let lbl: String = t.trim().chars().take(48).collect();
+            (lbl, ShelfKind::Text(t))
+        } else {
+            return;
+        };
+        let id = self.st.next_shelf_id;
+        self.st.next_shelf_id += 1;
+        self.st.shelf.insert(0, ShelfItem { id, label, kind, added: util::now() });
+        while self.st.shelf.len() > 12 {
+            self.st.shelf.pop();
+        }
+        self.dirty |= topic::SHELF | topic::PILL;
     }
     /// Asked for by a screen reader.
     pub fn asked(&mut self, h: isize, id: usize, what: Ask) {
@@ -1334,6 +1472,38 @@ impl App {
         self.shown.picker = Some(Panel { what: What::Tip(text), monitor: id, from: rect(ux + side - 20.0, uy + 10.0, 40.0, 20.0) });
         self.dirty |= topic::VIEW;
     }
+}
+
+fn format_hotkey(k: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, win: bool) -> Option<String> {
+    let key_name = match k {
+        VK_LEFT => "Left".into(),
+        VK_RIGHT => "Right".into(),
+        VK_UP => "Up".into(),
+        VK_DOWN => "Down".into(),
+        VK_RETURN => "Enter".into(),
+        VK_TAB => "Tab".into(),
+        VK_SPACE => "Space".into(),
+        VK_OEM_2 => "/".into(),
+        VIRTUAL_KEY(v) if (0x30..=0x39).contains(&v) => ((v as u8) as char).to_string(),
+        VIRTUAL_KEY(v) if (0x41..=0x5A).contains(&v) => ((v as u8) as char).to_string(),
+        VIRTUAL_KEY(v) if (VK_F1.0..=VK_F12.0).contains(&v) => format!("F{}", v - VK_F1.0 + 1),
+        _ => return None,
+    };
+    let mut parts = Vec::new();
+    if win {
+        parts.push("Win");
+    }
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    parts.push(&key_name);
+    Some(parts.join("+"))
 }
 
 fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<Place> {

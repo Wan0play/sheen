@@ -13,6 +13,7 @@ pub mod looks;
 pub mod quickadd;
 pub mod release;
 pub mod removal;
+pub mod rename;
 pub mod room;
 pub mod search;
 pub mod stash;

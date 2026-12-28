@@ -2,6 +2,7 @@
 use crate::canvas::Picture;
 use crate::text::{bytes, count, natural, rate, span};
 use crate::ui::{g, id, nth, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
+pub use crate::LockInfo;
 use crate::{rect, Canvas, Color, Palette, Rect};
 use serde::{Deserialize, Serialize};
 use sheen_core::edit::TextBox;
@@ -30,8 +31,18 @@ pub struct Proc {
     pub handles: u32,
     /// Slowed down on purpose.
     pub eco: bool,
+    /// Suspended via NtSuspendProcess.
+    pub suspended: bool,
     /// Windows itself; ending it ends everything.
     pub vital: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcConn {
+    pub proto: String,
+    pub local: String,
+    pub remote: String,
+    pub state: String,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DiskNow {
@@ -121,8 +132,12 @@ pub enum Ask {
     EndTree(u32),
     Priority(Vec<u32>, Priority),
     Eco(Vec<u32>, bool),
+    Suspend(u32),
+    Resume(u32),
     GetAffinity(u32),
     SetAffinity(Vec<u32>, usize),
+    Connections(u32),
+    FindLocks(String),
     Dump(u32),
     /// Bring its window forward.
     Show(u32),
@@ -149,6 +164,10 @@ pub enum Msg {
     Services(Vec<Service>),
     Affinity { pid: u32, proc_mask: usize, sys_mask: usize },
     Dumped { pid: u32, result: Result<String, String> },
+    Connections(u32, Vec<ProcConn>),
+    Locks(String, Vec<LockInfo>),
+    FindLock(String),
+    FocusPid(u32),
     Failed(String),
 }
 
@@ -159,6 +178,7 @@ pub enum Page {
     Speed,
     Starts,
     Services,
+    Locks,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum By {
@@ -191,6 +211,10 @@ enum Do {
     EndTree(u32),
     Set(Priority),
     Eco(bool),
+    Suspend(u32),
+    Resume(u32),
+    Connections(u32),
+    FindLocks,
     Affinity(u32),
     Dump(u32),
     Show(u32),
@@ -226,9 +250,11 @@ enum Row {
 
 const KEEP: usize = 60;
 const MAX_PICS: usize = 256;
+const MAX_CONNS: usize = 64;
 const MAX_HISTORY_KEYS: usize = 512;
 const FIND: &str = "find";
 const RUN: &str = "run";
+const LOCK_PATH: &str = "lock_path";
 
 #[derive(Clone, Debug)]
 struct AffinityModal {
@@ -248,9 +274,10 @@ pub struct Tasks {
     groups: Vec<Rc<Group>>,
     open: HashSet<String>,
     chosen: Option<(String, u32)>,
+    bring_chosen: bool,
     by: By,
     down: bool,
-    scroll: [Scroll; 4],
+    scroll: [Scroll; 5],
     history: HashMap<String, VecDeque<f32>>,
     history_use: VecDeque<String>,
     what: String,
@@ -261,6 +288,14 @@ pub struct Tasks {
     pic_use: VecDeque<String>,
     starts: Option<Vec<Start>>,
     services: Option<Vec<Service>>,
+    conns_open: Option<u32>,
+    conns: HashMap<u32, Vec<ProcConn>>,
+    conns_use: VecDeque<u32>,
+    conns_scroll: Scroll,
+    lock_query: String,
+    locks: Option<Vec<LockInfo>>,
+    lock_loading: bool,
+    lock_scroll: Scroll,
     /// Where the pointer was, and until when everything is drawn as often as the screen can show it.
     pointer: (f32, f32),
     lively: f64,
@@ -298,6 +333,7 @@ impl Tasks {
             groups: vec![],
             open: kept.open.into_iter().collect(),
             chosen: None,
+            bring_chosen: false,
             by: kept.by,
             down: kept.down,
             scroll: Default::default(),
@@ -311,6 +347,14 @@ impl Tasks {
             pic_use: VecDeque::new(),
             starts: None,
             services: None,
+            conns_open: None,
+            conns: HashMap::new(),
+            conns_use: VecDeque::new(),
+            conns_scroll: Scroll::default(),
+            lock_query: String::new(),
+            locks: None,
+            lock_loading: false,
+            lock_scroll: Scroll::default(),
             pointer: (0.0, 0.0),
             lively: 0.0,
             mem: Memory::default(),
@@ -333,6 +377,35 @@ impl Tasks {
     }
     pub fn typing(&self) -> bool {
         self.mem.focus.is_some()
+    }
+    pub fn find_locks(&mut self, path: &str, now: f64) {
+        let trimmed = path.trim().trim_matches('"').to_string();
+        self.turn(Page::Locks, now);
+        self.mem.boxes.insert(id(LOCK_PATH), TextBox::new(&trimmed));
+        if !trimmed.is_empty() {
+            self.lock_query = trimmed.clone();
+            self.lock_loading = true;
+            self.locks = None;
+            self.asks.push(Ask::FindLocks(trimmed));
+        }
+    }
+    pub fn focus_pid(&mut self, pid: u32, now: f64) {
+        self.turn(Page::Procs, now);
+        if self.mem.boxes.get(&id(FIND)).is_some_and(|b| !b.text.is_empty()) {
+            self.mem.boxes.insert(id(FIND), TextBox::default());
+            self.group();
+        }
+        if let Some(g) = self.groups.iter().find(|g| g.procs.iter().any(|p| p.pid == pid)).cloned() {
+            let sub_pid = if g.procs.len() > 1 {
+                self.open.insert(g.key.clone());
+                self.save();
+                pid
+            } else {
+                0
+            };
+            self.chosen = Some((g.key.clone(), sub_pid));
+            self.bring_chosen = true;
+        }
     }
     pub fn hear(&mut self, m: Msg, t: f64) {
         match m {
@@ -364,6 +437,28 @@ impl Tasks {
                 Ok(path) => self.say = Some((format!("Saved dump: {path}"), t)),
                 Err(e) => self.say = Some((e, t)),
             },
+            Msg::Connections(pid, list) => {
+                if let Some(pos) = self.conns_use.iter().position(|x| *x == pid) {
+                    self.conns_use.remove(pos);
+                }
+                while self.conns.len() >= MAX_CONNS {
+                    if let Some(old) = self.conns_use.pop_front() {
+                        self.conns.remove(&old);
+                    } else {
+                        break;
+                    }
+                }
+                self.conns_use.push_back(pid);
+                self.conns.insert(pid, list);
+            }
+            Msg::Locks(path, list) => {
+                self.lock_query = path;
+                self.lock_loading = false;
+                self.locks = Some(list);
+                self.lock_scroll = Scroll::default();
+            }
+            Msg::FindLock(path) => self.find_locks(&path, t),
+            Msg::FocusPid(pid) => self.focus_pid(pid, t),
             Msg::Failed(s) => self.say = Some((s, t)),
         }
     }
@@ -502,6 +597,20 @@ impl Tasks {
             }
             Do::Set(p) => self.asks.push(Ask::Priority(v, p)),
             Do::Eco(on) => self.asks.push(Ask::Eco(v, on)),
+            Do::Suspend(p) => {
+                if self.vital() || self.now.procs.iter().any(|x| x.pid == p && x.vital) || p <= 4 {
+                    self.say = Some(("Windows needs this one to run".into(), ui.i.now));
+                } else {
+                    self.asks.push(Ask::Suspend(p));
+                }
+            }
+            Do::Resume(p) => self.asks.push(Ask::Resume(p)),
+            Do::Connections(p) => {
+                self.conns_open = Some(p);
+                self.conns_scroll = Scroll::default();
+                self.asks.push(Ask::Connections(p));
+            }
+            Do::FindLocks => self.turn(Page::Locks, ui.i.now),
             Do::Affinity(p) => self.asks.push(Ask::GetAffinity(p)),
             Do::Dump(p) => self.asks.push(Ask::Dump(p)),
             Do::Show(p) => self.asks.push(Ask::Show(p)),
@@ -577,6 +686,7 @@ impl Tasks {
             Page::Speed => self.draw_speed(&mut ui, b),
             Page::Starts => self.draw_starts(&mut ui, b),
             Page::Services => self.draw_services(&mut ui, b),
+            Page::Locks => self.draw_locks(&mut ui, b),
         }
         ui.c.unlayer();
         ui.unclip();
@@ -637,11 +747,11 @@ impl Tasks {
         for k in ui.i.keys.clone() {
             match k {
                 Key::Char('F') if ui.i.ctrl => ui.m.focus = Some(id(FIND)),
-                Key::Char(c @ '1'..='4') if ui.i.ctrl => self.turn([Page::Procs, Page::Speed, Page::Starts, Page::Services][c as usize - '1' as usize], ui.i.now),
+                Key::Char(c @ '1'..='5') if ui.i.ctrl => self.turn([Page::Procs, Page::Speed, Page::Starts, Page::Services, Page::Locks][c as usize - '1' as usize], ui.i.now),
                 Key::Tab if ui.i.ctrl => {
-                    let all = [Page::Procs, Page::Speed, Page::Starts, Page::Services];
+                    let all = [Page::Procs, Page::Speed, Page::Starts, Page::Services, Page::Locks];
                     let n = all.iter().position(|p| *p == self.page).unwrap_or(0);
-                    self.turn(all[(n + if ui.i.shift { 3 } else { 1 }) % 4], ui.i.now);
+                    self.turn(all[(n + if ui.i.shift { all.len() - 1 } else { 1 }) % all.len()], ui.i.now);
                 }
                 _ if ui.m.focus.is_some() => {}
                 Key::Delete => self.act(Do::End, ui),
@@ -732,8 +842,15 @@ impl Tasks {
     }
     fn draw_side(&mut self, ui: &mut Ui, side: Rect) {
         let mut a = rect(side.x, side.y + 2.0, side.w, side.h);
-        for (n, (p, gl, name)) in
-            [(Page::Procs, g::APPS, "Processes"), (Page::Speed, g::SPEED, "Performance"), (Page::Starts, g::POWER, "Startup apps"), (Page::Services, g::SERVICE, "Services")].into_iter().enumerate()
+        for (n, (p, gl, name)) in [
+            (Page::Procs, g::APPS, "Processes"),
+            (Page::Speed, g::SPEED, "Performance"),
+            (Page::Starts, g::POWER, "Startup apps"),
+            (Page::Services, g::SERVICE, "Services"),
+            (Page::Locks, g::LINK, "File locks"),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let r = a.cut_top(40.0).inset(1.0, 2.0);
             let i = nth(id("page"), n);
@@ -773,6 +890,7 @@ impl Tasks {
             let i = nth(id("mini"), id(&k) as usize);
             let h = ui.hit(i, r);
             ui.c.fill(r, 12.0, ui.p.card);
+            ui.top_sheen(r, 12.0);
             ui.glow(i, r, 12.0, h, false);
             ui.lit(r, 12.0, 0.6);
             let x = ui.go(nth(i, 1), x, 6.0);
@@ -846,6 +964,11 @@ impl Tasks {
             self.act(Do::ToggleCmd, ui);
         }
         x += wc + 6.0;
+        let (wl, c) = ui.chip("findlock", x, bar.y + 8.0, Some(g::LINK), "Find file lock", false, false);
+        if c {
+            self.act(Do::FindLocks, ui);
+        }
+        x += wl + 6.0;
         let v = self.pids();
         let eco = !v.is_empty() && self.now.procs.iter().filter(|p| v.contains(&p.pid)).all(|p| p.eco);
         if !v.is_empty() {
@@ -854,9 +977,19 @@ impl Tasks {
             if c {
                 self.act(Do::End, ui);
             }
-            let (_, c) = ui.chip("eco", x + w2 + 6.0, bar.y + 8.0, Some(g::LEAF), if eco { "Full speed" } else { "Efficiency mode" }, false, false);
+            let (w3, c) = ui.chip("eco", x + w2 + 6.0, bar.y + 8.0, Some(g::LEAF), if eco { "Full speed" } else { "Efficiency mode" }, false, false);
             if c {
                 self.act(Do::Eco(!eco), ui);
+            }
+            if let Some(&first_pid) = v.first().filter(|&&pid| pid > 0) {
+                let (_, c) = ui.chip("ports", x + w2 + w3 + 12.0, bar.y + 8.0, Some(g::NETWORK), "Network ports", false, self.conns_open == Some(first_pid));
+                if c {
+                    if self.conns_open == Some(first_pid) {
+                        self.conns_open = None;
+                    } else {
+                        self.act(Do::Connections(first_pid), ui);
+                    }
+                }
             }
         }
         bar.cut_right(18.0);
@@ -895,8 +1028,36 @@ impl Tasks {
             ui.say("Command line", rect(cmd_col.x, cmd_col.y + 22.0, cmd_col.w, 20.0), 12.0, 400, ui.p.dim);
         }
         ui.c.fill(rect(a.x + 1.0, a.y - 1.0, a.w - 2.0, 1.0), 0.0, ui.p.line);
+        let conns_panel = if self.conns_open.is_some() && a.h > 260.0 {
+            let h = (a.h * 0.36).clamp(150.0, 230.0);
+            let p = a.cut_bottom(h);
+            a.cut_bottom(8.0);
+            Some(p)
+        } else {
+            None
+        };
         const H: f32 = 38.0;
         let rows = self.rows();
+        if std::mem::take(&mut self.bring_chosen) {
+            let mut ry = 4.0f32;
+            for row in &rows {
+                let rh = match row {
+                    Row::Head(..) => 34.0,
+                    Row::Group(_) => H,
+                    Row::Proc(..) => 32.0,
+                };
+                let match_row = match row {
+                    Row::Group(n) => self.chosen.as_ref().is_some_and(|c| c.0 == self.groups[*n].key && c.1 == 0),
+                    Row::Proc(n, k) => self.chosen.as_ref().is_some_and(|c| c.0 == self.groups[*n].key && c.1 == self.groups[*n].procs[*k].pid),
+                    Row::Head(..) => false,
+                };
+                if match_row {
+                    self.scroll[0].show(ry, rh + 8.0, a.h.max(1.0));
+                    break;
+                }
+                ry += rh;
+            }
+        }
         ui.clip(a);
         let at = self.scroll[0].at;
         let mut y = a.y + 4.0 - at;
@@ -925,11 +1086,23 @@ impl Tasks {
                     let cmd = g.procs.iter().find(|p| !p.cmd.is_empty()).map_or("", |p| p.cmd.as_str());
                     let hung = g.procs.iter().any(|p| p.hung);
                     let eco = g.procs.iter().all(|p| p.eco);
+                    let suspended = g.procs.iter().all(|p| p.suspended);
                     let h = self.draw_row(
                         ui,
                         r,
                         (&g.key, 0),
-                        Line { name: &g.name, sub: title.as_deref(), exe: &g.exe, cmd, count: if many { g.procs.len() } else { 0 }, load: (g.cpu, g.memory, g.disk, g.gpu), hung, eco, deep: false },
+                        Line {
+                            name: &g.name,
+                            sub: title.as_deref(),
+                            exe: &g.exe,
+                            cmd,
+                            count: if many { g.procs.len() } else { 0 },
+                            load: (g.cpu, g.memory, g.disk, g.gpu),
+                            hung,
+                            eco,
+                            suspended,
+                            deep: false,
+                        },
                     );
                     let fold = rect(r.x + 8.0, r.y, 24.0, r.h);
                     if many {
@@ -959,7 +1132,7 @@ impl Tasks {
                         ui,
                         r,
                         (&key, p.pid),
-                        Line { name: &name, sub: Some(&sub), exe: "", cmd: &p.cmd, count: 0, load: (p.cpu, p.memory, p.disk, p.gpu), hung: p.hung, eco: p.eco, deep: true },
+                        Line { name: &name, sub: Some(&sub), exe: "", cmd: &p.cmd, count: 0, load: (p.cpu, p.memory, p.disk, p.gpu), hung: p.hung, eco: p.eco, suspended: p.suspended, deep: true },
                     );
                     if h.click {
                         self.chosen = Some((key.clone(), p.pid));
@@ -978,15 +1151,25 @@ impl Tasks {
         s.run(ui, "procs", a, total);
         self.scroll[0] = s;
         ui.unclip();
+        if let (Some(pid), Some(panel)) = (self.conns_open, conns_panel) {
+            self.draw_connections_panel(ui, panel, pid);
+        }
         if let Some(p) = menu {
             let v = self.pids();
             let eco = !v.is_empty() && self.now.procs.iter().filter(|x| v.contains(&x.pid)).all(|x| x.eco);
+            let suspended = !v.is_empty() && self.now.procs.iter().filter(|x| v.contains(&x.pid)).all(|x| x.suspended);
             let vital = self.vital();
             let mut m = vec![Item::new(g::STOP, "End task", Do::End).keys("Del").when(!vital).alarm(), Item::new(g::STOP, "End process tree", Do::EndTree(p.pid)).when(!vital).alarm()];
             if !p.windows.is_empty() {
                 m.insert(0, Item::new(g::WINDOW, "Bring to the front", Do::Show(p.pid)));
             }
             m.push(Item::new(g::LEAF, if eco { "Full speed" } else { "Efficiency mode" }, Do::Eco(!eco)).apart());
+            if suspended {
+                m.push(Item::new(g::PLAY, "Resume", Do::Resume(p.pid)).when(!vital && p.pid > 4));
+            } else {
+                m.push(Item::new(g::CLOCK, "Suspend", Do::Suspend(p.pid)).when(!vital && p.pid > 4));
+            }
+            m.push(Item::new(g::NETWORK, "Network ports", Do::Connections(p.pid)).when(p.pid > 0));
             m.push(Item::new(g::SPEED, "Priority…", Do::Priorities));
             m.push(Item::new(g::CPU, "Set affinity…", Do::Affinity(p.pid)).when(p.pid > 4));
             m.push(Item::new(g::INFO, "Create dump file", Do::Dump(p.pid)).when(p.pid > 4));
@@ -998,6 +1181,142 @@ impl Tasks {
             m.push(Item::new(g::INFO, "Properties", Do::Properties(p.exe.clone())).when(known));
             self.menu = Some(Menu::new(ui.i.mouse, m, ui.i.now));
         }
+    }
+    fn draw_connections_panel(&mut self, ui: &mut Ui, r: Rect, pid: u32) {
+        let box_r = r.inset(10.0, 4.0);
+        ui.c.fill(box_r, 12.0, ui.p.well);
+        ui.c.stroke(box_r, 12.0, 1.0, ui.p.line);
+        ui.top_sheen(box_r, 12.0);
+        let mut a = box_r.inset(14.0, 8.0);
+        let head = a.cut_top(28.0);
+        let proc_name = self.now.procs.iter().find(|p| p.pid == pid).map_or_else(|| format!("PID {pid}"), |p| format!("{} (PID {pid})", p.name));
+        let conns = self.conns.get(&pid).cloned();
+        let count_str = conns.as_ref().map_or_else(|| "Loading…".into(), |v| format!("{} connections", v.len()));
+        ui.say(&format!("Network ports — {proc_name}"), rect(head.x, head.y, head.w - 180.0, head.h), 13.0, 600, ui.p.text);
+        let mut right = head;
+        if ui.icon_button("conns_close", right.cut_right(26.0), g::CLOSE, "Close", true) {
+            self.conns_open = None;
+            return;
+        }
+        if ui.icon_button("conns_refresh", right.cut_right(28.0), g::REFRESH, "Refresh", true) {
+            self.asks.push(Ask::Connections(pid));
+        }
+        ui.say_right(&count_str, rect(right.x, right.y, right.w - 8.0, right.h), 11.5, 400, ui.p.dim);
+        let cols_r = a.cut_top(22.0);
+        let (pw, sw) = (56.0, 96.0);
+        let lw = ((cols_r.w - pw - sw - 24.0) * 0.5).max(80.0);
+        ui.say("Proto", rect(cols_r.x, cols_r.y, pw, cols_r.h), 11.0, 600, ui.p.faint);
+        ui.say("Local", rect(cols_r.x + pw + 6.0, cols_r.y, lw, cols_r.h), 11.0, 600, ui.p.faint);
+        ui.say("Remote", rect(cols_r.x + pw + lw + 12.0, cols_r.y, lw, cols_r.h), 11.0, 600, ui.p.faint);
+        ui.say_right("State", rect(cols_r.right() - sw - 12.0, cols_r.y, sw, cols_r.h), 11.0, 600, ui.p.faint);
+        ui.c.fill(rect(a.x, a.y, a.w, 1.0), 0.0, ui.p.line);
+        ui.clip(a);
+        const CH: f32 = 24.0;
+        let list = conns.unwrap_or_default();
+        let total = list.len() as f32 * CH + 4.0;
+        let at = self.conns_scroll.at;
+        for (idx, c) in list.iter().enumerate() {
+            let row = rect(a.x, a.y + 2.0 + idx as f32 * CH - at, a.w - 14.0, CH);
+            if row.bottom() < a.y || row.y > a.bottom() {
+                continue;
+            }
+            ui.say(&c.proto, rect(row.x, row.y, pw, row.h), 12.0, 500, ui.p.accent);
+            ui.say(&c.local, rect(row.x + pw + 6.0, row.y, lw, row.h), 12.0, 400, ui.p.text);
+            ui.say(&c.remote, rect(row.x + pw + lw + 12.0, row.y, lw, row.h), 12.0, 400, ui.p.dim);
+            ui.say_right(&c.state, rect(row.right() - sw, row.y, sw, row.h), 11.5, 400, ui.p.dim);
+        }
+        if list.is_empty() {
+            ui.say_mid("No active TCP/UDP sockets", a, 12.0, 400, ui.p.faint);
+        }
+        let mut sc = self.conns_scroll;
+        sc.run(ui, "conns_scroll", a, total);
+        self.conns_scroll = sc;
+        ui.unclip();
+    }
+    fn draw_locks(&mut self, ui: &mut Ui, r: Rect) {
+        let mut a = r.inset(16.0, 14.0);
+        let head = a.cut_top(38.0);
+        ui.say("Find file lock", rect(head.x, head.y, 260.0, head.h), 15.0, 600, ui.p.text);
+        ui.say_right("Windows Restart Manager", rect(head.x + 260.0, head.y, head.w - 260.0, head.h), 12.0, 400, ui.p.faint);
+        a.cut_top(6.0);
+        let mut bar = a.cut_top(38.0);
+        let go_btn = bar.cut_right(94.0);
+        bar.cut_right(8.0);
+        ui.c.fill(bar, 11.0, ui.p.well);
+        ui.c.stroke(bar, 11.0, 1.0, ui.p.line);
+        let mut q = bar.inset(12.0, 0.0);
+        ui.c.icon(g::SEARCH, q.cut_left(16.0), 13.5, ui.p.dim);
+        q.cut_left(8.0);
+        if !ui.typed(id(LOCK_PATH)).is_empty() {
+            let clr = q.cut_right(24.0).center(22.0, 22.0);
+            if ui.icon_button("lock_clear", clr, g::CLOSE, "Clear", true) {
+                ui.m.boxes.remove(&id(LOCK_PATH));
+                self.locks = None;
+                self.lock_query.clear();
+                self.lock_loading = false;
+            }
+        }
+        let typed = ui.field(id(LOCK_PATH), q, "Enter file or folder path (e.g. C:\\work\\report.docx)", 13.0);
+        let trigger = typed.enter || ui.button("lock_search", go_btn, "Search", true, !ui.typed(id(LOCK_PATH)).trim().is_empty());
+        if trigger {
+            let p = ui.typed(id(LOCK_PATH)).trim().trim_matches('"').to_string();
+            if !p.is_empty() {
+                self.lock_query = p.clone();
+                self.lock_loading = true;
+                self.locks = None;
+                self.asks.push(Ask::FindLocks(p));
+            }
+        }
+        a.cut_top(12.0);
+        ui.c.fill(rect(a.x, a.y, a.w, 1.0), 0.0, ui.p.line);
+        a.cut_top(8.0);
+        ui.clip(a);
+        if self.lock_loading {
+            ui.say_mid("Checking locking processes…", a, 13.5, 500, ui.p.dim);
+        } else if let Some(list) = self.locks.clone() {
+            if list.is_empty() {
+                ui.say_mid("No locking processes found for this path", a, 13.5, 500, ui.p.dim);
+            } else {
+                const LH: f32 = 58.0;
+                let total = list.len() as f32 * LH + 8.0;
+                let at = self.lock_scroll.at;
+                for (idx, l) in list.iter().enumerate() {
+                    let row = rect(a.x, a.y + idx as f32 * LH - at, a.w - 14.0, LH).inset(0.0, 2.0);
+                    if row.bottom() < a.y || row.y > a.bottom() {
+                        continue;
+                    }
+                    ui.c.fill(row, 11.0, ui.p.well);
+                    ui.top_sheen(row, 11.0);
+                    let mut q = row.inset(12.0, 0.0);
+                    let pic = q.cut_left(26.0).center(24.0, 24.0);
+                    match self.icon_of(&l.exe) {
+                        Some(p) => ui.c.picture(&p, pic, 0.0, 1.0, false),
+                        None => ui.c.icon(g::APPS, pic, 16.0, ui.p.dim),
+                    }
+                    q.cut_left(10.0);
+                    let end_btn = q.cut_right(96.0).center(96.0, 30.0);
+                    q.cut_right(8.0);
+                    let jump_btn = q.cut_right(112.0).center(112.0, 30.0);
+                    q.cut_right(10.0);
+                    let title = if l.kind.is_empty() { format!("{}  (PID {})", l.name, l.pid) } else { format!("{}  (PID {} · {})", l.name, l.pid, l.kind) };
+                    ui.say(&title, rect(q.x, row.y + 8.0, q.w, 20.0), 13.0, 600, ui.p.text);
+                    ui.say(&l.exe, rect(q.x, row.y + 29.0, q.w, 18.0), 11.5, 400, ui.p.faint);
+                    if ui.button(&format!("lock_jump_{idx}"), jump_btn, "Show process", false, true) {
+                        self.focus_pid(l.pid, ui.i.now);
+                    }
+                    let can_end = !l.vital && l.pid > 4 && !self.now.procs.iter().any(|p| p.pid == l.pid && p.vital);
+                    if ui.button(&format!("lock_end_{idx}"), end_btn, if can_end { "End task" } else { "Critical" }, false, can_end) {
+                        self.asks.push(Ask::End(vec![l.pid]));
+                    }
+                }
+                let mut sc = self.lock_scroll;
+                sc.run(ui, "locks_scroll", a, total);
+                self.lock_scroll = sc;
+            }
+        } else {
+            ui.say_mid("Enter a locked file path above to see which processes hold it", a, 13.0, 400, ui.p.faint);
+        }
+        ui.unclip();
     }
     fn draw_row(&mut self, ui: &mut Ui, r: Rect, who: (&str, u32), l: Line) -> Hit {
         let i = nth(id(who.0), who.1 as usize);
@@ -1039,6 +1358,10 @@ impl Tasks {
         }
         if l.eco && rest.w > 20.0 {
             ui.c.icon(g::LEAF, rest.cut_left(16.0), 12.0, ui.p.good);
+            rest.cut_left(4.0);
+        }
+        if l.suspended && rest.w > 70.0 {
+            ui.say("Suspended", rest.cut_left(68.0), 11.5, 600, ui.p.warn);
             rest.cut_left(4.0);
         }
         if l.hung && rest.w > 60.0 {
@@ -1476,6 +1799,7 @@ struct Line<'a> {
     load: (f32, u64, f64, f32),
     hung: bool,
     eco: bool,
+    suspended: bool,
     deep: bool,
 }
 

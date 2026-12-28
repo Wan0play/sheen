@@ -3,16 +3,18 @@
 use crate::util::{process_path, take, Actor, Event, InboxItem, InboxSender, WatchGuard};
 use crate::Post;
 use std::f32::consts::TAU;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::*;
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{PROPERTYKEY, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{PROPERTYKEY, S_OK, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
+use windows::Win32::System::WinRT::*;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Device {
@@ -20,18 +22,22 @@ pub struct Device {
     pub name: String,
     pub headphones: bool,
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Session {
     /// Program path, or empty for system sounds.
     pub exe: String,
+    pub pid: u32,
     pub volume: f32,
     pub muted: bool,
     pub playing: bool,
+    pub output_id: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Sound {
     pub volume: f32,
     pub muted: bool,
+    pub mic_muted: bool,
+    pub has_mic: bool,
     /// Id of the output in use; empty when there is none.
     pub device: String,
     pub devices: Vec<Device>,
@@ -44,7 +50,13 @@ pub enum Cmd {
     /// Change by hundredths.
     Step(i32),
     ToggleMute,
+    ToggleMicMute,
+    SetMicMute(bool),
     Device(String),
+    RouteApp {
+        pid: u32,
+        device_id: String,
+    },
     Session(String, f32),
     SessionMute(String, bool),
     /// Keep the per-app list fresh; only while someone is looking at it.
@@ -66,6 +78,142 @@ unsafe trait IPolicyConfig: IUnknown {
     fn SetDefaultEndpoint(&self, id: PCWSTR, role: ERole) -> HRESULT;
 }
 const POLICY: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+#[interface("ab3d4648-e242-459f-b02f-541c70306324")]
+unsafe trait IAudioPolicyConfigWin11: IUnknown {
+    fn i0(&self) -> HRESULT;
+    fn i1(&self) -> HRESULT;
+    fn i2(&self) -> HRESULT;
+    fn r0(&self) -> HRESULT;
+    fn r1(&self) -> HRESULT;
+    fn r2(&self) -> HRESULT;
+    fn r3(&self) -> HRESULT;
+    fn r4(&self) -> HRESULT;
+    fn r5(&self) -> HRESULT;
+    fn r6(&self) -> HRESULT;
+    fn r7(&self) -> HRESULT;
+    fn r8(&self) -> HRESULT;
+    fn r9(&self) -> HRESULT;
+    fn r10(&self) -> HRESULT;
+    fn r11(&self) -> HRESULT;
+    fn r12(&self) -> HRESULT;
+    fn r13(&self) -> HRESULT;
+    fn r14(&self) -> HRESULT;
+    fn r15(&self) -> HRESULT;
+    fn r16(&self) -> HRESULT;
+    fn r17(&self) -> HRESULT;
+    fn r18(&self) -> HRESULT;
+    fn SetPersistedDefaultAudioEndpoint(&self, pid: u32, flow: EDataFlow, role: ERole, device_id: *mut c_void) -> HRESULT;
+    fn GetPersistedDefaultAudioEndpoint(&self, pid: u32, flow: EDataFlow, role: ERole, device_id: *mut *mut c_void) -> HRESULT;
+}
+
+#[interface("2a59116d-6c4f-45e0-a74f-707e3fef9258")]
+unsafe trait IAudioPolicyConfigWin10: IUnknown {
+    fn i0(&self) -> HRESULT;
+    fn i1(&self) -> HRESULT;
+    fn i2(&self) -> HRESULT;
+    fn r0(&self) -> HRESULT;
+    fn r1(&self) -> HRESULT;
+    fn r2(&self) -> HRESULT;
+    fn r3(&self) -> HRESULT;
+    fn r4(&self) -> HRESULT;
+    fn r5(&self) -> HRESULT;
+    fn r6(&self) -> HRESULT;
+    fn r7(&self) -> HRESULT;
+    fn r8(&self) -> HRESULT;
+    fn r9(&self) -> HRESULT;
+    fn r10(&self) -> HRESULT;
+    fn r11(&self) -> HRESULT;
+    fn r12(&self) -> HRESULT;
+    fn r13(&self) -> HRESULT;
+    fn r14(&self) -> HRESULT;
+    fn r15(&self) -> HRESULT;
+    fn r16(&self) -> HRESULT;
+    fn r17(&self) -> HRESULT;
+    fn r18(&self) -> HRESULT;
+    fn SetPersistedDefaultAudioEndpoint(&self, pid: u32, flow: EDataFlow, role: ERole, device_id: *mut c_void) -> HRESULT;
+    fn GetPersistedDefaultAudioEndpoint(&self, pid: u32, flow: EDataFlow, role: ERole, device_id: *mut *mut c_void) -> HRESULT;
+}
+
+enum PolicyConfig {
+    Win11(IAudioPolicyConfigWin11),
+    Win10(IAudioPolicyConfigWin10),
+}
+
+fn open_policy_config() -> Option<PolicyConfig> {
+    let class = HSTRING::from("Windows.Media.Internal.AudioPolicyConfig");
+    unsafe {
+        if let Ok(p) = RoGetActivationFactory::<IAudioPolicyConfigWin11>(&class) {
+            return Some(PolicyConfig::Win11(p));
+        }
+        if let Ok(p) = RoGetActivationFactory::<IAudioPolicyConfigWin10>(&class) {
+            return Some(PolicyConfig::Win10(p));
+        }
+    }
+    None
+}
+
+fn with_raw_hstring(s: &str, f: impl FnOnce(*mut c_void) -> HRESULT) -> HRESULT {
+    if s.is_empty() {
+        return f(std::ptr::null_mut());
+    }
+    let h = HSTRING::from(s);
+    unsafe {
+        let ptr: *mut c_void = std::mem::transmute_copy(&h);
+        let hr = f(ptr);
+        drop(h);
+        hr
+    }
+}
+
+/// Set the persisted default audio output endpoint for a given process ID.
+/// Passing an empty `device_id` resets the app back to the system default device.
+pub fn route_app_output(pid: u32, device_id: &str) -> std::result::Result<(), String> {
+    if pid == 0 {
+        return Err("cannot route system sounds (pid 0)".into());
+    }
+    let Some(cfg) = open_policy_config() else {
+        return Err("Windows.Media.Internal.AudioPolicyConfig unavailable on this build".into());
+    };
+    let mut last_hr = S_OK;
+    for role in [eConsole, eMultimedia, eCommunications] {
+        let hr = with_raw_hstring(device_id, |hstr| unsafe {
+            match &cfg {
+                PolicyConfig::Win11(p) => p.SetPersistedDefaultAudioEndpoint(pid, eRender, role, hstr),
+                PolicyConfig::Win10(p) => p.SetPersistedDefaultAudioEndpoint(pid, eRender, role, hstr),
+            }
+        });
+        if hr.is_err() {
+            last_hr = hr;
+        }
+    }
+    if last_hr.is_ok() {
+        Ok(())
+    } else {
+        Err(Error::from(last_hr).message())
+    }
+}
+
+/// Read the persisted default audio output endpoint for a given process ID, if overridden.
+pub fn app_output_id(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let cfg = open_policy_config()?;
+    unsafe {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let hr = match &cfg {
+            PolicyConfig::Win11(p) => p.GetPersistedDefaultAudioEndpoint(pid, eRender, eMultimedia, &mut raw),
+            PolicyConfig::Win10(p) => p.GetPersistedDefaultAudioEndpoint(pid, eRender, eMultimedia, &mut raw),
+        };
+        if hr.is_err() || raw.is_null() {
+            return None;
+        }
+        let h: HSTRING = std::mem::transmute(raw);
+        let s = h.to_string();
+        (!s.is_empty()).then_some(s)
+    }
+}
 
 #[implement(IAudioEndpointVolumeCallback, IMMNotificationClient)]
 struct Listener(InboxSender<Cmd>);
@@ -113,7 +261,7 @@ fn devices(e: &IMMDeviceEnumerator) -> Result<Vec<Device>> {
     }
 }
 
-type Control = (IAudioSessionControl2, ISimpleAudioVolume, String);
+type Control = (IAudioSessionControl2, ISimpleAudioVolume, String, u32);
 fn controls(d: &IMMDevice) -> Result<Vec<Control>> {
     unsafe {
         let m: IAudioSessionManager2 = d.Activate(CLSCTX_ALL, None)?;
@@ -124,23 +272,38 @@ fn controls(d: &IMMDevice) -> Result<Vec<Control>> {
             if c.GetState()? == AudioSessionStateExpired {
                 continue;
             }
-            let exe = if c.IsSystemSoundsSession().0 == 0 { String::new() } else { c.GetProcessId().ok().and_then(process_path).unwrap_or_default() };
+            let pid = if c.IsSystemSoundsSession().0 == 0 { 0 } else { c.GetProcessId().unwrap_or(0) };
+            let exe = if pid == 0 { String::new() } else { process_path(pid).unwrap_or_default() };
             if exe.is_empty() && c.IsSystemSoundsSession().0 != 0 {
                 continue;
             }
             let v = c.cast()?;
-            out.push((c, v, exe));
+            out.push((c, v, exe, pid));
         }
         Ok(out)
     }
 }
 fn sessions(d: &IMMDevice) -> Vec<Session> {
     let mut out: Vec<Session> = vec![];
-    for (c, v, exe) in controls(d).unwrap_or_default() {
+    for (c, v, exe, pid) in controls(d).unwrap_or_default() {
         unsafe {
-            let s = Session { exe, volume: v.GetMasterVolume().unwrap_or(1.0), muted: v.GetMute().is_ok_and(|m| m.as_bool()), playing: c.GetState().is_ok_and(|s| s == AudioSessionStateActive) };
+            let output_id = app_output_id(pid);
+            let s = Session {
+                exe,
+                pid,
+                volume: v.GetMasterVolume().unwrap_or(1.0),
+                muted: v.GetMute().is_ok_and(|m| m.as_bool()),
+                playing: c.GetState().is_ok_and(|s| s == AudioSessionStateActive),
+                output_id,
+            };
             match out.iter_mut().find(|o| o.exe == s.exe) {
-                Some(o) => o.playing |= s.playing,
+                Some(o) => {
+                    o.playing |= s.playing;
+                    if o.pid == 0 && s.pid != 0 {
+                        o.pid = s.pid;
+                        o.output_id = s.output_id;
+                    }
+                }
                 None => out.push(s),
             }
         }
@@ -163,6 +326,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
         let on_device: IMMNotificationClient = Listener(own).into();
         let _ = e.RegisterEndpointNotificationCallback(&on_device);
         let mut open: Option<(IMMDevice, IAudioEndpointVolume, String)> = None;
+        let mut open_mic: Option<(IMMDevice, IAudioEndpointVolume, String)> = None;
         let mut last = Sound::default();
         let mut watch = false;
         let mut next = Cmd::Refresh;
@@ -179,6 +343,19 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     if let Ok(v) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
                         let _ = v.RegisterControlChangeNotify(&on_volume);
                         open = Some((d, v, id.clone()));
+                    }
+                }
+            }
+            let current_mic = e.GetDefaultAudioEndpoint(eCapture, eCommunications).or_else(|_| e.GetDefaultAudioEndpoint(eCapture, eConsole)).ok();
+            let mic_id = current_mic.as_ref().and_then(|d| d.GetId().ok()).map(take).unwrap_or_default();
+            if open_mic.as_ref().map_or("", |o| o.2.as_str()) != mic_id {
+                if let Some(o) = open_mic.take() {
+                    let _ = o.1.UnregisterControlChangeNotify(&on_volume);
+                }
+                if let Some(d) = current_mic {
+                    if let Ok(v) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                        let _ = v.RegisterControlChangeNotify(&on_volume);
+                        open_mic = Some((d, v, mic_id.clone()));
                     }
                 }
             }
@@ -199,15 +376,27 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                         let _ = v.SetMute(!m, std::ptr::null());
                     }
                     Cmd::Session(exe, x) => {
-                        for (_, s, _) in controls(d).unwrap_or_default().iter().filter(|c| c.2 == *exe) {
+                        for (_, s, _, _) in controls(d).unwrap_or_default().iter().filter(|c| c.2 == *exe) {
                             let _ = s.SetMasterVolume(x.clamp(0.0, 1.0), std::ptr::null());
                             let _ = s.SetMute(false, std::ptr::null());
                         }
                     }
                     Cmd::SessionMute(exe, m) => {
-                        for (_, s, _) in controls(d).unwrap_or_default().iter().filter(|c| c.2 == *exe) {
+                        for (_, s, _, _) in controls(d).unwrap_or_default().iter().filter(|c| c.2 == *exe) {
                             let _ = s.SetMute(*m, std::ptr::null());
                         }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((_, mv, _)) = &open_mic {
+                match &next {
+                    Cmd::ToggleMicMute => {
+                        let m = mv.GetMute().is_ok_and(|m| m.as_bool());
+                        let _ = mv.SetMute(!m, std::ptr::null());
+                    }
+                    Cmd::SetMicMute(m) => {
+                        let _ = mv.SetMute(*m, std::ptr::null());
                     }
                     _ => {}
                 }
@@ -221,10 +410,17 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                         }
                     }
                 }
+                Cmd::RouteApp { pid, device_id } => {
+                    let _ = route_app_output(*pid, device_id);
+                }
                 Cmd::Watch(w) => watch = *w,
                 _ => {}
             }
             let mut now = Sound { device: id, devices: devices(&e).unwrap_or_default(), ..Default::default() };
+            if let Some((_, mv, _)) = &open_mic {
+                now.has_mic = true;
+                now.mic_muted = mv.GetMute().is_ok_and(|m| m.as_bool());
+            }
             if let Some((d, v, _)) = &open {
                 now.volume = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
                 now.muted = v.GetMute().is_ok_and(|m| m.as_bool());
@@ -267,6 +463,9 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             }
         }
         if let Some(o) = open.take() {
+            let _ = o.1.UnregisterControlChangeNotify(&on_volume);
+        }
+        if let Some(o) = open_mic.take() {
             let _ = o.1.UnregisterControlChangeNotify(&on_volume);
         }
         let _ = e.UnregisterEndpointNotificationCallback(&on_device);
@@ -535,5 +734,13 @@ mod tests {
         stop();
         assert!(t.elapsed() < std::time::Duration::from_secs(2));
         drop(tx);
+    }
+
+    #[test]
+    fn policy_config_probe_and_pid_zero_guard() {
+        let _com = crate::util::CoInitGuard::mta();
+        assert!(route_app_output(0, "dummy").is_err());
+        // Querying our own PID must never crash or corrupt COM state even if no override exists.
+        let _ = app_output_id(std::process::id());
     }
 }

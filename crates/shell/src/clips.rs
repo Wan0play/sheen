@@ -15,7 +15,7 @@ use sheen_core::config::Island;
 use sheen_core::edit::TextBox;
 use sheen_core::i18n::tr;
 use sheen_core::rect;
-use sheen_core::stash::{is_shot, Picture, Sort, StashKind};
+use sheen_core::stash::{is_shot, looks_sensitive, transform_text, Picture, Sort, StashKind, Transform};
 use sheen_platform::image::Pixels;
 use sheen_platform::{apps, clipboard, keys, util, wins};
 use std::rc::Rc;
@@ -82,7 +82,8 @@ impl App {
                 self.forget_pictures(gone);
             }
         }
-        self.keep_as(c.kind, c.picture);
+        let sensitive = c.sensitive || matches!(&c.kind, StashKind::Text(t) if looks_sensitive(t));
+        self.keep_as(c.kind, c.picture, sensitive);
         let Some(id) = self.st.stash.items.first().map(|i| i.id) else { return };
         if editing {
             self.sketch = Some(id);
@@ -91,11 +92,19 @@ impl App {
         }
     }
     pub fn keep(&mut self, k: StashKind) {
-        self.keep_as(k, None);
+        let sensitive = matches!(&k, StashKind::Text(t) if looks_sensitive(t));
+        self.keep_as(k, None, sensitive);
     }
-    fn keep_as(&mut self, k: StashKind, p: Option<Picture>) {
-        let gone = self.st.stash.push(k, util::now(), p);
+    fn keep_as(&mut self, k: StashKind, p: Option<Picture>, sensitive: bool) {
+        let gone = self.st.stash.push_with_privacy(k, util::now(), p, sensitive);
         self.forget_pictures(gone);
+    }
+    pub fn sweep_stash_expired(&mut self) {
+        let before = self.st.stash.items.len();
+        let gone = self.st.stash.sweep_expired(util::now());
+        if !gone.is_empty() || self.st.stash.items.len() != before {
+            self.forget_pictures(gone);
+        }
     }
     /// The list has changed, and these pictures are no longer in it.
     pub fn forget_pictures(&mut self, gone: Vec<String>) {
@@ -140,7 +149,7 @@ impl App {
     pub fn list_clips(&mut self) {
         let st = &mut self.st;
         let on = st.clips.get(st.selected).copied();
-        st.clips = st.stash.find(st.draft(Field::Clips), st.sort);
+        st.clips = st.stash.find_in_folder(st.draft(Field::Clips), st.sort, st.clip_folder.as_deref());
         let at = on.and_then(|o| st.clips.iter().position(|c| *c == o));
         st.selected = at.unwrap_or(st.selected.min(st.clips.len().saturating_sub(1)));
         self.dirty |= topic::LISTS;
@@ -255,11 +264,28 @@ impl App {
     /// Copy it, go back to the window the user was in, and press Ctrl+V there.
     pub fn paste(&mut self, id: u64) {
         let Some(k) = self.st.stash.get(id).map(|i| i.kind.clone()) else { return };
+        self.paste_kind(k);
+    }
+    pub fn paste_transform(&mut self, id: u64, t: Transform) {
+        let Some(item) = self.st.stash.get(id) else { return };
+        let raw = match &item.kind {
+            StashKind::Text(s) | StashKind::Code { code: s, .. } => s.as_str(),
+            _ => return,
+        };
+        let transformed = transform_text(raw, t);
+        self.paste_kind(StashKind::Text(transformed));
+    }
+    fn paste_kind(&mut self, k: StashKind) {
         let to = self.before();
         // Windows does not pass keys on to a program that may do more than we may.
         let blocked = to == 0 || !wins::exists(to) || wins::is_shell(wins::pid(util::hwnd(to))) || wins::elevated(wins::pid(util::hwnd(to))) && !wins::elevated(std::process::id());
         if blocked || self.run.hands_off {
-            return self.copy_item(id);
+            if self.put(&k) {
+                self.keep(k);
+                self.close(true);
+                self.say(tr("Copied"), "");
+            }
+            return;
         }
         // Moving up is for when nobody is looking any more.
         self.close(false);
@@ -316,8 +342,9 @@ impl App {
         let away = !self.motion.flight().is_zero();
         let until = now + Duration::from_secs(self.st.cfg.alerts.seconds as u64) + self.motion.flight();
         self.st.shot = Some(Shot { id, until, away });
+        self.st.maybe_show_tip("shot_drag", tr("Tip: drag the thumbnail straight into any app"));
         self.flight = away.then(|| Flight { picture: b, at: self.pointer(), width: 230.0, fresh: true });
-        self.dirty |= topic::PILL | topic::NOTES;
+        self.dirty |= topic::PILL | topic::NOTES | topic::CUSTOMIZE;
     }
     /// The pill knows where the picture goes, so off it flies.
     pub fn take_off(&mut self) {
@@ -430,6 +457,49 @@ impl App {
             self.stop_flight();
             self.dirty |= topic::PILL;
         }
+        self.taking = Some(Taking { id, look: Bitmap::new(pw, ph, bgra), size: (w, h), face, at: self.pointer(), when: Instant::now(), speed: 0.0, lean: 0.0 });
+        self.aside();
+        self.hang();
+        if self.run.hands_off || !take::start(&self.link, load) {
+            self.taken(false);
+        }
+    }
+    /// Drag a parked item out of the Drop Shelf (`E7`) into another application.
+    pub fn take_shelf(&mut self, id: u64, scale: f32) {
+        let Some(item) = self.st.shelf.iter().find(|s| s.id == id).cloned() else { return };
+        let (load, face) = match &item.kind {
+            ShelfKind::Files(f) => (Load::Files(f.clone()), None),
+            ShelfKind::Image(path, px) => (Load::Files(vec![path.clone()]), px.as_ref().map(|p| Bitmap::new(p.w, p.h, p.bgra.clone()))),
+            ShelfKind::Text(t) => (Load::Text(t.clone()), None),
+        };
+        let (w, h) = match &face {
+            Some(b) => {
+                let k = (180.0 / b.w as f32).min(130.0 / b.h as f32).min(1.0);
+                ((b.w as f32 * k).max(24.0), (b.h as f32 * k).max(24.0))
+            }
+            None => ((self.gfx.shared.measure(&item.label, 13.0, 400, None).0 + 52.0).clamp(90.0, 260.0), 40.0),
+        };
+        let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
+        let (st, monitor) = (&self.st, self.st.monitor);
+        let drawn = self.gfx.offscreen(pw, ph, scale, |p| {
+            let a = p.area();
+            match &face {
+                Some(b) => {
+                    p.image(b, a, 12.0, 1.0);
+                    p.stroke(a, 12.0, 1.0, st.pal.line);
+                }
+                None => {
+                    let mut ui = Ui::new(p, st, crate::ui::Ctx { apps: 0, monitor, w, h });
+                    let c = ui.c;
+                    ui.p.fill(a, 13.0, if c.dark { sheen_core::color::rgb(0x26262b) } else { sheen_core::color::rgb(0xf6f6f8) });
+                    ui.text(&item.label, a.inset(12.0, 0.0), 13.0, 400, c.text);
+                    ui.out = Default::default();
+                }
+            }
+        });
+        let Ok(bgra) = drawn else { return };
+        win::capture(None);
+        self.close(true);
         self.taking = Some(Taking { id, look: Bitmap::new(pw, ph, bgra), size: (w, h), face, at: self.pointer(), when: Instant::now(), speed: 0.0, lean: 0.0 });
         self.aside();
         self.hang();

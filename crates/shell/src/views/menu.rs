@@ -5,9 +5,10 @@ use crate::state::*;
 use crate::ui::*;
 use sheen_compose::painter::Shared;
 use sheen_core::i18n::tr;
+use sheen_core::layout::SnapZone;
 use sheen_core::rect;
 use sheen_core::removal::{self, Remove};
-use sheen_core::stash::StashKind;
+use sheen_core::stash::{StashKind, Transform};
 
 struct Item {
     glyph: char,
@@ -51,6 +52,15 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 // The way to them without a mouse to hover with.
                 v.push(i(g::APPS, tr("All windows"), Act::Windows(id.clone())));
             }
+            if let Some(hwnd) = st.windows_on(id, monitor).first().map(|w| w.hwnd) {
+                v.push(None);
+                for zone in [SnapZone::HalfLeft, SnapZone::HalfRight, SnapZone::TopHalf, SnapZone::BottomHalf, SnapZone::CenterFocus] {
+                    v.push(i(g::WINDOW, &format!("{}: {}", tr("Snap"), tr(zone.label())), Act::Snap(hwnd, zone)));
+                }
+                for d in st.desktops.iter().filter(|d| !d.active) {
+                    v.push(i(g::RIGHT, &format!("{} → {}", tr("Move to desktop"), d.name), Act::MoveToDesktop(hwnd, d.id.clone())));
+                }
+            }
             v.push(None);
             v.push(if t.is_some_and(|t| t.pinned) { i(g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.clone())) } else { i(g::PIN, tr("Pin to the bar"), Act::Pin(id.clone())) });
             v.push(if st.cfg.bar.icons.contains_key(id) { i(g::RESTART, tr("Original icon"), Act::ResetIcon(id.clone())) } else { i(g::PICTURE, tr("Change icon…"), Act::ChooseIcon(id.clone())) });
@@ -91,14 +101,18 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 v = vec![i(g::DOWNLOAD, tr("Update Sheen"), Act::Open(What::Update)), None];
             }
             v.extend([
+                i(g::EDIT, tr("Customize Bar"), Act::Open(What::Customize)),
                 i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))),
                 i(g::APPS, tr("What is on the bar"), Act::Open(What::Settings(Page::Bar))),
-                None,
-                i(g::SPEED, tr("Task Manager"), Act::Url("taskmgr.exe".into())),
-                i(g::RESTART, tr("Restart Explorer"), Act::RestartExplorer),
-                None,
-                i(g::CLOSE, tr("Quit"), Act::Quit),
             ]);
+            if !st.cfg.profiles.is_empty() {
+                v.push(None);
+                for p in &st.cfg.profiles {
+                    let on = st.cfg.active_profile.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&p.name));
+                    v.push(i(if on { g::CHECK } else { g::BRUSH }, &format!("{}: {}", tr("Profiles"), p.name), Act::ApplyProfile(p.name.clone())));
+                }
+            }
+            v.extend([None, i(g::SPEED, tr("Task Manager"), Act::Url("taskmgr.exe".into())), i(g::RESTART, tr("Restart Explorer"), Act::RestartExplorer), None, i(g::CLOSE, tr("Quit"), Act::Quit)]);
             v
         }
         Menu::Power => vec![
@@ -121,12 +135,13 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             let Some(x) = st.stash.items.iter().find(|i| i.id == *id) else {
                 return vec![i(g::CLOSE, tr("Close"), Act::Close)];
             };
-            let mut v = vec![
-                i(g::PASTE, tr("Paste"), Act::Paste(*id)),
-                i(g::COPY, tr("Copy"), Act::StashCopy(*id)),
-                i(if x.pinned { g::UNPIN } else { g::PIN }, if x.pinned { tr("Unpin") } else { tr("Keep") }, Act::StashPin(*id)),
-                None,
-            ];
+            let mut v = vec![i(g::PASTE, tr("Paste"), Act::Paste(*id)), i(g::COPY, tr("Copy"), Act::StashCopy(*id))];
+            if x.sensitive {
+                v.push(i(g::HIDE, if x.revealed { tr("Hide") } else { tr("Reveal") }, Act::StashReveal(*id)));
+            } else {
+                v.push(i(if x.pinned { g::UNPIN } else { g::PIN }, if x.pinned { tr("Unpin") } else { tr("Keep") }, Act::StashPin(*id)));
+            }
+            v.push(None);
             match &x.kind {
                 StashKind::Files(f) => {
                     if let Some(f) = f.first() {
@@ -134,11 +149,37 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                         v.push(i(g::FOLDER, tr("Show in folder"), Act::Reveal(f.clone())));
                     }
                 }
-                StashKind::Text(_) if x.link().is_some() => v.extend(x.link().map(|l| i(g::GLOBE, tr("Open link"), Act::Url(l.into())))),
+                StashKind::Text(_) | StashKind::Code { .. } => {
+                    if let Some(l) = x.link() {
+                        v.push(i(g::GLOBE, tr("Open link"), Act::Url(l.into())));
+                    }
+                    for (t, lbl) in [
+                        (Transform::PlainText, tr("Plain text")),
+                        (Transform::TrimFlatten, tr("Trim & flatten")),
+                        (Transform::PrettyJson, tr("Pretty JSON")),
+                        (Transform::ExtractUrls, tr("Extract URLs")),
+                        (Transform::UpperLower, tr("Toggle case")),
+                    ] {
+                        v.push(i(g::EDIT, lbl, Act::PasteTransform(*id, t)));
+                    }
+                }
                 StashKind::Image(p) => {
                     v.extend([i(g::WINDOW, tr("Open"), Act::Url(p.clone())), i(g::EDIT, tr("Draw on it"), Act::Edit(p.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone()))])
                 }
-                _ => {}
+            }
+            if !x.sensitive {
+                v.push(None);
+                let mut folders = st.stash.folders();
+                for preset in ["Work", "Code", "Links"] {
+                    if !folders.iter().any(|f| f == preset) {
+                        folders.push(preset.into());
+                    }
+                }
+                for folder in folders.into_iter().take(4) {
+                    let active = x.folder.as_deref() == Some(folder.as_str());
+                    let next = if active { None } else { Some(folder.clone()) };
+                    v.push(i(if active { g::CHECK } else { g::FOLDER }, &format!("{}: {folder}", tr("Pin folder")), Act::StashFolder(*id, next)));
+                }
             }
             if v.last().is_some_and(|l| l.is_some()) {
                 v.push(None);
@@ -158,9 +199,9 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> (f32, f32) {
 
 pub fn draw(ui: &mut Ui, m: &Menu) {
     ui.read(match m {
-        Menu::App(_) => topic::APPS | topic::ICONS | topic::VIEW,
+        Menu::App(_) => topic::APPS | topic::ICONS | topic::VIEW | topic::DESKTOPS,
         Menu::StartApp(_) => topic::SEARCH | topic::APPS | topic::ICONS | topic::VIEW,
-        Menu::Bar => topic::UPDATE | topic::VIEW,
+        Menu::Bar => topic::UPDATE | topic::VIEW | topic::CUSTOMIZE,
         Menu::Tray(_, _) => topic::TRAY | topic::VIEW,
         Menu::Stash(_) => topic::LISTS | topic::VIEW,
         _ => topic::VIEW | topic::APPS,

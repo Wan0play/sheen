@@ -625,3 +625,145 @@ fn glance_wrap_lines_handles_consecutive_spaces_and_expanded_tabs() {
         assert!(!mb.is_empty());
     }
 }
+
+#[test]
+fn dual_pane_split_view_navigation_tab_switch_and_cross_pane_ops() {
+    let mut r = Rig::new();
+    r.frame();
+    r.f.asks();
+
+    // F3 toggles dual-pane split view and lists right pane
+    r.key(Key::F(3));
+    assert!(r.f.right.is_some());
+    assert!(r.f.kept.split);
+    assert_eq!(r.f.active_pane, 0);
+    r.list(&[("b10.txt", false, 5), ("b2.txt", false, 9), ("sub", true, 0), ("a.png", false, 7)]);
+
+    // Tab switches active pane to right, navigate right pane independently to E:\dest
+    r.key(Key::Tab);
+    assert_eq!(r.f.active_pane, 1);
+    r.f.go(Place::Folder("E:\\dest".into()), r.i.now);
+    r.list(&[("existing.txt", false, 10)]);
+    assert_eq!(r.f.tabs[0].place, Place::Folder("E:\\a".into()));
+    assert_eq!(r.f.right.as_ref().unwrap().place, Place::Folder("E:\\dest".into()));
+
+    // Drop target over left pane vs right pane resolves independently
+    let l = r.f.layout(SIZE);
+    assert_eq!(r.f.target(l.left_list.cx(), l.left_list.bottom() - 20.0, SIZE), Some("E:\\a".into()));
+    assert_eq!(r.f.target(l.right_list.cx(), l.right_list.bottom() - 20.0, SIZE), Some("E:\\dest".into()));
+
+    // Switch back to left pane via Tab, select a.png, copy to other pane (E:\dest)
+    r.key(Key::Tab);
+    assert_eq!(r.f.active_pane, 0);
+    r.f.pick(1, false, false);
+    assert_eq!(r.chosen(), ["a.png"]);
+    r.f.asks();
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let mut mem = Memory::default();
+    let mut nothing = Nothing;
+    let mut ui = Ui::new(&mut nothing, &r.i, &mut mem, &pal, SIZE);
+    r.f.act(Do::CopyToOther, &mut ui);
+    let asks = r.f.asks();
+    assert!(asks.iter().any(|a| matches!(a, Ask::Op(_, Op::Copy { from, into }) if from == &vec!["E:\\a\\a.png".to_string()] && into == "E:\\dest")));
+
+    // F3 again closes split view
+    r.key(Key::F(3));
+    assert!(r.f.right.is_none());
+    assert!(!r.f.kept.split);
+    assert_eq!(r.f.active_pane, 0);
+}
+
+#[test]
+fn batch_rename_modal_preview_collision_and_undo() {
+    let mut r = Rig::new();
+    r.frame();
+    // Select b2.txt (row 2) and b10.txt (row 3)
+    r.f.pick(2, false, false);
+    r.f.pick(3, true, false);
+    assert_eq!(r.chosen(), ["b2.txt", "b10.txt"]);
+
+    // F2 with multi-selection opens Batch Rename modal
+    r.key(Key::F(2));
+    assert!(r.f.batch_rename.is_some());
+    assert!(r.f.rename.is_none());
+    r.frame();
+
+    // Test collision detection: setting pattern to "same" causes collision -> Apply does nothing
+    r.f.mem.boxes.insert(id(BR_PATTERN), TextBox::new("same"));
+    r.frame();
+    let modal_r = {
+        let (w, h) = ((SIZE.0 - 40.0).min(680.0), (SIZE.1 - 40.0).min(540.0));
+        rect((SIZE.0 - w) / 2.0, (SIZE.1 - h) / 2.0, w, h)
+    };
+    let mut a = modal_r.inset(22.0, 18.0);
+    a.cut_top(30.0 + 8.0 + 32.0 + 8.0 + 32.0 + 8.0 + 32.0 + 10.0);
+    let mut foot = a.cut_bottom(36.0);
+    let apply_btn = foot.cut_right(112.0);
+    r.f.asks();
+    r.click(apply_btn.cx(), apply_btn.cy());
+    assert!(r.f.batch_rename.is_some(), "collision must prevent Apply from closing/emitting op");
+    assert!(r.f.asks().is_empty());
+
+    // Valid pattern "doc_{n}" -> Apply emits Op::RenameBatch
+    r.f.mem.boxes.insert(id(BR_PATTERN), TextBox::new("doc_{n}"));
+    r.frame();
+    r.click(apply_btn.cx(), apply_btn.cy());
+    assert!(r.f.batch_rename.is_none());
+    let asks = r.f.asks();
+    let Some(Ask::Op(op_id, Op::RenameBatch { pairs })) = asks.first() else {
+        panic!("expected Ask::Op(_, Op::RenameBatch), got {asks:?}");
+    };
+    assert_eq!(pairs, &vec![("E:\\a\\b2.txt".into(), "doc_1.txt".into()), ("E:\\a\\b10.txt".into(), "doc_2.txt".into())]);
+
+    // Undo batch rename via Msg::Done + Ctrl+Z
+    let undo_op = Op::RenameBatch { pairs: vec![("E:\\a\\doc_1.txt".into(), "b2.txt".into()), ("E:\\a\\doc_2.txt".into(), "b10.txt".into())] };
+    r.f.hear(Msg::Done { id: *op_id, made: vec!["E:\\a\\doc_1.txt".into(), "E:\\a\\doc_2.txt".into()], undo: Some(undo_op.clone()), error: None }, r.i.now);
+    r.f.asks();
+    r.ctrl(Key::Char('Z'));
+    assert!(matches!(r.f.asks().as_slice(), [Ask::Op(_, op)] if op == &undo_op));
+}
+
+#[test]
+fn inline_checksums_folder_sizes_and_locker_sharing_violation() {
+    let mut r = Rig::new();
+    r.f.kept.pane = true;
+    r.f.pick(1, false, false); // a.png
+    r.frame();
+
+    // Request checksums via context action
+    r.f.asks();
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let mut mem = Memory::default();
+    let mut nothing = Nothing;
+    let mut ui = Ui::new(&mut nothing, &r.i, &mut mem, &pal, SIZE);
+    r.f.act(Do::Checksums("E:\\a\\a.png".into()), &mut ui);
+    assert!(r.f.asks().contains(&Ask::Checksums("E:\\a\\a.png".into())));
+
+    // Receive checksums + compare hash match & mismatch
+    r.f.hear(Msg::Checksums { path: "E:\\a\\a.png".into(), sha256: "deadbeef".into(), sha512: "cafebabe".into() }, r.i.now);
+    r.f.mem.boxes.insert(id(COMPARE_HASH), TextBox::new("DEADBEEF"));
+    r.frame();
+    r.f.mem.boxes.insert(id(COMPARE_HASH), TextBox::new("wrong"));
+    r.frame();
+
+    // Folder-size analyzer: request + receive sizes -> updates subfolder size and draws analyzer
+    r.f.asks();
+    let mut ui2 = Ui::new(&mut nothing, &r.i, &mut mem, &pal, SIZE);
+    r.f.act(Do::FolderSizes("E:\\a".into()), &mut ui2);
+    assert!(r.f.asks().contains(&Ask::FolderSizes("E:\\a".into())));
+    r.f.hear(Msg::FolderSizes { path: "E:\\a".into(), sizes: vec![("sub".into(), 4096), ("a.png".into(), 7)] }, r.i.now);
+    assert_eq!(r.f.t().all.iter().find(|e| e.name == "sub").unwrap().size, 4096);
+    r.frame();
+
+    // Sharing violation on delete automatically queries Ask::Lockers and displays LockerModal
+    r.f.asks();
+    r.key(Key::Delete);
+    let asks = r.f.asks();
+    let Some(Ask::Op(del_id, _)) = asks.first() else { panic!("{asks:?}") };
+    r.f.hear(Msg::Done { id: *del_id, made: vec![], undo: None, error: Some("Sharing violation: file is being used by another process".into()) }, r.i.now);
+    assert!(r.f.asks().contains(&Ask::Lockers("E:\\a\\a.png".into())));
+
+    r.f.hear(Msg::Lockers("E:\\a\\a.png".into(), vec![LockerInfo { pid: 777, name: "notepad.exe".into(), exe: "C:\\Windows\\notepad.exe".into(), kind: "MainWindow".into(), vital: false }]), r.i.now);
+    assert!(r.f.locker_modal.is_some());
+    r.frame();
+}

@@ -3,7 +3,7 @@ use crate::state::*;
 use crate::ui::g;
 use sheen_core::i18n::tr;
 use sheen_core::removal::Remove;
-use sheen_core::{calc, quickadd, search};
+use sheen_core::{calc, quickadd, search, tz};
 
 /// Pages of Windows settings people look for, with words they might type.
 const PAGES: &[(&str, &str, char)] = &[
@@ -101,16 +101,95 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         return vec![];
     }
     let mut v = vec![];
+    if let Some(cmd_raw) = q.strip_prefix('>') {
+        let cmd = cmd_raw.trim();
+        let low = cmd.to_lowercase();
+        let mut has_sleep_in = false;
+        if let Some(rest) = low.strip_prefix("sleep in ") {
+            if let Some(secs) = quickadd::duration(rest.trim()) {
+                has_sleep_in = true;
+                v.push(hit(&format!("Sleep in {}", sheen_core::date::exact(secs)), "> sleep in", IconRef::Glyph(g::MOON), tr("Command"), Act::SleepIn(secs), 1000));
+            }
+        }
+        if let Some(app_q) = cmd.strip_prefix("kill ").or_else(|| cmd.strip_prefix("KILL ")).map(str::trim).filter(|s| !s.is_empty()) {
+            let mut seen_pids = std::collections::HashSet::new();
+            for w in &st.wins {
+                if w.pid <= 4 || w.pid == std::process::id() || !seen_pids.insert(w.pid) {
+                    continue;
+                }
+                let app_id = st.owner.get(&w.hwnd).cloned().unwrap_or_default();
+                let app_name = st.app_name(&app_id);
+                let s = search::score(app_q, &app_name).into_iter().chain(search::score(app_q, &w.title)).max();
+                if let Some(score) = s {
+                    v.push(hit(&format!("Kill {} ({})", app_name, w.pid), &w.title, IconRef::App(app_id), tr("Command"), Act::EndProcess(w.pid), score + 50));
+                }
+            }
+        }
+        let sys_cmds: [(&str, &str, char, Act); 9] = [
+            ("restart explorer", tr("Restart Explorer"), g::RESTART, Act::RestartExplorer),
+            ("empty recycle bin", "Empty Recycle Bin", g::DELETE, Act::EmptyRecycleBin),
+            ("lock", tr("Lock"), g::LOCK, Act::Session(Session::Lock)),
+            ("sleep", tr("Sleep"), g::MOON, Act::Session(Session::Sleep)),
+            ("toggle hdr", "Toggle HDR", g::SCREEN, Act::ToggleHdr),
+            ("toggle dnd", tr("Do not disturb"), g::BELL, Act::ToggleDnd),
+            ("keep awake", tr("Keep awake"), g::SUN, Act::KeepAwake(KeepAwakeMode::Indefinite)),
+            ("restore taskbar", tr("Restore taskbar"), g::APPS, Act::RestoreTaskbar),
+            ("sleep in 30m", "Sleep in 30m", g::MOON, Act::SleepIn(1800)),
+        ];
+        for (alias, label, glyph, act) in sys_cmds {
+            if has_sleep_in && alias == "sleep in 30m" {
+                continue;
+            }
+            let score = if cmd.is_empty() { Some(900) } else { search::score(cmd, alias).into_iter().chain(search::score(cmd, label)).max() };
+            if let Some(s) = score {
+                v.push(hit(label, &format!("> {alias}"), IconRef::Glyph(glyph), tr("Command"), act, s + 40));
+            }
+        }
+        sort(&mut v);
+        return v;
+    }
+    if let Some(ci) = calc::parse_color(q) {
+        let mut h = hit(&ci.hex, &format!("{} · {}", ci.rgb, ci.oklch), IconRef::Swatch(ci.color), tr("Result"), Act::Copy(ci.hex.clone()), 998);
+        h.more = vec![
+            (g::COPY, tr("Copy Hex"), Act::Copy(ci.hex)),
+            (g::COPY, tr("Copy RGB"), Act::Copy(ci.rgb)),
+            (g::COPY, tr("Copy HSL"), Act::Copy(ci.hsl)),
+            (g::COPY, tr("Copy OKLCH"), Act::Copy(ci.oklch)),
+        ];
+        v.push(h);
+    }
+    if let Some(conv) = calc::convert_unit(q) {
+        v.push(hit(&conv.formatted, conv.category, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(conv.formatted.clone()), 995));
+    }
+    if let Some(curr) = calc::convert_currency(q, Some(&calc::default_currency_rates())) {
+        v.push(hit(&curr.formatted, &format!("{} → {}", curr.from, curr.to), IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(curr.formatted.clone()), 995));
+    }
+    if let Some(tz_res) = tz::parse_query(q, sheen_platform::util::now()) {
+        v.push(hit(&tz_res.formatted, &format!("{} → {}", tz_res.from_zone, tz_res.to_zone), IconRef::Glyph(g::CLOCK), tr("Result"), Act::Copy(tz_res.formatted.clone()), 992));
+    }
     if let Some(x) = calc::eval(q) {
         let s = calc::show(x);
         v.push(hit(&s, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(s.replace(' ', "")), 1000));
     }
-    let words: Vec<&str> = q.split_whitespace().collect();
-    if words.len() > 1 && ["timer", "minutnik"].contains(&words[0].to_lowercase().as_str()) {
-        if let Some(s) = quickadd::duration(&words[1..].join(" ")) {
-            v.push(hit(&format!("{} {}", tr("Timer"), sheen_core::date::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
+    let now_minutes = (st.now.rem_euclid(86400) / 60) as u32;
+    if let Some(parsed) = quickadd::parse_quick_time(q, now_minutes.into()) {
+        match parsed.kind {
+            quickadd::QuickTime::Timer { secs, .. } => {
+                v.push(hit(&format!("{} {}", tr("Timer"), sheen_core::date::exact(secs)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(secs), 990));
+            }
+            quickadd::QuickTime::RelativeReminder { secs, text } => {
+                let at = st.now + secs;
+                let title = if text.is_empty() { tr("Reminder").to_string() } else { text };
+                v.push(hit(&title, &sheen_core::date::exact(secs), IconRef::Glyph(g::BELL), tr("Reminder"), Act::AddReminder(title.clone(), at), 990));
+            }
+            quickadd::QuickTime::Alarm { minutes, text, .. } => {
+                let at = st.now + parsed.trigger_in_secs;
+                let title = if text.is_empty() { tr("Alarm").to_string() } else { text };
+                v.push(hit(&title, &st.clock(minutes), IconRef::Glyph(g::BELL), tr("Alarm"), Act::AddReminder(title.clone(), at), 990));
+            }
         }
     }
+    let words: Vec<&str> = q.split_whitespace().collect();
     if let Some((name, url)) = search::shortcut(q) {
         v.push(hit(&format!("{}: {}", name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
     }

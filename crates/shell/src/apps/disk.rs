@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Security::Cryptography::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::System::SystemServices::*;
@@ -538,4 +539,125 @@ pub fn picture(of: &str, px: u32) -> Option<sheen_platform::image::Pixels> {
         },
         None => sheen_platform::apps::preview(of, px as i32),
     }
+}
+
+struct BcryptAlg(BCRYPT_ALG_HANDLE);
+impl Drop for BcryptAlg {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = BCryptCloseAlgorithmProvider(self.0, 0);
+        }
+    }
+}
+struct BcryptHash(BCRYPT_HASH_HANDLE);
+impl Drop for BcryptHash {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = BCryptDestroyHash(self.0);
+        }
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+/// Compute SHA-256 and SHA-512 checksums in a single streaming pass using Windows BCrypt.
+pub fn checksums(path: &str) -> std::result::Result<(String, String), String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(raw::long_path(path)).map_err(|e| e.to_string())?;
+    unsafe {
+        let mut a256 = BCRYPT_ALG_HANDLE::default();
+        let mut a512 = BCRYPT_ALG_HANDLE::default();
+        BCryptOpenAlgorithmProvider(&mut a256, BCRYPT_SHA256_ALGORITHM, None, Default::default()).ok().map_err(|e| e.message())?;
+        let a256 = BcryptAlg(a256);
+        BCryptOpenAlgorithmProvider(&mut a512, BCRYPT_SHA512_ALGORITHM, None, Default::default()).ok().map_err(|e| e.message())?;
+        let a512 = BcryptAlg(a512);
+
+        let mut h256 = BCRYPT_HASH_HANDLE::default();
+        let mut h512 = BCRYPT_HASH_HANDLE::default();
+        BCryptCreateHash(a256.0, &mut h256, None, None, 0).ok().map_err(|e| e.message())?;
+        let h256 = BcryptHash(h256);
+        BCryptCreateHash(a512.0, &mut h512, None, None, 0).ok().map_err(|e| e.message())?;
+        let h512 = BcryptHash(h512);
+
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            BCryptHashData(h256.0, &buf[..n], 0).ok().map_err(|e| e.message())?;
+            BCryptHashData(h512.0, &buf[..n], 0).ok().map_err(|e| e.message())?;
+        }
+        let mut d256 = [0u8; 32];
+        let mut d512 = [0u8; 64];
+        BCryptFinishHash(h256.0, &mut d256, 0).ok().map_err(|e| e.message())?;
+        BCryptFinishHash(h512.0, &mut d512, 0).ok().map_err(|e| e.message())?;
+        Ok((hex_lower(&d256), hex_lower(&d512)))
+    }
+}
+
+fn dir_tree_bytes(dir: &str) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_string()];
+    while let Some(cur) = stack.pop() {
+        let pattern = raw::long_path(&join(&cur, "*"));
+        let mut data = WIN32_FIND_DATAW::default();
+        let h = unsafe { FindFirstFileExW(&HSTRING::from(&pattern), FindExInfoBasic, (&raw mut data).cast(), FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) };
+        let Ok(h) = h else { continue };
+        loop {
+            let name = util::text(&data.cFileName);
+            if name != "." && name != ".." {
+                let attrs = data.dwFileAttributes;
+                if attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+                    if attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+                        stack.push(join(&cur, &name));
+                    }
+                } else {
+                    total = total.saturating_add(((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64));
+                }
+            }
+            if unsafe { FindNextFileW(h, &mut data) }.is_err() {
+                break;
+            }
+        }
+        unsafe {
+            let _ = FindClose(h);
+        }
+    }
+    total
+}
+
+/// Recursive byte subtotal per immediate child folder in `path` via `FindFirstFileExW`.
+pub fn folder_sizes(path: &str) -> Vec<(String, u64)> {
+    let pattern = raw::long_path(&join(path, "*"));
+    let mut data = WIN32_FIND_DATAW::default();
+    let Ok(h) = (unsafe { FindFirstFileExW(&HSTRING::from(&pattern), FindExInfoBasic, (&raw mut data).cast(), FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) }) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    loop {
+        let name = util::text(&data.cFileName);
+        if name != "." && name != ".." {
+            let attrs = data.dwFileAttributes;
+            if attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+                let sz = if attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 { dir_tree_bytes(&join(path, &name)) } else { 0 };
+                out.push((name, sz));
+            }
+        }
+        if unsafe { FindNextFileW(h, &mut data) }.is_err() {
+            break;
+        }
+    }
+    unsafe {
+        let _ = FindClose(h);
+    }
+    out
 }

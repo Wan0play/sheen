@@ -9,6 +9,62 @@ pub struct Color {
     pub a: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Oklab {
+    pub l: f32,
+    pub a: f32,
+    pub b: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Oklch {
+    pub l: f32,
+    pub c: f32,
+    pub h: f32,
+}
+
+#[inline]
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[inline]
+fn oklab_to_linear_srgb(lab: Oklab) -> (f32, f32, f32) {
+    let (ll, la, lb) = (lab.l as f64, lab.a as f64, lab.b as f64);
+    let l_ = ll + 0.3963377774 * la + 0.2158037573 * lb;
+    let m_ = ll - 0.1055613458 * la - 0.0638541728 * lb;
+    let s_ = ll - 0.0894841775 * la - 1.2914855480 * lb;
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+    (
+        (4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s) as f32,
+        (-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s) as f32,
+        (-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s) as f32,
+    )
+}
+
+#[inline]
+fn in_srgb_gamut(r: f32, g: f32, b: f32) -> bool {
+    const EPS: f32 = 1e-4;
+    (-EPS..=1.0 + EPS).contains(&r) && (-EPS..=1.0 + EPS).contains(&g) && (-EPS..=1.0 + EPS).contains(&b)
+}
+
 pub const fn rgb(hex: u32) -> Color {
     Color { r: ((hex >> 16) & 255) as f32 / 255.0, g: ((hex >> 8) & 255) as f32 / 255.0, b: (hex & 255) as f32 / 255.0, a: 1.0 }
 }
@@ -20,12 +76,61 @@ impl Color {
         Color { a, ..self }
     }
     pub fn mix(self, o: Color, t: f32) -> Color {
-        let m = |a: f32, b: f32| a + (b - a) * t;
-        Color { r: m(self.r, o.r), g: m(self.g, o.g), b: m(self.b, o.b), a: m(self.a, o.a) }
+        self.mix_oklab(o, t)
+    }
+    pub fn to_oklab(self) -> Oklab {
+        let lr = srgb_to_linear(self.r) as f64;
+        let lg = srgb_to_linear(self.g) as f64;
+        let lb = srgb_to_linear(self.b) as f64;
+        let l = (0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb).cbrt();
+        let m = (0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb).cbrt();
+        let s = (0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb).cbrt();
+        Oklab {
+            l: (0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s) as f32,
+            a: (1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s) as f32,
+            b: (0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s) as f32,
+        }
+    }
+    pub fn from_oklab(lab: Oklab) -> Color {
+        let l = lab.l.clamp(0.0, 1.0);
+        let (mut r, mut g, mut b) = oklab_to_linear_srgb(Oklab { l, ..lab });
+        if !in_srgb_gamut(r, g, b) {
+            // Preserve lightness and hue by scaling chroma inward to the sRGB gamut boundary.
+            let mut lo = 0.0f32;
+            let mut hi = 1.0f32;
+            for _ in 0..14 {
+                let mid = 0.5 * (lo + hi);
+                let (tr, tg, tb) = oklab_to_linear_srgb(Oklab { l, a: lab.a * mid, b: lab.b * mid });
+                if in_srgb_gamut(tr, tg, tb) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            (r, g, b) = oklab_to_linear_srgb(Oklab { l, a: lab.a * lo, b: lab.b * lo });
+        }
+        Color { r: linear_to_srgb(r), g: linear_to_srgb(g), b: linear_to_srgb(b), a: 1.0 }
+    }
+    pub fn to_oklch(self) -> Oklch {
+        let lab = self.to_oklab();
+        let c = lab.a.hypot(lab.b);
+        let h = if c < 1e-6 { 0.0 } else { lab.b.atan2(lab.a).to_degrees().rem_euclid(360.0) };
+        Oklch { l: lab.l, c, h }
+    }
+    pub fn from_oklch(lch: Oklch) -> Color {
+        let rad = lch.h.to_radians();
+        let c = lch.c.max(0.0);
+        Self::from_oklab(Oklab { l: lch.l, a: c * rad.cos(), b: c * rad.sin() })
+    }
+    pub fn mix_oklab(self, o: Color, t: f32) -> Color {
+        let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+        let a = self.to_oklab();
+        let b = o.to_oklab();
+        let m = |x: f32, y: f32| x + (y - x) * t;
+        Self::from_oklab(Oklab { l: m(a.l, b.l), a: m(a.a, b.a), b: m(a.b, b.b) }).alpha(m(self.a, o.a))
     }
     pub fn luminance(self) -> f32 {
-        let f = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
-        0.2126 * f(self.r) + 0.7152 * f(self.g) + 0.0722 * f(self.b)
+        0.2126 * srgb_to_linear(self.r) + 0.7152 * srgb_to_linear(self.g) + 0.0722 * srgb_to_linear(self.b)
     }
     pub fn contrast(self, o: Color) -> f32 {
         let (a, b) = (self.luminance(), o.luminance());
@@ -72,7 +177,7 @@ impl Color {
     }
 }
 
-/// The hue covering the most of an image, weighted towards colours that read as colours.
+/// The hue covering the most of an image, weighted towards colours that read as colours in OKLCH.
 /// `None` for a grey image.
 pub fn accent(rgba: &[u8]) -> Option<Color> {
     let mut w = [0f32; 36];
@@ -80,42 +185,57 @@ pub fn accent(rgba: &[u8]) -> Option<Color> {
     let mut n = 0f32;
     for p in rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 128) {
         let c = Color { r: p[0] as f32 / 255.0, g: p[1] as f32 / 255.0, b: p[2] as f32 / 255.0, a: 1.0 };
-        let (h, s, l) = c.hsl();
+        let lab = c.to_oklab();
+        let chroma = lab.a.hypot(lab.b);
         n += 1.0;
-        let k = s * (1.0 - (2.0 * l - 1.0).abs()).powf(0.7);
-        if k < 0.06 {
+        let k = chroma * (1.0 - (2.0 * lab.l - 1.0).abs()).powf(0.6);
+        if k < 0.025 {
             continue;
         }
+        let h = lab.b.atan2(lab.a).to_degrees().rem_euclid(360.0);
         let i = (h / 10.0) as usize % 36;
         w[i] += k;
-        sum[i].0 += c.r * k;
-        sum[i].1 += c.g * k;
-        sum[i].2 += c.b * k;
+        sum[i].0 += lab.l * k;
+        sum[i].1 += lab.a * k;
+        sum[i].2 += lab.b * k;
     }
     let smooth = |i: usize| w[i] + 0.6 * (w[(i + 1) % 36] + w[(i + 35) % 36]);
     let i = (0..36).filter(|&i| w[i] > 0.0).max_by(|&a, &b| smooth(a).total_cmp(&smooth(b)))?;
-    if w[i] < n * 0.004 {
+    if w[i] < n * 0.002 {
         return None;
     }
-    let c = Color { r: sum[i].0 / w[i], g: sum[i].1 / w[i], b: sum[i].2 / w[i], a: 1.0 };
+    let c = Color::from_oklab(Oklab { l: sum[i].0 / w[i], a: sum[i].1 / w[i], b: sum[i].2 / w[i] });
     Some(vivid(c))
 }
 
-/// Same hue, in the range where it works as an accent on dark and light glass.
+/// Same perceptual hue, tuned in OKLCH so blues/violets stay rich and yellows stay crisp.
 pub fn vivid(c: Color) -> Color {
-    let (h, s, l) = c.hsl();
-    readable(Color::from_hsl(h, s.clamp(0.55, 0.85), l.clamp(0.58, 0.68)))
+    let lch = c.to_oklch();
+    if lch.c < 0.015 {
+        return readable(c);
+    }
+    // Yellow/warm-lime hues peak naturally at higher perceptual lightness without washing out.
+    let yellow_band = ((lch.h - 95.0).abs() / 40.0).min(1.0);
+    let target_l = lch.l.clamp(0.67 + 0.11 * (1.0 - yellow_band), 0.78 + 0.06 * (1.0 - yellow_band));
+    let target_c = lch.c.clamp(0.14, 0.24);
+    readable(Color::from_oklch(Oklch { l: target_l, c: target_c, h: lch.h }))
 }
-/// Same colour, only lighter where it would be lost on dark glass. A grey one stays grey.
-pub fn readable(mut out: Color) -> Color {
-    // Blues and violets look darker than their lightness says.
-    for _ in 0..8 {
-        if out.contrast(rgb(0x131318)) >= 5.0 {
+/// Same colour, only perceptually lighter in OKLCH where it would be lost on dark glass. A grey one stays grey.
+pub fn readable(out: Color) -> Color {
+    let bg = rgb(0x131318);
+    if out.contrast(bg) >= 5.0 {
+        return out;
+    }
+    let mut lch = out.to_oklch();
+    let mut best = out;
+    for _ in 0..30 {
+        if best.contrast(bg) >= 5.0 {
             break;
         }
-        out = out.mix(Color::WHITE, 0.08);
+        lch.l = (lch.l + 0.035).min(0.99);
+        best = Color::from_oklch(lch);
     }
-    out
+    best
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -175,15 +295,18 @@ impl Palette {
     }
     /// The light at the pointer: white, with a breath of the accent.
     pub fn spark(&self) -> Color {
-        Color::WHITE.mix(self.accent.alpha(1.0), 0.14)
+        Color::WHITE.mix_oklab(self.accent.alpha(1.0), 0.14)
     }
     pub fn new(dark: bool, accent: Color, strength: f32) -> Self {
-        let (h, _, _) = accent.hsl();
+        let lch = accent.to_oklch();
+        let h = lch.h;
+        let tint_c = if lch.c < 0.015 { 0.0 } else { 1.0 };
         let strength = if strength.is_finite() { strength.clamp(0.05, 0.95) } else { 0.5 };
         let on_accent = if accent.contrast(rgb(0x101014)) >= accent.contrast(Color::WHITE) { rgb(0x101014) } else { Color::WHITE };
         if dark {
-            let base = Color::from_hsl(h, 0.16, 0.075);
-            let deep = Color::from_hsl(h, 0.20, 0.055);
+            let base = Color::from_oklch(Oklch { l: 0.155, c: 0.018 * tint_c, h });
+            let deep = Color::from_oklch(Oklch { l: 0.120, c: 0.022 * tint_c, h });
+            let solid = Color::from_oklch(Oklch { l: 0.170, c: 0.012 * tint_c, h });
             Self {
                 dark,
                 text: rgb(0xf6f6f8),
@@ -198,7 +321,7 @@ impl Palette {
                 accent,
                 on_accent,
                 tint: (base.alpha(strength), deep.alpha((strength + 0.08).min(0.97))),
-                solid: Color::from_hsl(h, 0.10, 0.09),
+                solid,
                 rim: Color::WHITE.alpha(0.16),
                 lit: 0.0,
                 good: rgb(0x4ade80),
@@ -208,10 +331,17 @@ impl Palette {
         } else {
             // White glass needs more body than black, or a dark wallpaper makes it look dirty.
             let strength = 1.0 - (1.0 - strength) * 0.62;
-            let base = Color::from_hsl(h, 0.30, 0.97);
+            let base = Color::from_oklch(Oklch { l: 0.975, c: 0.014 * tint_c, h });
+            let deep = Color::from_oklch(Oklch { l: 0.935, c: 0.022 * tint_c, h });
+            let solid = Color::from_oklch(Oklch { l: 0.955, c: 0.010 * tint_c, h });
+            let mut lch_acc = accent.to_oklch();
             let mut accent = accent;
-            while accent.contrast(Color::WHITE) < 4.5 {
-                accent = accent.mix(Color::BLACK, 0.06);
+            for _ in 0..24 {
+                if accent.contrast(Color::WHITE) >= 4.5 {
+                    break;
+                }
+                lch_acc.l = (lch_acc.l - 0.035).max(0.24);
+                accent = Color::from_oklch(lch_acc);
             }
             Self {
                 dark,
@@ -226,8 +356,8 @@ impl Palette {
                 line: Color::BLACK.alpha(0.08),
                 accent,
                 on_accent: Color::WHITE,
-                tint: (base.alpha(strength), base.mix(Color::from_hsl(h, 0.35, 0.9), 0.6).alpha((strength + 0.06).min(0.97))),
-                solid: Color::from_hsl(h, 0.16, 0.95),
+                tint: (base.alpha(strength), deep.alpha((strength + 0.06).min(0.97))),
+                solid,
                 rim: Color::WHITE.alpha(0.7),
                 lit: 0.0,
                 good: rgb(0x16a34a),
@@ -249,11 +379,37 @@ mod tests {
         }
     }
     #[test]
+    fn oklab_and_oklch_round_trip() {
+        for hex in [0x000000, 0xffffff, 0x3b82f6, 0x8b5cf6, 0xfacc15, 0x10b981, 0xef4444, 0x7f7f7f] {
+            let c = rgb(hex);
+            let lab = c.to_oklab();
+            let rt = Color::from_oklab(lab);
+            assert!((c.r - rt.r).abs() < 1e-3 && (c.g - rt.g).abs() < 1e-3 && (c.b - rt.b).abs() < 1e-3, "{hex:06x}: {c:?} vs {rt:?}");
+            let lch = c.to_oklch();
+            let rt2 = Color::from_oklch(lch);
+            assert!((c.r - rt2.r).abs() < 1e-3 && (c.g - rt2.g).abs() < 1e-3 && (c.b - rt2.b).abs() < 1e-3, "{hex:06x}: {c:?} vs {rt2:?}");
+        }
+        let m = rgb(0x3b82f6).mix_oklab(rgb(0xfacc15), 0.5);
+        assert!(m.to_oklch().l > 0.65 && m.r.is_finite());
+    }
+    #[test]
+    fn vivid_keeps_blues_rich_and_yellows_crisp() {
+        let blue = vivid(rgb(0x2563eb));
+        let violet = vivid(rgb(0x7c3aed));
+        let yellow = vivid(rgb(0xfacc15));
+        assert!(blue.to_oklch().c >= 0.12 && blue.contrast(rgb(0x131318)) >= 5.0);
+        assert!(violet.to_oklch().c >= 0.12 && violet.contrast(rgb(0x131318)) >= 5.0);
+        assert!(yellow.to_oklch().c >= 0.12 && yellow.to_oklch().l >= 0.72);
+    }
+    #[test]
     fn a_dull_colour_becomes_readable_and_keeps_its_hue() {
         let c = readable(rgb(0x7b797d));
         assert!(c.contrast(rgb(0x131318)) >= 5.0);
         assert!(c.hsl().1 < 0.1, "grey stays grey");
         assert_eq!(readable(Color::WHITE), Color::WHITE);
+        assert!(readable(Color::BLACK).contrast(rgb(0x131318)) >= 5.0);
+        let light_white_accent = Palette::new(false, Color::WHITE, 0.5);
+        assert!(light_white_accent.accent.contrast(Color::WHITE) >= 4.5);
     }
     #[test]
     fn accent_follows_the_image() {

@@ -7,7 +7,9 @@ use crate::ui::*;
 use sheen_core::config::*;
 use sheen_core::date::minutes;
 use sheen_core::i18n::{plural, tr, tr_ctx};
+use sheen_core::looks;
 use sheen_core::release::Version;
+use sheen_core::search;
 use sheen_core::usage::seats;
 use sheen_core::{rect, Rect};
 use std::rc::Rc;
@@ -17,6 +19,7 @@ pub const H: f32 = 620.0;
 pub const NAV: f32 = 216.0;
 const ROW_PAD: f32 = 16.0;
 const ROW_RADIUS: f32 = 14.0;
+const NAV_SEARCH_H: f32 = 40.0;
 
 fn page(p: Page) -> (char, &'static str) {
     match p {
@@ -35,18 +38,18 @@ fn page(p: Page) -> (char, &'static str) {
 }
 
 fn nav_metrics(avail_h: f32) -> (f32, f32) {
-    let row_h = ((avail_h - 6.0) / Page::ALL.len() as f32).clamp(34.0, 40.0);
+    let row_h = ((avail_h - 6.0) / Page::ALL.len() as f32).clamp(29.0, 38.0);
     let total = Page::ALL.len() as f32 * row_h;
     (row_h, (total - avail_h).max(0.0))
 }
 
 pub fn nav_max_scroll(panel_h: f32) -> f32 {
-    let avail_h = (panel_h - 28.0 - 46.0 - 6.0).max(0.0);
+    let avail_h = (panel_h - 28.0 - 46.0 - NAV_SEARCH_H - 6.0).max(0.0);
     nav_metrics(avail_h).1
 }
 
 pub fn draw(ui: &mut Ui, p: Page) {
-    ui.read(topic::VIEW | topic::UPDATE);
+    ui.read(topic::VIEW | topic::UPDATE | topic::EDIT | topic::CUSTOMIZE | topic::HEALTH);
     let c = ui.c;
     let mut a = ui.p.area();
     let mut nav = a.cut_left(NAV).inset(12.0, 14.0);
@@ -55,6 +58,11 @@ pub fn draw(ui: &mut Ui, p: Page) {
     mark(ui, top.cut_left(22.0).center(20.0, 20.0));
     top.cut_left(10.0);
     ui.text(sheen_core::APP, top, 15.0, 600, c.text);
+
+    let search_r = nav.cut_top(34.0);
+    nav.cut_top(NAV_SEARCH_H - 34.0);
+    ui.field(search_r, Field::SettingsSearch, tr("Search settings..."), Some(g::SEARCH), 12.5);
+
     nav.cut_top(6.0);
     let (row_h, max_nav_scroll) = nav_metrics(nav.h);
     let scroll = ui.st.nav_scroll.get().clamp(0.0, max_nav_scroll);
@@ -93,8 +101,56 @@ pub fn draw(ui: &mut Ui, p: Page) {
     let mut a = a.inset(26.0, 16.0);
     let mut head = a.cut_top(42.0);
     ui.icon_button(head.cut_right(34.0).center(32.0, 32.0), g::CLOSE, tr("Close"), Act::Close);
-    ui.text(page(p).1, head, 20.0, 600, c.text);
+    head.cut_right(6.0);
+    let q_r = head.cut_right(32.0).center(30.0, 30.0);
+    ui.p.fill(q_r, 10.0, c.card);
+    ui.center("?", q_r, 14.0, 600, c.dim);
+    ui.spot(q_r, tr("Shortcuts"), 10.0, Act::Open(What::Shortcuts)).tip = Some(tr("Shortcuts").into());
+
+    let q_search = ui.st.draft(Field::SettingsSearch).trim().to_string();
+    ui.text(if q_search.is_empty() { page(p).1 } else { tr("Search settings...") }, head, 20.0, 600, c.text);
     a.cut_top(8.0);
+
+    if let Some(pr) = &ui.st.pending_revert {
+        let secs = pr.until.saturating_duration_since(std::time::Instant::now()).as_secs().max(1);
+        let mut br = a.cut_top(42.0);
+        a.cut_top(8.0);
+        ui.p.fill(br, 12.0, c.warn.alpha(0.16));
+        ui.p.stroke(br, 12.0, 1.0, c.warn.alpha(0.45));
+        br = br.inset(12.0, 0.0);
+        ui.p.icon(g::INFO, br.cut_left(18.0), 15.0, c.warn);
+        br.cut_left(8.0);
+        let rw = (ui.p.measure(tr("Revert"), 12.0, 600) + 20.0).max(64.0);
+        ui.button(br.cut_right(rw).center(rw, 28.0), None, tr("Revert"), Kind::Normal, Act::RevertChange);
+        br.cut_right(6.0);
+        let kw = (ui.p.measure(tr("Keep"), 12.0, 600) + 20.0).max(64.0);
+        ui.button(br.cut_right(kw).center(kw, 28.0), None, tr("Keep"), Kind::Primary, Act::ConfirmChange);
+        br.cut_right(8.0);
+        ui.text(&format!("{} ({secs}s)", tr("Keep these changes?")), br, 13.0, 600, c.text);
+    }
+
+    if let Some((tip_id, tip_text)) = ui.st.active_tip.as_ref().filter(|(id, _)| id == "customize_bar") {
+        let mut tr_r = a.cut_top(34.0);
+        a.cut_top(8.0);
+        ui.p.fill(tr_r, 10.0, c.accent.alpha(0.14));
+        tr_r = tr_r.inset(10.0, 0.0);
+        ui.p.icon(g::INFO, tr_r.cut_left(16.0), 14.0, c.accent);
+        tr_r.cut_left(8.0);
+        ui.icon_button(tr_r.cut_right(26.0).center(24.0, 24.0), g::CLOSE, tr("Dismiss"), Act::DismissTip(tip_id.clone()));
+        tr_r.cut_right(6.0);
+        let no_tips = tr("Don't show tips");
+        let ntw = (ui.p.measure(no_tips, 11.5, 600) + 18.0).max(90.0);
+        ui.button(tr_r.cut_right(ntw).center(ntw, 24.0), None, no_tips, Kind::Normal, Act::DisableAllTips);
+        tr_r.cut_right(8.0);
+        ui.text(tip_text, tr_r, 12.0, 500, c.text);
+    }
+
+    if !q_search.is_empty() {
+        let hits = search_settings(&q_search);
+        ui.out.body = Some((a, hits.len().max(1) as f32 * 60.0 + 12.0));
+        return;
+    }
+
     // Compute total body height in a single lightweight pass without building row widgets.
     let mut sizer = Sizer { ui, w: a.w, h: 0.0 };
     rows(&mut sizer, p);
@@ -102,8 +158,124 @@ pub fn draw(ui: &mut Ui, p: Page) {
 }
 
 pub fn body(ui: &mut Ui, p: Page) {
+    ui.read(topic::VIEW | topic::EDIT | topic::CUSTOMIZE | topic::HEALTH);
+    let q_search = ui.st.draft(Field::SettingsSearch).trim().to_string();
     let a = ui.p.area();
+    if !q_search.is_empty() {
+        draw_search_results(ui, a, &q_search);
+        return;
+    }
     rows(&mut List { ui, a }, p);
+}
+
+fn search_index() -> Vec<(Page, &'static str, &'static str, &'static str)> {
+    vec![
+        (Page::General, tr("Language"), "", "language polski english auto"),
+        (Page::General, tr("What to call you"), "", "name user greeting"),
+        (Page::General, tr("Size"), "", "scale dpi size small normal large"),
+        (Page::General, tr("Clock"), "", "clock 24h 12h time"),
+        (Page::General, tr("Week starts on Monday"), "", "week monday sunday calendar"),
+        (Page::General, tr("Start with Windows"), "", "autostart boot login startup"),
+        (Page::General, tr("Replace the taskbar"), "", "taskbar windows shell"),
+        (Page::General, tr("Open all folders in Files"), "", "files explorer folders"),
+        (Page::General, tr("Choose files in Files"), "", "files dialog upload picker"),
+        (Page::General, tr("Step aside for games"), "", "games fullscreen"),
+        (Page::General, tr("Profiles"), "", "profile auto-switch battery ac monitor"),
+        (Page::General, tr("Shell Health & Recovery"), "", "backup export import restore taskbar explorer icon cache tour"),
+        (Page::Look, tr("Looks gallery"), "", "preset theme smoked frosted oled liquid"),
+        (Page::Look, tr("Theme"), "", "dark light auto theme"),
+        (Page::Look, tr("Background"), "", "glass live mixed wallpaper solid"),
+        (Page::Look, tr("Tint"), "", "tint opacity glass color"),
+        (Page::Look, tr_ctx("Light|glass", "Light"), "", "light reflection sheen"),
+        (Page::Look, tr("Accent"), "", "accent color swatch"),
+        (Page::Look, tr("Typeface"), "", "font typeface segoe"),
+        (Page::Look, tr("Character"), "", "motion springy calm animation"),
+        (Page::Look, tr("Speed"), "", "motion speed relaxed snappy"),
+        (Page::Look, tr("Colour from the album cover"), "", "album cover music tint"),
+        (Page::Bar, tr("Customize Bar"), "", "customize drag add remove islands layout"),
+        (Page::Bar, tr("Place on the screen"), "", "edge top bottom position"),
+        (Page::Bar, tr("On every screen"), "", "monitors screens multi-monitor"),
+        (Page::Bar, tr("Floating panels"), "", "floating panels popover"),
+        (Page::Bar, tr("Hide by itself"), "", "autohide hide bar edge"),
+        (Page::Bar, tr("Keep space for the bar"), "", "reserve space workarea"),
+        (Page::Bar, tr("Tray icons"), "", "tray icons notification area"),
+        (Page::Bar, tr("Middle-click to close an app"), "", "middle click close app"),
+        (Page::Bar, tr("Scroll & middle-click gestures on the bar"), "", "scroll wheel middle click gestures volume brightness"),
+        (Page::Bar, tr("App icon size"), "", "icon size pixels"),
+        (Page::Bar, tr("Magnify icons"), "", "magnify zoom dock"),
+        (Page::Home, tr("Music"), "", "media player home"),
+        (Page::Home, tr("Timer and focus"), "", "timer focus countdown"),
+        (Page::Home, tr("Stash"), "", "clipboard stash home"),
+        (Page::Home, tr("To do"), "", "todo tasks home"),
+        (Page::Home, tr("Notifications"), "", "notifications home"),
+        (Page::Home, tr("Calendar"), "", "calendar agenda home"),
+        (Page::Home, tr("Length"), "", "focus minutes duration"),
+        (Page::Search, tr("Search the web with"), "", "search engine google duckduckgo bing brave"),
+        (Page::Search, tr("Find files"), "", "search files index"),
+        (Page::Search, tr("Show recent files"), "", "recent files start"),
+        (Page::Search, tr("Show all apps"), "", "all apps start"),
+        (Page::Alerts, tr("Do not disturb"), "", "dnd quiet alerts notifications"),
+        (Page::Alerts, tr("Show in the pill"), "", "pill toast alerts"),
+        (Page::Alerts, tr("Offer login codes"), "", "2fa otp codes"),
+        (Page::Alerts, tr("Screenshots"), "", "screenshot pill drag"),
+        (Page::Alerts, tr("Agents"), "", "t3 code agents"),
+        (Page::Keys, tr("Windows key"), "", "win key start shortcut"),
+        (Page::Keys, "Alt+Tab", "", "alt tab switcher"),
+        (Page::Keys, tr("Volume keys"), "", "volume media keys"),
+        (Page::Keys, "Win+V", "", "clipboard shortcut"),
+        (Page::Keys, "Win+E", "", "files shortcut"),
+        (Page::Keys, "Ctrl+Shift+Esc", "", "task manager shortcut"),
+        (Page::Keys, tr("Shortcuts"), "", "rebind hotkey record reset"),
+        (Page::Ai, tr("Where the numbers come from"), "", "claude codex gemini antigravity t3"),
+        (Page::Ai, tr("How much to show"), "", "ai rings numbers names"),
+        (Page::Ai, tr("Tell me about my limits"), "", "ai warn notifications"),
+        (Page::Feeds, tr("Town"), "", "weather city town detect open-meteo"),
+        (Page::Feeds, tr("Detect my city"), "", "geolocation city weather"),
+        (Page::Feeds, tr("Units"), "", "celsius fahrenheit units"),
+        (Page::Feeds, tr("Calendars"), "", "ics calendar url feed"),
+        (Page::Feeds, "GitHub", "", "github contributions username"),
+        (Page::Privacy, tr("Remember what I copy"), "", "clipboard privacy history"),
+        (Page::Privacy, tr("Your data"), "", "data folder local"),
+        (Page::About, tr("Look for new versions"), "", "updates github version"),
+        (Page::About, tr("Quit"), "", "quit exit taskbar"),
+    ]
+}
+
+fn search_settings(q: &str) -> Vec<(Page, &'static str, &'static str, i32)> {
+    let mut hits: Vec<_> = search_index()
+        .into_iter()
+        .filter_map(|(pg, title, sub, kw)| {
+            let p_name = page(pg).1;
+            let s = search::score(q, title).into_iter().chain(search::score(q, p_name)).chain(search::score(q, kw)).max()?;
+            Some((pg, title, sub, s))
+        })
+        .collect();
+    hits.sort_by_key(|a| std::cmp::Reverse(a.3));
+    hits
+}
+
+fn draw_search_results(ui: &mut Ui, mut a: Rect, q: &str) {
+    let c = ui.c;
+    let hits = search_settings(q);
+    if hits.is_empty() {
+        ui.empty(a, g::SEARCH, tr("Nothing found"), q);
+        return;
+    }
+    for (pg, title, _sub, _) in hits {
+        let r = a.cut_top(58.0).inset(0.0, 3.0);
+        if ui.p.sees(r) {
+            ui.p.fill(r, ROW_RADIUS, c.card);
+            let mut q = r.inset(ROW_PAD, 0.0);
+            let badge = page(pg).1;
+            let bw = (ui.p.measure(badge, 11.5, 600) + 18.0).min(160.0);
+            let br = q.cut_right(bw).center(bw, 26.0);
+            ui.p.fill(br, 9.0, c.track);
+            ui.center(badge, br.inset(6.0, 0.0), 11.5, 600, c.dim);
+            q.cut_right(10.0);
+            ui.text(title, q, 13.5, 500, c.text);
+        }
+        ui.spot(r, title, ROW_RADIUS, Act::JumpSetting(pg, title.to_string())).detail = page(pg).1.into();
+    }
 }
 
 fn card_h(sub: &str) -> f32 {
@@ -119,6 +291,7 @@ trait Sink<'a, 'p: 'a> {
     fn st(&self) -> &State;
     fn w(&self) -> f32;
     fn section(&mut self, s: &str);
+    fn block(&mut self, h: f32, paint: impl FnOnce(&mut Ui, Rect));
     fn row(&mut self, title: &str, sub: &str, ctl: f32, paint: impl FnOnce(&mut Ui, Rect));
     fn toggle(&mut self, title: &str, sub: &str, on: bool, f: fn(&mut Config));
     fn switch(&mut self, title: &str, sub: &str, on: bool, act: impl FnOnce() -> Act);
@@ -146,6 +319,9 @@ impl<'a, 'p: 'a> Sink<'a, 'p> for Sizer<'_, 'a, 'p> {
     }
     fn section(&mut self, _: &str) {
         self.h += 8.0 + 28.0;
+    }
+    fn block(&mut self, h: f32, _: impl FnOnce(&mut Ui, Rect)) {
+        self.h += h;
     }
     fn row(&mut self, _: &str, sub: &str, _: f32, _: impl FnOnce(&mut Ui, Rect)) {
         self.h += card_h(sub);
@@ -213,6 +389,10 @@ impl<'a, 'p: 'a> Sink<'a, 'p> for List<'_, 'a, 'p> {
         if self.ui.p.sees(r) {
             self.ui.text(s, r.inset(4.0, 0.0), 12.5, 600, self.ui.c.dim);
         }
+    }
+    fn block(&mut self, h: f32, paint: impl FnOnce(&mut Ui, Rect)) {
+        let r = self.a.cut_top(h);
+        paint(self.ui, r);
     }
     fn row(&mut self, title: &str, sub: &str, ctl: f32, paint: impl FnOnce(&mut Ui, Rect)) {
         let (r, seen) = self.card_seen(title, sub, ctl);
@@ -314,6 +494,36 @@ pub fn island_name(i: Island) -> &'static str {
     }
 }
 
+fn next_trigger(t: Option<&ProfileTrigger>) -> Option<ProfileTrigger> {
+    match t {
+        None => Some(ProfileTrigger::OnBattery),
+        Some(ProfileTrigger::OnBattery) => Some(ProfileTrigger::OnAc),
+        Some(ProfileTrigger::OnAc) => Some(ProfileTrigger::MultiMonitor),
+        Some(ProfileTrigger::MultiMonitor) => Some(ProfileTrigger::SingleMonitor),
+        Some(ProfileTrigger::SingleMonitor) | Some(ProfileTrigger::App(_)) => None,
+    }
+}
+
+fn trigger_label(t: Option<&ProfileTrigger>) -> String {
+    match t {
+        None => tr("Off").into(),
+        Some(ProfileTrigger::OnBattery) => tr("On battery").into(),
+        Some(ProfileTrigger::OnAc) => tr("Plugged in").into(),
+        Some(ProfileTrigger::MultiMonitor) => "Multi-monitor".into(),
+        Some(ProfileTrigger::SingleMonitor) => "Single-monitor".into(),
+        Some(ProfileTrigger::App(a)) => a.clone(),
+    }
+}
+
+fn ai_badge(s: AiProviderStatus) -> (&'static str, bool) {
+    match s {
+        AiProviderStatus::Connected => (tr("Connected"), true),
+        AiProviderStatus::NeedsSignIn => (tr("Needs sign-in"), false),
+        AiProviderStatus::NotInstalled => (tr("Not installed"), false),
+        AiProviderStatus::Offline => (tr("Offline"), false),
+    }
+}
+
 fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
     l.ui().read(topic::VIEW);
     let cfg = l.st().cfg.clone();
@@ -334,9 +544,86 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.toggle(tr("Open all folders in Files"), tr("Also from other programs, as long as this runs"), cfg.general.folders, |c| c.general.folders ^= true);
             l.toggle(tr("Choose files in Files"), tr("When a browser or another program asks for a file"), cfg.general.uploads, |c| c.general.uploads ^= true);
             l.toggle(tr("Step aside for games"), tr("Hides everything while a game is full screen; the Windows key brings it back"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
+
+            l.section(tr("Profiles"));
+            l.field(tr("Save profile"), "", Field::ProfileName, tr("Profiles"));
+            for (idx, prof) in cfg.profiles.iter().enumerate() {
+                let name_row = prof.name.clone();
+                let name = prof.name.clone();
+                let active = cfg.active_profile.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&name));
+                let trig_lbl = format!("{}: {}", tr("Auto-switch"), trigger_label(prof.trigger.as_ref()));
+                let next_trig = next_trigger(prof.trigger.as_ref());
+                l.row(&name_row, &trig_lbl, 250.0, move |ui, q| {
+                    let del_w = (ui.p.measure(tr("Delete profile"), 12.0, 600) + 20.0).min(110.0);
+                    ui.button(rect(q.right() - del_w, q.cy() - 15.0, del_w, 30.0), None, tr("Delete profile"), Kind::Normal, Act::DeleteProfile(name.clone()));
+                    let trig_w = 88.0;
+                    let trig_x = q.right() - del_w - 6.0 - trig_w;
+                    ui.button(
+                        rect(trig_x, q.cy() - 15.0, trig_w, 30.0),
+                        None,
+                        tr("Auto-switch"),
+                        Kind::Normal,
+                        Act::Set(Rc::new(move |c| {
+                            if let Some(p) = c.profiles.get_mut(idx) {
+                                p.trigger = next_trig.clone();
+                            }
+                        })),
+                    );
+                    let app_w = 64.0;
+                    ui.button(rect(trig_x - 6.0 - app_w, q.cy() - 15.0, app_w, 30.0), None, tr("Apply"), if active { Kind::Primary } else { Kind::Normal }, Act::ApplyProfile(name));
+                });
+            }
+
+            l.section(tr("Shell Health & Recovery"));
+            l.button(tr("Export backup"), "", tr("Export backup"), || Act::ExportBackup);
+            l.button(tr("Import backup"), "", tr("Import backup"), || Act::ImportBackup);
+            l.button(tr("Restore taskbar"), tr("The Windows taskbar comes back at once"), tr("Restore taskbar"), || Act::RestoreTaskbar);
+            l.button(tr("Restart Explorer"), "", tr("Restart Explorer"), || Act::RestartExplorer);
+            l.button(tr("Clear icon cache"), "", tr("Clear icon cache"), || Act::ClearIconCache);
+            l.button(tr("Re-run welcome tour"), "", tr("Re-run welcome tour"), || Act::RerunTour);
         }
         Page::Look => {
             l.ui().read(topic::EDIT);
+            l.section(tr("Looks gallery"));
+            let cur_look = cfg.look.clone();
+            let fallback_accent = l.st().accent;
+            l.block(176.0, move |ui, mut area| {
+                if !ui.p.sees(area) {
+                    return;
+                }
+                let c = ui.c;
+                for (row_idx, chunk) in looks::PRESETS.chunks(3).enumerate() {
+                    let row_r = area.cut_top(82.0);
+                    if row_idx == 0 {
+                        area.cut_top(10.0);
+                    }
+                    for (col_idx, (preset, card)) in chunk.iter().zip(row_r.columns(3, 10.0)).enumerate() {
+                        let idx = row_idx * 3 + col_idx;
+                        let mut expected = cur_look.clone();
+                        looks::apply_preset(&mut expected, preset);
+                        let active = expected == cur_look;
+                        ui.p.fill(card, 13.0, c.card);
+                        if active {
+                            ui.p.stroke(card, 13.0, 1.8, c.accent);
+                        }
+                        let mut inner = card.inset(10.0, 9.0);
+                        let preview = inner.cut_top(38.0);
+                        let dark_p = preset.theme != Theme::Light;
+                        let acc = sheen_core::color::Color::parse(preset.accent).unwrap_or(fallback_accent);
+                        let pal = sheen_core::color::Palette::new(dark_p, acc, preset.tint).lit(preset.light);
+                        ui.p.fill_gradient(preview, 8.0, &[(0.0, pal.tint.0), (1.0, pal.tint.1)], false);
+                        ui.p.stroke(preview, 8.0, 1.0, pal.rim);
+                        let mini_pill = preview.center(46.0, 14.0);
+                        ui.p.fill(mini_pill, 7.0, pal.card);
+                        ui.p.circle(mini_pill.x + 8.0, mini_pill.cy(), 3.0, pal.accent);
+                        ui.p.fill(rect(mini_pill.x + 15.0, mini_pill.cy() - 1.5, 22.0, 3.0), 1.5, pal.text.alpha(0.7));
+                        inner.cut_top(6.0);
+                        ui.center(tr(preset.name), inner, 12.0, if active { 600 } else { 400 }, if active { c.text } else { c.dim });
+                        ui.spot(card, tr(preset.name), 13.0, Act::ApplyLookPreset(idx));
+                    }
+                }
+            });
+
             l.section(tr("Glass"));
             l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
             l.pick(
@@ -366,7 +653,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             }
         }
         Page::Bar => {
-            l.ui().read(topic::ICONS);
+            l.ui().read(topic::ICONS | topic::CUSTOMIZE);
             l.section(tr("Position"));
             l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top));
             l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
@@ -389,7 +676,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
             }
             l.section(tr("Islands"));
-            l.note(tr("Drag islands along the bar to arrange them."));
+            l.button(tr("Customize Bar"), tr("Drag islands along the bar to arrange them."), tr("Customize Bar"), || Act::Open(What::Customize));
             l.button(tr("Tray icons"), "", tr("Choose"), || Act::Open(What::Quick(Quick::Tray)));
             for i in Island::ALL.iter().copied().filter(|i| !i.fixed() && *i != Island::Tray) {
                 let on = cfg.bar.order.contains(&i);
@@ -400,6 +687,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             }
             l.section(tr("Apps"));
             l.toggle(tr("Middle-click to close an app"), tr("Closes all its windows instead of opening a new one"), cfg.bar.middle_click_closes, |c| c.bar.middle_click_closes ^= true);
+            l.toggle(tr("Scroll & middle-click gestures on the bar"), "", cfg.bar.bar_gestures, |c| c.bar.bar_gestures ^= true);
             let icon_size = cfg.bar.icon_size;
             l.row(tr("App icon size"), "", 250.0, |ui, q| {
                 let slider = rect(q.right() - 198.0, q.cy() - 14.0, 132.0, 28.0);
@@ -464,6 +752,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.button(tr("Windows shows its own banners too"), tr("You can switch them off there"), tr("Open settings"), || Act::Url("ms-settings:notifications".into()));
         }
         Page::Keys => {
+            l.ui().read(topic::CUSTOMIZE);
             l.section(tr("Taken over from Windows"));
             l.toggle(tr("Windows key"), tr("Start, Win+1–9, Win+A, Win+B, Win+S"), cfg.general.win_key, |c| c.general.win_key ^= true);
             l.toggle("Alt+Tab", tr("Live window switcher; type to filter, Del closes"), cfg.general.alt_tab, |c| c.general.alt_tab ^= true);
@@ -481,53 +770,92 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 l.switch(tr("Our Task Manager everywhere"), tr("From Ctrl+Alt+Del and other programs too; needs an administrator"), tasks_everywhere, move || Act::TasksEverywhere(!tasks_everywhere));
             }
             l.section(tr("All shortcuts"));
-            for (k, t) in [
-                ("Win", tr("Start and search")),
-                ("Win + 1…9", tr("Open or switch to an app on the bar")),
-                ("Win + Shift + 1…9", tr("New window of that app")),
-                ("Win + A", tr("Quick settings")),
-                ("Win + B", tr("Apps in the background")),
-                ("Win + V", tr("What you copied")),
-                ("Win + E", tr("Files")),
-                ("Ctrl + Shift + Esc", tr("Task Manager")),
-                ("Alt + Tab", tr("Switch windows")),
-                ("Ctrl + ↵", tr("Open a result as administrator")),
-                ("Esc", tr("Close")),
-            ] {
-                l.row(t, "", 190.0, |ui, q| {
-                    let w = ui.p.measure(k, 12.5, 600) + 20.0;
-                    let r = rect(q.right() - w, q.cy() - 13.0, w, 26.0);
-                    ui.p.fill(r, 8.0, ui.c.track);
-                    ui.center(k, r, 12.5, 600, ui.c.dim);
+            let conflicts = cfg.hotkeys.conflicts();
+            let recording = l.st().recording_hotkey.clone();
+            let labels = [
+                ("start", tr("Start and search")),
+                ("switcher", tr("Switch windows")),
+                ("clipboard", tr("What you copied")),
+                ("files", tr("Files")),
+                ("tasks", tr("Task Manager")),
+                ("quick", tr("Quick settings")),
+                ("home", tr("Home panel")),
+                ("search", tr("Search")),
+                ("shortcuts", tr("Shortcuts")),
+                ("mic_mute", tr("Mute mic")),
+                ("snap_left", tr("Left half")),
+                ("snap_right", tr("Right half")),
+                ("snap_up", tr("Top half")),
+                ("snap_down", tr("Bottom half")),
+            ];
+            for (slot, val) in cfg.hotkeys.entries() {
+                let title = labels.iter().find(|x| x.0 == slot).map_or(slot, |x| x.1);
+                let has_conflict = conflicts.iter().any(|(a, b, _)| *a == slot || *b == slot);
+                let is_rec = recording.as_deref() == Some(slot);
+                let cap = if is_rec { tr("Press shortcut...").to_string() } else { val.to_string() };
+                let sub = if has_conflict { tr("Shortcut conflict") } else { "" };
+                let slot_owned = slot.to_string();
+                l.row(title, sub, 200.0, move |ui, q| {
+                    if has_conflict {
+                        let cw = ui.p.measure(tr("Shortcut conflict"), 11.0, 600) + 14.0;
+                        let cr = rect(q.right() - 180.0 - cw, q.cy() - 11.0, cw, 22.0);
+                        ui.p.fill(cr, 7.0, ui.c.warn.alpha(0.2));
+                        ui.center(tr("Shortcut conflict"), cr, 11.0, 600, ui.c.warn);
+                    }
+                    let w = (ui.p.measure(&cap, 12.5, 600) + 22.0).max(80.0);
+                    let r = rect(q.right() - w, q.cy() - 14.0, w, 28.0);
+                    ui.p.fill(r, 8.0, if is_rec { ui.c.accent } else { ui.c.track });
+                    ui.center(&cap, r, 12.5, 600, if is_rec { ui.c.on_accent } else { ui.c.text });
+                    ui.spot(r, title, 8.0, Act::RecordHotkey(if is_rec { None } else { Some(slot_owned) }));
                 });
             }
+            l.button(tr("Shortcuts"), "", tr("Reset shortcuts"), || Act::ResetHotkeys);
             l.note(tr("While a window that runs as administrator is in front, Windows keeps these keys to itself."));
         }
         Page::Ai => {
-            l.ui().read(topic::LIMITS | topic::EDIT);
+            l.ui().read(topic::LIMITS | topic::EDIT | topic::HEALTH);
+            let ai_st = l.st().ai_status.clone();
             l.section(tr("Where the numbers come from"));
-            match l.st().found.t3 {
-                Some(n) => {
-                    let sub = format!("{} {}", tr("Found:"), plural(n as u64, "account with limits", "accounts with limits", ["konto z limitami", "konta z limitami", "kont z limitami"]));
-                    l.toggle("T3 Code", &sub, cfg.ai.t3, |c| c.ai.t3 ^= true)
-                }
-                None => {
-                    l.row("T3 Code", tr("Not on this PC. It knows the limits of all accounts you use in it"), 0.0, |_, _| {});
+            {
+                let (badge, ok) = ai_badge(ai_st.t3);
+                let sub = match l.st().found.t3 {
+                    Some(n) => format!("{badge} · {} {}", tr("Found:"), plural(n as u64, "account with limits", "accounts with limits", ["konto z limitami", "konta z limitami", "kont z limitami"])),
+                    None => format!("{badge} · {}", tr("Not on this PC. It knows the limits of all accounts you use in it")),
+                };
+                if l.st().found.t3.is_some() {
+                    l.toggle("T3 Code", &sub, cfg.ai.t3, |c| c.ai.t3 ^= true);
+                } else {
+                    l.row("T3 Code", &sub, 110.0, move |ui, q| {
+                        let bw = (ui.p.measure(badge, 11.5, 600) + 16.0).min(110.0);
+                        let br = rect(q.right() - bw, q.cy() - 12.0, bw, 24.0);
+                        ui.p.fill(br, 8.0, if ok { ui.c.good.alpha(0.2) } else { ui.c.track });
+                        ui.center(badge, br, 11.5, 600, if ok { ui.c.good } else { ui.c.dim });
+                    });
                 }
             }
-            if l.st().claude_ready {
-                l.row("Claude Code", tr("Connected: limits update while you use it"), 0.0, |_, _| {});
-            } else {
-                l.button("Claude Code", tr("Reads your limits from its status line, never your account"), tr("Connect"), || Act::ClaudeSetup);
+            {
+                let (badge, ok) = ai_badge(ai_st.claude);
+                if l.st().claude_ready {
+                    l.row("Claude Code", &format!("{badge} · {}", tr("Connected: limits update while you use it")), 110.0, move |ui, q| {
+                        let bw = (ui.p.measure(badge, 11.5, 600) + 16.0).min(110.0);
+                        let br = rect(q.right() - bw, q.cy() - 12.0, bw, 24.0);
+                        ui.p.fill(br, 8.0, if ok { ui.c.good.alpha(0.2) } else { ui.c.warn.alpha(0.2) });
+                        ui.center(badge, br, 11.5, 600, if ok { ui.c.good } else { ui.c.warn });
+                    });
+                } else {
+                    l.button("Claude Code", &format!("{badge} · {}", tr("Reads your limits from its status line, never your account")), tr("Connect"), || Act::ClaudeSetup);
+                }
             }
+            let (agy_badge, _) = ai_badge(ai_st.antigravity);
             let sub = match l.st().found.antigravity {
-                _ if !cfg.ai.antigravity => tr("Asks the command line tool of Antigravity").to_string(),
-                None => tr("Needs agy, the command line tool of Antigravity").to_string(),
-                Some(0) => tr("No limits in there").to_string(),
-                Some(n) => plural(n as u64, "account with limits", "accounts with limits", ["konto z limitami", "konta z limitami", "kont z limitami"]),
+                _ if !cfg.ai.antigravity => format!("{agy_badge} · {}", tr("Asks the command line tool of Antigravity")),
+                None => format!("{agy_badge} · {}", tr("Needs agy, the command line tool of Antigravity")),
+                Some(0) => format!("{agy_badge} · {}", tr("No limits in there")),
+                Some(n) => format!("{agy_badge} · {}", plural(n as u64, "account with limits", "accounts with limits", ["konto z limitami", "konta z limitami", "kont z limitami"])),
             };
             l.toggle("Gemini, Antigravity", &sub, cfg.ai.antigravity, |c| c.ai.antigravity ^= true);
-            l.toggle("Codex", tr("Reads what it writes down on this PC"), cfg.ai.codex, |c| c.ai.codex ^= true);
+            let (cdx_badge, _) = ai_badge(ai_st.codex);
+            l.toggle("Codex", &format!("{cdx_badge} · {}", tr("Reads what it writes down on this PC")), cfg.ai.codex, |c| c.ai.codex ^= true);
             for (i, s) in cfg.ai.sources.iter().enumerate() {
                 let name = if s.starts_with("https://") { short_url(s) } else { sheen_platform::util::file_stem(s) };
                 let sub = match l.st().found.own.get(i) {
@@ -549,8 +877,6 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                     let sub = if p.maker == p.name { used } else { format!("{}, {used}", p.maker) };
                     let id = p.id.clone();
                     let name = p.name.clone();
-                    let ai_num = cfg.ai.number;
-                    let _ = ai_num;
                     l.pick(&name, &sub, move || {
                         let to = |s: Seat| -> Change {
                             let id = id.clone();
@@ -576,12 +902,14 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.toggle(tr("Tell me about my limits"), tr("When one is nearly used up, and when it is back"), cfg.ai.warn, |c| c.ai.warn ^= true);
         }
         Page::Feeds => {
-            l.ui().read(topic::EDIT | topic::WEATHER);
+            l.ui().read(topic::EDIT | topic::WEATHER | topic::HEALTH);
             l.section(tr("Weather"));
             match &cfg.weather.town {
                 Some(t) => l.button(&t.name, &t.region, tr("Remove"), || Act::Set(Rc::new(|c| c.weather.town = None))),
                 None => {
                     l.field(tr("Town"), tr("Weather comes from Open-Meteo once you choose one"), Field::Town, tr("Search for a town"));
+                    let detecting = l.st().city_detecting;
+                    l.button(tr("Detect my city"), "", if detecting { "..." } else { tr("Detect my city") }, || Act::DetectCity);
                     let towns = l.st().towns.clone();
                     for t in towns.into_iter().take(6) {
                         l.button(&t.name.clone(), &t.region.clone(), tr("Choose"), move || Act::Town(t));
@@ -590,8 +918,14 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             }
             l.pick(tr("Units"), "", picks!(cfg.weather.units, weather.units; "°C" => Units::Celsius, "°F" => Units::Fahrenheit));
             l.section(tr("Calendars"));
+            l.note(tr("Private .ics address from Google, Outlook or Apple"));
             for (i, u) in cfg.feeds.calendars.iter().enumerate() {
-                l.button(&short_url(u), tr("Refreshes every half hour"), tr("Remove"), move || {
+                let status = l.st().ics_status.iter().find(|(url, _)| url == u).map(|(_, res)| match res {
+                    Ok(n) => format!("Loaded {n} events"),
+                    Err(e) => e.clone(),
+                });
+                let sub = status.as_deref().unwrap_or(tr("Refreshes every half hour"));
+                l.button(&short_url(u), sub, tr("Remove"), move || {
                     Act::Set(Rc::new(move |c| {
                         if i < c.feeds.calendars.len() {
                             c.feeds.calendars.remove(i);
@@ -599,7 +933,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                     }))
                 });
             }
-            l.field(tr("Add a calendar"), tr("Private .ics address from Google, Outlook or Apple"), Field::Calendar, "https://…");
+            l.field(tr("Add a calendar"), tr("Only addresses that start with https:// work"), Field::Calendar, "https://…");
             l.section(tr("Accounts"));
             l.field("GitHub", tr("Shows public contributions of this user"), Field::Github, tr("User name"));
         }
@@ -638,6 +972,10 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.note(tr("Built on Smooth by fursonek. Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
             l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), || Act::Quit);
         }
+    }
+    if p != Page::About {
+        l.section("");
+        l.button(tr("Reset this page"), "", tr("Reset this page"), move || Act::ResetSettingsPage(p));
     }
 }
 

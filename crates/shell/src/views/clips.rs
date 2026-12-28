@@ -7,11 +7,12 @@ use crate::state::*;
 use crate::ui::*;
 use sheen_compose::{Align, TextStyle};
 use sheen_core::i18n::{plural, tr};
-use sheen_core::stash::{Sort, StashItem, StashKind};
+use sheen_core::stash::{Sort, StashItem, StashKind, Transform};
 use sheen_core::{rect, Rect};
 
 const PAD: f32 = 18.0;
 const TOP: f32 = 44.0;
+const FOLDER_H: f32 = 34.0;
 const LIST: f32 = 440.0;
 const ROW: f32 = 56.0;
 const HEAD: f32 = 28.0;
@@ -38,7 +39,29 @@ pub fn draw(ui: &mut Ui) {
     ui.segments(top.cut_right(w.min(top.w * 0.55)), &sorts);
     top.cut_right(10.0);
     ui.field(top, Field::Clips, tr("Search what you copied"), Some(g::SEARCH), 15.0);
-    a.cut_top(12.0);
+    a.cut_top(10.0);
+    let folders = st.stash.folders();
+    if !folders.is_empty() || st.clip_folder.is_some() {
+        let mut frow = a.cut_top(FOLDER_H - 4.0);
+        a.cut_top(8.0);
+        let mut add_tab = |label: &str, active: bool, act: Act| {
+            let w = (ui.p.measure(label, 12.0, 600) + 22.0).min(130.0);
+            if frow.w >= w {
+                let r = frow.cut_left(w);
+                frow.cut_left(6.0);
+                ui.p.fill(r, 10.0, if active { c.accent.alpha(0.24) } else { c.card });
+                if active {
+                    ui.p.stroke(r, 10.0, 1.0, c.accent);
+                }
+                ui.center(label, r.inset(6.0, 0.0), 12.0, if active { 600 } else { 400 }, if active { c.text } else { c.dim });
+                ui.spot(r, label, 10.0, act).role = Role::Radio(active);
+            }
+        };
+        add_tab(tr("All clips"), st.clip_folder.is_none(), Act::ClipFolder(None));
+        for folder in &folders {
+            add_tab(folder, st.clip_folder.as_deref() == Some(folder.as_str()), Act::ClipFolder(Some(folder.clone())));
+        }
+    }
 
     let mut foot = a.cut_bottom(20.0);
     a.cut_bottom(12.0);
@@ -144,7 +167,17 @@ fn row(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     tile(ui, i, r.cut_left(44.0).center(43.0, 43.0), 10.0);
     r.cut_left(12.0);
     r.cut_right(5.0);
-    if i.pinned {
+    if i.sensitive {
+        if let Some(exp) = i.expires_at {
+            let left = (exp - super::bar::utc(st)).max(0);
+            let badge = format!("{} · {left}s", tr("Sensitive"));
+            let bw = (ui.p.measure(&badge, 10.5, 600) + 14.0).min(118.0);
+            let br = r.cut_right(bw).center(bw, 20.0);
+            ui.p.fill(br, 7.0, c.warn.alpha(0.2));
+            ui.center(&badge, br, 10.5, 600, c.warn);
+            r.cut_right(6.0);
+        }
+    } else if i.pinned {
         ui.p.icon(g::PIN, r.cut_right(18.0), 12.0, c.accent);
     }
     ui.text(&title(i), rect(r.x, r.y + 8.0, r.w, 20.0), 13.0, if matches!(i.kind, StashKind::Text(_)) { 400 } else { 600 }, c.text);
@@ -178,6 +211,9 @@ fn base(path: &str) -> &str {
 }
 /// What a copied thing is called.
 pub fn title(i: &StashItem) -> String {
+    if i.sensitive && !i.revealed {
+        return "••••••••".to_string();
+    }
     match &i.kind {
         StashKind::Text(_) => match i.link() {
             Some(l) => l.split_once("://").map_or(l, |x| x.1).trim_start_matches("www.").trim_end_matches('/').to_string(),
@@ -212,6 +248,11 @@ pub fn about(i: &StashItem) -> String {
 pub fn tile(ui: &Ui, i: &StashItem, r: Rect, radius: f32) {
     let c = ui.c;
     if !ui.p.sees(r) {
+        return;
+    }
+    if i.sensitive && !i.revealed {
+        ui.p.fill(r, radius, c.warn.alpha(0.18));
+        ui.p.icon(g::LOCK, r, (r.h * 0.4).min(20.0), c.warn);
         return;
     }
     let sign = match &i.kind {
@@ -254,16 +295,51 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
         StashKind::Text(_) => more.extend(i.link().map(|l| (g::GLOBE, tr("Open link"), Act::Url(l.into())))),
         StashKind::Code { .. } => {}
     }
-    more.push(if i.pinned { (g::UNPIN, tr("Unpin"), Act::StashPin(i.id)) } else { (g::PIN, tr("Keep"), Act::StashPin(i.id)) });
+    more.push(if i.sensitive {
+        (g::HIDE, if i.revealed { tr("Hide") } else { tr("Reveal") }, Act::StashReveal(i.id))
+    } else if i.pinned {
+        (g::UNPIN, tr("Unpin"), Act::StashPin(i.id))
+    } else {
+        (g::PIN, tr("Keep"), Act::StashPin(i.id))
+    });
     more.push((g::DELETE, tr("Delete"), Act::StashDelete(i.id)));
     for (glyph, label, act) in more.into_iter().rev() {
         ui.icon_button(row.cut_right(36.0).center(34.0, 34.0), glyph, label, act).tip = Some(label.into());
     }
     row.cut_right(6.0);
     ui.button(row, None, tr("Paste"), Kind::Primary, Act::Paste(i.id));
-    a.cut_bottom(10.0);
+    a.cut_bottom(8.0);
+
+    if matches!(i.kind, StashKind::Text(_) | StashKind::Code { .. }) && (!i.sensitive || i.revealed) {
+        let mut trow = a.cut_bottom(28.0);
+        a.cut_bottom(6.0);
+        for (t, lbl) in [
+            (Transform::PlainText, tr("Plain text")),
+            (Transform::TrimFlatten, tr("Trim & flatten")),
+            (Transform::PrettyJson, tr("Pretty JSON")),
+            (Transform::ExtractUrls, tr("Extract URLs")),
+            (Transform::UpperLower, tr("Toggle case")),
+        ] {
+            let bw = (ui.p.measure(lbl, 11.0, 600) + 14.0).min(108.0);
+            if trow.w < bw {
+                break;
+            }
+            let br = trow.cut_left(bw);
+            trow.cut_left(4.0);
+            ui.p.fill(br, 8.0, c.track);
+            ui.center(lbl, br.inset(4.0, 0.0), 11.0, 600, c.dim);
+            ui.spot(br, lbl, 8.0, Act::PasteTransform(i.id, t));
+        }
+    }
 
     let mut facts = vec![ago(st, i.at), about(i)];
+    if let Some(exp) = i.expires_at.filter(|_| i.sensitive) {
+        let rem = (exp - super::bar::utc(st)).max(0);
+        facts.push(format!("{} · {rem}s", tr("Sensitive")));
+    }
+    if let Some(folder) = &i.folder {
+        facts.push(folder.clone());
+    }
     if let Some(p) = i.picture.filter(|p| p.bytes > 0) {
         facts.push(bytes(p.bytes));
     }
@@ -273,6 +349,15 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
         ui.center(&title(i), a.cut_bottom(22.0), 14.0, 600, c.text);
     }
     a.cut_bottom(8.0);
+
+    if i.sensitive && !i.revealed {
+        ui.p.fill(a, 12.0, c.well);
+        let mut mid = a.center(a.w - 32.0, 96.0);
+        ui.p.icon(g::LOCK, mid.cut_top(28.0), 22.0, c.warn);
+        ui.center("••••••••", mid.cut_top(28.0), 20.0, 600, c.text);
+        ui.button(mid.center(110.0, 30.0), None, tr("Reveal"), Kind::Normal, Act::StashReveal(i.id));
+        return;
+    }
 
     if let Some(p) = i.face() {
         // The small one stands in until the large one is there.

@@ -410,17 +410,25 @@ impl Ink {
                 let cy = (py as f32 + 0.5 - center).abs();
                 let qx = cx - hx;
                 let qy = cy - hy;
-                let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad;
-                let alpha = if dist <= 0.0 {
+                // p = 4.0 superellipse / squircle SDF for smooth corner curvature continuity.
+                let sx = qx.max(0.0);
+                let sy = qy.max(0.0);
+                let s2 = sx * sx;
+                let t2 = sy * sy;
+                let dist = (s2 * s2 + t2 * t2).powf(0.25) + qx.max(qy).min(0.0) - rad;
+                let base = if dist <= 0.0 {
                     max_alpha
                 } else if dist < pad_f {
-                    let u = 1.0 - dist / pad_f;
-                    max_alpha * u * u * (3.0 - 2.0 * u) * u
+                    let t = dist / pad_f;
+                    // Smooth Gaussian falloff with zeroed edge boundary + subtle deterministic IGN dither.
+                    let g = (-4.5 * t * t).exp() * (1.0 - t * t);
+                    let ign = ((px as f32 * 0.06711056 + py as f32 * 0.00583715).fract() * 52.982_918).fract() - 0.5;
+                    (max_alpha * g + ign / 255.0).max(0.0)
                 } else {
                     0.0
                 };
                 let idx = ((py * side + px) * 4) as usize;
-                bgra[idx + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+                bgra[idx + 3] = (base * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }
         let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: FORMAT, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
