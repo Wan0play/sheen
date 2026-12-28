@@ -6,6 +6,7 @@ pub use crate::LockInfo;
 use crate::{rect, Canvas, Color, Palette, Rect};
 use serde::{Deserialize, Serialize};
 use sheen_core::edit::TextBox;
+use sheen_core::rules::{ProcessRule, RuleStore, RunawayAlert, PRIORITY_ABOVE, PRIORITY_BELOW, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_REALTIME};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -31,6 +32,8 @@ pub struct Proc {
     pub handles: u32,
     /// Slowed down on purpose.
     pub eco: bool,
+    /// Current Windows process priority level (`0..=5`), if known.
+    pub priority: Option<u8>,
     /// Suspended via NtSuspendProcess.
     pub suspended: bool,
     /// Windows itself; ending it ends everything.
@@ -155,6 +158,9 @@ pub enum Ask {
     Save(String),
     Run(String, bool),
     Admin,
+    SaveRule(ProcessRule),
+    DeleteRule(String),
+    SetForegroundBalance(bool),
 }
 #[derive(Clone, Debug)]
 pub enum Msg {
@@ -169,6 +175,8 @@ pub enum Msg {
     FindLock(String),
     FocusPid(u32),
     Failed(String),
+    Rules(RuleStore),
+    Runaway(Option<RunawayAlert>),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,10 +207,11 @@ pub struct KeptTasks {
     pub cores: bool,
     pub show_cmd: bool,
     pub gpu_index: usize,
+    pub foreground_balance: bool,
 }
 impl Default for KeptTasks {
     fn default() -> Self {
-        KeptTasks { page: Page::Procs, by: By::Cpu, down: true, open: vec![], cores: false, show_cmd: false, gpu_index: 0 }
+        KeptTasks { page: Page::Procs, by: By::Cpu, down: true, open: vec![], cores: false, show_cmd: false, gpu_index: 0, foreground_balance: false }
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -223,6 +232,14 @@ enum Do {
     Web(String),
     Copy(String),
     Priorities,
+    RuleMenu { exe: String, delete_key: String, eco: bool, priority: Option<u8>, has_rule: bool },
+    SaveRule(ProcessRule),
+    DeleteRule(String),
+    ToggleForegroundBalance,
+    RunawayEco(u32),
+    RunawaySuspend(u32),
+    RunawayEndTree(u32),
+    RunawayDismiss(u32, String),
     ToggleCmd,
     Gpu(usize),
     Service(String, bool),
@@ -267,6 +284,9 @@ struct AffinityModal {
 
 pub struct Tasks {
     pub page: Page,
+    pub rules: RuleStore,
+    pub runaway: Option<RunawayAlert>,
+    pub foreground_balance: bool,
     now: Rc<Now>,
     /// When the last numbers came.
     at: f64,
@@ -303,6 +323,8 @@ pub struct Tasks {
     menu: Option<Menu<Do>>,
     running: Option<(f64, bool)>,
     affinity: Option<AffinityModal>,
+    last_priority: HashMap<String, u8>,
+    dismissed_runaway: HashMap<u32, String>,
     say: Option<(String, f64)>,
     asks: Vec<Ask>,
 }
@@ -327,6 +349,9 @@ impl Tasks {
         }
         Tasks {
             page: kept.page,
+            rules: RuleStore::default(),
+            runaway: None,
+            foreground_balance: kept.foreground_balance,
             now: Rc::default(),
             at: 0.0,
             came: 0.0,
@@ -361,6 +386,8 @@ impl Tasks {
             menu: None,
             running: None,
             affinity: None,
+            last_priority: HashMap::new(),
+            dismissed_runaway: HashMap::new(),
             say: None,
             asks,
         }
@@ -368,7 +395,8 @@ impl Tasks {
     fn save(&mut self) {
         let mut open: Vec<String> = self.open.iter().cloned().collect();
         open.sort();
-        let kept = KeptTasks { page: self.page, by: self.by, down: self.down, open, cores: self.cores, show_cmd: self.show_cmd, gpu_index: self.gpu_index };
+        let kept =
+            KeptTasks { page: self.page, by: self.by, down: self.down, open, cores: self.cores, show_cmd: self.show_cmd, gpu_index: self.gpu_index, foreground_balance: self.foreground_balance };
         self.asks.retain(|a| !matches!(a, Ask::Save(_)));
         self.asks.push(Ask::Save(serde_json::to_string(&kept).unwrap_or_default()));
     }
@@ -410,6 +438,8 @@ impl Tasks {
     pub fn hear(&mut self, m: Msg, t: f64) {
         match m {
             Msg::Now(n) => {
+                let alive: HashMap<u32, &str> = n.procs.iter().map(|p| (p.pid, p.exe.as_str())).collect();
+                self.dismissed_runaway.retain(|pid, exe| alive.get(pid).is_some_and(|cur| exe.is_empty() || cur.eq_ignore_ascii_case(exe)));
                 self.now = Rc::new(*n);
                 self.at = t;
                 self.remember();
@@ -460,6 +490,10 @@ impl Tasks {
             Msg::FindLock(path) => self.find_locks(&path, t),
             Msg::FocusPid(pid) => self.focus_pid(pid, t),
             Msg::Failed(s) => self.say = Some((s, t)),
+            Msg::Rules(store) => self.rules = store,
+            Msg::Runaway(alert) => {
+                self.runaway = alert.filter(|a| !self.dismissed_runaway.get(&a.pid).is_some_and(|exe| exe.eq_ignore_ascii_case(&a.exe)));
+            }
         }
     }
     fn touch_pic(&mut self, k: &str) {
@@ -578,6 +612,31 @@ impl Tasks {
         let v = self.pids();
         self.now.procs.iter().any(|p| p.vital && v.contains(&p.pid))
     }
+    fn is_vital_pid(&self, pid: u32) -> bool {
+        pid <= 4 || self.now.procs.iter().any(|p| p.pid == pid && p.vital)
+    }
+    fn rule_for(&self, exe: &str, name: &str) -> Option<&ProcessRule> {
+        if !exe.is_empty() {
+            if let Some(r) = self.rules.find(exe) {
+                return Some(r);
+            }
+        }
+        if !name.is_empty() {
+            self.rules.find(name)
+        } else {
+            None
+        }
+    }
+    fn rule_key_for(&self, exe: &str, name: &str) -> String {
+        if let Some(existing) = self.rule_for(exe, name) {
+            return existing.exe.clone();
+        }
+        if !exe.is_empty() {
+            crate::text::name_of(exe).to_string()
+        } else {
+            name.trim().to_string()
+        }
+    }
     fn act(&mut self, d: Do, ui: &Ui) {
         let v = self.pids();
         match d {
@@ -595,7 +654,12 @@ impl Tasks {
                     self.asks.push(Ask::EndTree(p));
                 }
             }
-            Do::Set(p) => self.asks.push(Ask::Priority(v, p)),
+            Do::Set(p) => {
+                if let Some((key, _)) = &self.chosen {
+                    self.last_priority.insert(key.to_lowercase(), priority_to_u8(p));
+                }
+                self.asks.push(Ask::Priority(v, p));
+            }
             Do::Eco(on) => self.asks.push(Ask::Eco(v, on)),
             Do::Suspend(p) => {
                 if self.vital() || self.now.procs.iter().any(|x| x.pid == p && x.vital) || p <= 4 {
@@ -622,6 +686,11 @@ impl Tasks {
                 self.show_cmd ^= true;
                 self.save();
             }
+            Do::ToggleForegroundBalance => {
+                self.foreground_balance ^= true;
+                self.asks.push(Ask::SetForegroundBalance(self.foreground_balance));
+                self.save();
+            }
             Do::Gpu(idx) => {
                 self.gpu_index = idx;
                 self.asks.push(Ask::Gpu(idx));
@@ -638,6 +707,65 @@ impl Tasks {
                     ("Low", Priority::Low),
                 ];
                 self.menu = Some(Menu::new(at, m.into_iter().map(|(n, p)| Item::new(g::SPEED, n, Do::Set(p))).collect(), ui.i.now));
+            }
+            Do::RuleMenu { exe, delete_key, eco, priority, has_rule } => {
+                let at = self.menu.as_ref().map_or(ui.i.mouse, |m| m.at);
+                let cur_prio = priority.or(Some(if eco { PRIORITY_LOW } else { PRIORITY_NORMAL }));
+                let items = vec![
+                    Item::new(
+                        g::LEAF,
+                        "Always Below Normal + Eco",
+                        Do::SaveRule(ProcessRule { exe: exe.clone(), priority: Some(PRIORITY_BELOW), eco: Some(true), affinity: None, auto_balance: false }),
+                    ),
+                    Item::new(g::SPEED, "Always High Priority", Do::SaveRule(ProcessRule { exe: exe.clone(), priority: Some(PRIORITY_HIGH), eco: Some(false), affinity: None, auto_balance: false })),
+                    Item::new(g::PIN, "Save current Priority/Eco as rule", Do::SaveRule(ProcessRule { exe, priority: cur_prio, eco: Some(eco), affinity: None, auto_balance: false })),
+                    Item::new(g::DELETE, "Clear saved rule", Do::DeleteRule(delete_key)).when(has_rule).apart(),
+                ];
+                self.menu = Some(Menu::new(at, items, ui.i.now));
+            }
+            Do::SaveRule(rule) => {
+                if self.vital() || rule.exe.trim().is_empty() {
+                    self.say = Some(("Windows needs this one to run".into(), ui.i.now));
+                } else {
+                    let label = rule.exe.clone();
+                    self.rules.upsert(rule.clone());
+                    self.asks.push(Ask::SaveRule(rule));
+                    self.say = Some((format!("Saved rule for {label}"), ui.i.now));
+                }
+            }
+            Do::DeleteRule(exe) => {
+                if self.rules.remove(&exe) {
+                    self.asks.push(Ask::DeleteRule(exe.clone()));
+                    self.say = Some((format!("Cleared rule for {exe}"), ui.i.now));
+                }
+            }
+            Do::RunawayEco(pid) => {
+                if self.is_vital_pid(pid) {
+                    self.say = Some(("Windows needs this one to run".into(), ui.i.now));
+                } else {
+                    self.asks.push(Ask::Eco(vec![pid], true));
+                    self.runaway = None;
+                }
+            }
+            Do::RunawaySuspend(pid) => {
+                if self.is_vital_pid(pid) {
+                    self.say = Some(("Windows needs this one to run".into(), ui.i.now));
+                } else {
+                    self.asks.push(Ask::Suspend(pid));
+                    self.runaway = None;
+                }
+            }
+            Do::RunawayEndTree(pid) => {
+                if self.is_vital_pid(pid) {
+                    self.say = Some(("Windows needs this one to run".into(), ui.i.now));
+                } else {
+                    self.asks.push(Ask::EndTree(pid));
+                    self.runaway = None;
+                }
+            }
+            Do::RunawayDismiss(pid, exe) => {
+                self.dismissed_runaway.insert(pid, exe);
+                self.runaway = None;
             }
             Do::Service(s, on) => self.asks.push(Ask::SetService(s, on)),
             Do::ServiceModes(name, cur) => {
@@ -969,6 +1097,11 @@ impl Tasks {
             self.act(Do::FindLocks, ui);
         }
         x += wl + 6.0;
+        let (wb, c) = ui.chip("fgbalance", x, bar.y + 8.0, Some(g::SPEED), "Foreground balance", false, self.foreground_balance);
+        if c {
+            self.act(Do::ToggleForegroundBalance, ui);
+        }
+        x += wb + 6.0;
         let v = self.pids();
         let eco = !v.is_empty() && self.now.procs.iter().filter(|p| v.contains(&p.pid)).all(|p| p.eco);
         if !v.is_empty() {
@@ -977,12 +1110,14 @@ impl Tasks {
             if c {
                 self.act(Do::End, ui);
             }
-            let (w3, c) = ui.chip("eco", x + w2 + 6.0, bar.y + 8.0, Some(g::LEAF), if eco { "Full speed" } else { "Efficiency mode" }, false, false);
+            x += w2 + 6.0;
+            let (w3, c) = ui.chip("eco", x, bar.y + 8.0, Some(g::LEAF), if eco { "Full speed" } else { "Efficiency mode" }, false, false);
             if c {
                 self.act(Do::Eco(!eco), ui);
             }
+            x += w3 + 6.0;
             if let Some(&first_pid) = v.first().filter(|&&pid| pid > 0) {
-                let (_, c) = ui.chip("ports", x + w2 + w3 + 12.0, bar.y + 8.0, Some(g::NETWORK), "Network ports", false, self.conns_open == Some(first_pid));
+                let (w4, c) = ui.chip("ports", x, bar.y + 8.0, Some(g::NETWORK), "Network ports", false, self.conns_open == Some(first_pid));
                 if c {
                     if self.conns_open == Some(first_pid) {
                         self.conns_open = None;
@@ -990,10 +1125,18 @@ impl Tasks {
                         self.act(Do::Connections(first_pid), ui);
                     }
                 }
+                x += w4 + 6.0;
             }
         }
         bar.cut_right(18.0);
-        ui.say_right(&format!("{} processes", count(self.now.procs.len() as u64)), bar, 12.0, 400, ui.p.faint);
+        let proc_count_text = format!("{} processes", count(self.now.procs.len() as u64));
+        if x + ui.width(&proc_count_text, 12.0, 400) + 12.0 <= bar.right() {
+            ui.say_right(&proc_count_text, bar, 12.0, 400, ui.p.faint);
+        }
+        if let Some(alert) = self.runaway.clone() {
+            let banner_slot = a.cut_top(54.0);
+            self.draw_runaway_banner(ui, banner_slot, &alert);
+        }
         // The head: the whole computer above each column.
         let head = a.cut_top(50.0);
         let (c, _, cmd_col) = self.columns(head);
@@ -1087,6 +1230,7 @@ impl Tasks {
                     let hung = g.procs.iter().any(|p| p.hung);
                     let eco = g.procs.iter().all(|p| p.eco);
                     let suspended = g.procs.iter().all(|p| p.suspended);
+                    let badge = self.rule_for(&g.exe, &g.name).map(rule_badge);
                     let h = self.draw_row(
                         ui,
                         r,
@@ -1096,6 +1240,7 @@ impl Tasks {
                             sub: title.as_deref(),
                             exe: &g.exe,
                             cmd,
+                            rule: badge.as_deref(),
                             count: if many { g.procs.len() } else { 0 },
                             load: (g.cpu, g.memory, g.disk, g.gpu),
                             hung,
@@ -1132,7 +1277,19 @@ impl Tasks {
                         ui,
                         r,
                         (&key, p.pid),
-                        Line { name: &name, sub: Some(&sub), exe: "", cmd: &p.cmd, count: 0, load: (p.cpu, p.memory, p.disk, p.gpu), hung: p.hung, eco: p.eco, suspended: p.suspended, deep: true },
+                        Line {
+                            name: &name,
+                            sub: Some(&sub),
+                            exe: "",
+                            cmd: &p.cmd,
+                            rule: None,
+                            count: 0,
+                            load: (p.cpu, p.memory, p.disk, p.gpu),
+                            hung: p.hung,
+                            eco: p.eco,
+                            suspended: p.suspended,
+                            deep: true,
+                        },
                     );
                     if h.click {
                         self.chosen = Some((key.clone(), p.pid));
@@ -1173,6 +1330,17 @@ impl Tasks {
             m.push(Item::new(g::SPEED, "Priority…", Do::Priorities));
             m.push(Item::new(g::CPU, "Set affinity…", Do::Affinity(p.pid)).when(p.pid > 4));
             m.push(Item::new(g::INFO, "Create dump file", Do::Dump(p.pid)).when(p.pid > 4));
+            let existing_rule = self.rule_for(&p.exe, &p.name);
+            let has_rule = existing_rule.is_some();
+            let delete_key = existing_rule.map(|r| r.exe.clone()).unwrap_or_default();
+            let rule_exe = self.rule_key_for(&p.exe, &p.name);
+            let group_key = if p.exe.is_empty() { p.name.to_lowercase() } else { p.exe.to_lowercase() };
+            let cur_prio = p.priority.or_else(|| self.last_priority.get(&group_key).copied()).or_else(|| existing_rule.and_then(ProcessRule::clamped_priority));
+            m.push(
+                Item::new(g::PIN, "Always apply rule…", Do::RuleMenu { exe: rule_exe.clone(), delete_key, eco, priority: cur_prio, has_rule })
+                    .when(!vital && p.pid > 4 && !rule_exe.is_empty())
+                    .apart(),
+            );
             let known = !p.exe.is_empty();
             m.push(Item::new(g::FOLDER, "Open file location", Do::Reveal(p.exe.clone())).when(known).apart());
             m.push(Item::new(g::GLOBE, "Search online", Do::Web(format!("{} {}", crate::text::name_of(&p.exe), p.name))));
@@ -1180,6 +1348,44 @@ impl Tasks {
             m.push(Item::new(g::COPY, "Copy command line", Do::Copy(p.cmd.clone())).when(!p.cmd.is_empty()));
             m.push(Item::new(g::INFO, "Properties", Do::Properties(p.exe.clone())).when(known));
             self.menu = Some(Menu::new(ui.i.mouse, m, ui.i.now));
+        }
+    }
+    fn draw_runaway_banner(&mut self, ui: &mut Ui, slot: Rect, alert: &RunawayAlert) {
+        let banner = slot.inset(12.0, 4.0);
+        ui.c.fill(banner, 12.0, ui.p.warn.alpha(if ui.p.dark { 0.14 } else { 0.12 }));
+        ui.c.stroke(banner, 12.0, 1.0, ui.p.warn.alpha(0.38));
+        ui.top_sheen(banner, 12.0);
+        let mut q = banner.inset(12.0, 0.0);
+        ui.c.icon(g::WARN, q.cut_left(18.0), 15.0, ui.p.warn);
+        q.cut_left(10.0);
+        let is_vital = self.is_vital_pid(alert.pid);
+        let dismiss_r = q.cut_right(68.0).center(68.0, 28.0);
+        q.cut_right(6.0);
+        let end_r = q.cut_right(78.0).center(78.0, 28.0);
+        q.cut_right(6.0);
+        let susp_r = q.cut_right(74.0).center(74.0, 28.0);
+        q.cut_right(6.0);
+        let eco_w = if banner.w < 640.0 { 52.0 } else { 116.0 };
+        let eco_label = if banner.w < 640.0 { "Eco" } else { "Efficiency Mode" };
+        let eco_r = q.cut_right(eco_w).center(eco_w, 28.0);
+        q.cut_right(10.0);
+        if q.w > 40.0 {
+            ui.say(&format!("Runaway process: {}", alert.name), rect(q.x, banner.y + 5.0, q.w, 18.0), 12.5, 600, ui.p.text);
+            let cpu_pct = if alert.cpu_pct.is_finite() { alert.cpu_pct.max(0.0) } else { 0.0 };
+            let detail = format!("{} RAM · {:.0}% CPU for {}s (PID {})", bytes(alert.ram_bytes), cpu_pct, alert.sustained_secs, alert.pid);
+            ui.say(&detail, rect(q.x, banner.y + 23.0, q.w, 17.0), 11.5, 400, ui.p.dim);
+        }
+        if ui.button("runaway_eco", eco_r, eco_label, false, !is_vital) {
+            self.act(Do::RunawayEco(alert.pid), ui);
+        }
+        if ui.button("runaway_suspend", susp_r, "Suspend", false, !is_vital) {
+            self.act(Do::RunawaySuspend(alert.pid), ui);
+        }
+        if ui.button("runaway_end_tree", end_r, "End Tree", false, !is_vital) {
+            self.act(Do::RunawayEndTree(alert.pid), ui);
+        }
+        if ui.button("runaway_dismiss", dismiss_r, "Dismiss", false, true) {
+            self.act(Do::RunawayDismiss(alert.pid, alert.exe.clone()), ui);
         }
     }
     fn draw_connections_panel(&mut self, ui: &mut Ui, r: Rect, pid: u32) {
@@ -1355,6 +1561,16 @@ impl Tasks {
             ui.c.fill(t, 9.0, ui.p.track);
             ui.say_mid(&s, t, 11.0, 600, ui.p.dim);
             rest.cut_left(8.0);
+        }
+        if let Some(badge) = l.rule {
+            let k = ui.width(badge, 10.5, 600) + 12.0;
+            if rest.w > k + 4.0 {
+                let t = rest.cut_left(k).center(k, 18.0);
+                ui.c.fill(t, 9.0, ui.p.accent.alpha(0.18));
+                ui.c.stroke(t, 9.0, 1.0, ui.p.accent.alpha(0.42));
+                ui.say_mid(badge, t, 10.5, 600, ui.p.accent);
+                rest.cut_left(6.0);
+            }
         }
         if l.eco && rest.w > 20.0 {
             ui.c.icon(g::LEAF, rest.cut_left(16.0), 12.0, ui.p.good);
@@ -1795,12 +2011,43 @@ struct Line<'a> {
     sub: Option<&'a str>,
     exe: &'a str,
     cmd: &'a str,
+    rule: Option<&'a str>,
     count: usize,
     load: (f32, u64, f64, f32),
     hung: bool,
     eco: bool,
     suspended: bool,
     deep: bool,
+}
+
+fn priority_to_u8(p: Priority) -> u8 {
+    match p {
+        Priority::Low => PRIORITY_LOW,
+        Priority::Below => PRIORITY_BELOW,
+        Priority::Normal => PRIORITY_NORMAL,
+        Priority::Above => PRIORITY_ABOVE,
+        Priority::High => PRIORITY_HIGH,
+        Priority::Realtime => PRIORITY_REALTIME,
+    }
+}
+
+fn rule_badge(rule: &ProcessRule) -> String {
+    let prio = rule.clamped_priority().map(|p| match p {
+        PRIORITY_LOW => "Low",
+        PRIORITY_BELOW => "Below",
+        PRIORITY_NORMAL => "Normal",
+        PRIORITY_ABOVE => "Above",
+        PRIORITY_HIGH => "High",
+        _ => "Realtime",
+    });
+    let eco = rule.eco == Some(true);
+    match (prio, eco) {
+        (Some(p), true) => format!("{p} · Eco"),
+        (Some(p), false) => format!("Rule: {p}"),
+        (None, true) => "Rule: Eco".into(),
+        (None, false) if rule.affinity.is_some() => "Rule: Affinity".into(),
+        (None, false) => "Rule".into(),
+    }
 }
 
 fn net_key(nets: &[NetNow], idx: usize) -> String {

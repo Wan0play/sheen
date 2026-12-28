@@ -389,3 +389,285 @@ fn find_file_locks_and_per_process_network_connections() {
     assert_eq!(t.conns.get(&3).map(|v| v.len()), Some(1));
     frame(&mut t, &mut i);
 }
+
+#[derive(Default)]
+struct TextRecorder {
+    texts: Vec<String>,
+}
+impl Canvas for TextRecorder {
+    fn fill(&mut self, _: Rect, _: f32, _: Color) {}
+    fn gradient(&mut self, _: Rect, _: f32, _: &[(f32, Color)], _: bool) {}
+    fn stroke(&mut self, _: Rect, _: f32, _: f32, _: Color) {}
+    fn rim(&mut self, _: Rect, _: f32, _: f32, _: &[(f32, Color)]) {}
+    fn light(&mut self, _: Rect, _: f32, _: (f32, f32), _: f32, _: Color, _: f32) {}
+    fn circle(&mut self, _: f32, _: f32, _: f32, _: Color) {}
+    fn arc(&mut self, _: f32, _: f32, _: f32, _: f32, _: (f32, f32), _: Color) {}
+    fn chart(&mut self, _: Rect, _: &[f32], _: f32, _: Color, _: bool) {}
+    fn text(&mut self, s: &str, _: Rect, _: crate::canvas::Text) {
+        self.texts.push(s.to_string());
+    }
+    fn paragraph(&mut self, s: &str, _: Rect, _: crate::canvas::Text) {
+        self.texts.push(s.to_string());
+    }
+    fn measure(&self, s: &str, size: f32, w: u16) -> f32 {
+        Nothing.measure(s, size, w)
+    }
+    fn char_at(&self, s: &str, size: f32, w: u16, x: f32) -> usize {
+        Nothing.char_at(s, size, w, x)
+    }
+    fn icon(&mut self, _: char, _: Rect, _: f32, _: Color) {}
+    fn picture(&mut self, _: &Arc<Picture>, _: Rect, _: f32, _: f32, _: bool) {}
+    fn clip(&mut self, _: Rect) {}
+    fn unclip(&mut self) {}
+    fn layer(&mut self, _: f32) {}
+    fn unlayer(&mut self) {}
+}
+
+fn click_at(t: &mut Tasks, i: &mut Input, x: f32, y: f32) {
+    i.mouse = (x, y);
+    (i.press[0], i.down[0]) = (true, true);
+    frame(t, i);
+    (i.release[0], i.down[0]) = (true, false);
+    frame(t, i);
+}
+
+#[test]
+fn process_rules_context_menu_save_delete_and_badge_rendering() {
+    let mut t = Tasks::default();
+    let v = vec![proc(101, "back", 0.2, 40, false), proc(104, "edit", 0.1, 80, true), Proc { pid: 5, name: "System".into(), vital: true, ..Default::default() }];
+    t.hear(Msg::Now(Box::new(Now { procs: v, memory: 1, memory_total: 2, ..Default::default() })), 1.0);
+    let mut i = input();
+    frame(&mut t, &mut i);
+
+    // Right-click on first app row ("edit": y = 56 + 48 + 50 + 4 + 34 + 19 = 211)
+    i.mouse = (400.0, 211.0);
+    i.release[1] = true;
+    frame(&mut t, &mut i);
+    let rule_menu_act = t.menu.as_ref().expect("context menu opened").items.iter().find(|it| it.label == "Always apply rule…").expect("Always apply rule submenu item").clone_act_enabled();
+    assert!(rule_menu_act.is_some(), "Always apply rule… should be enabled for non-vital process");
+
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+    let (mut c, mut mem) = (Nothing, Memory::default());
+    {
+        let ui = Ui::new(&mut c, &i, &mut mem, &pal, SIZE);
+        t.act(rule_menu_act.unwrap(), &ui);
+    }
+
+    // Submenu exposes all 4 rule actions, with Clear saved rule initially disabled
+    let sub = t.menu.as_ref().expect("rule submenu opened");
+    let labels: Vec<&str> = sub.items.iter().map(|it| it.label.as_str()).collect();
+    assert_eq!(labels, ["Always Below Normal + Eco", "Always High Priority", "Save current Priority/Eco as rule", "Clear saved rule"]);
+    assert!(!sub.items[3].on, "Clear saved rule must be disabled before a rule exists");
+    let below_eco_act = sub.items[0].act.clone().unwrap();
+    let high_prio_act = sub.items[1].act.clone().unwrap();
+
+    // Save "Always Below Normal + Eco" rule -> emits Ask::SaveRule and renders badge pill
+    t.menu = None;
+    t.asks();
+    {
+        let ui = Ui::new(&mut c, &i, &mut mem, &pal, SIZE);
+        t.act(below_eco_act, &ui);
+    }
+    let want_below = ProcessRule { exe: "edit.exe".into(), priority: Some(PRIORITY_BELOW), eco: Some(true), affinity: None, auto_balance: false };
+    assert_eq!(t.asks(), [Ask::SaveRule(want_below.clone())]);
+    assert_eq!(t.rules.find(r"C:\edit.exe"), Some(&want_below));
+
+    let mut rec = TextRecorder::default();
+    t.frame(&mut rec, &i, &pal, SIZE);
+    assert!(rec.texts.iter().any(|s| s == "Below · Eco"), "expected rule pill badge 'Below · Eco', got {:?}", rec.texts);
+
+    // Save "Always High Priority" -> updates rule and renders "Rule: High"
+    t.asks();
+    {
+        let ui = Ui::new(&mut c, &i, &mut mem, &pal, SIZE);
+        t.act(high_prio_act, &ui);
+    }
+    let want_high = ProcessRule { exe: "edit.exe".into(), priority: Some(PRIORITY_HIGH), eco: Some(false), affinity: None, auto_balance: false };
+    assert_eq!(t.asks(), [Ask::SaveRule(want_high.clone())]);
+    rec.texts.clear();
+    t.frame(&mut rec, &i, &pal, SIZE);
+    assert!(rec.texts.iter().any(|s| s == "Rule: High"), "expected rule pill badge 'Rule: High', got {:?}", rec.texts);
+
+    // Save current Priority/Eco after changing Priority to Above normal
+    t.asks();
+    {
+        let ui = Ui::new(&mut c, &i, &mut mem, &pal, SIZE);
+        t.act(Do::Set(Priority::Above), &ui);
+    }
+    i.mouse = (400.0, 211.0);
+    i.release[1] = true;
+    frame(&mut t, &mut i);
+    let rule_menu_act2 = t.menu.as_ref().unwrap().items.iter().find(|it| it.label == "Always apply rule…").unwrap().act.clone().unwrap();
+    {
+        let ui = Ui::new(&mut c, &i, &mut mem, &pal, SIZE);
+        t.act(rule_menu_act2, &ui);
+    }
+    let sub2 = t.menu.as_ref().expect("rule submenu reopened");
+    assert!(sub2.items[3].on, "Clear saved rule must be enabled when a rule exists");
+    let save_cur_act = sub2.items[2].act.clone().unwrap();
+    let delete_act = sub2.items[3].act.clone().unwrap();
+    t.menu = None;
+    t.asks();
+    {
+        let ui = Ui::new(&mut c, &i, &mut mem, &pal, SIZE);
+        t.act(save_cur_act, &ui);
+    }
+    assert_eq!(t.asks(), [Ask::SaveRule(ProcessRule { exe: "edit.exe".into(), priority: Some(PRIORITY_ABOVE), eco: Some(false), affinity: None, auto_balance: false })]);
+
+    // Delete saved rule -> emits Ask::DeleteRule and removes badge pill
+    t.asks();
+    {
+        let ui = Ui::new(&mut c, &i, &mut mem, &pal, SIZE);
+        t.act(delete_act, &ui);
+    }
+    assert_eq!(t.asks(), [Ask::DeleteRule("edit.exe".into())]);
+    assert!(t.rules.find(r"C:\edit.exe").is_none());
+    rec.texts.clear();
+    t.frame(&mut rec, &i, &pal, SIZE);
+    assert!(!rec.texts.iter().any(|s| s.contains("Rule:") || s == "Below · Eco"));
+
+    // Msg::Rules replaces rule store cleanly
+    let mut external = RuleStore::default();
+    external.upsert(want_below.clone());
+    t.hear(Msg::Rules(external), 2.0);
+    assert_eq!(t.rules.find(r"C:\edit.exe"), Some(&want_below));
+
+    // Vital process ("System") cannot save rules via context menu or direct action
+    t.chosen = Some(("System".into(), 0));
+    t.asks();
+    {
+        let ui = Ui::new(&mut c, &i, &mut mem, &pal, SIZE);
+        t.act(Do::SaveRule(ProcessRule { exe: "System".into(), priority: Some(PRIORITY_LOW), eco: Some(true), affinity: None, auto_balance: false }), &ui);
+    }
+    assert!(t.asks().is_empty(), "vital process must refuse SaveRule");
+    assert!(t.say.is_some());
+}
+
+trait ItemTestExt<A: Clone> {
+    fn clone_act_enabled(&self) -> Option<A>;
+}
+impl<A: Clone> ItemTestExt<A> for Item<A> {
+    fn clone_act_enabled(&self) -> Option<A> {
+        self.on.then(|| self.act.clone()).flatten()
+    }
+}
+
+#[test]
+fn foreground_balance_toolbar_toggle_and_persistence() {
+    let (mut t, mut i) = (some(), input());
+    assert!(!t.foreground_balance);
+    frame(&mut t, &mut i);
+    t.asks();
+
+    // Compute exact center of the "Foreground balance" chip in Processes toolbar.
+    let chip_w = |label: &str| 20.0 + 23.0 + Nothing.measure(label, 12.5, 500);
+    let card_x = 10.0 + 188.0 + 10.0;
+    let x = card_x + 9.0 + chip_w("Run new task") + 6.0 + chip_w("Command line") + 6.0 + chip_w("Find file lock") + 6.0;
+    let cx = x + chip_w("Foreground balance") * 0.5;
+    let cy = 56.0 + 8.0 + 16.0;
+
+    click_at(&mut t, &mut i, cx, cy);
+    assert!(t.foreground_balance);
+    let asks = t.asks();
+    assert!(asks.contains(&Ask::SetForegroundBalance(true)), "expected SetForegroundBalance(true), got {asks:?}");
+    let saved_json = asks.iter().rev().find_map(|a| if let Ask::Save(s) = a { Some(s.clone()) } else { None }).unwrap();
+    let restored = Tasks::new(&saved_json);
+    assert!(restored.foreground_balance, "foreground_balance must persist across restart");
+
+    click_at(&mut t, &mut i, cx, cy);
+    assert!(!t.foreground_balance);
+    assert!(t.asks().contains(&Ask::SetForegroundBalance(false)));
+}
+
+#[test]
+fn runaway_banner_actions_dismissal_and_vital_protection() {
+    use sheen_core::rules::RunawayReason;
+
+    let mut t = Tasks::default();
+    let v = vec![proc(101, "leak", 0.92, 7168, false), proc(102, "edit", 0.05, 80, true), Proc { pid: 5, name: "System".into(), vital: true, ..Default::default() }];
+    t.hear(Msg::Now(Box::new(Now { procs: v.clone(), memory: 8 << 30, memory_total: 16 << 30, ..Default::default() })), 1.0);
+    let mut i = input();
+    let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
+
+    let alert = RunawayAlert { pid: 101, exe: r"C:\leak.exe".into(), name: "leak".into(), ram_bytes: 7 << 30, cpu_pct: 92.0, sustained_secs: 45, reason: RunawayReason::Both };
+    t.hear(Msg::Runaway(Some(alert.clone())), 1.1);
+    assert_eq!(t.runaway, Some(alert.clone()));
+
+    let mut rec = TextRecorder::default();
+    t.frame(&mut rec, &i, &pal, SIZE);
+    assert!(rec.texts.iter().any(|s| s.contains("Runaway process: leak")), "banner title missing: {:?}", rec.texts);
+    assert!(rec.texts.iter().any(|s| s.contains("7.00 GB RAM") && s.contains("92% CPU")), "banner metrics missing: {:?}", rec.texts);
+    assert!(rec.texts.iter().any(|s| s == "Efficiency Mode"));
+    assert!(rec.texts.iter().any(|s| s == "Suspend"));
+    assert!(rec.texts.iter().any(|s| s == "End Tree"));
+    assert!(rec.texts.iter().any(|s| s == "Dismiss"));
+
+    // Compute exact banner button rectangles at SIZE (1100, 700):
+    // Card rect: x=208, y=56, w=882, h=634; bar takes top 48 (y=56..104); banner_slot is y=104..158.
+    let banner = rect(208.0, 104.0, 882.0, 54.0).inset(12.0, 4.0);
+    let mut q = banner.inset(12.0, 0.0);
+    q.cut_left(18.0 + 10.0);
+    let dismiss_r = q.cut_right(68.0).center(68.0, 28.0);
+    q.cut_right(6.0);
+    let end_r = q.cut_right(78.0).center(78.0, 28.0);
+    q.cut_right(6.0);
+    let susp_r = q.cut_right(74.0).center(74.0, 28.0);
+    q.cut_right(6.0);
+    let eco_r = q.cut_right(116.0).center(116.0, 28.0);
+
+    // 1. Click Efficiency Mode
+    t.asks();
+    click_at(&mut t, &mut i, eco_r.cx(), eco_r.cy());
+    assert_eq!(t.asks(), [Ask::Eco(vec![101], true)]);
+    assert!(t.runaway.is_none());
+
+    // 2. Click Suspend
+    t.hear(Msg::Runaway(Some(alert.clone())), 1.2);
+    t.asks();
+    click_at(&mut t, &mut i, susp_r.cx(), susp_r.cy());
+    assert_eq!(t.asks(), [Ask::Suspend(101)]);
+    assert!(t.runaway.is_none());
+
+    // 3. Click End Tree
+    t.hear(Msg::Runaway(Some(alert.clone())), 1.3);
+    t.asks();
+    click_at(&mut t, &mut i, end_r.cx(), end_r.cy());
+    assert_eq!(t.asks(), [Ask::EndTree(101)]);
+    assert!(t.runaway.is_none());
+
+    // 4. Click Dismiss -> clears alert and suppresses re-delivery while pid stays alive
+    t.hear(Msg::Runaway(Some(alert.clone())), 1.4);
+    t.asks();
+    click_at(&mut t, &mut i, dismiss_r.cx(), dismiss_r.cy());
+    assert!(t.asks().is_empty());
+    assert!(t.runaway.is_none());
+    t.hear(Msg::Runaway(Some(alert.clone())), 1.5);
+    assert!(t.runaway.is_none(), "dismissed PID must stay suppressed while alive");
+
+    // Once pid 101 exits, dismissal clears so a fresh run can alert again
+    t.hear(Msg::Now(Box::new(Now { procs: vec![v[1].clone(), v[2].clone()], memory: 1, memory_total: 2, ..Default::default() })), 2.0);
+    t.hear(Msg::Runaway(Some(alert.clone())), 2.1);
+    assert_eq!(t.runaway, Some(alert));
+
+    // 5. Vital-process protection on Runaway banner actions (buttons disabled + act refuses)
+    let vital_alert = RunawayAlert { pid: 5, exe: "System".into(), name: "System".into(), ram_bytes: 8 << 30, cpu_pct: 95.0, sustained_secs: 60, reason: RunawayReason::Both };
+    t.hear(Msg::Runaway(Some(vital_alert.clone())), 2.2);
+    t.asks();
+    for btn in [eco_r, susp_r, end_r] {
+        click_at(&mut t, &mut i, btn.cx(), btn.cy());
+    }
+    assert!(t.asks().is_empty(), "disabled banner buttons on vital PID must emit zero asks");
+    assert_eq!(t.runaway, Some(vital_alert));
+
+    let (mut c, mut mem) = (Nothing, Memory::default());
+    let ui = Ui::new(&mut c, &i, &mut mem, &pal, SIZE);
+    for bad_act in [Do::RunawayEco(5), Do::RunawaySuspend(5), Do::RunawayEndTree(5), Do::RunawayEndTree(4)] {
+        t.say = None;
+        t.act(bad_act, &ui);
+        assert!(t.asks().is_empty(), "vital/low PID runaway action must be refused");
+        assert!(t.say.is_some());
+    }
+    // Dismiss still clears even a vital banner cleanly
+    click_at(&mut t, &mut i, dismiss_r.cx(), dismiss_r.cy());
+    assert!(t.runaway.is_none());
+}
