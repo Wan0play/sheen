@@ -96,6 +96,10 @@ There is no telemetry and no account. These parts use the network:
 
 What you copy, your settings and your to-dos stay in a folder on your computer. To keep that folder beside the program, put an empty folder named `data` next to `sheen.exe`.
 
+## Code signing
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) and [docs/RELEASE_SIGNING.md](docs/RELEASE_SIGNING.md) for our signing policy, build provenance, and privacy details.
+
 ## Building it
 
 Install [Rust](https://rustup.rs) and the Visual Studio C++ build tools, then:
