@@ -251,9 +251,10 @@ impl Overlay {
     }
     fn shadow_tint(st: &State) -> Color {
         if st.pal.dark {
-            st.pal.solid.mix(Color::BLACK, 0.72)
+            // Pure black shadow on dark glass never brightens dark wallpapers into a hazy box.
+            Color::BLACK
         } else {
-            Color { r: 0.06, g: 0.09, b: 0.16, a: 1.0 }.mix(st.pal.accent, 0.12)
+            Color { r: 0.03, g: 0.04, b: 0.07, a: 1.0 }.mix(st.pal.accent, 0.08)
         }
     }
     /// The resting app icon, in physical desktop coordinates.

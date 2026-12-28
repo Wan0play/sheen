@@ -60,7 +60,7 @@ impl GlassStyle {
     }
 
     pub fn new_styled(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32, shadow_tint: Color, top_edge: bool) -> Result<GlassStyle> {
-        let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale).round());
+        let (reach, corner) = ((34.0 * scale).round(), (20.0 * scale).round());
         let inset = reach + corner;
         let n = (inset * 2.0) as u32 + 2;
         let px = shadow_pixels(n, reach, corner, strength, shadow_tint, top_edge);
@@ -110,7 +110,7 @@ impl GlassStyle {
     }
 
     pub fn repaint(&self) -> Result<()> {
-        let (reach, corner) = ((34.0 * self.scale).round(), (22.0 * self.scale).round());
+        let (reach, corner) = ((34.0 * self.scale).round(), (20.0 * self.scale).round());
         let inset = reach + corner;
         let n = (inset * 2.0) as u32 + 2;
         let px = shadow_pixels(n, reach, corner, self.strength, self.shadow_tint.get(), self.top_edge.get());
@@ -143,23 +143,15 @@ fn ign(x: u32, y: u32) -> f32 {
 }
 
 /// The light comes from the open desktop side, so the shadow is offset opposite the edge (`drop > 0`
-/// for bottom-docked, `drop < 0` for top-docked). Uses an `n = 4` superellipse (squircle) SDF,
-/// smooth analytical complementary-erf Gaussian falloff, ambient tinting in premultiplied BGRA, and
-/// deterministic ±1-LSB IGN dithering baked once into the static texture.
+/// for bottom-docked, `drop < 0` for top-docked). Uses a circular (`p = 2`) rounded-rectangle SDF
+/// matching `CompositionRoundedRectangleGeometry`, smooth analytical complementary-erf Gaussian
+/// falloff, ambient tinting in premultiplied BGRA, and seam-safe static blue-noise dithering.
 pub(crate) fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32, tint: Color, top_edge: bool) -> Vec<u8> {
     let half = n as f32 / 2.0;
     let edge = half - reach;
     let away = |x: f32, y: f32| {
         let (qx, qy) = (x.abs() - edge + corner, y.abs() - edge + corner);
-        let (cx, cy) = (qx.max(0.0), qy.max(0.0));
-        let m = cx.max(cy);
-        let squircle = if m <= 0.0 {
-            0.0
-        } else {
-            let (ux, uy) = (cx / m, cy / m);
-            m * (ux * ux * ux * ux + uy * uy * uy * uy).sqrt().sqrt()
-        };
-        squircle + qx.max(qy).min(0.0) - corner
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner
     };
     let drop = if top_edge { -reach * 0.14 } else { reach * 0.18 };
     let max_r = (reach - drop.abs()).max(1.0);
@@ -173,17 +165,20 @@ pub(crate) fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32, tint
                 continue;
             }
             let d = away(px, py - drop);
-            let ambient = 0.5 * erfc(d / (max_r * 0.31)) * 0.56;
-            let contact = 0.5 * erfc(d / (reach * 0.085)) * 0.26;
-            let u = (d / max_r).clamp(0.0, 1.0);
-            let t = ((u - 0.80) / 0.20).clamp(0.0, 1.0);
+            let ambient = 0.5 * erfc(d / (max_r * 0.31)) * 0.50;
+            let contact = 0.5 * erfc(d / (reach * 0.085)) * 0.24;
+            let u = (d / (max_r * 0.90)).clamp(0.0, 1.0);
+            let t = ((u - 0.65) / 0.35).clamp(0.0, 1.0);
             let window = 1.0 - t * t * (3.0 - 2.0 * t);
             let a = ((ambient + contact) * window * strength * outside).clamp(0.0, 1.0);
             if a <= 0.0 {
                 out.extend_from_slice(&[0, 0, 0, 0]);
                 continue;
             }
-            let dither = ign(x, y) - ign(x.wrapping_add(17), y.wrapping_add(31));
+            // Keep NineGrid's 2 px center stretch seam and near-zero tail un-dithered so no
+            // horizontal/vertical streak or speckled bounding box can ever appear around widgets.
+            let seam_clear = px.abs() >= 2.0 && py.abs() >= 2.0;
+            let dither = if seam_clear && a * 255.0 >= 2.0 { (ign(x, y) - ign(x.wrapping_add(17), y.wrapping_add(31))) * 0.45 } else { 0.0 };
             let a_u8 = (a * 255.0 + dither).round().clamp(0.0, 255.0) as u8;
             if a_u8 == 0 {
                 out.extend_from_slice(&[0, 0, 0, 0]);

@@ -147,13 +147,13 @@ mod tests {
     }
 
     #[test]
-    fn shadow_pixels_squircle_dither_tint_gaussian_and_top_edge() {
-        let (reach, corner) = (34.0f32, 22.0f32);
+    fn shadow_pixels_circular_corners_dither_tint_gaussian_and_top_edge() {
+        let (reach, corner) = (34.0f32, 20.0f32);
         let n = ((reach + corner) * 2.0) as u32 + 2;
         let half = n as f32 / 2.0;
         let edge = half - reach;
 
-        // V2 + V4 + V5 + V6: tinted cool blue shadow, bottom-docked vs top-docked.
+        // V2 + V5 + V6: tinted cool blue shadow, bottom-docked vs top-docked.
         let tint = rgb(0x183060);
         let bot = glass::shadow_pixels(n, reach, corner, 1.0, tint, false);
         let top = glass::shadow_pixels(n, reach, corner, 1.0, tint, true);
@@ -172,13 +172,23 @@ mod tests {
         let c_idx = ((n / 2) * n + (n / 2)) as usize * 4;
         assert_eq!(&bot[c_idx..c_idx + 4], &[0, 0, 0, 0]);
 
-        // V4 Squircle SDF check: at 45° diagonal at distance 0.78 * corner from corner center,
-        // circle SDF (0.707 * corner) is outside, whereas p=4 squircle (0.841 * corner) is still inside -> alpha == 0.
+        // Outer border of the shadow sprite must be completely transparent (no bounding-box edge).
+        for x in 0..n {
+            assert_eq!(bot[x as usize * 4 + 3], 0, "top sprite edge alpha must be 0 at x={x}");
+            assert_eq!(bot[((n - 1) * n + x) as usize * 4 + 3], 0, "bottom sprite edge alpha must be 0 at x={x}");
+        }
+        for y in 0..n {
+            assert_eq!(bot[(y * n) as usize * 4 + 3], 0, "left sprite edge alpha must be 0 at y={y}");
+            assert_eq!(bot[(y * n + (n - 1)) as usize * 4 + 3], 0, "right sprite edge alpha must be 0 at y={y}");
+        }
+
+        // Circular corner alignment: just outside a p=2 circular corner (0.78*corner on the 45°
+        // diagonal, beyond 0.707*corner), the shadow must already be active so there is no gap or
+        // squared-off box outside rounded pills.
         let diag = (edge - corner) + 0.78 * corner;
-        let sq_x = (half + diag).floor() as u32;
-        let sq_y = (half + diag).floor() as u32;
-        let sq_idx = (sq_y * n + sq_x) as usize * 4;
-        assert_eq!(bot[sq_idx + 3], 0, "p=4 squircle corner should still be inside at 0.78*corner diagonal");
+        let cx_p = (half + diag).floor() as u32;
+        let cy_p = (half + diag).floor() as u32;
+        assert!(bot[(cy_p * n + cx_p) as usize * 4 + 3] > 0, "shadow should hug p=2 circular pill corners tightly");
 
         // V6 Smooth monotonic Gaussian/erfc falloff along centerline below bottom edge.
         let cx = n / 2;
@@ -187,7 +197,7 @@ mod tests {
         let mut diffs = 0u32;
         for y in start_y..n {
             let a = bot[(y * n + cx) as usize * 4 + 3];
-            assert!(a <= prev_a.saturating_add(1), "non-monotonic jump at y={y}: {prev_a} -> {a}");
+            assert!(a <= prev_a, "non-monotonic jump along NineGrid seam at y={y}: {prev_a} -> {a}");
             if a != prev_a {
                 diffs += 1;
             }

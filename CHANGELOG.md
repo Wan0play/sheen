@@ -3,6 +3,19 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 1.2.1
+
+### Fixed
+
+- **Settings & Looks Gallery clicks restored:** Fixed multi-strip scroll painting dropping hit targets and text-field carets in the upper
+  480 px of Settings pages, restoring all 6 Looks Gallery presets, segmented pickers, sliders, accent swatches, profile actions, and hotkey
+  recording.
+- **No more faint box around taskbar widgets:** Matched the drop-shadow geometry to the circular pill corners, removed hazy dark-mode
+  shadow tinting, and kept NineGrid stretch seams and outer shadow tails clean.
+- **Cleaner Windows key in elevated games:** Added an opt-in **Settings → Shortcuts → Run as administrator** mode (with safe non-elevated
+  app launching through Explorer COM) so the Windows key is intercepted with zero Start flash in elevated games and admin apps, and cut the
+  non-elevated fallback delay by catching Windows Start immediately on uncloak/foreground.
+
 ## 1.2.0
 
 ### Better Looks (Zero Extra Overhead)
