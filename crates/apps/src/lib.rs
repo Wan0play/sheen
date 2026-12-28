@@ -3,7 +3,10 @@
 pub mod canvas;
 pub mod files;
 pub mod pack;
+pub mod preview;
 pub mod raw;
+pub mod space;
+pub mod tags;
 pub mod tasks;
 pub mod text;
 pub mod ui;
