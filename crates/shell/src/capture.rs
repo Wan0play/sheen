@@ -20,8 +20,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, S
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IsWindow, LoadCursorW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, SetWindowLongPtrW, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_CROSS, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    SM_YVIRTUALSCREEN, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 /// Mode of the full-screen frozen-frame capture overlay.
@@ -529,6 +529,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             st.paint(hwnd);
             LRESULT(0)
         }
+        WM_CLOSE => {
+            st.finish(hwnd, OverlayResult::Cancelled);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if !st.finished {
+                st.finished = true;
+                PostQuitMessage(0);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if st.drag_start.take().is_some() {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
                 st.finish(hwnd, OverlayResult::Cancelled);
@@ -537,6 +554,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if wparam.0 as u16 == VK_SHIFT.0 && !st.shift_held {
                 st.shift_held = true;
                 let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            if wparam.0 as u16 == VK_SHIFT.0 {
+                let down = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                if st.shift_held != down {
+                    st.shift_held = down;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
             LRESULT(0)
         }
