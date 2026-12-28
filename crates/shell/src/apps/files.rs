@@ -2,14 +2,16 @@
 use super::window::{self, App, Errand, Kind};
 use super::{disk, hand, ops, procs, Link};
 use sheen_apps::files::{Answer, Ask, Files, Kept, LockerInfo, Msg, Op, OpId, Pic, Place, Wish, WishKind};
-use sheen_apps::raw;
 use sheen_apps::ui::{Input, Out};
+use sheen_apps::{pack, preview, raw, space, tags};
 use sheen_apps::{Canvas, Palette, Picture};
-use sheen_platform::{asking, locker, util, wins};
+use sheen_platform::{asking, locker, pdf, util, wins};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::UNIX_EPOCH;
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Com::*;
@@ -40,6 +42,9 @@ struct FilesApp {
     has_sides: bool,
     /// The search that is under way; any other one is over.
     search: Arc<AtomicU64>,
+    pdf_seq: Arc<AtomicU64>,
+    dup_seq: Arc<AtomicU64>,
+    last_folder: Option<String>,
     wanted: Arc<Wanted>,
     ops: OpMap,
 }
@@ -92,7 +97,24 @@ impl FilesApp {
     fn answer(&mut self, a: Ask) -> Option<Errand> {
         let link = self.link.clone();
         match a {
-            Ask::List { tab, gen, place } => util::thread("list", move || link.send(Msg::Listed { tab, gen, result: disk::list(&place) })),
+            Ask::List { tab, gen, place } => {
+                if let Place::Folder(ref d) = place {
+                    self.last_folder = Some(d.clone());
+                }
+                if let Place::Smart(q) = place {
+                    let scope = self.last_folder.clone();
+                    let tagged = match &q {
+                        tags::SmartQuery::Tagged(id) => self.f.kept.tags.paths_with_tag(id),
+                        _ => vec![],
+                    };
+                    util::thread("smart-list", move || {
+                        let entries = disk::list_smart(&q, scope.as_deref(), &tagged);
+                        link.send(Msg::Listed { tab, gen, result: Ok(entries) });
+                    });
+                } else {
+                    util::thread("list", move || link.send(Msg::Listed { tab, gen, result: disk::list(&place) }));
+                }
+            }
             Ask::Search { tab, gen, root, query } => {
                 let mine = tab << 32 | gen & 0xFFFF_FFFF;
                 self.search.store(mine, Relaxed);
@@ -145,7 +167,25 @@ impl FilesApp {
                 }
             }
             Ask::Open(v) => apart("open", move || {
-                if let Some(e) = hand::open(link.win, &v) {
+                let mut resolved = Vec::with_capacity(v.len());
+                for p in v {
+                    if let Some((archive, inner)) = pack::parse_entry_path(&p) {
+                        if !pack::is_zip_ext(archive) {
+                            match disk::extract_archive_entry(archive, inner) {
+                                Ok(extracted) => {
+                                    resolved.push(extracted.to_string_lossy().into_owned());
+                                    continue;
+                                }
+                                Err(e) => {
+                                    link.send(Msg::Done { id: next_op_id(), made: vec![], undo: None, error: Some(e) });
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    resolved.push(p);
+                }
+                if let Some(e) = hand::open(link.win, &resolved) {
                     link.send(Msg::Done { id: next_op_id(), made: vec![], undo: None, error: Some(e) });
                 }
             }),
@@ -173,7 +213,7 @@ impl FilesApp {
                 super::open_files(&match p {
                     Place::Folder(p) => p,
                     Place::Archive { archive, inner } => sheen_apps::pack::entry_path(&archive, &inner),
-                    Place::Home => "home".into(),
+                    Place::Home | Place::Smart(_) => "home".into(),
                     Place::Pc => "pc".into(),
                     Place::Bin => "bin".into(),
                 });
@@ -193,6 +233,77 @@ impl FilesApp {
                 let t = disk::glance(&p);
                 link.send(Msg::Glance(p, t));
             }),
+            Ask::Diff(left, right) => util::thread("diff", move || {
+                let lines = match (disk::read_text_for_diff(&left), disk::read_text_for_diff(&right)) {
+                    (Some(a), Some(b)) => preview::diff_texts(&a, &b, 2000),
+                    _ => vec![preview::DiffLine { kind: preview::DiffKind::Removed, left_no: None, right_no: None, text: "Cannot diff binary or unreadable files".into() }],
+                };
+                link.send(Msg::Diff(lines));
+            }),
+            Ask::PdfPage { path, page } => {
+                let mine = self.pdf_seq.fetch_add(1, Relaxed) + 1;
+                let seq = self.pdf_seq.clone();
+                util::thread("pdf-page", move || {
+                    if seq.load(Relaxed) != mine {
+                        return;
+                    }
+                    let disk_path = if let Some((archive, inner)) = pack::parse_entry_path(&path) {
+                        match disk::extract_archive_entry(archive, inner) {
+                            Ok(p) => p.to_string_lossy().into_owned(),
+                            Err(_) => {
+                                link.send(Msg::PdfPage { path, page, total: 0, picture: None });
+                                return;
+                            }
+                        }
+                    } else {
+                        raw::display_path(&path)
+                    };
+                    let total = pdf::page_count(&disk_path).unwrap_or(0);
+                    if seq.load(Relaxed) != mine {
+                        return;
+                    }
+                    let picture =
+                        if total > 0 && page < total { pdf::render_page(&disk_path, page, 1200).ok().filter(|px| px.w > 0 && px.h > 0).map(|px| Picture::new(px.w, px.h, px.bgra)) } else { None };
+                    if seq.load(Relaxed) == mine {
+                        link.send(Msg::PdfPage { path, page, total, picture });
+                    }
+                });
+            }
+            Ask::GitInfo(dir) => util::thread("git-info", move || {
+                let clean = raw::display_path(&dir);
+                let info = tags::inspect_git_dir(Path::new(&clean));
+                link.send(Msg::GitInfo(dir, info));
+            }),
+            Ask::FindDuplicates(dir) => {
+                let mine = self.dup_seq.fetch_add(1, Relaxed) + 1;
+                let seq = self.dup_seq.clone();
+                util::thread("find-dups", move || {
+                    let clean = raw::long_path(&dir);
+                    match space::find_duplicates_with(Path::new(&clean), |_, _, _| {}, || seq.load(Relaxed) != mine) {
+                        Ok(mut groups) => {
+                            // Keep newest file first (index 0) so the modal leaves the newest copy unchecked by default.
+                            for g in &mut groups {
+                                g.paths.sort_by(|a, b| {
+                                    let mtime = |p: &str| {
+                                        std::fs::metadata(raw::long_path(p)).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0u64, |d| d.as_secs())
+                                    };
+                                    mtime(b).cmp(&mtime(a)).then_with(|| a.cmp(b))
+                                });
+                            }
+                            if seq.load(Relaxed) == mine {
+                                link.send(Msg::Duplicates { dir, groups });
+                            }
+                        }
+                        Err(e) if e == "Cancelled" => {}
+                        Err(e) => {
+                            if seq.load(Relaxed) == mine {
+                                link.send(Msg::Done { id: next_op_id(), made: vec![], undo: None, error: Some(e) });
+                                link.send(Msg::Duplicates { dir, groups: vec![] });
+                            }
+                        }
+                    }
+                });
+            }
             Ask::Checksums(p) => util::thread("checksums", move || match disk::checksums(&p) {
                 Ok((sha256, sha512)) => link.send(Msg::Checksums { path: p, sha256, sha512 }),
                 Err(e) => link.send(Msg::Done { id: next_op_id(), made: vec![], undo: None, error: Some(e) }),
@@ -332,7 +443,20 @@ fn app(win: isize, make: impl FnOnce(&str) -> Files, ready: impl FnOnce(&Link<Ms
     let post_ops = ops.clone();
     hand::accept(win, Box::new(move |op| FilesApp::op(&post, &post_ops, next_op_id(), op)));
     ready(&link);
-    Box::new(FilesApp { f: make(&kept), link, news, watch: None, watched: None, has_sides: false, search: Default::default(), wanted, ops })
+    Box::new(FilesApp {
+        f: make(&kept),
+        link,
+        news,
+        watch: None,
+        watched: None,
+        has_sides: false,
+        search: Default::default(),
+        pdf_seq: Default::default(),
+        dup_seq: Default::default(),
+        last_folder: None,
+        wanted,
+        ops,
+    })
 }
 
 /// Choose files for the program that opened this dialog of Windows. The dialog is there all the time, but cannot be seen.

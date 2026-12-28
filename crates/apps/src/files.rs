@@ -3,7 +3,7 @@ use crate::canvas::{Align, Picture, Text};
 use crate::text::{self as words, bytes, ext_of, items, join, name_of, natural, parent_of, when};
 use crate::ui::{ease, g, id, nth, Cmd, Cursor, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
 pub use crate::LockInfo as LockerInfo;
-use crate::{pack, raw};
+use crate::{pack, preview, raw, space, tags};
 use crate::{rect, Canvas, Color, Palette, Rect};
 use serde::{Deserialize, Serialize};
 use sheen_core::edit::TextBox;
@@ -26,17 +26,49 @@ pub struct Entry {
     /// Where it was before it was deleted.
     pub from: String,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
     Home,
     Pc,
     Bin,
     Folder(String),
-    /// Virtual browsing & management inside a `.zip` archive (`inner` is `""` at archive root or `"a/b"`).
+    /// Virtual browsing & management inside an archive (`inner` is `""` at archive root or `"a/b"`).
+    /// `.zip` supports atomic in-place edits; foreign archives (`.7z`/`.rar`/`.tar`/`.gz`/`.xz`/`.zst`/`.bz2`/`.iso`) are read-only.
     Archive {
         archive: String,
         inner: String,
     },
+    /// Smart Collection or Color Tag filtered view.
+    Smart(tags::SmartQuery),
+}
+impl std::hash::Hash for Place {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Place::Home | Place::Pc | Place::Bin => {}
+            Place::Folder(p) => p.hash(state),
+            Place::Archive { archive, inner } => {
+                archive.hash(state);
+                inner.hash(state);
+            }
+            Place::Smart(q) => match q {
+                tags::SmartQuery::LargeFiles(n) => {
+                    0u8.hash(state);
+                    n.hash(state);
+                }
+                tags::SmartQuery::ModifiedWithinSecs(s) => {
+                    1u8.hash(state);
+                    s.hash(state);
+                }
+                tags::SmartQuery::Archives => 2u8.hash(state),
+                tags::SmartQuery::Images => 3u8.hash(state),
+                tags::SmartQuery::Tagged(id) => {
+                    4u8.hash(state);
+                    id.hash(state);
+                }
+            },
+        }
+    }
 }
 impl Place {
     pub fn archive(archive: impl Into<String>, inner: impl Into<String>) -> Place {
@@ -50,6 +82,12 @@ impl Place {
     }
     pub fn is_archive(&self) -> bool {
         matches!(self, Place::Archive { .. })
+    }
+    pub fn is_writable_archive(&self) -> bool {
+        matches!(self, Place::Archive { archive, .. } if pack::is_writable_archive(archive))
+    }
+    pub fn is_smart(&self) -> bool {
+        matches!(self, Place::Smart(_))
     }
     pub fn archive_parts(&self) -> Option<(&str, &str)> {
         match self {
@@ -79,11 +117,11 @@ impl Place {
             _ => None,
         }
     }
-    /// Target encoded for drag-drop / paste (real folder path, or `archive.zip::inner`).
+    /// Target encoded for drag-drop / paste (real folder path, or writable `archive.zip::inner`).
     fn drop_target(&self) -> Option<String> {
         match self {
             Place::Folder(p) => Some(p.clone()),
-            Place::Archive { archive, inner } => Some(pack::archive_target(archive, inner)),
+            Place::Archive { archive, inner } if pack::is_writable_archive(archive) => Some(pack::archive_target(archive, inner)),
             _ => None,
         }
     }
@@ -100,6 +138,7 @@ impl Place {
                     inner.rsplit('/').next().unwrap_or(inner).into()
                 }
             }
+            Place::Smart(q) => smart_label(q, None),
         }
     }
     fn glyph(&self) -> char {
@@ -109,6 +148,13 @@ impl Place {
             Place::Bin => g::DELETE,
             Place::Folder(_) => g::FOLDER,
             Place::Archive { .. } => g::ZIP,
+            Place::Smart(q) => match q {
+                tags::SmartQuery::LargeFiles(_) => g::SPEED,
+                tags::SmartQuery::ModifiedWithinSecs(_) => g::CLOCK,
+                tags::SmartQuery::Archives => g::ZIP,
+                tags::SmartQuery::Images => g::PICTURES,
+                tags::SmartQuery::Tagged(_) => g::PIN,
+            },
         }
     }
 }
@@ -279,6 +325,13 @@ pub enum Ask {
     Drag(Vec<String>),
     EmptyBin,
     Glance(String),
+    Diff(String, String),
+    PdfPage {
+        path: String,
+        page: u32,
+    },
+    GitInfo(String),
+    FindDuplicates(String),
     Checksums(String),
     FolderSizes(String),
     Lockers(String),
@@ -369,6 +422,18 @@ pub enum Msg {
         error: Option<String>,
     },
     Glance(String, Glance),
+    Diff(Vec<preview::DiffLine>),
+    PdfPage {
+        path: String,
+        page: u32,
+        total: u32,
+        picture: Option<Arc<Picture>>,
+    },
+    GitInfo(String, Option<tags::GitFolderInfo>),
+    Duplicates {
+        dir: String,
+        groups: Vec<space::DupGroup>,
+    },
     Checksums {
         path: String,
         sha256: String,
@@ -433,10 +498,24 @@ pub struct Kept {
     pub side: f32,
     /// Where files for another program were found last.
     pub asked: String,
+    /// Persistent file color tags.
+    #[serde(default)]
+    pub tags: tags::TagStore,
 }
 impl Default for Kept {
     fn default() -> Self {
-        Kept { view: View::default(), views: BTreeMap::new(), pins: vec![], hidden: false, pane: false, split: false, columns: [150.0, 150.0, 92.0], side: 212.0, asked: String::new() }
+        Kept {
+            view: View::default(),
+            views: BTreeMap::new(),
+            pins: vec![],
+            hidden: false,
+            pane: false,
+            split: false,
+            columns: [150.0, 150.0, 92.0],
+            side: 212.0,
+            asked: String::new(),
+            tags: tags::TagStore::default(),
+        }
     }
 }
 
@@ -480,6 +559,10 @@ enum Do {
     MoveToOther,
     Checksums(String),
     FolderSizes(String),
+    FindDuplicates,
+    TagMenu((f32, f32)),
+    ToggleTag(String),
+    ClearTags,
     Lockers(String),
     /// Show another of the kinds a program offers.
     Of(usize),
@@ -514,6 +597,8 @@ struct Tab {
     /// To be chosen once it is there.
     want: Vec<String>,
     rename: bool,
+    /// Friendly notice when an archive reports encrypted entries.
+    encrypted_note: Option<String>,
 }
 impl Tab {
     fn entry(&self, n: usize) -> Option<&Entry> {
@@ -600,6 +685,31 @@ struct LockerModal {
     scroll: Scroll,
 }
 
+#[derive(Clone, Debug)]
+enum GlanceTarget {
+    Single(String),
+    Diff { left: String, right: String, lines: Option<Vec<preview::DiffLine>> },
+}
+
+#[derive(Clone, Debug)]
+struct PdfGlance {
+    path: String,
+    page: u32,
+    total: u32,
+    picture: Option<Arc<Picture>>,
+    loading: bool,
+}
+
+#[derive(Clone, Debug)]
+struct DupModal {
+    dir: String,
+    scanning: bool,
+    groups: Vec<space::DupGroup>,
+    checked: HashSet<String>,
+    born: f64,
+    scroll: Scroll,
+}
+
 pub struct Files {
     tabs: Vec<Tab>,
     on: usize,
@@ -619,10 +729,14 @@ pub struct Files {
     rename: Option<(String, bool)>,
     batch_rename: Option<BatchRenameModal>,
     locker_modal: Option<LockerModal>,
+    dup_modal: Option<DupModal>,
     /// A name that was clicked alone waits to be renamed.
     slow: Option<(String, f64)>,
-    glance: Option<(String, f64)>,
+    glance: Option<(GlanceTarget, f64)>,
     glance_scroll: Scroll,
+    glance_code: Option<(String, Vec<Vec<preview::Span>>)>,
+    glance_csv: Option<(String, Vec<Vec<String>>)>,
+    pdf_glance: Option<PdfGlance>,
     texts: HashMap<String, Option<String>>,
     text_use: VecDeque<String>,
     checksums: HashMap<String, (String, String)>,
@@ -632,7 +746,12 @@ pub struct Files {
     folder_size_use: VecDeque<String>,
     size_scanning: Option<String>,
     show_sizes: Option<String>,
+    sizes_treemap: bool,
     sizes_scroll: Scroll,
+    git_info: HashMap<String, Option<tags::GitFolderInfo>>,
+    git_info_use: VecDeque<String>,
+    smart_open: bool,
+    tags_open: bool,
     undo: Vec<Op>,
     redo: Vec<Op>,
     next_op_id: u64,
@@ -676,6 +795,7 @@ const MAX_PICS: usize = 512;
 const MAX_TEXTS: usize = 64;
 const MAX_CHECKSUMS: usize = 32;
 const MAX_FOLDER_SIZES: usize = 16;
+const MAX_GIT_INFO: usize = 32;
 /// Files whose picture says more than the icon of their kind.
 const SEEN: &[&str] = &[
     "png", "jpg", "jpeg", "jfif", "gif", "bmp", "webp", "avif", "heic", "heif", "tif", "tiff", "ico", "svg", "psd", "raw", "arw", "cr2", "cr3", "nef", "dng", "mp4", "mov", "mkv", "avi", "webm",
@@ -728,7 +848,6 @@ const TEXTS: &[&str] = &[
     "usda",
     "cube",
 ];
-const PACKED: &[&str] = &["zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst"];
 
 impl Files {
     /// `keep` is what `Ask::Save` handed out last time.
@@ -768,9 +887,13 @@ impl Files {
             rename: None,
             batch_rename: None,
             locker_modal: None,
+            dup_modal: None,
             slow: None,
             glance: None,
             glance_scroll: Scroll::default(),
+            glance_code: None,
+            glance_csv: None,
+            pdf_glance: None,
             texts: HashMap::new(),
             text_use: VecDeque::new(),
             checksums: HashMap::new(),
@@ -780,7 +903,12 @@ impl Files {
             folder_size_use: VecDeque::new(),
             size_scanning: None,
             show_sizes: None,
+            sizes_treemap: true,
             sizes_scroll: Scroll::default(),
+            git_info: HashMap::new(),
+            git_info_use: VecDeque::new(),
+            smart_open: true,
+            tags_open: true,
             undo: vec![],
             redo: vec![],
             next_op_id: 1,
@@ -940,8 +1068,14 @@ impl Files {
     fn other_dir(&self) -> Option<String> {
         self.other_tab()?.place.path().map(str::to_string)
     }
-    fn other_archive(&self) -> Option<(String, String)> {
-        self.other_tab()?.place.archive_parts().map(|(a, i)| (a.to_string(), i.to_string()))
+    fn other_writable_archive(&self) -> Option<(String, String)> {
+        self.other_tab()?.place.archive_parts().filter(|(a, _)| pack::is_writable_archive(a)).map(|(a, i)| (a.to_string(), i.to_string()))
+    }
+    fn place_name(&self, p: &Place) -> String {
+        match p {
+            Place::Smart(q) => smart_label(q, Some(&self.kept.tags)),
+            _ => p.name(),
+        }
     }
     fn make_tab(&mut self, place: Place, now: f64) -> Tab {
         self.ids += 1;
@@ -967,15 +1101,23 @@ impl Files {
             side: 0.0,
             want: vec![],
             rename: false,
+            encrypted_note: None,
         }
     }
     fn open_right_pane(&mut self, place: Place) {
         let mut t = self.make_tab(place.clone(), 0.0);
         t.gen += 1;
         let (tab, gen) = (t.id, t.gen);
-        match place {
+        match &place {
             Place::Home | Place::Pc => {
                 t.loading = false;
+            }
+            Place::Folder(dir) => {
+                let d = dir.clone();
+                self.asks.push(Ask::List { tab, gen, place });
+                if self.wish.is_none() {
+                    self.asks.push(Ask::GitInfo(d));
+                }
             }
             _ => self.asks.push(Ask::List { tab, gen, place }),
         }
@@ -1009,7 +1151,7 @@ impl Files {
         match p {
             Place::Bin => View { by: By::Date, down: true, look: Look::Details, ..self.kept.view },
             Place::Folder(p) => self.kept.views.get(&p.to_lowercase()).copied().unwrap_or(self.kept.view),
-            Place::Archive { .. } => View { look: Look::Details, ..self.kept.view },
+            Place::Archive { .. } | Place::Smart(_) => View { look: Look::Details, ..self.kept.view },
             _ => self.kept.view,
         }
     }
@@ -1039,7 +1181,7 @@ impl Files {
         let (tab, gen, place) = {
             let t = self.tab();
             t.gen += 1;
-            (t.loading, t.searching, t.error) = (true, false, None);
+            (t.loading, t.searching, t.error, t.encrypted_note) = (true, false, None, None);
             t.query.clear();
             (t.id, t.gen, t.place.clone())
         };
@@ -1047,10 +1189,17 @@ impl Files {
         self.pics.retain(|_, p| p.1);
         self.asks.push(Ask::Forget);
         self.asks.push(Ask::Watch(place.watch_dir()));
-        match place {
+        match &place {
             Place::Home | Place::Pc => {
                 self.tab().loading = false;
                 self.asks.push(Ask::Sides);
+            }
+            Place::Folder(dir) => {
+                let d = dir.clone();
+                self.asks.push(Ask::List { tab, gen, place });
+                if self.wish.is_none() {
+                    self.asks.push(Ask::GitInfo(d));
+                }
             }
             _ => self.asks.push(Ask::List { tab, gen, place }),
         }
@@ -1070,7 +1219,7 @@ impl Files {
     }
     fn leave_fields(&mut self) {
         self.mem.focus = None;
-        (self.editing, self.rename, self.slow, self.glance, self.ask_at) = (false, None, None, None, None);
+        (self.editing, self.rename, self.slow, self.glance, self.pdf_glance, self.ask_at) = (false, None, None, None, None, None);
         self.held = Held::No;
     }
     pub fn refresh(&mut self) {
@@ -1086,8 +1235,15 @@ impl Files {
         if !empty_q {
             return self.search();
         }
-        match place {
+        match &place {
             Place::Home | Place::Pc => self.asks.push(Ask::Sides),
+            Place::Folder(dir) => {
+                let d = dir.clone();
+                self.asks.push(Ask::List { tab, gen, place });
+                if self.wish.is_none() {
+                    self.asks.push(Ask::GitInfo(d));
+                }
+            }
             _ => self.asks.push(Ask::List { tab, gen, place }),
         }
     }
@@ -1107,7 +1263,13 @@ impl Files {
             t.gen += 1;
             (t.id, t.gen, t.place.clone())
         };
-        if let Place::Folder(_) | Place::Bin | Place::Archive { .. } = place {
+        if let Place::Folder(ref dir) = place {
+            let d = dir.clone();
+            self.asks.push(Ask::List { tab, gen, place });
+            if self.wish.is_none() {
+                self.asks.push(Ask::GitInfo(d));
+            }
+        } else if matches!(place, Place::Bin | Place::Archive { .. } | Place::Smart(_)) {
             self.asks.push(Ask::List { tab, gen, place });
         }
     }
@@ -1177,7 +1339,7 @@ impl Files {
                 Some(parent_inner) => Place::archive(archive.clone(), parent_inner),
                 None => parent_of(archive).map_or(Place::Pc, Place::Folder),
             },
-            Place::Pc | Place::Bin => Place::Home,
+            Place::Pc | Place::Bin | Place::Smart(_) => Place::Home,
             Place::Home => return,
         };
         self.go(to, now);
@@ -1189,7 +1351,7 @@ impl Files {
             Place::Archive { archive, inner } => pack::archive_target(archive, inner),
             // Everywhere: the host knows what that is.
             Place::Home | Place::Pc => String::new(),
-            Place::Bin => return self.arrange(),
+            Place::Bin | Place::Smart(_) => return self.arrange(),
         };
         let t = self.tab();
         t.gen += 1;
@@ -1205,15 +1367,26 @@ impl Files {
     fn arrange(&mut self) {
         let hidden = self.kept.hidden;
         let ends = self.wish.as_ref().and_then(Wish::ends);
+        let now = self.now;
+        let tags = self.kept.tags.clone();
         let t = self.tab();
-        Self::arrange_tab(t, hidden, ends.as_deref());
+        Self::arrange_tab(t, hidden, ends.as_deref(), now, &tags);
     }
-    fn arrange_tab(t: &mut Tab, hidden: bool, ends: Option<&[String]>) {
+    fn arrange_tab(t: &mut Tab, hidden: bool, ends: Option<&[String]>, now_local: i64, tags: &tags::TagStore) {
         let bin = t.place == Place::Bin;
+        let smart = match &t.place {
+            Place::Smart(q) => Some(q.clone()),
+            _ => None,
+        };
         let fits = |e: &Entry| e.dir || ends.is_none_or(|v| v.iter().any(|x| e.name.to_lowercase().ends_with(x)));
         let at = t.at.and_then(|n| t.entry(n)).map(|e| e.path.clone());
-        let q = if bin { t.query.to_lowercase() } else { String::new() };
-        let mut v: Vec<usize> = (0..t.all.len()).filter(|i| (hidden || !t.all[*i].hidden) && fits(&t.all[*i]) && (q.is_empty() || t.all[*i].name.to_lowercase().contains(&q))).collect();
+        let q = if bin || smart.is_some() { t.query.to_lowercase() } else { String::new() };
+        let mut v: Vec<usize> = (0..t.all.len())
+            .filter(|i| {
+                let e = &t.all[*i];
+                (hidden || !e.hidden) && fits(e) && (q.is_empty() || e.name.to_lowercase().contains(&q)) && smart.as_ref().is_none_or(|sq| tags::matches_smart(e, now_local, sq, tags))
+            })
+            .collect();
         let (all, view) = (&t.all, t.view);
         v.sort_by(|a, b| {
             let (a, b) = (&all[*a], &all[*b]);
@@ -1284,6 +1457,9 @@ impl Files {
                         }
                         Err(e) => {
                             t.all.clear();
+                            if t.place.is_archive() && is_encrypted_error(&e) {
+                                t.encrypted_note = Some(e.clone());
+                            }
                             t.error = Some(e);
                             HashSet::new()
                         }
@@ -1380,6 +1556,9 @@ impl Files {
                             self.asks.push(Ask::Lockers(locked));
                         }
                     }
+                    if self.t().place.is_archive() && is_encrypted_error(&e) {
+                        self.tab().encrypted_note = Some(e.clone());
+                    }
                     self.say = Some((e, now, true));
                 } else if !made.is_empty() && self.t().place.is_archive() && made.iter().all(|m| pack::parse_entry_path(m).is_none()) {
                     let msg = if made.len() == 1 { format!("Extracted to {}", name_of(&made[0])) } else { format!("Extracted {} items", made.len()) };
@@ -1399,6 +1578,12 @@ impl Files {
                 self.asks.push(Ask::Sides);
             }
             Msg::Glance(p, t) => {
+                if self.glance_code.as_ref().is_some_and(|(k, _)| k == &p) {
+                    self.glance_code = None;
+                }
+                if self.glance_csv.as_ref().is_some_and(|(k, _)| k == &p) {
+                    self.glance_csv = None;
+                }
                 if let Some(pos) = self.text_use.iter().position(|x| x == &p) {
                     self.text_use.remove(pos);
                 }
@@ -1411,6 +1596,45 @@ impl Files {
                 }
                 self.text_use.push_back(p.clone());
                 self.texts.insert(p, t);
+            }
+            Msg::Diff(diff_lines) => {
+                if let Some((GlanceTarget::Diff { lines, .. }, _)) = &mut self.glance {
+                    *lines = Some(diff_lines);
+                }
+            }
+            Msg::PdfPage { path, page, total, picture } => {
+                if let Some(pg) = &mut self.pdf_glance {
+                    if pg.path == path && pg.page == page {
+                        pg.total = total;
+                        pg.picture = picture;
+                        pg.loading = false;
+                    }
+                }
+            }
+            Msg::GitInfo(dir, info) => {
+                let key = dir.to_lowercase();
+                if let Some(pos) = self.git_info_use.iter().position(|x| x == &key) {
+                    self.git_info_use.remove(pos);
+                }
+                while self.git_info.len() >= MAX_GIT_INFO {
+                    if let Some(old) = self.git_info_use.pop_front() {
+                        self.git_info.remove(&old);
+                    } else {
+                        break;
+                    }
+                }
+                self.git_info_use.push_back(key.clone());
+                self.git_info.insert(key, info);
+            }
+            Msg::Duplicates { dir, groups } => {
+                let mut checked = HashSet::new();
+                for g in &groups {
+                    for p in g.paths.iter().skip(1) {
+                        checked.insert(p.clone());
+                    }
+                }
+                let born = self.dup_modal.as_ref().map_or(now, |m| m.born);
+                self.dup_modal = Some(DupModal { dir, scanning: false, groups, checked, born, scroll: Scroll::default() });
             }
             Msg::Checksums { path, sha256, sha512 } => {
                 self.checksum_pending.remove(&path);
@@ -1449,6 +1673,8 @@ impl Files {
                 // Also update matching folder entry sizes in visible tabs.
                 let hidden = self.kept.hidden;
                 let ends = self.wish.as_ref().and_then(Wish::ends);
+                let now_local = self.now;
+                let tags = self.kept.tags.clone();
                 let apply_sizes = |t: &mut Tab| {
                     if t.place.path().is_some_and(|p| p.eq_ignore_ascii_case(&path)) {
                         for e in &mut t.all {
@@ -1458,7 +1684,7 @@ impl Files {
                                 }
                             }
                         }
-                        Self::arrange_tab(t, hidden, ends.as_deref());
+                        Self::arrange_tab(t, hidden, ends.as_deref(), now_local, &tags);
                     }
                 };
                 for t in &mut self.tabs {
@@ -1518,11 +1744,11 @@ impl Files {
             let e = tab.entry(n).filter(|e| !tab.chosen.contains(&e.path))?;
             if e.dir {
                 if let Some((a, inner)) = pack::parse_entry_path(&e.path) {
-                    return Some(pack::archive_target(a, inner));
+                    return pack::is_writable_archive(a).then(|| pack::archive_target(a, inner));
                 }
                 return Some(e.path.clone());
             }
-            if !tab.place.is_archive() && pack::is_zip_ext(&e.name) {
+            if !tab.place.is_archive() && pack::is_writable_archive(&e.name) {
                 return Some(pack::archive_target(&e.path, ""));
             }
             None
@@ -1571,6 +1797,10 @@ impl Files {
                     | Do::Unzip
                     | Do::ArchiveExtractAll
                     | Do::ArchiveExtractSelected
+                    | Do::FindDuplicates
+                    | Do::TagMenu(_)
+                    | Do::ToggleTag(_)
+                    | Do::ClearTags
                     | Do::Restore
                     | Do::EmptyBin
                     | Do::Paste
@@ -1602,7 +1832,7 @@ impl Files {
                         }
                     } else if e.dir {
                         self.asks.push(Ask::Window(Place::Folder(e.path)));
-                    } else if pack::is_zip_ext(&e.name) {
+                    } else if pack::is_archive_ext(&e.name) {
                         self.asks.push(Ask::Window(Place::archive(e.path, "")));
                     }
                 }
@@ -1620,12 +1850,14 @@ impl Files {
                 }
             }
             Do::Rename => self.start_rename(),
-            Do::Delete | Do::Forever if arch.is_some() && !paths.is_empty() => {
+            Do::Delete | Do::Forever if arch.is_some() => {
                 let (archive, _) = arch.unwrap();
-                let entries: Vec<String> = paths.iter().filter_map(|p| pack::parse_entry_path(p).map(|(_, i)| i.to_string())).collect();
-                if !entries.is_empty() {
-                    self.cut_paste = false;
-                    self.emit_op(Op::ZipDelete { archive, entries }, OpMode::Normal { cut_paste: false }, "Removing from archive…", now);
+                if pack::is_writable_archive(&archive) && !paths.is_empty() {
+                    let entries: Vec<String> = paths.iter().filter_map(|p| pack::parse_entry_path(p).map(|(_, i)| i.to_string())).collect();
+                    if !entries.is_empty() {
+                        self.cut_paste = false;
+                        self.emit_op(Op::ZipDelete { archive, entries }, OpMode::Normal { cut_paste: false }, "Removing from archive…", now);
+                    }
                 }
             }
             Do::Delete if !paths.is_empty() => {
@@ -1644,9 +1876,11 @@ impl Files {
             Do::EmptyBin => self.asks.push(Ask::EmptyBin),
             Do::NewFolder => {
                 if let Some((archive, inner)) = arch {
-                    self.tab().rename = true;
-                    self.cut_paste = false;
-                    self.emit_op(Op::ZipNewFolder { archive, inner }, OpMode::Normal { cut_paste: false }, "Creating folder…", now);
+                    if pack::is_writable_archive(&archive) {
+                        self.tab().rename = true;
+                        self.cut_paste = false;
+                        self.emit_op(Op::ZipNewFolder { archive, inner }, OpMode::Normal { cut_paste: false }, "Creating folder…", now);
+                    }
                 } else if let Some(into) = dir {
                     self.tab().rename = true;
                     self.cut_paste = false;
@@ -1779,7 +2013,7 @@ impl Files {
                             self.emit_op(Op::ZipExtract { archive, entries, into }, OpMode::Normal { cut_paste: false }, "Extracting…", now);
                         }
                     }
-                } else if let Some((dst_archive, dst_inner)) = self.other_archive() {
+                } else if let Some((dst_archive, dst_inner)) = self.other_writable_archive() {
                     if !paths.is_empty() && place != Place::Bin {
                         self.cut_paste = false;
                         self.emit_op(Op::ZipAdd { archive: dst_archive, inner: dst_inner, paths }, OpMode::Normal { cut_paste: false }, "Adding to archive…", now);
@@ -1807,6 +2041,60 @@ impl Files {
             Do::FolderSizes(path) => {
                 self.size_scanning = Some(path.clone());
                 self.asks.push(Ask::FolderSizes(path));
+            }
+            Do::FindDuplicates => {
+                if let Some(d) = dir {
+                    self.dup_modal = Some(DupModal { dir: d.clone(), scanning: true, groups: vec![], checked: HashSet::new(), born: now, scroll: Scroll::default() });
+                    self.asks.push(Ask::FindDuplicates(d));
+                }
+            }
+            Do::TagMenu(at) => {
+                if !paths.is_empty() {
+                    let mut items: Vec<Item<Do>> = self
+                        .kept
+                        .tags
+                        .defs
+                        .iter()
+                        .map(|def| {
+                            let all_have = paths.iter().all(|p| self.kept.tags.has_tag(p, &def.id));
+                            Item::new(if all_have { g::CHECK } else { ' ' }, &def.name, Do::ToggleTag(def.id.clone()))
+                        })
+                        .collect();
+                    let any_tagged = paths.iter().any(|p| !self.kept.tags.tags_of(p).is_empty());
+                    if any_tagged {
+                        items.push(Item::new(g::CLOSE, "Clear tags", Do::ClearTags).apart());
+                    }
+                    self.menu = Some((Menu::new(at, items, now), "tags".into()));
+                }
+            }
+            Do::ToggleTag(tag_id) => {
+                if !paths.is_empty() {
+                    let all_have = paths.iter().all(|p| self.kept.tags.has_tag(p, &tag_id));
+                    for p in &paths {
+                        let has = self.kept.tags.has_tag(p, &tag_id);
+                        if (all_have && has) || (!all_have && !has) {
+                            self.kept.tags.toggle(p, &tag_id);
+                        }
+                    }
+                    self.save();
+                    self.arrange();
+                }
+            }
+            Do::ClearTags => {
+                if !paths.is_empty() {
+                    let mut changed = false;
+                    for p in &paths {
+                        let existing: Vec<String> = self.kept.tags.tags_of(p).to_vec();
+                        for t in existing {
+                            self.kept.tags.toggle(p, &t);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.save();
+                        self.arrange();
+                    }
+                }
             }
             Do::Lockers(path) => {
                 self.asks.push(Ask::Lockers(path));
@@ -1849,7 +2137,7 @@ impl Files {
                 e.dir.then(|| Place::archive(a, inner))
             } else if e.dir {
                 Some(Place::Folder(e.path.clone()))
-            } else if !in_archive && pack::is_zip_ext(&e.name) {
+            } else if !in_archive && pack::is_archive_ext(&e.name) {
                 Some(Place::archive(e.path.clone(), ""))
             } else {
                 None
@@ -1873,7 +2161,7 @@ impl Files {
         }
     }
     fn start_rename(&mut self) {
-        if self.wish.is_some() || self.t().place == Place::Bin {
+        if self.wish.is_some() || self.t().place == Place::Bin || (self.t().place.is_archive() && !self.t().place.is_writable_archive()) {
             return;
         }
         let chosen: Vec<Entry> = self.t().chosen().into_iter().cloned().collect();
@@ -1904,6 +2192,9 @@ impl Files {
         }
         let name = self.mem.boxes.get(&id(NAME)).map_or(String::new(), |b| b.text.trim().to_string());
         if let Some((archive, entry)) = pack::parse_entry_path(&path) {
+            if !pack::is_writable_archive(archive) {
+                return;
+            }
             let old_name = entry.rsplit('/').next().unwrap_or(entry);
             if keep && !name.is_empty() && name != old_name {
                 if let Some(e) = words::bad_name(&name) {
@@ -1943,6 +2234,7 @@ impl Files {
                 m.push(Item::new(g::REFRESH, "Refresh", Do::Refresh).keys("F5"));
             }
         } else if in_archive {
+            let writable = self.t().place.is_writable_archive();
             if let Some(e) = one {
                 m.push(Item::new(if e.dir { g::FOLDER } else { g::WINDOW }, "Open", Do::Open).keys("Enter"));
                 if e.dir {
@@ -1954,26 +2246,26 @@ impl Files {
                 m.push(Item::new(g::ZIP, if self.right.is_some() && self.other_dir().is_some() { "Extract to other pane" } else { "Extract selected" }, Do::ArchiveExtractSelected).apart());
                 m.push(Item::new(g::ZIP, "Extract all", Do::ArchiveExtractAll));
                 if !picker {
-                    m.push(Item::new(g::RENAME, "Rename", Do::Rename).keys("F2").apart());
-                    m.push(Item::new(g::DELETE, "Delete from archive", Do::Delete).keys("Del").alarm());
+                    m.push(Item::new(g::RENAME, "Rename", Do::Rename).keys("F2").when(writable).apart());
+                    m.push(Item::new(g::DELETE, "Delete from archive", Do::Delete).keys("Del").when(writable).alarm());
                 }
                 m.push(Item::new(g::FOLDER, "Show archive in folder", Do::ArchiveOpenFolder).apart());
             } else {
                 m.push(Item::new(g::ZIP, "Extract all", Do::ArchiveExtractAll));
                 if !picker {
-                    m.push(Item::new(g::NEW_FOLDER, "New folder", Do::NewFolder).keys("Ctrl+Shift+N").apart());
-                    m.push(Item::new(g::PASTE, "Add copied files to archive", Do::Paste).keys("Ctrl+V").when(self.can_paste));
+                    m.push(Item::new(g::NEW_FOLDER, "New folder", Do::NewFolder).keys("Ctrl+Shift+N").when(writable).apart());
+                    m.push(Item::new(g::PASTE, "Add copied files to archive", Do::Paste).keys("Ctrl+V").when(self.can_paste && writable));
                 }
                 m.push(Item::new(g::REFRESH, "Refresh", Do::Refresh).keys("F5").apart());
                 m.push(Item::new(g::FOLDER, "Show archive in folder", Do::ArchiveOpenFolder));
             }
         } else if let Some(e) = one {
-            let is_zip = !e.dir && pack::is_zip_ext(&e.name);
+            let is_arch = !e.dir && pack::is_archive_ext(&e.name);
             m.push(
                 Item::new(
                     if e.dir {
                         g::FOLDER
-                    } else if is_zip {
+                    } else if is_arch {
                         g::ZIP
                     } else {
                         g::WINDOW
@@ -1983,16 +2275,17 @@ impl Files {
                 )
                 .keys("Enter"),
             );
-            if e.dir || (is_zip && !picker) {
+            if e.dir || (is_arch && !picker) {
                 m.push(Item::new(g::ADD, "Open in a new tab", Do::OpenTab));
                 if !picker {
                     m.push(Item::new(g::WINDOW, "Open in a new window", Do::OpenWindow));
                 }
             }
-            if found {
+            if found || self.t().place.is_smart() {
                 m.push(Item::new(g::FOLDER, "Open file location", Do::Show));
             }
             if !picker {
+                m.push(Item::new(g::PIN, "Tag…", Do::TagMenu(at)).apart());
                 m.push(Item::new(g::CUT, "Cut", Do::Cut).keys("Ctrl+X").apart());
             }
             m.push(Item::new(g::COPY, "Copy", Do::Copy).keys("Ctrl+C").apart());
@@ -2000,13 +2293,13 @@ impl Files {
             if !picker {
                 m.push(Item::new(g::RENAME, if n > 1 { "Batch rename…" } else { "Rename" }, Do::Rename).keys("F2").apart());
                 m.push(Item::new(g::DELETE, "Delete", Do::Delete).keys("Del").alarm());
-                if self.right.is_some() && (self.other_dir().is_some() || self.other_archive().is_some()) {
-                    m.push(Item::new(g::COPY, if self.other_archive().is_some() { "Add to archive in other pane" } else { "Copy to other pane" }, Do::CopyToOther).apart());
+                if self.right.is_some() && (self.other_dir().is_some() || self.other_writable_archive().is_some()) {
+                    m.push(Item::new(g::COPY, if self.other_writable_archive().is_some() { "Add to archive in other pane" } else { "Copy to other pane" }, Do::CopyToOther).apart());
                     if self.other_dir().is_some() {
                         m.push(Item::new(g::FORWARD, "Move to other pane", Do::MoveToOther));
                     }
                 }
-                if !e.dir && n == 1 && PACKED.contains(&ext_of(&e.name).as_str()) {
+                if !e.dir && n == 1 && pack::is_archive_ext(&e.name) {
                     m.push(Item::new(g::ZIP, "Extract here", Do::Unzip).apart());
                 } else {
                     m.push(Item::new(g::ZIP, "Compress to a ZIP file", Do::Zip).apart());
@@ -2039,6 +2332,9 @@ impl Files {
             m.push(Item::new(g::REFRESH, "Refresh", Do::Refresh).keys("F5").apart());
             if let Some(d) = &dir {
                 m.push(Item::new(g::SPEED, "Scan folder sizes", Do::FolderSizes(d.clone())));
+                if !picker {
+                    m.push(Item::new(g::COPY, "Find duplicate files", Do::FindDuplicates));
+                }
             }
             m.push(Item::new(g::EYE, if self.kept.hidden { "Hide hidden files" } else { "Show hidden files" }, Do::Hidden).keys("Ctrl+H"));
             m.push(Item::new(g::TERMINAL, "Open in Terminal", Do::Terminal(false)).apart());
@@ -2172,6 +2468,23 @@ impl Files {
         }
         add(12.0, Place::Pc, SideRow::Head(""));
         add(32.0, Place::Bin, SideRow::Item("Recycle Bin".into(), g::DELETE));
+        add(28.0, Place::Home, SideRow::Section("Smart Collections", SectionKind::Smart, self.smart_open));
+        if self.smart_open {
+            for (label, glyph, query) in [
+                ("Large > 100 MB", g::SPEED, tags::SmartQuery::LargeFiles(100 << 20)),
+                ("Modified today", g::CLOCK, tags::SmartQuery::ModifiedWithinSecs(86_400)),
+                ("Archives", g::ZIP, tags::SmartQuery::Archives),
+                ("Images", g::PICTURES, tags::SmartQuery::Images),
+            ] {
+                add(28.0, Place::Smart(query), SideRow::Item(label.into(), glyph));
+            }
+        }
+        add(28.0, Place::Home, SideRow::Section("Tags", SectionKind::Tags, self.tags_open));
+        if self.tags_open {
+            for (idx, def) in self.kept.tags.defs.iter().enumerate() {
+                add(26.0, Place::Smart(tags::SmartQuery::Tagged(def.id.clone())), SideRow::Tag(idx));
+            }
+        }
         out
     }
 
@@ -2182,7 +2495,7 @@ impl Files {
         (self.now, self.scale) = (now, scale);
         let mut mem = std::mem::take(&mut self.mem);
         let mut ui = Ui::new(c, i, &mut mem, p, size).with_scale(scale);
-        let above = self.menu.is_some() || self.glance.is_some() || self.conflict.is_some() || self.batch_rename.is_some() || self.locker_modal.is_some();
+        let above = self.menu.is_some() || self.glance.is_some() || self.conflict.is_some() || self.batch_rename.is_some() || self.locker_modal.is_some() || self.dup_modal.is_some();
         // Fields are part of `mem`, which is away while we draw; what starts a rename puts it back by hand.
         ui.live = !above;
         if !above && self.right.is_some() && (i.press[0] || i.release[1]) {
@@ -2231,7 +2544,7 @@ impl Files {
             self.drag_side(&mut ui, l.side);
         }
         if self.glance.is_some() {
-            ui.live = self.menu.is_none() && self.conflict.is_none() && self.batch_rename.is_none() && self.locker_modal.is_none();
+            ui.live = self.menu.is_none() && self.conflict.is_none() && self.batch_rename.is_none() && self.locker_modal.is_none() && self.dup_modal.is_none();
             self.draw_glance(&mut ui, size);
         }
         if self.conflict.is_some() {
@@ -2245,6 +2558,10 @@ impl Files {
         if self.locker_modal.is_some() {
             ui.live = self.menu.is_none();
             self.draw_lockers(&mut ui, size);
+        }
+        if self.dup_modal.is_some() {
+            ui.live = self.menu.is_none();
+            self.draw_duplicates(&mut ui, size);
         }
         if let Some((mut m, of)) = self.menu.take() {
             ui.live = true;
@@ -2404,7 +2721,12 @@ impl Files {
                 }
                 // In the middle of a name it is a letter like any other.
                 Key::Space if !ctrl && (self.typed.0.is_empty() || now - self.typed.1 > 0.9) => {
-                    if let Some(e) = self.t().at.and_then(|n| self.t().entry(n)).filter(|e| self.t().chosen.contains(&e.path)).map(|e| e.path.clone()) {
+                    let chosen: Vec<Entry> = self.t().chosen().into_iter().cloned().collect();
+                    if chosen.len() == 2 && !chosen[0].dir && !chosen[1].dir {
+                        self.look_at_diff(&chosen[0].path, &chosen[1].path, now);
+                    } else if let Some(e) =
+                        self.t().at.and_then(|n| self.t().entry(n)).filter(|e| self.t().chosen.contains(&e.path)).map(|e| e.path.clone()).or_else(|| chosen.first().map(|e| e.path.clone()))
+                    {
                         self.look_at(&e, now);
                     }
                 }
@@ -2506,11 +2828,24 @@ impl Files {
         self.refresh();
     }
     fn look_at(&mut self, path: &str, now: f64) {
-        self.glance = Some((path.into(), now));
+        self.glance = Some((GlanceTarget::Single(path.into()), now));
         self.glance_scroll = Scroll::default();
-        if TEXTS.contains(&ext_of(name_of(path)).as_str()) && !self.texts.contains_key(path) {
-            self.asks.push(Ask::Glance(path.into()));
+        let ext = ext_of(name_of(path));
+        if ext == "pdf" {
+            self.pdf_glance = Some(PdfGlance { path: path.into(), page: 0, total: 0, picture: None, loading: true });
+            self.asks.push(Ask::PdfPage { path: path.into(), page: 0 });
+        } else {
+            self.pdf_glance = None;
+            if TEXTS.contains(&ext.as_str()) && !self.texts.contains_key(path) {
+                self.asks.push(Ask::Glance(path.into()));
+            }
         }
+    }
+    fn look_at_diff(&mut self, left: &str, right: &str, now: f64) {
+        self.pdf_glance = None;
+        self.glance = Some((GlanceTarget::Diff { left: left.into(), right: right.into(), lines: None }, now));
+        self.glance_scroll = Scroll::default();
+        self.asks.push(Ask::Diff(left.into(), right.into()));
     }
 
     fn draw_tabs(&mut self, ui: &mut Ui, r: Rect) {
@@ -2555,7 +2890,8 @@ impl Files {
             ui.c.icon(self.glyph_of(&place), q.cut_left(16.0), 14.0, if on { ui.p.accent } else { ui.p.dim });
             q.cut_left(8.0);
             q.cut_right(if w > 90.0 || on { 22.0 } else { 0.0 });
-            ui.say(&self.tabs[k].place.name(), q, 12.5, if on { 600 } else { 400 }, if on { ui.p.text } else { ui.p.dim });
+            let tab_label = self.place_name(&place);
+            ui.say(&tab_label, q, 12.5, if on { 600 } else { 400 }, if on { ui.p.text } else { ui.p.dim });
             if w > 90.0 || on {
                 ui.glow(nth(i, 1), shut, 7.0, sh, false);
                 ui.c.icon(g::CLOSE, shut, 9.0, if sh.over { ui.p.text } else { ui.p.faint });
@@ -2691,7 +3027,7 @@ impl Files {
                 self.clear_search(ui);
             }
         }
-        let hint = format!("Search {}", self.t().place.name());
+        let hint = format!("Search {}", self.place_name(&self.t().place));
         let t = ui.field(i, q, &hint, 13.0);
         if t.escape {
             self.clear_search(ui);
@@ -2703,7 +3039,7 @@ impl Files {
                 self.clear_search(ui);
             } else {
                 self.tab().query = s;
-                if self.t().place == Place::Bin {
+                if self.t().place == Place::Bin || self.t().place.is_smart() {
                     self.arrange();
                 } else {
                     self.ask_at = Some(now + 0.22);
@@ -2720,8 +3056,34 @@ impl Files {
             }
         }
     }
-    fn draw_crumbs(&mut self, ui: &mut Ui, a: Rect) {
+    fn draw_crumbs(&mut self, ui: &mut Ui, mut a: Rect) {
         let place = self.t().place.clone();
+        // Crisp Git branch chip on the right edge of the breadcrumb bar inside Git repositories.
+        let mut git_hit = false;
+        if let Place::Folder(ref dir) = place {
+            if let Some(git) = self.git_info.get(&dir.to_lowercase()).and_then(|o| o.as_ref()).cloned() {
+                if a.w > 220.0 {
+                    let chip_txt = if git.dirty_count > 0 { format!("{} · {}", git.branch, git.dirty_count) } else { git.branch.clone() };
+                    let chip_w = (ui.width(&chip_txt, 11.5, 600) + 28.0).clamp(54.0, a.w * 0.36);
+                    let chip_slot = a.cut_right(chip_w + 6.0);
+                    let chip_r = rect(chip_slot.x + 2.0, chip_slot.y + 6.0, chip_slot.w - 8.0, chip_slot.h - 12.0);
+                    let gid = id("git_chip");
+                    let gh = ui.hit(gid, chip_r);
+                    git_hit = gh.over;
+                    let tone = if git.dirty_count > 0 { ui.p.warn } else { ui.p.accent };
+                    ui.c.fill(chip_r, 8.0, tone.alpha(if gh.over { 0.24 } else { 0.16 }));
+                    ui.c.stroke(chip_r, 8.0, 1.0, tone.alpha(0.42));
+                    ui.c.circle(chip_r.x + 10.0, chip_r.cy(), 3.2, if git.dirty_count > 0 { ui.p.warn } else { ui.p.good });
+                    ui.say(&chip_txt, rect(chip_r.x + 18.0, chip_r.y, (chip_r.w - 22.0).max(10.0), chip_r.h), 11.5, 600, ui.p.text);
+                    let tip = if git.dirty_count > 0 {
+                        format!("Git: {} ({} modified/untracked) — {}", git.branch, git.dirty_count, git.root.display())
+                    } else {
+                        format!("Git: {} (clean) — {}", git.branch, git.root.display())
+                    };
+                    ui.tip(gid, chip_r, gh.over, &tip);
+                }
+            }
+        }
         let mut v: Vec<(String, Place)> = match &place {
             Place::Folder(p) => words::crumbs(p).into_iter().map(|(n, p)| (n, Place::Folder(p))).collect(),
             Place::Archive { archive, inner } => {
@@ -2736,6 +3098,7 @@ impl Files {
                 }
                 parts
             }
+            Place::Smart(q) => vec![(smart_label(q, Some(&self.kept.tags)), place.clone())],
             p => vec![(p.name(), p.clone())],
         };
         let disk_prefix = match &place {
@@ -2794,7 +3157,7 @@ impl Files {
             x += widths[n];
         }
         ui.unclip();
-        if busy && !on_one {
+        if busy && !on_one && !git_hit {
             ui.out.solid.push(a);
             if ui.i.press[0] {
                 self.edit_path(ui);
@@ -2854,6 +3217,20 @@ impl Files {
                 ui.say(s, rect(r.x + 12.0, r.y + 4.0, r.w - 20.0, r.h - 4.0), 11.5, 600, ui.p.faint);
                 continue;
             }
+            if let SideRow::Section(s, kind, open) = *row {
+                let b = rect(r.x + 2.0, r.y + 2.0, r.w - 10.0, r.h - 2.0);
+                let h = ui.hit(i, b);
+                ui.glow(i, b, 8.0, h, false);
+                ui.c.icon(if open { g::DOWN } else { g::RIGHT }, rect(b.x + 8.0, b.y, 12.0, b.h), 8.5, ui.p.faint);
+                ui.say(s, rect(b.x + 24.0, b.y, b.w - 28.0, b.h), 11.5, 600, if h.over { ui.p.dim } else { ui.p.faint });
+                if h.click {
+                    match kind {
+                        SectionKind::Smart => self.smart_open = !self.smart_open,
+                        SectionKind::Tags => self.tags_open = !self.tags_open,
+                    }
+                }
+                continue;
+            }
             let b = rect(r.x + 1.0, r.y + 1.0, r.w - 9.0, r.h - 2.0);
             let h = ui.hit(i, b);
             let on = *p == place && !matches!(row, SideRow::Drive(k) if self.drives[*k].foreign);
@@ -2872,6 +3249,19 @@ impl Files {
                     ui.c.icon(*gl, q.cut_left(17.0), 15.0, if on { ui.p.accent } else { ui.p.dim });
                     q.cut_left(10.0);
                     ui.say(name, q, 13.0, if on { 600 } else { 400 }, ui.p.text);
+                }
+                SideRow::Tag(idx) => {
+                    if let Some(def) = self.kept.tags.defs.get(*idx) {
+                        let dot_col = Color::parse(&def.color_hex).unwrap_or(ui.p.accent);
+                        let dot_slot = q.cut_left(17.0);
+                        ui.c.circle(dot_slot.cx(), dot_slot.cy(), 4.8, dot_col);
+                        q.cut_left(9.0);
+                        let count = self.kept.tags.paths_with_tag(&def.id).len();
+                        if count > 0 {
+                            ui.say_right(&count.to_string(), q.cut_right(26.0), 11.0, 500, ui.p.faint);
+                        }
+                        ui.say(&def.name, q, 12.5, if on { 600 } else { 400 }, ui.p.text);
+                    }
                 }
                 SideRow::Drive(k) => {
                     let d = &self.drives[*k];
@@ -2902,7 +3292,7 @@ impl Files {
                         ui.tip(i, b, h.over, &format!("{} free of {}", bytes(d.free), bytes(d.total)));
                     }
                 }
-                SideRow::Head(_) => {}
+                SideRow::Head(_) | SideRow::Section(..) => {}
             }
             if h.click {
                 act = Some(match row {
@@ -2961,6 +3351,7 @@ impl Files {
                 act = Some(Do::EmptyBin);
             }
         } else if in_archive {
+            let writable_arch = self.t().place.is_writable_archive();
             let (w, c) = ui.chip("extract_all", x, y, Some(g::ZIP), "Extract all", false, true);
             if c && !picker {
                 act = Some(Do::ArchiveExtractAll);
@@ -2974,10 +3365,10 @@ impl Files {
                 x += w + 6.0;
             }
             for (name, gl, tip, d, on) in [
-                ("arch_mkdir", g::NEW_FOLDER, "New folder (Ctrl+Shift+N)", Do::NewFolder, !picker),
-                ("arch_paste", g::PASTE, "Add copied files (Ctrl+V)", Do::Paste, self.can_paste && !picker),
-                ("arch_rename", g::RENAME, "Rename (F2)", Do::Rename, some && !picker),
-                ("arch_del", g::DELETE, "Delete from archive (Del)", Do::Delete, some && !picker),
+                ("arch_mkdir", g::NEW_FOLDER, "New folder (Ctrl+Shift+N)", Do::NewFolder, !picker && writable_arch),
+                ("arch_paste", g::PASTE, "Add copied files (Ctrl+V)", Do::Paste, self.can_paste && !picker && writable_arch),
+                ("arch_rename", g::RENAME, "Rename (F2)", Do::Rename, some && !picker && writable_arch),
+                ("arch_del", g::DELETE, "Delete from archive (Del)", Do::Delete, some && !picker && writable_arch),
             ] {
                 if ui.icon_button(name, rect(x, y, 34.0, 32.0), gl, tip, on) {
                     act = Some(d);
@@ -2989,6 +3380,14 @@ impl Files {
                     act = Some(Do::CopyToOther);
                 }
                 x += 35.0;
+            }
+            if !writable_arch {
+                let ro_w = ui.width("Read-only", 11.5, 600) + 18.0;
+                let ro_r = rect(x + 4.0, y + 4.0, ro_w, 24.0);
+                ui.c.fill(ro_r, 8.0, ui.p.well);
+                ui.c.stroke(ro_r, 8.0, 1.0, ui.p.line);
+                ui.say_mid("Read-only", ro_r, 11.5, 600, ui.p.dim);
+                x += ro_w + 8.0;
             }
         } else {
             let (w, c) = ui.chip("new", x, y, Some(g::ADD), "New", true, false);
@@ -3013,8 +3412,8 @@ impl Files {
                 }
                 x += 35.0;
             }
-            if self.right.is_some() && some && !picker && (self.other_dir().is_some() || self.other_archive().is_some()) {
-                let tip = if self.other_archive().is_some() { "Add to archive in other pane" } else { "Copy to other pane" };
+            if self.right.is_some() && some && !picker && (self.other_dir().is_some() || self.other_writable_archive().is_some()) {
+                let tip = if self.other_writable_archive().is_some() { "Add to archive in other pane" } else { "Copy to other pane" };
                 if ui.icon_button("copy_other", rect(x, y, 34.0, 32.0), g::RIGHT, tip, true) {
                     act = Some(Do::CopyToOther);
                 }
@@ -3039,6 +3438,9 @@ impl Files {
         if let Some(d_path) = self.t().place.path().map(str::to_string) {
             if ui.icon_button("sizes", q.cut_right(34.0), g::SPEED, "Scan folder sizes", true) {
                 act = Some(Do::FolderSizes(d_path));
+            }
+            if !picker && ui.icon_button("dups", q.cut_right(34.0), g::COPY, "Find duplicate files", true) {
+                act = Some(Do::FindDuplicates);
             }
         }
         if q.right() - 210.0 > x {
@@ -3154,7 +3556,8 @@ impl Files {
         if let Some(dir) = t.place.path() {
             if (self.show_sizes.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(dir)) || self.size_scanning.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(dir))) && list.h > 250.0 {
                 let mut rem = list;
-                let panel = rem.cut_bottom((list.h * 0.36).clamp(130.0, 210.0));
+                let panel_h = if self.sizes_treemap { (list.h * 0.44).clamp(160.0, 270.0) } else { (list.h * 0.36).clamp(130.0, 210.0) };
+                let panel = rem.cut_bottom(panel_h);
                 rem.cut_bottom(6.0);
                 return (rem, Some(panel));
             }
@@ -3186,8 +3589,22 @@ impl Files {
         self.active_pane = prev;
     }
     fn draw_list_in(&mut self, ui: &mut Ui, l: &Layout, pane: u8, active: bool) {
-        let list = l.list;
+        let mut list = l.list;
         let n = self.t().shown.len();
+        if let Some(note) = self.t().encrypted_note.clone() {
+            if n > 0 && list.h > 80.0 {
+                let banner = list.cut_top(36.0).inset(10.0, 3.0);
+                ui.c.fill(banner, 9.0, ui.p.warn.alpha(0.16));
+                ui.c.stroke(banner, 9.0, 1.0, ui.p.warn.alpha(0.45));
+                let mut bq = banner.inset(10.0, 0.0);
+                ui.c.icon(g::SHIELD, bq.cut_left(18.0), 14.0, ui.p.warn);
+                bq.cut_left(8.0);
+                if ui.icon_button("enc_dismiss", bq.cut_right(24.0).center(22.0, 22.0), g::CLOSE, "Dismiss", true) {
+                    self.tab().encrypted_note = None;
+                }
+                ui.say(&note, bq, 12.0, 500, ui.p.text);
+            }
+        }
         if active {
             if let Some(k) = self.bring.take() {
                 let c = self.cell(list, k);
@@ -3261,7 +3678,7 @@ impl Files {
             ("Name", By::Name),
             (if bin { "Date deleted" } else { "Date modified" }, By::Date),
             (
-                if !self.t().query.is_empty() {
+                if !self.t().query.is_empty() || self.t().place.is_smart() {
                     "Folder"
                 } else if bin {
                     "Original folder"
@@ -3358,8 +3775,8 @@ impl Files {
         }
         let over_drop = self.over.as_deref().is_some_and(|ov| {
             ov == e.path.as_str()
-                || pack::parse_entry_path(&e.path).is_some_and(|(a, i)| e.dir && ov == pack::archive_target(a, i))
-                || (!self.t().place.is_archive() && !e.dir && pack::is_zip_ext(&e.name) && ov == pack::archive_target(&e.path, ""))
+                || pack::parse_entry_path(&e.path).is_some_and(|(a, i)| e.dir && pack::is_writable_archive(a) && ov == pack::archive_target(a, i))
+                || (!self.t().place.is_archive() && !e.dir && pack::is_writable_archive(&e.name) && ov == pack::archive_target(&e.path, ""))
         });
         if over_drop {
             ui.c.fill(b, q, ui.p.accent.alpha(0.25));
@@ -3375,18 +3792,66 @@ impl Files {
         };
         let (text, dim) = (ui.p.text.alpha(ui.p.text.a * k), ui.p.dim.alpha(ui.p.dim.a * k));
         let naming = self.rename.as_ref().is_some_and(|x| x.0 == e.path);
-        let found = !self.t().query.is_empty();
+        let found = !self.t().query.is_empty() || self.t().place.is_smart();
         let bin = self.t().place == Place::Bin;
+        let tag_colors: Vec<Color> = self.kept.tags.tags_of(&e.path).iter().take(4).filter_map(|tid| self.kept.tags.def(tid).and_then(|d| Color::parse(&d.color_hex))).collect();
+        let git_state = self
+            .t()
+            .place
+            .path()
+            .and_then(|dir| self.git_info.get(&dir.to_lowercase()))
+            .and_then(|o| o.as_ref())
+            .and_then(|git| git.statuses.get(&e.name).copied())
+            .filter(|s| *s != tags::GitState::Clean);
+        let git_dot_col = git_state.map(|s| match s {
+            tags::GitState::Modified => ui.p.warn,
+            tags::GitState::Untracked => ui.p.good,
+            tags::GitState::Clean => ui.p.faint,
+        });
         match v.look {
             Look::Details => {
                 let c = self.columns(r);
                 let mut a = c[0];
-                self.draw_sign(ui, e, a.cut_left(22.0).center(21.0, 21.0), k);
+                let icon_box = a.cut_left(22.0).center(21.0, 21.0);
+                self.draw_sign(ui, e, icon_box, k);
+                if let Some(col) = git_dot_col {
+                    ui.c.circle(icon_box.right() - 2.0, icon_box.bottom() - 2.0, 3.0, col);
+                }
                 a.cut_left(11.0);
                 if naming {
                     self.draw_naming(ui, rect(a.x - 7.0, r.y + 3.0, a.w.min(420.0), r.h - 6.0), 13.0);
                 } else {
-                    ui.say(&e.name, a, 13.0, 400, text);
+                    let mut badges_w = 0.0;
+                    if !tag_colors.is_empty() {
+                        badges_w += tag_colors.len() as f32 * 10.0 + 6.0;
+                    }
+                    if git_state.is_some() {
+                        badges_w += 18.0;
+                    }
+                    if badges_w > 0.0 && a.w > badges_w + 32.0 {
+                        let name_w = ui.width(&e.name, 13.0, 400);
+                        let badge_x = (a.x + name_w + 8.0).min(a.right() - badges_w);
+                        let name_rect = rect(a.x, a.y, (badge_x - a.x - 4.0).max(20.0), a.h);
+                        ui.say(&e.name, name_rect, 13.0, 400, text);
+                        let mut bx = badge_x;
+                        for col in &tag_colors {
+                            ui.c.circle(bx + 3.5, a.cy(), 3.4, *col);
+                            bx += 10.0;
+                        }
+                        if !tag_colors.is_empty() {
+                            bx += 4.0;
+                        }
+                        if let Some(st) = git_state {
+                            let (sym, col) = match st {
+                                tags::GitState::Modified => ("M", ui.p.warn),
+                                tags::GitState::Untracked => ("U", ui.p.good),
+                                tags::GitState::Clean => ("", ui.p.faint),
+                            };
+                            ui.say_mid(sym, rect(bx, a.y, 14.0, a.h), 10.5, 700, col);
+                        }
+                    } else {
+                        ui.say(&e.name, a, 13.0, 400, text);
+                    }
                 }
                 ui.say(&when(e.modified, self.now), c[1], 12.5, 400, dim);
                 let third = if bin {
@@ -3403,9 +3868,20 @@ impl Files {
             }
             Look::Tiles => {
                 let mut a = b.inset(10.0, 6.0);
-                self.draw_sign(ui, e, a.cut_left(44.0).center(42.0, 42.0), k);
+                let icon_box = a.cut_left(44.0).center(42.0, 42.0);
+                self.draw_sign(ui, e, icon_box, k);
+                if let Some(col) = git_dot_col {
+                    ui.c.circle(icon_box.right() - 3.0, icon_box.bottom() - 3.0, 3.6, col);
+                }
                 a.cut_left(11.0);
-                let top = rect(a.x, a.y + 3.0, a.w, 20.0);
+                let mut top = rect(a.x, a.y + 3.0, a.w, 20.0);
+                if !tag_colors.is_empty() && !naming && top.w > 48.0 {
+                    let dw = tag_colors.len() as f32 * 9.0 + 4.0;
+                    let dots = top.cut_right(dw);
+                    for (idx, col) in tag_colors.iter().enumerate() {
+                        ui.c.circle(dots.x + 4.0 + idx as f32 * 9.0, dots.cy(), 3.0, *col);
+                    }
+                }
                 if naming {
                     self.draw_naming(ui, rect(top.x - 6.0, top.y - 2.0, top.w + 8.0, 25.0), 13.0);
                 } else {
@@ -3418,6 +3894,16 @@ impl Files {
                 let pic = rect(b.cx() - v.icon / 2.0, b.y + 6.0, v.icon, v.icon);
                 let grow = 1.0 + 0.035 * o;
                 self.draw_sign(ui, e, pic.center(v.icon * grow, v.icon * grow), k);
+                if let Some(col) = git_dot_col {
+                    ui.c.circle(b.right() - 10.0, b.y + 10.0, 3.8, col);
+                }
+                if !tag_colors.is_empty() {
+                    let mut tx = b.x + 10.0;
+                    for col in &tag_colors {
+                        ui.c.circle(tx, b.y + 10.0, 3.2, *col);
+                        tx += 9.0;
+                    }
+                }
                 let name = rect(b.x + 5.0, pic.bottom() + 7.0, b.w - 10.0, 34.0);
                 if naming {
                     self.draw_naming(ui, rect(name.x, name.y, name.w, 26.0), 12.5);
@@ -3459,19 +3945,24 @@ impl Files {
     }
     fn draw_nothing(&mut self, ui: &mut Ui, r: Rect, t: f32) {
         let tab = self.t();
-        let (gl, one, two) = match (&tab.error, tab.loading || tab.searching, tab.query.is_empty(), &tab.place) {
-            (Some(e), .., Place::Archive { .. }) => (g::WARN, "This archive cannot be opened".to_string(), e.clone()),
-            (Some(e), ..) => (g::WARN, "This folder cannot be opened".to_string(), e.clone()),
+        let (gl, one, two, accent_col) = match (&tab.error, tab.loading || tab.searching, tab.query.is_empty(), &tab.place) {
+            (Some(e), .., Place::Archive { .. }) if is_encrypted_error(e) => (g::SHIELD, "Password-protected archive".to_string(), e.clone(), Some(ui.p.warn)),
+            (Some(e), .., Place::Archive { .. }) => (g::WARN, "This archive cannot be opened".to_string(), e.clone(), None),
+            (Some(e), ..) => (g::WARN, "This folder cannot be opened".to_string(), e.clone(), None),
             (_, true, true, _) => return,
-            (_, true, false, _) => (g::SEARCH, "Searching…".into(), String::new()),
-            (_, _, false, _) => (g::SEARCH, format!("Nothing is called “{}”", tab.query), "Only names are searched".into()),
-            _ if self.wish.is_some() && !tab.all.is_empty() => (g::FILE, "Nothing here is of the kind that was asked for".into(), "The list below shows other kinds".into()),
-            (_, _, _, Place::Bin) => (g::DELETE, "The Recycle Bin is empty".into(), String::new()),
-            (_, _, _, Place::Archive { .. }) => (g::ZIP, "This archive is empty".into(), "Drop files here or paste to add them".into()),
-            _ => (g::FOLDER, "This folder is empty".into(), "Drop files here, or press Ctrl+Shift+N for a folder".into()),
+            (_, true, false, _) => (g::SEARCH, "Searching…".into(), String::new(), None),
+            (_, _, false, _) => (g::SEARCH, format!("Nothing is called “{}”", tab.query), "Only names are searched".into(), None),
+            _ if self.wish.is_some() && !tab.all.is_empty() => (g::FILE, "Nothing here is of the kind that was asked for".into(), "The list below shows other kinds".into(), None),
+            (_, _, _, Place::Bin) => (g::DELETE, "The Recycle Bin is empty".into(), String::new(), None),
+            (_, _, _, Place::Archive { archive, .. }) if !pack::is_writable_archive(archive) => (g::ZIP, "This archive is empty".into(), "Read-only archive format".into(), None),
+            (_, _, _, Place::Archive { .. }) => (g::ZIP, "This archive is empty".into(), "Drop files here or paste to add them".into(), None),
+            (_, _, _, Place::Smart(tags::SmartQuery::Tagged(_))) => (g::PIN, "No items have this tag".into(), "Right-click any file or folder and choose Tag…".into(), None),
+            (_, _, _, Place::Smart(_)) => (g::SEARCH, "No matching files".into(), "Files matching this smart collection appear here".into(), None),
+            _ => (g::FOLDER, "This folder is empty".into(), "Drop files here, or press Ctrl+Shift+N for a folder".into(), None),
         };
         let y = r.cy() - 46.0;
-        ui.c.icon(gl, rect(r.x, y, r.w, 44.0), 38.0, ui.p.faint.alpha(ui.p.faint.a * t));
+        let icon_col = accent_col.unwrap_or(ui.p.faint);
+        ui.c.icon(gl, rect(r.x, y, r.w, 44.0), 38.0, icon_col.alpha(icon_col.a * t));
         ui.say_mid(&one, rect(r.x + 20.0, y + 52.0, r.w - 40.0, 24.0), 15.0, 600, ui.p.dim.alpha(ui.p.dim.a * t));
         ui.say_mid(&two, rect(r.x + 20.0, y + 78.0, r.w - 40.0, 20.0), 12.5, 400, ui.p.faint.alpha(ui.p.faint.a * t));
     }
@@ -3588,7 +4079,7 @@ impl Files {
                     }
                 } else if e.dir {
                     self.add_tab(Place::Folder(e.path), ui.i.now);
-                } else if !self.t().place.is_archive() && pack::is_zip_ext(&e.name) {
+                } else if self.wish.is_none() && !self.t().place.is_archive() && pack::is_archive_ext(&e.name) {
                     self.add_tab(Place::archive(e.path, ""), ui.i.now);
                 }
             }
@@ -3661,7 +4152,7 @@ impl Files {
         }
         match open {
             Some(p) if self.wish.is_some() => self.hand_over(vec![p], &mut ui.out.cmds),
-            Some(p) if pack::is_zip_ext(&p) => self.go(Place::archive(p, ""), ui.i.now),
+            Some(p) if pack::is_archive_ext(&p) => self.go(Place::archive(p, ""), ui.i.now),
             Some(p) => self.asks.push(Ask::Open(vec![p])),
             None => {}
         }
@@ -3790,6 +4281,40 @@ impl Files {
                     ui.say(&s, a.cut_top(20.0), 12.5, 400, ui.p.text);
                     a.cut_top(6.0);
                 }
+                if self.wish.is_none() && pack::parse_entry_path(&e.path).is_none() && self.t().place != Place::Bin && a.h >= 42.0 {
+                    ui.say("Tags", a.cut_top(17.0), 11.5, 500, ui.p.faint);
+                    let row = a.cut_top(24.0);
+                    let defs = self.kept.tags.defs.clone();
+                    let mut toggled = None;
+                    for (idx, def) in defs.iter().enumerate() {
+                        let cx = row.x + 10.0 + idx as f32 * 24.0;
+                        if cx + 10.0 > row.right() {
+                            break;
+                        }
+                        let dot_r = rect(cx - 10.0, row.cy() - 10.0, 20.0, 20.0);
+                        let did = nth(id("pane_tag"), idx);
+                        let h = ui.hit(did, dot_r);
+                        let active = self.kept.tags.has_tag(&e.path, &def.id);
+                        let col = Color::parse(&def.color_hex).unwrap_or(ui.p.accent);
+                        if active {
+                            ui.c.circle(cx, row.cy(), 8.5, col.alpha(0.28));
+                            ui.c.stroke(rect(cx - 8.5, row.cy() - 8.5, 17.0, 17.0), 8.5, 1.5, col);
+                        } else if h.over {
+                            ui.c.circle(cx, row.cy(), 8.0, ui.p.glow);
+                        }
+                        ui.c.circle(cx, row.cy(), if active { 5.0 } else { 4.2 }, col);
+                        ui.tip(did, dot_r, h.over, &def.name);
+                        if h.click {
+                            toggled = Some(def.id.clone());
+                        }
+                    }
+                    if let Some(tid) = toggled {
+                        self.kept.tags.toggle(&e.path, &tid);
+                        self.save();
+                        self.arrange();
+                    }
+                    a.cut_top(6.0);
+                }
                 if !e.dir && pack::parse_entry_path(&e.path).is_none() && a.h >= 72.0 {
                     a.cut_top(6.0);
                     self.draw_checksums_block(ui, a, &e.path);
@@ -3898,8 +4423,12 @@ impl Files {
         ui.say(&s, a, 12.0, 400, ui.p.dim);
         if let Some(d) = t.place.path().and_then(|p| self.drives.iter().filter(|d| d.total > 0).find(|d| p.to_lowercase().starts_with(&d.path.to_lowercase()))) {
             ui.say_right(&format!("{} free", bytes(d.free)), a, 12.0, 400, ui.p.faint);
-        } else if t.place.is_archive() {
+        } else if t.place.is_writable_archive() {
             ui.say_right("ZIP archive", a, 12.0, 400, ui.p.faint);
+        } else if t.place.is_archive() {
+            ui.say_right("Archive (read-only)", a, 12.0, 400, ui.p.faint);
+        } else if t.place.is_smart() {
+            ui.say_right("Smart collection", a, 12.0, 400, ui.p.faint);
         }
     }
     /// What is being done, and what came of it.
@@ -4010,106 +4539,379 @@ impl Files {
             self.conflict = None;
         }
     }
-    /// A large look at one thing, with the space bar.
+    /// A large look at one thing (or 2-file visual diff), with the space bar.
     fn draw_glance(&mut self, ui: &mut Ui, size: (f32, f32)) {
-        let Some((path, at)) = self.glance.clone() else { return };
+        let Some((target, at)) = self.glance.clone() else { return };
         // The key that opened it is still here in its first frame.
         let keys = if ui.i.now > at { ui.i.keys.clone() } else { vec![] };
-        for k in keys {
-            let by = match k {
-                Key::Escape | Key::Space => {
+        match target {
+            GlanceTarget::Diff { left, right, lines } => {
+                for k in keys {
+                    match k {
+                        Key::Escape | Key::Space => {
+                            self.glance = None;
+                            return;
+                        }
+                        Key::PageDown => self.glance_scroll.to += (size.1 - 180.0).max(120.0),
+                        Key::PageUp => self.glance_scroll.to -= (size.1 - 180.0).max(120.0),
+                        _ => {}
+                    }
+                }
+                let t = ui.since(at, 0.22);
+                ui.c.fill(rect(0.0, 0.0, size.0, size.1), 0.0, Color::BLACK.alpha(0.45 * t));
+                let (w, h) = ((size.0 - 90.0).min(1180.0), size.1 - 90.0);
+                let r = rect((size.0 - w) / 2.0, (size.1 - h) / 2.0, w, h);
+                let k = 0.94 + 0.06 * t;
+                ui.c.layer(t);
+                let r = r.center(w * k, h * k);
+                ui.float(r, 22.0);
+                let mut a = r.inset(20.0, 14.0);
+                let head = a.cut_top(34.0);
+                let title = format!("Diff: {} ↔ {}", name_of(&left), name_of(&right));
+                ui.say(&title, rect(head.x, head.y, (head.w - 220.0).max(80.0), head.h), 14.5, 600, ui.p.text);
+                if let Some(ref dl) = lines {
+                    let added = dl.iter().filter(|l| l.kind == preview::DiffKind::Added).count();
+                    let removed = dl.iter().filter(|l| l.kind == preview::DiffKind::Removed).count();
+                    let stats = if added == 0 && removed == 0 { "Identical".to_string() } else { format!("+{added}  −{removed}") };
+                    ui.say_right(&stats, rect(head.x, head.y, (head.w - 42.0).max(40.0), head.h), 12.5, 600, if added + removed == 0 { ui.p.good } else { ui.p.dim });
+                }
+                if ui.icon_button("unglance", head.right_part(32.0), g::CLOSE, "", true) {
                     self.glance = None;
+                }
+                a.cut_top(8.0);
+                ui.c.fill(a, 12.0, ui.p.well);
+                match lines {
+                    None => {
+                        ui.say_mid("Comparing files…", a, 13.0, 400, ui.p.dim);
+                    }
+                    Some(dl) if dl.is_empty() => {
+                        ui.say_mid("Files are empty and identical", a, 13.0, 400, ui.p.dim);
+                    }
+                    Some(dl) => {
+                        let inner = a.inset(10.0, 10.0);
+                        let line_h = 20.0;
+                        let total = dl.len() as f32 * line_h + 20.0;
+                        ui.clip(a);
+                        let first = ((self.glance_scroll.at - 10.0) / line_h).floor().max(0.0) as usize;
+                        let vis = (a.h / line_h).ceil() as usize + 2;
+                        for (idx, line) in dl.iter().enumerate().skip(first).take(vis) {
+                            let ly = inner.y + idx as f32 * line_h - self.glance_scroll.at;
+                            let row = rect(inner.x, ly, (inner.w - 14.0).max(40.0), line_h);
+                            let (bg, sign, sign_col, txt_col) = match line.kind {
+                                preview::DiffKind::Added => (Some(ui.p.good.alpha(0.16)), "+", ui.p.good, ui.p.text.mix(ui.p.good, 0.30)),
+                                preview::DiffKind::Removed => (Some(ui.p.bad.alpha(0.16)), "-", ui.p.bad, ui.p.text.mix(ui.p.bad, 0.30)),
+                                preview::DiffKind::Context => (None, " ", ui.p.faint, ui.p.text.alpha(0.88)),
+                            };
+                            if let Some(bg_col) = bg {
+                                ui.c.fill(row, 4.0, bg_col);
+                            }
+                            let mut rq = row;
+                            let lno = line.left_no.map_or_else(String::new, |n| n.to_string());
+                            let rno = line.right_no.map_or_else(String::new, |n| n.to_string());
+                            ui.say_right(&lno, rq.cut_left(40.0), 11.5, 400, ui.p.faint);
+                            rq.cut_left(4.0);
+                            ui.say_right(&rno, rq.cut_left(40.0), 11.5, 400, ui.p.faint);
+                            rq.cut_left(6.0);
+                            ui.say_mid(sign, rq.cut_left(14.0), 12.5, 700, sign_col);
+                            rq.cut_left(4.0);
+                            ui.say(&line.text, rq, 12.5, 400, txt_col);
+                        }
+                        let mut sc = self.glance_scroll;
+                        sc.run(ui, "glance_diff", a, total);
+                        self.glance_scroll = sc;
+                        ui.unclip();
+                    }
+                }
+                ui.c.unlayer();
+                if ui.i.press[0] && !r.contains(ui.i.mouse.0, ui.i.mouse.1) {
+                    self.glance = None;
+                }
+            }
+            GlanceTarget::Single(path) => {
+                let is_pdf = ext_of(name_of(&path)) == "pdf";
+                for k in keys {
+                    let by = match k {
+                        Key::Escape | Key::Space => {
+                            self.glance = None;
+                            self.pdf_glance = None;
+                            return;
+                        }
+                        Key::Enter => {
+                            self.glance = None;
+                            self.pdf_glance = None;
+                            return self.open(false, ui.i.now, &mut ui.out.cmds);
+                        }
+                        Key::PageDown => {
+                            if is_pdf {
+                                self.step_pdf_page(1);
+                            } else {
+                                self.glance_scroll.to += (size.1 - 180.0).max(120.0);
+                            }
+                            continue;
+                        }
+                        Key::PageUp => {
+                            if is_pdf {
+                                self.step_pdf_page(-1);
+                            } else {
+                                self.glance_scroll.to -= (size.1 - 180.0).max(120.0);
+                            }
+                            continue;
+                        }
+                        Key::Left | Key::Up => -1,
+                        Key::Right | Key::Down => 1,
+                        _ => continue,
+                    };
+                    let n = self.t().at.unwrap_or(0) as isize + by;
+                    if n >= 0 && (n as usize) < self.t().shown.len() {
+                        self.pick(n as usize, false, false);
+                        self.bring(n as usize);
+                        if let Some(p) = self.t().entry(n as usize).map(|e| e.path.clone()) {
+                            // Without coming in again.
+                            self.look_at(&p, ui.i.now - 1.0);
+                        }
+                        ui.out.moving = true;
+                        return;
+                    }
+                }
+                let Some(e) = self.t().all.iter().find(|e| e.path == path).cloned() else {
+                    self.glance = None;
+                    self.pdf_glance = None;
                     return;
-                }
-                Key::Enter => {
+                };
+                let t = ui.since(at, 0.22);
+                ui.c.fill(rect(0.0, 0.0, size.0, size.1), 0.0, Color::BLACK.alpha(0.45 * t));
+                let (w, h) = ((size.0 - 90.0).min(1180.0), size.1 - 90.0);
+                let r = rect((size.0 - w) / 2.0, (size.1 - h) / 2.0, w, h);
+                let k = 0.94 + 0.06 * t;
+                ui.c.layer(t);
+                let r = r.center(w * k, h * k);
+                ui.float(r, 22.0);
+                let mut a = r.inset(20.0, 14.0);
+                let head = a.cut_top(34.0);
+                ui.say(&e.name, rect(head.x, head.y, head.w - 230.0, head.h), 14.5, 600, ui.p.text);
+                ui.say_right(&if e.dir { e.kind.clone() } else { format!("{} · {}", bytes(e.size), when(e.modified, self.now)) }, rect(head.x, head.y, head.w - 40.0, head.h), 12.5, 400, ui.p.dim);
+                if ui.icon_button("unglance", head.right_part(32.0), g::CLOSE, "", true) {
                     self.glance = None;
-                    return self.open(false, ui.i.now, &mut ui.out.cmds);
+                    self.pdf_glance = None;
                 }
-                Key::PageDown => {
-                    self.glance_scroll.to += (size.1 - 180.0).max(120.0);
-                    continue;
+                a.cut_top(8.0);
+                let checksum_bar = if !e.dir && pack::parse_entry_path(&path).is_none() && a.h > 220.0 { Some(a.cut_bottom(76.0)) } else { None };
+                a.cut_bottom(6.0);
+                let ext = ext_of(&e.name);
+                if is_pdf {
+                    self.draw_glance_pdf(ui, a, &e);
+                } else if let Some(s) = self.texts.get(&path).cloned().flatten() {
+                    if ext == "csv" {
+                        self.draw_glance_csv(ui, a, &path, &s);
+                    } else if is_highlighted_ext(&ext) {
+                        self.draw_glance_code(ui, a, &path, &ext, &s);
+                    } else {
+                        ui.c.fill(a, 12.0, ui.p.well);
+                        let inner = a.inset(18.0, 14.0);
+                        let lines = wrap_lines(&s, (inner.w - 14.0).max(60.0), 13.0, ui);
+                        let line_h = 19.0;
+                        let total = lines.len() as f32 * line_h + 28.0;
+                        ui.clip(a);
+                        let first = ((self.glance_scroll.at - 14.0) / line_h).floor().max(0.0) as usize;
+                        let vis = (a.h / line_h).ceil() as usize + 2;
+                        for (idx, line) in lines.iter().enumerate().skip(first).take(vis) {
+                            let ly = inner.y + idx as f32 * line_h - self.glance_scroll.at;
+                            ui.say(line, rect(inner.x, ly, inner.w - 12.0, line_h), 13.0, 400, ui.p.text.alpha(0.92));
+                        }
+                        let mut sc = self.glance_scroll;
+                        sc.run(ui, "glance", a, total);
+                        self.glance_scroll = sc;
+                        ui.unclip();
+                    }
+                } else {
+                    self.draw_sign(
+                        ui,
+                        &e,
+                        if e.dir {
+                            a.center(180.0, 180.0)
+                        } else if PICTURES.contains(&ext.as_str()) {
+                            a
+                        } else {
+                            a.center(180.0, 180.0)
+                        },
+                        1.0,
+                    );
                 }
-                Key::PageUp => {
-                    self.glance_scroll.to -= (size.1 - 180.0).max(120.0);
-                    continue;
+                if let Some(cb) = checksum_bar {
+                    self.draw_glance_checksums(ui, cb, &path);
                 }
-                Key::Left | Key::Up => -1,
-                Key::Right | Key::Down => 1,
-                _ => continue,
-            };
-            let n = self.t().at.unwrap_or(0) as isize + by;
-            if n >= 0 && (n as usize) < self.t().shown.len() {
-                self.pick(n as usize, false, false);
-                self.bring(n as usize);
-                if let Some(p) = self.t().entry(n as usize).map(|e| e.path.clone()) {
-                    // Without coming in again.
-                    self.look_at(&p, ui.i.now - 1.0);
+                ui.c.unlayer();
+                if ui.i.press[0] && !r.contains(ui.i.mouse.0, ui.i.mouse.1) {
+                    self.glance = None;
+                    self.pdf_glance = None;
                 }
-                ui.out.moving = true;
-                return;
             }
         }
-        let Some(e) = self.t().all.iter().find(|e| e.path == path).cloned() else {
-            self.glance = None;
+    }
+    fn step_pdf_page(&mut self, delta: i32) {
+        let Some(pg) = &mut self.pdf_glance else { return };
+        let next = if delta < 0 {
+            pg.page.saturating_sub((-delta) as u32)
+        } else if pg.total > 0 {
+            (pg.page + delta as u32).min(pg.total.saturating_sub(1))
+        } else {
             return;
         };
-        let t = ui.since(at, 0.22);
-        ui.c.fill(rect(0.0, 0.0, size.0, size.1), 0.0, Color::BLACK.alpha(0.45 * t));
-        let (w, h) = ((size.0 - 90.0).min(1180.0), size.1 - 90.0);
-        let r = rect((size.0 - w) / 2.0, (size.1 - h) / 2.0, w, h);
-        let k = 0.94 + 0.06 * t;
-        ui.c.layer(t);
-        let r = r.center(w * k, h * k);
-        ui.float(r, 22.0);
-        let mut a = r.inset(20.0, 14.0);
-        let head = a.cut_top(34.0);
-        ui.say(&e.name, rect(head.x, head.y, head.w - 230.0, head.h), 14.5, 600, ui.p.text);
-        ui.say_right(&if e.dir { e.kind.clone() } else { format!("{} · {}", bytes(e.size), when(e.modified, self.now)) }, rect(head.x, head.y, head.w - 40.0, head.h), 12.5, 400, ui.p.dim);
-        if ui.icon_button("unglance", head.right_part(32.0), g::CLOSE, "", true) {
-            self.glance = None;
+        if next != pg.page {
+            pg.page = next;
+            pg.loading = true;
+            self.asks.push(Ask::PdfPage { path: pg.path.clone(), page: next });
         }
-        a.cut_top(8.0);
-        let checksum_bar = if !e.dir && pack::parse_entry_path(&path).is_none() && a.h > 220.0 { Some(a.cut_bottom(76.0)) } else { None };
+    }
+    fn draw_glance_pdf(&mut self, ui: &mut Ui, mut a: Rect, e: &Entry) {
+        let bar = a.cut_bottom(38.0);
         a.cut_bottom(6.0);
-        let text = self.texts.get(&path).cloned().flatten();
-        if let Some(s) = text {
-            ui.c.fill(a, 12.0, ui.p.well);
-            let inner = a.inset(18.0, 14.0);
-            let lines = wrap_lines(&s, (inner.w - 14.0).max(60.0), 13.0, ui);
-            let line_h = 19.0;
-            let total = lines.len() as f32 * line_h + 28.0;
-            ui.clip(a);
-            let first = ((self.glance_scroll.at - 14.0) / line_h).floor().max(0.0) as usize;
-            let vis = (a.h / line_h).ceil() as usize + 2;
-            for (idx, line) in lines.iter().enumerate().skip(first).take(vis) {
-                let ly = inner.y + idx as f32 * line_h - self.glance_scroll.at;
-                ui.say(line, rect(inner.x, ly, inner.w - 12.0, line_h), 13.0, 400, ui.p.text.alpha(0.92));
-            }
-            let mut sc = self.glance_scroll;
-            sc.run(ui, "glance", a, total);
-            self.glance_scroll = sc;
-            ui.unclip();
-        } else {
-            self.draw_sign(
-                ui,
-                &e,
-                if e.dir {
-                    a.center(180.0, 180.0)
-                } else if PICTURES.contains(&ext_of(&e.name).as_str()) {
-                    a
+        ui.c.fill(a, 12.0, ui.p.well);
+        let pg = self.pdf_glance.clone();
+        match pg {
+            Some(ref info) => {
+                if let Some(ref pic) = info.picture {
+                    let pad = a.inset(14.0, 12.0);
+                    let s = (pad.w / pic.w.max(1) as f32).min(pad.h / pic.h.max(1) as f32);
+                    let fit = pad.center(pic.w as f32 * s, pic.h as f32 * s);
+                    ui.c.picture(pic, fit, 8.0, 1.0, false);
+                    ui.c.stroke(fit, 8.0, 1.0, ui.p.line);
+                } else if info.loading {
+                    ui.say_mid("Rendering PDF page…", a, 13.0, 400, ui.p.dim);
                 } else {
-                    a.center(180.0, 180.0)
-                },
-                1.0,
-            );
+                    self.draw_sign(ui, e, a.center(180.0, 180.0), 1.0);
+                }
+                let mut crow = bar.center(bar.w.min(340.0), 32.0);
+                let can_prev = info.page > 0;
+                let can_next = info.total > 0 && info.page + 1 < info.total;
+                if ui.button("pdf_prev", crow.cut_left(82.0), "Prev", false, can_prev) {
+                    self.step_pdf_page(-1);
+                }
+                if ui.button("pdf_next", crow.cut_right(82.0), "Next", false, can_next) {
+                    self.step_pdf_page(1);
+                }
+                let label = if info.total > 0 {
+                    format!("Page {} / {}", info.page + 1, info.total)
+                } else if info.loading {
+                    "Loading PDF…".into()
+                } else {
+                    "PDF preview unavailable".into()
+                };
+                ui.say_mid(&label, crow, 12.5, 600, ui.p.text);
+            }
+            None => {
+                self.draw_sign(ui, e, a.center(180.0, 180.0), 1.0);
+            }
         }
-        if let Some(cb) = checksum_bar {
-            self.draw_glance_checksums(ui, cb, &path);
+    }
+    fn draw_glance_code(&mut self, ui: &mut Ui, a: Rect, path: &str, ext: &str, text: &str) {
+        if self.glance_code.as_ref().is_none_or(|(k, _)| k != path) {
+            let hl_ext = if ext == "hpp" { "cpp" } else { ext };
+            let lines = preview::highlight_code(hl_ext, text, 1500);
+            self.glance_code = Some((path.to_string(), lines));
         }
-        ui.c.unlayer();
-        if ui.i.press[0] && !r.contains(ui.i.mouse.0, ui.i.mouse.1) {
-            self.glance = None;
+        let lines = self.glance_code.as_ref().map(|(_, l)| l.clone()).unwrap_or_default();
+        ui.c.fill(a, 12.0, ui.p.well);
+        let inner = a.inset(12.0, 12.0);
+        let line_h = 19.5;
+        let gutter_w = 48.0;
+        let total = lines.len() as f32 * line_h + 24.0;
+        ui.clip(a);
+        ui.c.fill(rect(inner.x + gutter_w - 6.0, a.y + 8.0, 1.0, (a.h - 16.0).max(0.0)), 0.0, ui.p.line.alpha(0.55));
+        let first = ((self.glance_scroll.at - 12.0) / line_h).floor().max(0.0) as usize;
+        let vis = (a.h / line_h).ceil() as usize + 2;
+        let max_x = inner.right() - 14.0;
+        for (idx, spans) in lines.iter().enumerate().skip(first).take(vis) {
+            let ly = inner.y + idx as f32 * line_h - self.glance_scroll.at;
+            ui.say_right(&(idx + 1).to_string(), rect(inner.x, ly, gutter_w - 14.0, line_h), 11.5, 400, ui.p.faint);
+            let mut cx = inner.x + gutter_w;
+            for span in spans {
+                if cx >= max_x {
+                    break;
+                }
+                let (col, weight, fsize) = token_style(span.kind, ui.p);
+                let sw = ui.width(&span.text, fsize, weight);
+                let avail = (max_x - cx).max(0.0);
+                ui.say(&span.text, rect(cx, ly, avail, line_h), fsize, weight, col);
+                cx += sw;
+            }
         }
+        let mut sc = self.glance_scroll;
+        sc.run(ui, "glance_code", a, total);
+        self.glance_scroll = sc;
+        ui.unclip();
+    }
+    fn draw_glance_csv(&mut self, ui: &mut Ui, a: Rect, path: &str, text: &str) {
+        if self.glance_csv.as_ref().is_none_or(|(k, _)| k != path) {
+            let rows = preview::parse_csv_rows(text, 400, 24);
+            self.glance_csv = Some((path.to_string(), rows));
+        }
+        let rows = self.glance_csv.as_ref().map(|(_, r)| r.clone()).unwrap_or_default();
+        ui.c.fill(a, 12.0, ui.p.well);
+        if rows.is_empty() {
+            ui.say_mid("Empty CSV file", a, 13.0, 400, ui.p.dim);
+            return;
+        }
+        let num_cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        let mut inner = a.inset(10.0, 8.0);
+        let avail_w = (inner.w - 14.0).max(60.0);
+        let mut col_w = vec![68.0f32; num_cols];
+        for row in rows.iter().take(40) {
+            for (ci, cell) in row.iter().enumerate().take(num_cols) {
+                let w = (ui.width(cell, 12.0, 500) + 18.0).clamp(64.0, 240.0);
+                col_w[ci] = col_w[ci].max(w);
+            }
+        }
+        let sum_w: f32 = col_w.iter().sum::<f32>().max(1.0);
+        let scale_w = avail_w / sum_w;
+        for w in &mut col_w {
+            *w = (*w * scale_w).max(36.0);
+        }
+        // Header row (row 0)
+        let hdr = inner.cut_top(28.0);
+        ui.c.fill(hdr, 6.0, ui.p.card);
+        let mut hx = hdr.x;
+        for (ci, w) in col_w.iter().enumerate() {
+            let cell_r = rect(hx, hdr.y, (*w).min((hdr.right() - hx).max(0.0)), hdr.h);
+            if let Some(val) = rows[0].get(ci) {
+                ui.say(val, cell_r.inset(6.0, 0.0), 12.0, 600, ui.p.text);
+            }
+            if ci > 0 && hx < hdr.right() {
+                ui.c.fill(rect(hx, hdr.y + 4.0, 1.0, hdr.h - 8.0), 0.0, ui.p.line.alpha(0.55));
+            }
+            hx += *w;
+        }
+        ui.c.fill(rect(hdr.x, hdr.bottom() - 1.0, hdr.w, 1.0), 0.0, ui.p.line);
+        // Body rows
+        let body = inner;
+        let row_h = 24.0;
+        let data = &rows[1..];
+        let total = data.len() as f32 * row_h + 10.0;
+        ui.clip(body);
+        let first = (self.glance_scroll.at / row_h).floor().max(0.0) as usize;
+        let vis = (body.h / row_h).ceil() as usize + 2;
+        for (idx, row) in data.iter().enumerate().skip(first).take(vis) {
+            let ry = body.y + idx as f32 * row_h - self.glance_scroll.at;
+            let row_r = rect(body.x, ry, avail_w, row_h);
+            if idx % 2 == 1 {
+                ui.c.fill(row_r, 4.0, ui.p.glow.alpha(ui.p.glow.a * 0.7));
+            }
+            let mut cx = row_r.x;
+            for (ci, w) in col_w.iter().enumerate() {
+                let cell_r = rect(cx, ry, (*w).min((row_r.right() - cx).max(0.0)), row_h);
+                if let Some(val) = row.get(ci) {
+                    ui.say(val, cell_r.inset(6.0, 0.0), 12.0, 400, ui.p.text.alpha(0.9));
+                }
+                if ci > 0 && cx < row_r.right() {
+                    ui.c.fill(rect(cx, ry + 3.0, 1.0, row_h - 6.0), 0.0, ui.p.line.alpha(0.35));
+                }
+                cx += *w;
+            }
+        }
+        let mut sc = self.glance_scroll;
+        sc.run(ui, "glance_csv", body, total);
+        self.glance_scroll = sc;
+        ui.unclip();
     }
     fn draw_checksums_block(&mut self, ui: &mut Ui, mut a: Rect, path: &str) {
         ui.c.fill(rect(a.x, a.y, a.w, 1.0), 0.0, ui.p.line);
@@ -4211,7 +5013,7 @@ impl Files {
         ui.top_sheen(box_r, 12.0);
         let mut a = box_r.inset(12.0, 8.0);
         let mut head = a.cut_top(26.0);
-        ui.say("Folder size analyzer", rect(head.x, head.y, 180.0, head.h), 12.5, 600, ui.p.text);
+        ui.say("Storage lens", rect(head.x, head.y, 110.0, head.h), 12.5, 600, ui.p.text);
         if ui.icon_button("sizes_close", head.cut_right(26.0), g::CLOSE, "Close", true) {
             self.show_sizes = None;
             if self.size_scanning.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&dir)) {
@@ -4223,24 +5025,106 @@ impl Files {
             self.size_scanning = Some(dir.clone());
             self.asks.push(Ask::FolderSizes(dir.clone()));
         }
+        head.cut_right(6.0);
+        if ui.button("sizes_list_mode", head.cut_right(54.0), "List", !self.sizes_treemap, true) {
+            self.sizes_treemap = false;
+        }
+        head.cut_right(4.0);
+        if ui.button("sizes_tree_mode", head.cut_right(72.0), "Treemap", self.sizes_treemap, true) {
+            self.sizes_treemap = true;
+        }
+        if self.wish.is_none() && head.w > 220.0 {
+            head.cut_right(6.0);
+            if ui.button("sizes_dups", head.cut_right(84.0), "Duplicates", false, true) {
+                self.act(Do::FindDuplicates, ui);
+            }
+        }
         let scanning = self.size_scanning.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&dir));
         let key = dir.to_lowercase();
         let entries = self.folder_sizes.get(&key).cloned().unwrap_or_default();
-        let total_bytes: u64 = entries.iter().map(|(_, s)| *s).sum();
-        if !entries.is_empty() {
-            ui.say_right(&format!("Total: {}", bytes(total_bytes)), head, 11.5, 400, ui.p.dim);
+        // Build unified SpaceItem list (measured subfolders + immediate files in current directory).
+        let mut space_items: Vec<space::SpaceItem> = Vec::new();
+        let mut seen_names: HashSet<String> = HashSet::new();
+        for (name, sz) in &entries {
+            let leaf = name_of(name).to_string();
+            let target_path = if name.contains('\\') || name.contains('/') { name.clone() } else { join(&dir, name) };
+            let is_dir = self.t().all.iter().find(|e| e.path.eq_ignore_ascii_case(&target_path) || e.name.eq_ignore_ascii_case(&leaf)).is_none_or(|e| e.dir);
+            let bucket = if is_dir { space::FileBucket::Other } else { space::bucket_of(&ext_of(&leaf)) };
+            seen_names.insert(leaf.to_lowercase());
+            space_items.push(space::SpaceItem { name: leaf, path: target_path, size: *sz, dir: is_dir, bucket });
         }
+        for e in &self.t().all {
+            if !e.dir && e.size > 0 && seen_names.insert(e.name.to_lowercase()) {
+                space_items.push(space::SpaceItem { name: e.name.clone(), path: e.path.clone(), size: e.size, dir: false, bucket: space::bucket_of(&ext_of(&e.name)) });
+            }
+        }
+        let total_bytes: u64 = space_items.iter().map(|it| it.size).sum();
+        if total_bytes > 0 && head.w > 190.0 {
+            ui.say_right(&format!("Total: {}", bytes(total_bytes)), rect(head.x + 112.0, head.y, (head.w - 118.0).max(20.0), head.h), 11.5, 400, ui.p.dim);
+        }
+        a.cut_top(4.0);
         ui.clip(a);
-        if scanning && entries.is_empty() {
+        if scanning && space_items.is_empty() {
             ui.say_mid("Scanning folder sizes…", a, 12.5, 400, ui.p.dim);
-        } else if entries.is_empty() {
+        } else if space_items.is_empty() {
             ui.say_mid("No items measured", a, 12.5, 400, ui.p.faint);
+        } else if self.sizes_treemap {
+            let tiles = space::squarify(&space_items, a);
+            let mut nav: Option<String> = None;
+            let mut select_file: Option<String> = None;
+            for tile in &tiles {
+                let Some(item) = space_items.get(tile.item_idx) else { continue };
+                if tile.rect.w < 3.0 || tile.rect.h < 3.0 {
+                    continue;
+                }
+                let tr = tile.rect.inset(1.5, 1.5);
+                if tr.w <= 0.0 || tr.h <= 0.0 {
+                    continue;
+                }
+                let tid = nth(id("tm_tile"), tile.item_idx);
+                let h = ui.hit(tid, tr);
+                let ov = ui.go(nth(tid, 1), h.over as u8 as f32, 22.0);
+                let base = if item.dir { ui.p.accent } else { bucket_color(item.bucket) };
+                let fill_a = if ui.p.dark { 0.30 + 0.20 * ov } else { 0.24 + 0.20 * ov };
+                ui.c.fill(tr, 6.0, base.alpha(fill_a));
+                ui.c.stroke(tr, 6.0, 1.0, base.alpha(0.55 + 0.35 * ov));
+                if tr.h > 14.0 && tr.w > 18.0 {
+                    ui.top_sheen(tr, 6.0);
+                }
+                let pct = if total_bytes > 0 { (item.size as f64 / total_bytes as f64) * 100.0 } else { 0.0 };
+                if tr.w >= 46.0 && tr.h >= 22.0 {
+                    let pad = tr.inset(6.0, 4.0);
+                    if tr.h >= 40.0 {
+                        ui.say(&item.name, rect(pad.x, pad.y, pad.w, 16.0), 11.5, 600, ui.p.text);
+                        ui.say(&format!("{} ({pct:.0}%)", bytes(item.size)), rect(pad.x, pad.y + 16.0, pad.w, 14.0), 10.5, 400, ui.p.dim);
+                    } else {
+                        ui.say(&item.name, pad, 11.0, 600, ui.p.text);
+                    }
+                }
+                ui.tip(tid, tr, h.over, &format!("{} — {} ({pct:.1}%)", item.name, bytes(item.size)));
+                if h.click {
+                    if item.dir {
+                        nav = Some(item.path.clone());
+                    } else {
+                        select_file = Some(item.path.clone());
+                    }
+                }
+            }
+            if let Some(p) = nav {
+                self.go(Place::Folder(p), ui.i.now);
+            } else if let Some(fp) = select_file {
+                if let Some(idx) = self.t().shown.iter().position(|&i| self.t().all[i].path.eq_ignore_ascii_case(&fp)) {
+                    self.pick(idx, false, false);
+                    self.bring(idx);
+                }
+            }
         } else {
             let max_sz = entries.iter().map(|(_, s)| *s).max().unwrap_or(1).max(1);
             const SH: f32 = 26.0;
             let total_h = entries.len() as f32 * SH + 4.0;
             let at = self.sizes_scroll.at;
             let mut nav: Option<String> = None;
+            let list_total: u64 = entries.iter().map(|(_, s)| *s).sum();
             for (idx, (name, sz)) in entries.iter().enumerate() {
                 let row = rect(a.x, a.y + idx as f32 * SH - at, a.w - 14.0, SH).inset(0.0, 2.0);
                 if row.bottom() < a.y || row.y > a.bottom() {
@@ -4250,7 +5134,7 @@ impl Files {
                 let h = ui.hit(hit_id, row);
                 ui.glow(hit_id, row, 7.0, h, false);
                 let frac = (*sz as f32 / max_sz as f32).clamp(0.0, 1.0);
-                let pct_share = if total_bytes > 0 { (*sz as f64 / total_bytes as f64) * 100.0 } else { 0.0 };
+                let pct_share = if list_total > 0 { (*sz as f64 / list_total as f64) * 100.0 } else { 0.0 };
                 let bar_area = rect(row.x + 150.0, row.cy() - 4.0, (row.w - 280.0).max(40.0), 8.0);
                 ui.c.fill(bar_area, 4.0, ui.p.track);
                 ui.c.fill(rect(bar_area.x, bar_area.y, (bar_area.w * frac).max(3.0), 8.0), 4.0, ui.p.accent.alpha(0.85));
@@ -4504,6 +5388,186 @@ impl Files {
             self.locker_modal = Some(modal);
         }
     }
+    fn draw_duplicates(&mut self, ui: &mut Ui, size: (f32, f32)) {
+        let Some(mut modal) = self.dup_modal.clone() else { return };
+        for k in &ui.i.keys {
+            if *k == Key::Escape {
+                self.dup_modal = None;
+                return;
+            }
+        }
+        let t = ui.since(modal.born, 0.2);
+        ui.c.fill(rect(0.0, 0.0, size.0, size.1), 0.0, Color::BLACK.alpha(0.42 * t));
+        let (w, h) = ((size.0 - 40.0).min(720.0), (size.1 - 40.0).min(560.0));
+        let r = rect((size.0 - w) / 2.0, (size.1 - h) / 2.0 + (1.0 - t) * 12.0, w, h);
+        ui.c.layer(t);
+        ui.float(r, 20.0);
+        let mut a = r.inset(22.0, 18.0);
+        let head = a.cut_top(28.0);
+        ui.say("Duplicate files", rect(head.x, head.y, head.w - 34.0, head.h), 16.0, 600, ui.p.text);
+        let mut close = false;
+        if ui.icon_button("dup_close", head.right_part(28.0), g::CLOSE, "Close", true) {
+            close = true;
+        }
+        a.cut_top(4.0);
+        let selected_count = modal.checked.len();
+        let selected_bytes: u64 = modal.groups.iter().map(|g| g.size.saturating_mul(g.paths.iter().filter(|p| modal.checked.contains(*p)).count() as u64)).sum();
+        let sub = if modal.scanning {
+            format!("Scanning {}…", modal.dir)
+        } else if modal.groups.is_empty() {
+            format!("{} — no exact duplicates found", modal.dir)
+        } else {
+            format!("{} duplicate groups · {} selected to recycle ({})", modal.groups.len(), selected_count, bytes(selected_bytes))
+        };
+        ui.say(&sub, a.cut_top(20.0), 12.0, 400, ui.p.dim);
+        a.cut_top(10.0);
+        let mut foot = a.cut_bottom(36.0);
+        a.cut_bottom(10.0);
+        let can_recycle = !modal.scanning && !modal.checked.is_empty() && self.wish.is_none();
+        let do_recycle = ui.button("dup_recycle", foot.cut_right(216.0), "Move duplicates to Recycle Bin", true, can_recycle);
+        foot.cut_right(8.0);
+        if ui.button("dup_cancel", foot.cut_right(84.0), "Close", false, true) {
+            close = true;
+        }
+        if !modal.scanning && !modal.groups.is_empty() {
+            if ui.button("dup_auto", foot.cut_left(136.0), "Keep newest/first", false, true) {
+                modal.checked.clear();
+                for g in &modal.groups {
+                    for p in g.paths.iter().skip(1) {
+                        modal.checked.insert(p.clone());
+                    }
+                }
+            }
+            foot.cut_left(6.0);
+            if ui.button("dup_none", foot.cut_left(84.0), "Clear", false, !modal.checked.is_empty()) {
+                modal.checked.clear();
+            }
+        }
+        ui.c.fill(a, 10.0, ui.p.well);
+        ui.clip(a);
+        if modal.scanning {
+            ui.say_mid("Scanning files (size → 4 KB head/tail → SHA-256)…", a.inset(14.0, 0.0), 13.0, 400, ui.p.dim);
+        } else if modal.groups.is_empty() {
+            ui.say_mid("No exact duplicate files found in this folder", a.inset(14.0, 0.0), 13.0, 400, ui.p.dim);
+        } else {
+            const GH: f32 = 28.0;
+            const RH: f32 = 28.0;
+            const GAP: f32 = 6.0;
+            let total: f32 = modal.groups.iter().map(|g| GH + g.paths.len() as f32 * RH + GAP).sum::<f32>() + 12.0;
+            let mut y = a.y + 6.0 - modal.scroll.at;
+            let mut item_seq = 0usize;
+            for (g_idx, grp) in modal.groups.iter().enumerate() {
+                let g_hdr = rect(a.x + 8.0, y, a.w - 26.0, GH);
+                if g_hdr.bottom() >= a.y && g_hdr.y <= a.bottom() {
+                    ui.c.fill(g_hdr, 6.0, ui.p.card);
+                    let waste = grp.size.saturating_mul(grp.paths.len().saturating_sub(1) as u64);
+                    let short_hash = &grp.hash[..grp.hash.len().min(8)];
+                    let hdr_txt = format!("Group {} · {} copies · {} each ({} reclaimable)", g_idx + 1, grp.paths.len(), bytes(grp.size), bytes(waste));
+                    ui.say(&hdr_txt, rect(g_hdr.x + 10.0, g_hdr.y, (g_hdr.w - 92.0).max(40.0), g_hdr.h), 12.0, 600, ui.p.text);
+                    ui.say_right(short_hash, rect(g_hdr.right() - 80.0, g_hdr.y, 72.0, g_hdr.h), 11.0, 400, ui.p.faint);
+                }
+                y += GH;
+                for (p_idx, path) in grp.paths.iter().enumerate() {
+                    let row = rect(a.x + 10.0, y, a.w - 28.0, RH);
+                    if row.bottom() >= a.y && row.y <= a.bottom() {
+                        let hid = nth(id("dup_row"), item_seq);
+                        let h = ui.hit(hid, row);
+                        ui.glow(hid, row, 7.0, h, false);
+                        let is_checked = modal.checked.contains(path);
+                        let mut q = row.inset(8.0, 0.0);
+                        let cb = q.cut_left(18.0).center(16.0, 16.0);
+                        ui.c.fill(cb, 4.0, if is_checked { ui.p.accent } else { ui.p.track });
+                        ui.c.stroke(cb, 4.0, 1.0, if is_checked { ui.p.accent } else { ui.p.line });
+                        if is_checked {
+                            ui.c.icon(g::CHECK, cb, 10.5, ui.p.on_accent);
+                        }
+                        q.cut_left(8.0);
+                        if !is_checked && p_idx == 0 {
+                            let badge = q.cut_right(46.0).center(44.0, 18.0);
+                            ui.c.fill(badge, 6.0, ui.p.good.alpha(0.18));
+                            ui.say_mid("Keep", badge, 10.5, 600, ui.p.good);
+                            q.cut_right(6.0);
+                        }
+                        let name = name_of(path);
+                        let nw = (ui.width(name, 12.0, 500) + 12.0).min(q.w * 0.45);
+                        ui.say(name, q.cut_left(nw), 12.0, 500, ui.p.text);
+                        ui.say(&parent_of(path).unwrap_or_default(), q, 11.5, 400, ui.p.dim);
+                        if h.click {
+                            if is_checked {
+                                modal.checked.remove(path);
+                            } else {
+                                modal.checked.insert(path.clone());
+                            }
+                        }
+                    }
+                    y += RH;
+                    item_seq += 1;
+                }
+                y += GAP;
+            }
+            modal.scroll.run(ui, "dup_scroll", a, total);
+        }
+        ui.unclip();
+        ui.c.unlayer();
+        if do_recycle {
+            let paths: Vec<String> = modal.groups.iter().flat_map(|g| g.paths.iter()).filter(|p| modal.checked.contains(*p)).cloned().collect();
+            if !paths.is_empty() {
+                self.cut_paste = false;
+                self.emit_op(Op::Delete { paths, forever: false }, OpMode::Normal { cut_paste: false }, "Moving duplicates to Recycle Bin…", ui.i.now);
+            }
+            self.dup_modal = None;
+        } else if close || (ui.i.press[0] && !r.contains(ui.i.mouse.0, ui.i.mouse.1)) {
+            self.dup_modal = None;
+        } else {
+            self.dup_modal = Some(modal);
+        }
+    }
+}
+
+fn smart_label(q: &tags::SmartQuery, store: Option<&tags::TagStore>) -> String {
+    match q {
+        tags::SmartQuery::LargeFiles(min) => format!("Large > {}", bytes(*min)),
+        tags::SmartQuery::ModifiedWithinSecs(secs) if *secs <= 86_400 => "Modified today".into(),
+        tags::SmartQuery::ModifiedWithinSecs(_) => "Recently modified".into(),
+        tags::SmartQuery::Archives => "Archives".into(),
+        tags::SmartQuery::Images => "Images".into(),
+        tags::SmartQuery::Tagged(id) => store.and_then(|s| s.def(id)).map_or_else(|| id.clone(), |d| d.name.clone()),
+    }
+}
+
+fn is_encrypted_error(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("password") || e.contains("encrypt") || e.contains("passphrase")
+}
+
+fn is_highlighted_ext(ext: &str) -> bool {
+    matches!(ext, "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "json" | "toml" | "yaml" | "yml" | "md" | "html" | "css" | "sql" | "ps1" | "sh" | "c" | "cpp" | "h" | "hpp" | "go")
+}
+
+fn token_style(kind: preview::TokenKind, p: &Palette) -> (Color, u16, f32) {
+    match kind {
+        preview::TokenKind::Plain => (p.text.alpha(0.92), 400, 12.5),
+        preview::TokenKind::Keyword => (p.accent, 600, 12.5),
+        preview::TokenKind::Type => (p.accent.mix(p.text, 0.35), 500, 12.5),
+        preview::TokenKind::String => (p.good, 400, 12.5),
+        preview::TokenKind::Comment => (p.faint, 400, 12.5),
+        preview::TokenKind::Number => (p.warn, 500, 12.5),
+        preview::TokenKind::Macro => (p.warn.mix(p.accent, 0.45), 500, 12.5),
+        preview::TokenKind::Heading => (p.accent, 700, 13.5),
+        preview::TokenKind::Accent => (p.accent.mix(p.good, 0.35), 500, 12.5),
+    }
+}
+
+fn bucket_color(b: space::FileBucket) -> Color {
+    match b {
+        space::FileBucket::Video => Color::from_hsl(285.0, 0.65, 0.58),
+        space::FileBucket::Archives => Color::from_hsl(32.0, 0.78, 0.55),
+        space::FileBucket::Code => Color::from_hsl(195.0, 0.72, 0.52),
+        space::FileBucket::Images => Color::from_hsl(150.0, 0.62, 0.48),
+        space::FileBucket::Audio => Color::from_hsl(340.0, 0.70, 0.58),
+        space::FileBucket::Apps => Color::from_hsl(230.0, 0.68, 0.60),
+        space::FileBucket::Other => Color::from_hsl(215.0, 0.24, 0.52),
+    }
 }
 
 fn is_sharing_violation(err: &str) -> bool {
@@ -4581,10 +5645,17 @@ struct Layout {
     pane: Rect,
     status: Rect,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SectionKind {
+    Smart,
+    Tags,
+}
 #[derive(Clone, Debug)]
 enum SideRow {
     Head(&'static str),
+    Section(&'static str, SectionKind, bool),
     Item(String, char),
+    Tag(usize),
     Drive(usize),
 }
 trait Part {

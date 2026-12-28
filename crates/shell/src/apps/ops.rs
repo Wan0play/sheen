@@ -568,7 +568,8 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
             if let Err(e) = std::fs::create_dir(&lp_dir) {
                 return bad(e.to_string());
             }
-            let done = if ext_of(&path) == "zip" {
+            let is_zip = ext_of(&path) == "zip";
+            let done = if is_zip {
                 pack::unpack_with(
                     Path::new(&path),
                     Path::new(&dir),
@@ -588,6 +589,8 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
                     let _ = std::fs::remove_dir_all(&lp_dir);
                     if e == "Cancelled" {
                         cancelled()
+                    } else if is_zip && pack::is_encrypted_zip(Path::new(&path)) {
+                        bad("Password-protected archive: encrypted entries cannot be extracted yet.".into())
                     } else {
                         bad(e)
                     }
@@ -595,24 +598,29 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
             }
         }
         Op::ZipExtract { archive, entries, into } => {
+            let is_zip = pack::is_zip_ext(&archive);
             if entries.is_empty() {
                 let base = name_of(&archive);
-                let stem = base.rfind('.').filter(|i| *i > 0).map_or(base, |i| &base[..i]);
+                let stem = base.rfind('.').filter(|i| *i > 0).map_or(base, |i| &base[..i]).trim_end_matches(".tar");
                 let dir = join(&into, &raw::free_name(stem, true, there(&into)));
                 let lp_dir = raw::long_path(&dir);
                 if let Err(e) = std::fs::create_dir_all(&lp_dir) {
                     return bad(e.to_string());
                 }
-                let res = pack::unpack_with(
-                    Path::new(&archive),
-                    Path::new(&dir),
-                    |done, total, cur| {
-                        if let Some(l) = &link {
-                            l.send(Msg::Progress { id, done, total, current: cur.to_string() });
-                        }
-                    },
-                    || ctrl.as_ref().is_some_and(|c| c.is_cancelled()),
-                );
+                let res = if is_zip {
+                    pack::unpack_with(
+                        Path::new(&archive),
+                        Path::new(&dir),
+                        |done, total, cur| {
+                            if let Some(l) = &link {
+                                l.send(Msg::Progress { id, done, total, current: cur.to_string() });
+                            }
+                        },
+                        || ctrl.as_ref().is_some_and(|c| c.is_cancelled()),
+                    )
+                } else {
+                    untar(&archive, &dir)
+                };
                 match res {
                     Ok(()) => {
                         changed(&dir);
@@ -622,23 +630,29 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
                         let _ = std::fs::remove_dir_all(&lp_dir);
                         if e == "Cancelled" {
                             cancelled()
+                        } else if is_zip && pack::is_encrypted_zip(Path::new(&archive)) {
+                            bad("Password-protected archive: encrypted entries cannot be extracted yet.".into())
                         } else {
                             bad(e)
                         }
                     }
                 }
             } else {
-                let res = pack::extract_selected_with(
-                    Path::new(&archive),
-                    &entries,
-                    Path::new(&into),
-                    |done, total, cur| {
-                        if let Some(l) = &link {
-                            l.send(Msg::Progress { id, done, total, current: cur.to_string() });
-                        }
-                    },
-                    || ctrl.as_ref().is_some_and(|c| c.is_cancelled()),
-                );
+                let res = if is_zip {
+                    pack::extract_selected_with(
+                        Path::new(&archive),
+                        &entries,
+                        Path::new(&into),
+                        |done, total, cur| {
+                            if let Some(l) = &link {
+                                l.send(Msg::Progress { id, done, total, current: cur.to_string() });
+                            }
+                        },
+                        || ctrl.as_ref().is_some_and(|c| c.is_cancelled()),
+                    )
+                } else {
+                    pack::extract_foreign_selected(Path::new(&archive), &entries, Path::new(&into))
+                };
                 match res {
                     Ok(paths) => {
                         let made: Vec<String> = paths.into_iter().map(|p| raw::display_path(&p.to_string_lossy())).collect();
@@ -649,11 +663,15 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
                         fine(made, undo)
                     }
                     Err(e) if e == "Cancelled" => cancelled(),
+                    Err(_) if is_zip && pack::is_encrypted_zip(Path::new(&archive)) => bad("Password-protected archive: encrypted entries cannot be extracted yet.".into()),
                     Err(e) => bad(e),
                 }
             }
         }
         Op::ZipAdd { archive, inner, paths } => {
+            if !pack::is_writable_archive(&archive) {
+                return bad("This archive format is read-only".into());
+            }
             let input_paths: Vec<std::path::PathBuf> = paths.iter().map(Into::into).collect();
             let res = pack::add_entries_with(
                 Path::new(&archive),
@@ -677,6 +695,9 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
             }
         }
         Op::ZipDelete { archive, entries } => {
+            if !pack::is_writable_archive(&archive) {
+                return bad("This archive format is read-only".into());
+            }
             let res = pack::delete_entries_with(
                 Path::new(&archive),
                 &entries,
@@ -697,6 +718,9 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
             }
         }
         Op::ZipRename { archive, entry, name } => {
+            if !pack::is_writable_archive(&archive) {
+                return bad("This archive format is read-only".into());
+            }
             let norm_old = pack::norm_inner(&entry);
             let old_leaf = norm_old.rsplit('/').next().unwrap_or("").to_string();
             match pack::rename_entry_with(Path::new(&archive), &entry, &name) {
@@ -709,15 +733,20 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
                 Err(e) => bad(e),
             }
         }
-        Op::ZipNewFolder { archive, inner } => match pack::create_dir_entry(Path::new(&archive), &inner, "New folder") {
-            Ok(created) => {
-                changed(&archive);
-                let made = vec![pack::entry_path(&archive, &created)];
-                let undo = Some(Op::ZipDelete { archive, entries: vec![created] });
-                fine(made, undo)
+        Op::ZipNewFolder { archive, inner } => {
+            if !pack::is_writable_archive(&archive) {
+                return bad("This archive format is read-only".into());
             }
-            Err(e) => bad(e),
-        },
+            match pack::create_dir_entry(Path::new(&archive), &inner, "New folder") {
+                Ok(created) => {
+                    changed(&archive);
+                    let made = vec![pack::entry_path(&archive, &created)];
+                    let undo = Some(Op::ZipDelete { archive, entries: vec![created] });
+                    fine(made, undo)
+                }
+                Err(e) => bad(e),
+            }
+        }
         Op::Back { pairs } => {
             let total = pairs.len() as u64;
             let mut made = vec![];
