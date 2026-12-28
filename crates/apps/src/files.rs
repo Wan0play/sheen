@@ -4052,6 +4052,9 @@ impl Files {
             self.slow = None;
             match over {
                 Some(n) => {
+                    if ui.out.tactile.is_none() {
+                        ui.out.tactile = Some(crate::ui::Tactile::Click);
+                    }
                     let path = self.t().entry(n).map(|e| e.path.clone()).unwrap_or_default();
                     let naming = self.rename.as_ref().is_some_and(|r| r.0 == path);
                     let was = self.t().chosen.contains(&path);

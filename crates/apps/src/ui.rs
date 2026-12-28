@@ -316,11 +316,13 @@ impl<'a> Ui<'a> {
         if mine && !self.i.down[0] {
             self.m.active = None;
         }
-        if click && self.out.tactile.is_none() {
+        let right = over && self.i.release[1];
+        let middle = over && self.i.release[2];
+        if (click || right || middle) && self.out.tactile.is_none() {
             self.out.tactile = Some(Tactile::Click);
         }
         self.solid(r, over);
-        Hit { over, held: mine && over && self.i.down[0], click, right: over && self.i.release[1], middle: over && self.i.release[2], double: over && self.i.double }
+        Hit { over, held: mine && over && self.i.down[0], click, right, middle, double: over && self.i.double }
     }
     /// The window cannot be dragged by this. What lies in the title bar says so before the pointer is there.
     fn solid(&mut self, r: Rect, over: bool) {

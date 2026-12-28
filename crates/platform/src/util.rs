@@ -620,34 +620,118 @@ pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Inspect a PE header in memory and report whether its Certificate Table (`IMAGE_DIRECTORY_ENTRY_SECURITY`)
+/// is populated (`Some(true)`), explicitly empty (`Some(false)`), or `None` if `bytes` is not a valid PE header.
+pub fn pe_bytes_have_authenticode_signature(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return None;
+    }
+    let lfanew = u32::from_le_bytes(bytes[0x3C..0x40].try_into().ok()?) as usize;
+    if lfanew.checked_add(26)? > bytes.len() || &bytes[lfanew..lfanew + 4] != b"PE\0\0" {
+        return None;
+    }
+    let size_of_opt = u16::from_le_bytes(bytes[lfanew + 20..lfanew + 22].try_into().ok()?) as usize;
+    let opt = lfanew + 24;
+    if opt.checked_add(size_of_opt)? > bytes.len() || size_of_opt < 2 {
+        return None;
+    }
+    let magic = u16::from_le_bytes(bytes[opt..opt + 2].try_into().ok()?);
+    let (num_rva_off, sec_dir_off) = match magic {
+        0x010B => (92usize, 128usize),  // PE32
+        0x020B => (108usize, 144usize), // PE32+
+        _ => return None,
+    };
+    if size_of_opt < sec_dir_off + 8 {
+        return Some(false);
+    }
+    let num_rva = u32::from_le_bytes(bytes[opt + num_rva_off..opt + num_rva_off + 4].try_into().ok()?);
+    if num_rva <= 4 {
+        return Some(false);
+    }
+    let sec_va = u32::from_le_bytes(bytes[opt + sec_dir_off..opt + sec_dir_off + 4].try_into().ok()?);
+    let sec_size = u32::from_le_bytes(bytes[opt + sec_dir_off + 4..opt + sec_dir_off + 8].try_into().ok()?);
+    Some(sec_va != 0 && sec_size != 0)
+}
+
+fn pe_has_authenticode_signature(path: &Path) -> Option<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    for attempt in 0..6 {
+        match std::fs::File::open(path) {
+            Ok(mut f) => {
+                let mut head = [0u8; 4096];
+                let n = f.read(&mut head).ok()?;
+                if let Some(has) = pe_bytes_have_authenticode_signature(&head[..n]) {
+                    return Some(has);
+                }
+                if n >= 0x40 && &head[0..2] == b"MZ" {
+                    let lfanew = u32::from_le_bytes(head[0x3C..0x40].try_into().ok()?) as u64;
+                    if (4096..=1024 * 1024).contains(&lfanew) && f.seek(SeekFrom::Start(lfanew)).is_ok() {
+                        let mut pe = vec![0u8; 512];
+                        let m = f.read(&mut pe).ok()?;
+                        // Synthesize a minimal DOS+PE header slice with e_lfanew = 0x40.
+                        let mut buf = vec![0u8; 0x40 + m];
+                        buf[0..2].copy_from_slice(b"MZ");
+                        buf[0x3C..0x40].copy_from_slice(&(0x40u32).to_le_bytes());
+                        buf[0x40..].copy_from_slice(&pe[..m]);
+                        return pe_bytes_have_authenticode_signature(&buf);
+                    }
+                }
+                return None;
+            }
+            Err(e) if attempt < 5 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// Verify the Authenticode signature of an executable or DLL on disk.
-/// Distinguishes unsigned files (`TRUST_E_NOSIGNATURE`) from tampering (`TRUST_E_BAD_DIGEST`) or untrusted chains.
+/// Distinguishes unsigned files (`TRUST_E_NOSIGNATURE`) from tampering (`TRUST_E_BAD_DIGEST`) or untrusted chains,
+/// and retries briefly when Windows Defender or AV holds a transient scan lock on a newly written binary.
 pub fn verify_authenticode(path: &Path) -> std::result::Result<(), String> {
     if !path.is_file() {
         return Err(format!("missing: {}", path.display()));
     }
     let wide = HSTRING::from(path.as_os_str());
-    let mut file = WINTRUST_FILE_INFO { cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32, pcwszFilePath: PCWSTR(wide.as_ptr()), hFile: HANDLE::default(), pgKnownSubject: std::ptr::null_mut() };
-    let mut data = WINTRUST_DATA {
-        cbStruct: size_of::<WINTRUST_DATA>() as u32,
-        dwUIChoice: WTD_UI_NONE,
-        fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
-        dwUnionChoice: WTD_CHOICE_FILE,
-        Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
-        dwStateAction: WTD_STATEACTION_VERIFY,
-        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
-        ..Default::default()
-    };
-    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    let status = unsafe { WinVerifyTrust(HWND::default(), &mut action, &mut data as *mut _ as _) };
-    data.dwStateAction = WTD_STATEACTION_CLOSE;
-    unsafe {
-        let _ = WinVerifyTrust(HWND::default(), &mut action, &mut data as *mut _ as _);
+    let mut status = 0i32;
+    let mut last_err = 0i32;
+    for attempt in 0..5 {
+        let mut file = WINTRUST_FILE_INFO { cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32, pcwszFilePath: PCWSTR(wide.as_ptr()), hFile: HANDLE::default(), pgKnownSubject: std::ptr::null_mut() };
+        let mut data = WINTRUST_DATA {
+            cbStruct: size_of::<WINTRUST_DATA>() as u32,
+            dwUIChoice: WTD_UI_NONE,
+            fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
+            dwUnionChoice: WTD_CHOICE_FILE,
+            Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
+            dwStateAction: WTD_STATEACTION_VERIFY,
+            dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+            ..Default::default()
+        };
+        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        status = unsafe { WinVerifyTrust(HWND::default(), &mut action, &mut data as *mut _ as _) };
+        last_err = unsafe { GetLastError().0 as i32 };
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        unsafe {
+            let _ = WinVerifyTrust(HWND::default(), &mut action, &mut data as *mut _ as _);
+        }
+        if status == 0 {
+            return Ok(());
+        }
+        // Retry briefly if real-time AV scanning temporarily locks the freshly written executable.
+        let transient_lock = status == CRYPT_E_FILE_ERROR.0
+            || status == E_ACCESSDENIED.0
+            || status as u32 == 0x8007_0020 // ERROR_SHARING_VIOLATION
+            || status as u32 == 0x8007_0021; // ERROR_LOCK_VIOLATION
+        if transient_lock && attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            continue;
+        }
+        break;
     }
-    if status == 0 {
-        return Ok(());
-    }
-    if status == TRUST_E_NOSIGNATURE.0 || status == TRUST_E_SUBJECT_FORM_UNKNOWN.0 || status == TRUST_E_PROVIDER_UNKNOWN.0 {
+    let unsigned_code = |c: i32| c == TRUST_E_NOSIGNATURE.0 || c == TRUST_E_SUBJECT_FORM_UNKNOWN.0 || c == TRUST_E_PROVIDER_UNKNOWN.0;
+    if unsigned_code(status) || (status == TRUST_E_NOSIGNATURE.0 && unsigned_code(last_err)) {
         return Err("unsigned: TRUST_E_NOSIGNATURE".into());
     }
     if status == TRUST_E_BAD_DIGEST.0 {
@@ -655,6 +739,12 @@ pub fn verify_authenticode(path: &Path) -> std::result::Result<(), String> {
     }
     if status == TRUST_E_EXPLICIT_DISTRUST.0 {
         return Err("untrusted: TRUST_E_EXPLICIT_DISTRUST".into());
+    }
+    // If WinVerifyTrust returned a policy/file error (e.g. CRYPT_E_FILE_ERROR or strict unsigned policy)
+    // on a PE binary that genuinely has no embedded Authenticode certificate table at all, report unsigned
+    // so callers relying on SHA-256 + optional Ed25519 do not reject valid unsigned releases.
+    if pe_has_authenticode_signature(path) == Some(false) {
+        return Err(format!("unsigned: no PE signature table (WinVerifyTrust 0x{:08X})", status as u32));
     }
     if status == TRUST_E_SUBJECT_NOT_TRUSTED.0 {
         return Err("untrusted: TRUST_E_SUBJECT_NOT_TRUSTED".into());
@@ -773,12 +863,9 @@ pub fn process_path(pid: u32) -> Option<String> {
         Some(String::from_utf16_lossy(&b[..n as usize]))
     }
 }
-/// SHA-256 in small hexadecimal letters; empty if Windows cannot say.
+/// SHA-256 in small hexadecimal letters (infallible pure-Rust FIPS 180-4 implementation).
 pub fn sha256(b: &[u8]) -> String {
-    use windows::Win32::Security::Cryptography::*;
-    let mut sum = [0u8; 32];
-    let ok = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, b, &mut sum) }.is_ok();
-    sum.iter().filter(|_| ok).map(|b| format!("{b:02x}")).collect()
+    sheen_core::release::sha256_hex(b)
 }
 pub fn file_stem(path: &str) -> String {
     std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
@@ -919,6 +1006,21 @@ mod tests {
         if sys.is_file() {
             assert!(verify_authenticode(&sys).is_ok());
         }
+
+        // Pure-Rust PE certificate table inspection detects unsigned vs signed PE32+ headers.
+        let mut pe = vec![0u8; 0x200];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x80 + 20..0x80 + 22].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader
+        let opt = 0x80 + 24;
+        pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+        pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        assert_eq!(pe_bytes_have_authenticode_signature(&pe), Some(false));
+        pe[opt + 144..opt + 148].copy_from_slice(&0x1000u32.to_le_bytes()); // Security dir VA
+        pe[opt + 148..opt + 152].copy_from_slice(&0x0200u32.to_le_bytes()); // Security dir Size
+        assert_eq!(pe_bytes_have_authenticode_signature(&pe), Some(true));
+        assert_eq!(pe_bytes_have_authenticode_signature(b"not a PE"), None);
     }
 
     #[test]

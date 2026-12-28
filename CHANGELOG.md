@@ -3,6 +3,13 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.0.2
+
+### Fixed
+
+- **Reliable auto-updates across all PCs:** Replaced Windows CNG `BCryptHash` with an infallible pure-Rust FIPS 180-4 SHA-256 implementation, added explicit `Accept-Encoding: identity` / `Cache-Control: no-cache` headers and strict `Content-Length` truncation checking with 3 automatic retries and a GitHub API asset endpoint fallback, added transient AV-lock retries and PE Certificate Table inspection so antivirus scanning never causes false `"What arrived is not what was published"` rejections on unsigned releases, and added diagnostic details to update errors and `update.log`.
+- **Consistent tactile feedback sounds:** Rebuilt the tactile audio engine from legacy `waveOut` onto a native WASAPI shared-mode event-driven polyphonic mixer that matches the endpoint's native sample rate, keeps the audio stream warm with an inaudible `-96 dBFS` keep-alive for 60 seconds so Windows AudioDG / DAC silence-gates never swallow clicks between interactions (stopping cleanly to 0% CPU when idle), follows default output device switches automatically, and wired remaining UI feedback triggers across sliders, menus (`Cancel` and dismiss clicks), keyboard/hotkey actions, and Sheen Files rows.
+
 ## 2.0.1
 
 ### Fixed

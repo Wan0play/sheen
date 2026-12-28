@@ -65,16 +65,27 @@ pub fn fetch(link: &Link, r: Release, trial: bool) {
     });
 }
 
+fn log_update_issue(msg: &str) {
+    use std::io::Write;
+    let path = crate::app::file("update.log");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "[{}] {msg}", util::now());
+    }
+}
+
 fn verify_ed25519_release(r: &Release, bytes: &[u8], pubkey_hex: Option<&str>, fetch_sig: impl FnOnce(&str) -> Result<Vec<u8>, String>) -> Result<(), String> {
     let Some(hex) = pubkey_hex.filter(|s| !s.trim().is_empty()) else {
         return Ok(());
     };
-    let pk = release::parse_ed25519_pubkey(hex).ok_or_else(|| tr("What arrived is not what was published").to_string())?;
+    let pk = release::parse_ed25519_pubkey(hex).ok_or_else(|| format!("{} (pubkey)", tr("What arrived is not what was published")))?;
     let sig_url = r.sig_url.as_deref().ok_or_else(|| tr("Release signature is missing").to_string())?;
     let sig_bytes = fetch_sig(sig_url)?;
-    let sig: [u8; 64] = sig_bytes.try_into().map_err(|_| tr("What arrived is not what was published").to_string())?;
+    let sig: [u8; 64] = sig_bytes.try_into().map_err(|_| format!("{} (sig length)", tr("What arrived is not what was published")))?;
     if !release::verify_ed25519(&pk, bytes, &sig) {
-        return Err(tr("What arrived is not what was published").into());
+        return Err(format!("{} (sig)", tr("What arrived is not what was published")));
     }
     Ok(())
 }
@@ -83,24 +94,68 @@ fn check_authenticode(res: Result<(), String>, _has_pubkey: bool) -> Result<(), 
     match res {
         Ok(()) => Ok(()),
         Err(e) if e.starts_with("unsigned:") => Ok(()),
-        Err(_) => Err(tr("What arrived is not what was published").into()),
+        Err(e) => {
+            log_update_issue(&format!("authenticode rejected: {e}"));
+            Err(format!("{} ({e})", tr("What arrived is not what was published")))
+        }
     }
 }
 
-fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
-    let mut told = 0;
-    let part = |n: usize| {
-        let p = (n as u64 * 100 / r.size.max(1)).min(100);
-        if p >= told + 2 {
-            told = p;
-            link.send(Msg::Fetched(p as f32 / 100.0));
-        }
-    };
-    let b = web::fetch(&r.url, LARGEST as usize, part).map_err(|e| e.message())?;
-    if b.len() as u64 != r.size || sha256(&b) != r.sum {
-        return Err(tr("What arrived is not what was published").into());
+fn verify_download_bytes(r: &Release, b: &[u8]) -> Result<(), String> {
+    if b.len() as u64 != r.size {
+        return Err(format!("{} ({} / {} B)", tr("What arrived is not what was published"), b.len(), r.size));
     }
-    verify_ed25519_release(r, &b, release::RELEASE_PUBKEY_HEX, |url| web::fetch(url, 256, |_| {}).map_err(|e| e.message()))?;
+    let got = sha256(b);
+    if got != r.sum {
+        return Err(format!("{} (SHA-256 {} != {})", tr("What arrived is not what was published"), &got[..got.len().min(12)], &r.sum[..r.sum.len().min(12)]));
+    }
+    Ok(())
+}
+
+fn fetch_verified_with_retries(r: &Release, mut attempt_fetch: impl FnMut(usize, &str, Option<&str>) -> Result<Vec<u8>, String>, mut on_retry: impl FnMut(usize)) -> Result<Vec<u8>, String> {
+    let sources: [(&str, Option<&str>); 3] = [(&r.url, None), if !r.api.is_empty() { (&r.api, Some("application/octet-stream")) } else { (&r.url, None) }, (&r.url, None)];
+    let mut last_err = String::new();
+    for (idx, (url, accept)) in sources.iter().enumerate() {
+        if idx > 0 {
+            on_retry(idx);
+        }
+        match attempt_fetch(idx, url, *accept) {
+            Ok(b) => match verify_download_bytes(r, &b) {
+                Ok(()) => return Ok(b),
+                Err(e) => {
+                    log_update_issue(&format!("attempt {} mismatch from {url}: {e}", idx + 1));
+                    last_err = e;
+                }
+            },
+            Err(e) => {
+                log_update_issue(&format!("attempt {} fetch error from {url}: {e}", idx + 1));
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
+    let b = fetch_verified_with_retries(
+        r,
+        |_idx, url, accept| {
+            let mut told = 0;
+            let part = |n: usize| {
+                let p = (n as u64 * 100 / r.size.max(1)).min(100);
+                if p >= told + 2 {
+                    told = p;
+                    link.send(Msg::Fetched(p as f32 / 100.0));
+                }
+            };
+            web::fetch_binary(url, LARGEST as usize, accept, part).map_err(|e| e.message())
+        },
+        |idx| {
+            link.send(Msg::Fetched(0.0));
+            std::thread::sleep(Duration::from_millis(if idx == 1 { 500 } else { 1500 }));
+        },
+    )?;
+    verify_ed25519_release(r, &b, release::RELEASE_PUBKEY_HEX, |url| web::fetch_binary(url, 256, None, |_| {}).map_err(|e| e.message()))?;
     Ok(b)
 }
 
@@ -152,8 +207,22 @@ fn make_room(old: &Path, time: Duration) -> Result<(), String> {
     }
 }
 /// What a program answers to `--version`, if it does so within a moment.
+/// Retries spawn briefly in case real-time antivirus scanning holds a transient sharing lock.
 fn says(exe: &Path) -> Option<String> {
-    let mut p = Command::new(exe).arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn().ok()?;
+    let mut p = None;
+    for attempt in 0..5 {
+        match Command::new(exe).arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn() {
+            Ok(child) => {
+                p = Some(child);
+                break;
+            }
+            Err(e) if attempt < 4 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(_) => return None,
+        }
+    }
+    let mut p = p?;
     // Whoever looks for viruses wants to see a new program first, and may take a while.
     let end = wait(&mut p, Duration::from_secs(20));
     if end.is_none() {
@@ -357,5 +426,43 @@ mod tests {
         assert_eq!(parse_handover_args(&["--try".into()]), (true, None));
         assert_eq!(parse_handover_args(&["--try".into(), "--ready-event".into(), "Local\\SheenReady_42".into()]), (true, Some("Local\\SheenReady_42".into())));
         assert_eq!(parse_handover_args(&["--ready-event".into(), "Local\\SheenReady_99".into()]), (false, Some("Local\\SheenReady_99".into())));
+    }
+
+    #[test]
+    fn download_retries_recover_from_truncation_and_use_api_fallback() {
+        let payload = b"valid sheen binary bytes".to_vec();
+        let rel = Release {
+            version: release::Version(2, 0, 2),
+            notes: vec![],
+            url: "https://github.com/Wan0play/sheen/releases/download/v2.0.2/sheen.exe".into(),
+            api: "https://api.github.com/repos/Wan0play/sheen/releases/assets/99".into(),
+            size: payload.len() as u64,
+            sum: sha256(&payload),
+            page: String::new(),
+            sig_url: None,
+        };
+
+        let mut seen = Vec::new();
+        let got = fetch_verified_with_retries(
+            &rel,
+            |idx, url, accept| {
+                seen.push((idx, url.to_string(), accept.map(str::to_string)));
+                if idx == 0 {
+                    Ok(payload[..5].to_vec()) // truncated first attempt
+                } else {
+                    Ok(payload.clone())
+                }
+            },
+            |_| {},
+        )
+        .expect("should succeed on API fallback retry");
+        assert_eq!(got, payload);
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1].1, rel.api);
+        assert_eq!(seen[1].2.as_deref(), Some("application/octet-stream"));
+
+        // Permanent size mismatch surfaces concrete byte counts in diagnostic error.
+        let err = fetch_verified_with_retries(&rel, |_, _, _| Ok(vec![0u8; 3]), |_| {}).unwrap_err();
+        assert!(err.contains("3 / "), "expected byte counts in error: {err}");
     }
 }

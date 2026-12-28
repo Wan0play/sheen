@@ -78,25 +78,42 @@ fn append_within_limit(out: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<
     Ok(())
 }
 
-/// Not more than about `limit` bytes. `so_far` hears how many there are.
-pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
+fn query_header_text(req: *mut c_void, flag: u32) -> Option<String> {
+    unsafe {
+        let mut bytes = 0u32;
+        let _ = WinHttpQueryHeaders(req, flag, None, None, &mut bytes, std::ptr::null_mut());
+        if !(2..=4096).contains(&bytes) {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+        WinHttpQueryHeaders(req, flag, None, Some(buf.as_mut_ptr() as _), &mut bytes, std::ptr::null_mut()).ok()?;
+        let len = (bytes as usize / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..len]).trim_end_matches('\0').trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+fn fetch_inner(url: &str, limit: usize, extra_headers: &str, timeouts: (i32, i32, i32, i32), verify_content_length: bool, mut so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
     let (host, path, port) = crack(url)?;
     unsafe {
         let agent = HSTRING::from(concat!("Sheen/", env!("CARGO_PKG_VERSION")));
         let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
-        WinHttpSetTimeouts(s.0, 5000, 5000, 5000, 10000)?;
-        // No compression: with it, reading fails on some machines, and the documents are small.
+        WinHttpSetTimeouts(s.0, timeouts.0, timeouts.1, timeouts.2, timeouts.3)?;
+        // No compression: with it, reading fails on some machines; request identity explicitly so proxies do not compress.
         let c = Handle::new(WinHttpConnect(s.0, &host, port, 0))?;
-        let r = Handle::new(WinHttpOpenRequest(c.0, w!("GET"), &path, None, None, std::ptr::null(), WINHTTP_FLAG_SECURE))?;
-        WinHttpSendRequest(r.0, None, None, 0, 0, 0)?;
+        let r = Handle::new(WinHttpOpenRequest(c.0, w!("GET"), &path, None, None, std::ptr::null(), WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH))?;
+        let hdr_wide: Vec<u16> = extra_headers.encode_utf16().collect();
+        let hdr_slice = (!hdr_wide.is_empty()).then_some(hdr_wide.as_slice());
+        WinHttpSendRequest(r.0, hdr_slice, None, 0, 0, 0)?;
         WinHttpReceiveResponse(r.0, std::ptr::null_mut())?;
         let (mut code, mut n) = (0u32, 4u32);
         WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, None, Some(&mut code as *mut _ as _), &mut n, std::ptr::null_mut())?;
         if code != 200 {
             return Err(Error::new(status(code), format!("HTTP {code}")));
         }
-        let mut out = vec![];
-        let mut b = [0u8; 16384];
+        let expected_len = verify_content_length.then(|| query_header_text(r.0, WINHTTP_QUERY_CONTENT_LENGTH).and_then(|s| s.parse::<u64>().ok())).flatten();
+        let mut out = if let Some(exp) = expected_len.filter(|&l| l <= limit as u64) { Vec::with_capacity(exp as usize) } else { Vec::new() };
+        let mut b = [0u8; 32768];
         loop {
             let mut n = 0;
             WinHttpReadData(r.0, b.as_mut_ptr() as _, b.len() as u32, &mut n)?;
@@ -106,8 +123,31 @@ pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<V
             append_within_limit(&mut out, &b[..n as usize], limit)?;
             so_far(out.len());
         }
+        if let Some(exp) = expected_len {
+            if out.len() as u64 != exp {
+                return Err(Error::new(E_FAIL, format!("truncated download: got {} of {exp} bytes", out.len())));
+            }
+        }
         Ok(out)
     }
+}
+
+/// Not more than about `limit` bytes. `so_far` hears how many there are.
+pub fn fetch(url: &str, limit: usize, so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
+    fetch_inner(url, limit, "Accept-Encoding: identity\r\nCache-Control: no-cache\r\n", (5000, 5000, 5000, 10000), false, so_far)
+}
+
+/// Fetch a large binary asset (such as an updater executable) with generous timeouts,
+/// explicit `Accept-Encoding: identity` / `Cache-Control: no-cache`, optional `Accept` header,
+/// and strict `Content-Length` truncation checking.
+pub fn fetch_binary(url: &str, limit: usize, accept: Option<&str>, so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
+    let mut headers = String::from("Accept-Encoding: identity\r\nCache-Control: no-cache\r\nPragma: no-cache\r\n");
+    if let Some(a) = accept.filter(|s| !s.is_empty()) {
+        headers.push_str("Accept: ");
+        headers.push_str(a);
+        headers.push_str("\r\n");
+    }
+    fetch_inner(url, limit, &headers, (10_000, 15_000, 15_000, 30_000), true, so_far)
 }
 
 #[cfg(test)]

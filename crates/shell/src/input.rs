@@ -480,6 +480,7 @@ impl App {
         self.show_focus(None);
         let hit = self.screens[n].hit(&self.st, x, y);
         if self.shown.menu.is_some() && !matches!(hit, Some((Slot::Menu, _))) {
+            self.play_cue(sheen_platform::sound_fx::Cue::Click);
             self.close_menu();
             // The menu was in the way of whatever is under it: this click only closed it.
             return;
@@ -488,6 +489,7 @@ impl App {
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
             // On an empty part of the bar the right button still means the bar's menu.
             if self.is_island(n, slot) && button == Button::Right {
+                self.play_cue(sheen_platform::sound_fx::Cue::Click);
                 self.open_menu(What::Menu(Menu::Bar), self.screens[n].m.id, x, y);
             } else {
                 self.set_field(self.home_field());
@@ -720,9 +722,10 @@ impl App {
                 if let Some(t) = &self.st.track {
                     let _ = self.to.media.send(sheen_platform::media::Cmd::Seek(t.position));
                 }
+                self.play_cue(sheen_platform::sound_fx::Cue::Click);
             }
             Slide::SoundVolume => self.play_cue_preview(sheen_platform::sound_fx::Cue::Click),
-            _ => {}
+            _ => self.play_cue(sheen_platform::sound_fx::Cue::Click),
         }
     }
 
@@ -1087,7 +1090,7 @@ impl App {
                         }
                     });
                     if let Some(kind) = chosen {
-                        self.act(Act::ActionPaletteRun(kind), self.keyboard());
+                        self.click_act(Role::Button, Act::ActionPaletteRun(kind), self.keyboard());
                     }
                     return;
                 }
@@ -1106,7 +1109,7 @@ impl App {
                 _ => None,
             };
             if let Some(target) = target {
-                self.act(Act::ActionPaletteOpen(target), self.keyboard());
+                self.click_act(Role::Button, Act::ActionPaletteOpen(target), self.keyboard());
                 return;
             }
         }
@@ -1145,13 +1148,13 @@ impl App {
                     let hit = self.st.results.get(self.st.selected).cloned();
                     if let Some(h) = hit {
                         let admin = h.more.iter().find(|m| ctrl && matches!(m.2, Act::Admin(_))).map(|m| m.2.clone());
-                        self.act(admin.unwrap_or(h.act), self.keyboard());
+                        self.click_act(Role::Button, admin.unwrap_or(h.act), self.keyboard());
                     }
                 } else if let Some(f) = self.st.field {
                     self.submit(f);
                 } else if let Some(What::Welcome(n)) = self.panel() {
                     let next = if *n < 2 { Act::Open(What::Welcome(n + 1)) } else { Act::Close };
-                    self.act(next, self.keyboard());
+                    self.click_act(Role::Button, next, self.keyboard());
                 }
                 return;
             }
@@ -1349,27 +1352,42 @@ impl App {
         self.step_in();
         match k {
             Key::Win => {
+                self.play_cue(sheen_platform::sound_fx::Cue::Click);
                 if self.shown.panel.is_some() && !self.soft && self.panel() != Some(&What::Start) {
                     self.close(true)
                 } else {
                     toggle(self, What::Start)
                 }
             }
-            Key::Search => toggle(self, What::Start),
-            Key::Clips => toggle(self, What::Clips),
+            Key::Search => {
+                self.play_cue(sheen_platform::sound_fx::Cue::Click);
+                toggle(self, What::Start)
+            }
+            Key::Clips => {
+                self.play_cue(sheen_platform::sound_fx::Cue::Click);
+                toggle(self, What::Clips)
+            }
             Key::Files => crate::apps::open_files("home"),
             Key::Tasks => crate::apps::open_tasks(),
-            Key::Quick => toggle(self, What::Quick(Quick::Main)),
-            Key::Shortcuts => toggle(self, What::Shortcuts),
+            Key::Quick => {
+                self.play_cue(sheen_platform::sound_fx::Cue::Click);
+                toggle(self, What::Quick(Quick::Main))
+            }
+            Key::Shortcuts => {
+                self.play_cue(sheen_platform::sound_fx::Cue::Click);
+                toggle(self, What::Shortcuts)
+            }
             Key::MicMute => {
                 let _ = self.to.audio.send(audio::Cmd::ToggleMicMute);
                 self.st.sound.mic_muted ^= true;
                 self.dirty |= topic::SOUND;
+                self.play_cue(if self.st.sound.mic_muted { sheen_platform::sound_fx::Cue::ToggleOff } else { sheen_platform::sound_fx::Cue::ToggleOn });
             }
             Key::Snap(zone) => {
                 let front = wins::foreground();
                 if front != 0 && !self.screens.iter().any(|s| s.input == front) {
                     wins::snap_window(front, zone);
+                    self.play_cue(sheen_platform::sound_fx::Cue::Snap);
                     self.after(Tick::Windows, 120);
                 }
             }
@@ -1390,6 +1408,7 @@ impl App {
             Key::Mute => {
                 let _ = self.to.audio.send(audio::Cmd::ToggleMute);
                 self.st.sound.muted ^= true;
+                self.play_cue(if self.st.sound.muted { sheen_platform::sound_fx::Cue::ToggleOff } else { sheen_platform::sound_fx::Cue::ToggleOn });
                 self.volume_shown();
             }
             Key::Switch(back) => {

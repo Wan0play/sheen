@@ -3380,7 +3380,7 @@ impl App {
     /// tactile cue (`ToggleOn`/`ToggleOff` for toggles, `Click` for buttons/tabs/menus) if
     /// the action did not already play a specialized cue (`Snap`/`Done`/`Alert`).
     pub fn click_act(&mut self, role: crate::ui::Role, act: Act, at: crate::acts::At) {
-        if matches!(act, Act::None | Act::Slide(_)) {
+        if matches!(act, Act::Slide(_)) || (matches!(act, Act::None) && at.slot != Slot::Menu) {
             return;
         }
         self.cue_played.set(false);
