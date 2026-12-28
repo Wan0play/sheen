@@ -25,6 +25,15 @@ struct Tree {
     _target: IDCompositionTarget,
 }
 
+/// A thumbnail placement request, optionally cropped to a source sub-rectangle for Live Glass PiP.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThumbRequest {
+    pub source: isize,
+    pub dest: Rect,
+    /// Optional source crop `(left, top, right, bottom)` in source window pixels for Live Glass PiP.
+    pub src_crop: Option<(i32, i32, i32, i32)>,
+}
+
 pub struct Thumbs {
     win: HWND,
     tree: Option<Tree>,
@@ -34,6 +43,8 @@ pub struct Thumbs {
 struct Pic {
     source: isize,
     src: (i32, i32),
+    src_crop: Option<(i32, i32, i32, i32)>,
+    resolved_crop: (i32, i32, i32, i32),
     /// The place it was given, and the part of it that it fills.
     at: Rect,
     fills: Rect,
@@ -63,6 +74,32 @@ pub fn fit_rect(src: (i32, i32), at: Rect) -> Option<(Rect, f32)> {
     let fh = (h * k).round().max(1.0).min(at.h);
     let q = at.center(fw, fh);
     Some((rect(q.x.round(), q.y.round(), q.w, q.h), k))
+}
+
+/// Source crop rectangle `(left, top, right, bottom)` in source window pixels.
+pub type SrcCrop = (i32, i32, i32, i32);
+
+/// Compute the clamped source crop `(left, top, right, bottom)`, fitted destination rectangle,
+/// and scale factor for a live window thumbnail or cropped PiP region.
+pub fn fit_rect_cropped(src: (i32, i32), crop: Option<SrcCrop>, at: Rect) -> Option<(SrcCrop, Rect, f32)> {
+    if src.0 <= 0 || src.1 <= 0 || !valid_rect(at) {
+        return None;
+    }
+    let rc = match crop {
+        None => (0, 0, src.0, src.1),
+        Some((l, t, r, b)) => {
+            let cl = l.clamp(0, src.0);
+            let ct = t.clamp(0, src.1);
+            let cr = r.clamp(0, src.0);
+            let cb = b.clamp(0, src.1);
+            if cr <= cl || cb <= ct {
+                return None;
+            }
+            (cl, ct, cr, cb)
+        }
+    };
+    let (q, k) = fit_rect((rc.2 - rc.0, rc.3 - rc.1), at)?;
+    Some((rc, q, k))
 }
 
 fn src_size(id: isize) -> Option<(i32, i32)> {
@@ -103,43 +140,62 @@ impl Thumbs {
         if self.shown.is_empty() && list.iter().all(|(_, r)| !valid_rect(*r)) {
             return;
         }
-        if self.shown.len() == list.len() && self.shown.iter().zip(list).all(|(a, b)| a.source == b.0 && a.at == b.1 && (a.radius - radius).abs() < 0.01 && src_size(a.id) == Some(a.src)) {
+        if self.shown.len() == list.len()
+            && self.shown.iter().zip(list).all(|(a, b)| a.source == b.0 && a.src_crop.is_none() && a.at == b.1 && (a.radius - radius).abs() < 0.01 && src_size(a.id) == Some(a.src))
+        {
+            return;
+        }
+        let reqs: Vec<ThumbRequest> = list.iter().map(|&(source, dest)| ThumbRequest { source, dest, src_crop: None }).collect();
+        self.show_cropped(&reqs, radius);
+    }
+    /// Show live window thumbnails with optional source-pixel crops (`DWM_TNP_RECTSOURCE`) while
+    /// preserving DirectComposition rounded-rectangle clipping.
+    pub fn show_cropped(&mut self, list: &[ThumbRequest], radius: f32) {
+        if self.shown.is_empty() && list.iter().all(|r| !valid_rect(r.dest)) {
+            return;
+        }
+        if self.shown.len() == list.len()
+            && self.shown.iter().zip(list).all(|(a, b)| a.source == b.source && a.src_crop == b.src_crop && a.at == b.dest && (a.radius - radius).abs() < 0.01 && src_size(a.id) == Some(a.src))
+        {
             return;
         }
         let mut old = std::mem::take(&mut self.shown);
-        for (source, at) in list {
-            if !valid_rect(*at) {
+        for req in list {
+            if !valid_rect(req.dest) {
                 continue;
             }
             // Reuse existing thumbnail handles whenever possible, dynamically adapting to
-            // destination moves, resizes, radius changes, and `DwmQueryThumbnailSourceSize` deltas.
-            let pic = match old.iter().position(|p| p.source == *source) {
+            // destination moves, resizes, crop changes, radius changes, and source-size deltas.
+            let existing = old.iter().position(|p| p.source == req.source && p.src_crop == req.src_crop).or_else(|| old.iter().position(|p| p.source == req.source));
+            let pic = match existing {
                 Some(i) => {
                     let mut p = old.remove(i);
                     match src_size(p.id) {
-                        Some(cur_src) if cur_src == p.src && (p.at.w - at.w).abs() < 1.5 && (p.at.h - at.h).abs() < 1.5 && (p.radius - radius).abs() < 0.01 => {
-                            if p.moved(*at) {
+                        Some(cur_src)
+                            if cur_src == p.src && req.src_crop == p.src_crop && (p.at.w - req.dest.w).abs() < 1.5 && (p.at.h - req.dest.h).abs() < 1.5 && (p.radius - radius).abs() < 0.01 =>
+                        {
+                            if p.moved(req.dest) {
                                 Some(p)
                             } else {
                                 self.drop_pic(p);
-                                self.add(*source, *at, radius)
+                                self.add(req.source, req.dest, req.src_crop, radius)
                             }
                         }
                         Some(cur_src) => {
-                            if p.update(cur_src, *at, radius) {
+                            if p.update(cur_src, req.src_crop, req.dest, radius) {
                                 Some(p)
                             } else {
                                 self.drop_pic(p);
-                                self.add(*source, *at, radius)
+                                self.add(req.source, req.dest, req.src_crop, radius)
                             }
                         }
                         None => {
                             self.drop_pic(p);
-                            self.add(*source, *at, radius)
+                            self.add(req.source, req.dest, req.src_crop, radius)
                         }
                     }
                 }
-                None => self.add(*source, *at, radius),
+                None => self.add(req.source, req.dest, req.src_crop, radius),
             };
             self.shown.extend(pic);
         }
@@ -151,8 +207,8 @@ impl Thumbs {
                 self.reset_tree();
                 // Attempt one clean visual-tree recovery and re-population.
                 if self.tree().is_some() {
-                    for (source, at) in list {
-                        if let Some(pic) = self.add(*source, *at, radius) {
+                    for req in list {
+                        if let Some(pic) = self.add(req.source, req.dest, req.src_crop, radius) {
                             self.shown.push(pic);
                         }
                     }
@@ -198,7 +254,7 @@ impl Thumbs {
             }
         }
     }
-    fn add(&mut self, src: isize, at: Rect, radius: f32) -> Option<Pic> {
+    fn add(&mut self, src: isize, at: Rect, src_crop: Option<(i32, i32, i32, i32)>, radius: f32) -> Option<Pic> {
         if !valid_rect(at) {
             return None;
         }
@@ -207,18 +263,20 @@ impl Thumbs {
         unsafe {
             let plain = DwmRegisterThumbnail(win, source).ok()?;
             let size = DwmQueryThumbnailSourceSize(plain).unwrap_or_default();
-            let Some((q, k)) = fit_rect((size.cx, size.cy), at) else {
+            let Some((resolved_crop, q, k)) = fit_rect_cropped((size.cx, size.cy), src_crop, at) else {
                 let _ = DwmUnregisterThumbnail(plain);
                 return None;
             };
-            let (w, h) = (size.cx as f32, size.cy as f32);
-            let whole = RECT { left: 0, top: 0, right: size.cx, bottom: size.cy };
+            let (cw, ch) = (resolved_crop.2 - resolved_crop.0, resolved_crop.3 - resolved_crop.1);
+            let (w, h) = (cw as f32, ch as f32);
+            let rc_dest = RECT { left: 0, top: 0, right: cw, bottom: ch };
+            let rc_src = RECT { left: resolved_crop.0, top: resolved_crop.1, right: resolved_crop.2, bottom: resolved_crop.3 };
             if let (Some(f), Some(t)) = (shared(), self.tree()) {
                 const ENABLE_3D: u32 = 0x400_0000;
                 let p = DWM_THUMBNAIL_PROPERTIES {
                     dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | ENABLE_3D,
-                    rcDestination: whole,
-                    rcSource: whole,
+                    rcDestination: rc_dest,
+                    rcSource: rc_src,
                     opacity: 255,
                     fVisible: true.into(),
                     ..Default::default()
@@ -228,12 +286,12 @@ impl Thumbs {
                     let v = IUnknown::from_raw(v);
                     if let Ok((page, clip)) = place(t, &v, q, k, (w, h), radius) {
                         let _ = DwmUnregisterThumbnail(plain);
-                        return Some(Pic { source: src, src: (size.cx, size.cy), at, fills: q, k, radius, id, page: Some(page), clip: Some(clip) });
+                        return Some(Pic { source: src, src: (size.cx, size.cy), src_crop, resolved_crop, at, fills: q, k, radius, id, page: Some(page), clip: Some(clip) });
                     }
                     let _ = DwmUnregisterThumbnail(id);
                 }
             }
-            let p = Pic { source: src, src: (size.cx, size.cy), at, fills: q, k, radius, id: plain, page: None, clip: None };
+            let p = Pic { source: src, src: (size.cx, size.cy), src_crop, resolved_crop, at, fills: q, k, radius, id: plain, page: None, clip: None };
             if p.put() {
                 Some(p)
             } else {
@@ -250,20 +308,24 @@ impl Pic {
         self.at = at;
         self.put()
     }
-    fn update(&mut self, src: (i32, i32), at: Rect, radius: f32) -> bool {
-        let Some((q, k)) = fit_rect(src, at) else {
+    fn update(&mut self, src: (i32, i32), src_crop: Option<(i32, i32, i32, i32)>, at: Rect, radius: f32) -> bool {
+        let Some((resolved_crop, q, k)) = fit_rect_cropped(src, src_crop, at) else {
             return false;
         };
-        let (w, h) = (src.0 as f32, src.1 as f32);
-        let whole = RECT { left: 0, top: 0, right: src.0, bottom: src.1 };
-        if src != self.src && self.page.is_some() {
-            let p = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE, rcDestination: whole, rcSource: whole, ..Default::default() };
+        let (cw, ch) = (resolved_crop.2 - resolved_crop.0, resolved_crop.3 - resolved_crop.1);
+        let (w, h) = (cw as f32, ch as f32);
+        let rc_dest = RECT { left: 0, top: 0, right: cw, bottom: ch };
+        let rc_src = RECT { left: resolved_crop.0, top: resolved_crop.1, right: resolved_crop.2, bottom: resolved_crop.3 };
+        if (src != self.src || resolved_crop != self.resolved_crop) && self.page.is_some() {
+            let p = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE, rcDestination: rc_dest, rcSource: rc_src, ..Default::default() };
             if unsafe { DwmUpdateThumbnailProperties(self.id, &p) }.is_err() {
                 return false;
             }
         }
-        let prev = (self.src, self.at, self.fills, self.k, self.radius);
+        let prev = (self.src, self.src_crop, self.resolved_crop, self.at, self.fills, self.k, self.radius);
         self.src = src;
+        self.src_crop = src_crop;
+        self.resolved_crop = resolved_crop;
         self.at = at;
         self.fills = q;
         self.k = k;
@@ -287,14 +349,14 @@ impl Pic {
                 .is_ok()
             };
             if !ok {
-                (self.src, self.at, self.fills, self.k, self.radius) = prev;
+                (self.src, self.src_crop, self.resolved_crop, self.at, self.fills, self.k, self.radius) = prev;
                 return false;
             }
             true
         } else {
             let to = RECT { left: q.x.round() as i32, top: q.y.round() as i32, right: q.right().round() as i32, bottom: q.bottom().round() as i32 };
             let p =
-                DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE, rcDestination: to, rcSource: whole, fVisible: true.into(), ..Default::default() };
+                DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE, rcDestination: to, rcSource: rc_src, fVisible: true.into(), ..Default::default() };
             unsafe { DwmUpdateThumbnailProperties(self.id, &p).is_ok() }
         }
     }
@@ -305,7 +367,13 @@ impl Pic {
                 Some(v) => v.SetTransform2(&Matrix3x2 { M11: self.k, M12: 0.0, M21: 0.0, M22: self.k, M31: q.x, M32: q.y }).is_ok(),
                 None => {
                     let to = RECT { left: q.x.round() as i32, top: q.y.round() as i32, right: q.right().round() as i32, bottom: q.bottom().round() as i32 };
-                    let p = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION, rcDestination: to, fVisible: true.into(), ..Default::default() };
+                    let mut flags = DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION;
+                    let mut rc_source = RECT::default();
+                    if self.src_crop.is_some() {
+                        flags |= DWM_TNP_RECTSOURCE;
+                        rc_source = RECT { left: self.resolved_crop.0, top: self.resolved_crop.1, right: self.resolved_crop.2, bottom: self.resolved_crop.3 };
+                    }
+                    let p = DWM_THUMBNAIL_PROPERTIES { dwFlags: flags, rcDestination: to, rcSource: rc_source, fVisible: true.into(), ..Default::default() };
                     DwmUpdateThumbnailProperties(self.id, &p).is_ok()
                 }
             }
@@ -342,5 +410,62 @@ fn place(t: &Tree, v: &IUnknown, at: Rect, k: f32, size: (f32, f32), radius: f32
 impl Drop for Thumbs {
     fn drop(&mut self) {
         self.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_rect_cropped_valid_crop_preserves_aspect_and_scale() {
+        let dest = rect(20.0, 40.0, 320.0, 200.0);
+        // Uncropped matches fit_rect identically.
+        let (rc_full, q_full, k_full) = fit_rect_cropped((1920, 1080), None, dest).expect("full");
+        assert_eq!(rc_full, (0, 0, 1920, 1080));
+        assert_eq!((q_full, k_full), fit_rect((1920, 1080), dest).expect("fit_rect"));
+
+        // 800x400 crop inside 1920x1080 fitted into 320x200 -> scale 0.4, 320x160 centered vertically.
+        let (rc, q, k) = fit_rect_cropped((1920, 1080), Some((100, 200, 900, 600)), dest).expect("valid crop");
+        assert_eq!(rc, (100, 200, 900, 600));
+        assert!((k - 0.4).abs() < 1e-5);
+        assert_eq!(q, rect(20.0, 60.0, 320.0, 160.0));
+    }
+
+    #[test]
+    fn fit_rect_cropped_clamps_out_of_bounds_crop() {
+        let dest = rect(0.0, 0.0, 400.0, 400.0);
+        let (rc, q, k) = fit_rect_cropped((1000, 600), Some((-50, -20, 1500, 800)), dest).expect("clamped");
+        assert_eq!(rc, (0, 0, 1000, 600));
+        assert!((k - 0.4).abs() < 1e-5);
+        assert_eq!(q, rect(0.0, 80.0, 400.0, 240.0));
+
+        // Partial overhang on one side clamps cleanly to the valid overlap.
+        let (rc2, q2, k2) = fit_rect_cropped((1000, 600), Some((800, 400, 1200, 900)), dest).expect("partial clamp");
+        assert_eq!(rc2, (800, 400, 1000, 600));
+        assert_eq!(k2, 1.0);
+        assert_eq!(q2, rect(100.0, 100.0, 200.0, 200.0));
+    }
+
+    #[test]
+    fn fit_rect_cropped_rejects_zero_inverted_and_disjoint_crops() {
+        let dest = rect(0.0, 0.0, 320.0, 240.0);
+        assert!(fit_rect_cropped((1000, 600), Some((100, 100, 100, 300)), dest).is_none());
+        assert!(fit_rect_cropped((1000, 600), Some((100, 200, 300, 200)), dest).is_none());
+        assert!(fit_rect_cropped((1000, 600), Some((400, 100, 200, 300)), dest).is_none());
+        assert!(fit_rect_cropped((1000, 600), Some((1200, 100, 1400, 300)), dest).is_none());
+        assert!(fit_rect_cropped((1000, 600), Some((-300, -200, -10, -5)), dest).is_none());
+        assert!(fit_rect_cropped((0, 600), Some((0, 0, 100, 100)), dest).is_none());
+        assert!(fit_rect_cropped((1000, 600), Some((0, 0, 100, 100)), rect(0.0, 0.0, 0.0, 100.0)).is_none());
+    }
+
+    #[test]
+    fn show_cropped_ignores_zero_size_dest_rects() {
+        let mut t = Thumbs::new(0);
+        t.show_cropped(
+            &[ThumbRequest { source: 1, dest: rect(0.0, 0.0, 0.0, 100.0), src_crop: Some((0, 0, 100, 100)) }, ThumbRequest { source: 2, dest: rect(0.0, 0.0, 100.0, 0.0), src_crop: None }],
+            8.0,
+        );
+        assert!(t.is_empty());
     }
 }
