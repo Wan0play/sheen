@@ -55,10 +55,41 @@ pub enum Transform {
     PrettyJson,
     ExtractUrls,
     UpperLower,
+    MinifyJson,
+    DecodeJwt,
+    Base64Decode,
+    CleanUrlTracking,
+    CaseCycle,
 }
 
 impl Transform {
-    pub const ALL: [Transform; 5] = [Transform::PlainText, Transform::TrimFlatten, Transform::PrettyJson, Transform::ExtractUrls, Transform::UpperLower];
+    pub const ALL: [Transform; 10] = [
+        Transform::PlainText,
+        Transform::TrimFlatten,
+        Transform::PrettyJson,
+        Transform::ExtractUrls,
+        Transform::UpperLower,
+        Transform::MinifyJson,
+        Transform::DecodeJwt,
+        Transform::Base64Decode,
+        Transform::CleanUrlTracking,
+        Transform::CaseCycle,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Transform::PlainText => "Plain text",
+            Transform::TrimFlatten => "Trim & flatten",
+            Transform::PrettyJson => "Pretty JSON",
+            Transform::ExtractUrls => "Extract URLs",
+            Transform::UpperLower => "Toggle case",
+            Transform::MinifyJson => "Minify JSON",
+            Transform::DecodeJwt => "Decode JWT",
+            Transform::Base64Decode => "Base64 decode",
+            Transform::CleanUrlTracking => "Clean URL tracking",
+            Transform::CaseCycle => "Cycle case",
+        }
+    }
 }
 
 pub fn transform_text(s: &str, t: Transform) -> String {
@@ -89,6 +120,286 @@ pub fn transform_text(s: &str, t: Transform) -> String {
                 s.to_uppercase()
             }
         }
+        Transform::MinifyJson => serde_json::from_str::<serde_json::Value>(s.trim()).and_then(|v| serde_json::to_string(&v)).unwrap_or_else(|_| s.to_string()),
+        Transform::DecodeJwt => decode_jwt(s).unwrap_or_else(|| s.to_string()),
+        Transform::Base64Decode => decode_base64_utf8(s).unwrap_or_else(|| s.to_string()),
+        Transform::CleanUrlTracking => clean_url_tracking(s),
+        Transform::CaseCycle => cycle_case(s),
+    }
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+/// Decodes standard Base64 or Base64URL (padded or unpadded), ignoring ASCII whitespace.
+fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
+    let raw: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if raw.is_empty() {
+        return Some(Vec::new());
+    }
+    let pad = raw.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 {
+        return None;
+    }
+    let data = &raw[..raw.len() - pad];
+    if data.contains(&b'=') {
+        return None;
+    }
+    if pad > 0 && raw.len() % 4 != 0 {
+        return None;
+    }
+    let rem = data.len() % 4;
+    if rem == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((data.len() * 3) / 4);
+    let (chunks, tail) = data.as_chunks::<4>();
+    for c in chunks {
+        let a = b64_val(c[0])?;
+        let b = b64_val(c[1])?;
+        let d = b64_val(c[2])?;
+        let e = b64_val(c[3])?;
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (d >> 2));
+        out.push((d << 6) | e);
+    }
+    match tail.len() {
+        0 => {}
+        2 => {
+            let a = b64_val(tail[0])?;
+            let b = b64_val(tail[1])?;
+            out.push((a << 2) | (b >> 4));
+        }
+        3 => {
+            let a = b64_val(tail[0])?;
+            let b = b64_val(tail[1])?;
+            let d = b64_val(tail[2])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (d >> 2));
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn decode_base64_utf8(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Some(String::new());
+    }
+    let bytes = decode_base64_bytes(trimmed)?;
+    String::from_utf8(bytes).ok()
+}
+
+fn format_utc_iso(unix: i64) -> String {
+    let d = crate::date::Date::of(unix);
+    let sec = unix.rem_euclid(crate::date::DAY);
+    format!("{}T{:02}:{:02}:{:02}Z", d.key(), sec / 3600, (sec / 60) % 60, sec % 60)
+}
+
+fn decode_jwt(input: &str) -> Option<String> {
+    let mut s = input.trim();
+    if let Some(rest) = s.get(..7).filter(|p| p.eq_ignore_ascii_case("bearer ")).and_then(|_| s.get(7..)) {
+        s = rest.trim();
+    }
+    let mut parts = s.split('.');
+    let hdr_b64 = parts.next()?;
+    let pay_b64 = parts.next()?;
+    let _sig_b64 = parts.next()?;
+    if parts.next().is_some() || hdr_b64.is_empty() || pay_b64.is_empty() {
+        return None;
+    }
+    let hdr_bytes = decode_base64_bytes(hdr_b64)?;
+    let pay_bytes = decode_base64_bytes(pay_b64)?;
+    let header: serde_json::Value = serde_json::from_slice(&hdr_bytes).ok()?;
+    let payload: serde_json::Value = serde_json::from_slice(&pay_bytes).ok()?;
+    let mut root = serde_json::Map::new();
+    root.insert("header".into(), header);
+    if let Some(exp) = payload.get("exp").and_then(serde_json::Value::as_i64) {
+        root.insert("exp_utc".into(), serde_json::Value::String(format_utc_iso(exp)));
+    }
+    root.insert("payload".into(), payload);
+    serde_json::to_string_pretty(&serde_json::Value::Object(root)).ok()
+}
+
+fn is_tracking_param(key: &str) -> bool {
+    let low = key.to_ascii_lowercase();
+    low.starts_with("utm_") || matches!(low.as_str(), "fbclid" | "gclid" | "si" | "igshid" | "mc_cid" | "mc_eid" | "ref_src")
+}
+
+fn clean_single_url(url: &str) -> String {
+    let (without_frag, frag) = match url.split_once('#') {
+        Some((before, f)) => (before, Some(f)),
+        None => (url, None),
+    };
+    let Some((base, query)) = without_frag.split_once('?') else {
+        return url.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            if pair.is_empty() {
+                return false;
+            }
+            let key = pair.split_once('=').map_or(*pair, |(k, _)| k);
+            !is_tracking_param(key)
+        })
+        .collect();
+    let mut out = String::with_capacity(url.len());
+    out.push_str(base);
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+fn starts_with_http(s: &str) -> bool {
+    s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) || s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+}
+
+fn clean_url_tracking(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return input.to_string();
+    }
+    if starts_with_http(trimmed) && !trimmed.contains(char::is_whitespace) {
+        return clean_single_url(trimmed);
+    }
+    // Support newline-separated lists of URLs cleanly while leaving non-URL text untouched.
+    let lines: Vec<&str> = input.lines().collect();
+    if lines.len() > 1 && lines.iter().all(|l| l.trim().is_empty() || starts_with_http(l.trim())) {
+        return lines
+            .into_iter()
+            .map(|l| {
+                let t = l.trim();
+                if t.is_empty() {
+                    String::new()
+                } else {
+                    clean_single_url(t)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    input.to_string()
+}
+
+fn split_case_words(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '_' || c == '-' || c.is_whitespace() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|p| chars[p]);
+        let next = chars.get(i + 1).copied();
+        let split_before = if cur.is_empty() {
+            false
+        } else if c.is_uppercase() {
+            let prev_lower_or_digit = prev.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit());
+            let acronym_end = prev.is_some_and(char::is_uppercase) && next.is_some_and(char::is_lowercase);
+            prev_lower_or_digit || acronym_end
+        } else {
+            false
+        };
+        if split_before {
+            words.push(std::mem::take(&mut cur));
+        }
+        for lc in c.to_lowercase() {
+            cur.push(lc);
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+fn capitalize_word(w: &str) -> String {
+    let mut it = w.chars();
+    match it.next() {
+        Some(first) => {
+            let mut out: String = first.to_uppercase().collect();
+            out.push_str(it.as_str());
+            out
+        }
+        None => String::new(),
+    }
+}
+
+fn cycle_case_line(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return line.to_string();
+    }
+    let words = split_case_words(trimmed);
+    if words.is_empty() {
+        return line.to_string();
+    }
+    if words.len() == 1 {
+        let first_upper = trimmed.chars().next().is_some_and(char::is_uppercase);
+        let has_alpha = trimmed.chars().any(char::is_alphabetic);
+        let all_upper = has_alpha && trimmed.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase);
+        return if first_upper || all_upper { words[0].clone() } else { capitalize_word(&words[0]) };
+    }
+
+    let has_space = trimmed.chars().any(char::is_whitespace);
+    let has_under = trimmed.contains('_');
+    let has_dash = trimmed.contains('-');
+    let to_snake = || words.join("_");
+    let to_camel = || {
+        let mut out = words[0].clone();
+        for w in &words[1..] {
+            out.push_str(&capitalize_word(w));
+        }
+        out
+    };
+    let to_title = || words.iter().map(|w| capitalize_word(w)).collect::<Vec<_>>().join(" ");
+    let to_kebab = || words.join("-");
+
+    if has_under && !has_space && !has_dash {
+        // snake_case -> camelCase
+        to_camel()
+    } else if !has_space && !has_under && !has_dash && trimmed.chars().next().is_some_and(char::is_lowercase) && trimmed.chars().any(char::is_uppercase) {
+        // camelCase -> Title Case
+        to_title()
+    } else if has_space && !has_under && !has_dash && trimmed.split_whitespace().all(|w| w.chars().next().is_some_and(char::is_uppercase)) {
+        // Title Case -> kebab-case
+        to_kebab()
+    } else if has_dash && !has_space && !has_under {
+        // kebab-case -> snake_case
+        to_snake()
+    } else if has_space {
+        // plain space-separated words -> Title Case
+        to_title()
+    } else {
+        // PascalCase or mixed -> snake_case
+        to_snake()
+    }
+}
+
+fn cycle_case(input: &str) -> String {
+    if input.contains('\n') {
+        input.lines().map(cycle_case_line).collect::<Vec<_>>().join("\n")
+    } else {
+        cycle_case_line(input)
     }
 }
 
@@ -744,5 +1055,103 @@ mod tests {
         assert!(s.get(sec_id).is_some());
         s.sweep_expired(160);
         assert!(s.get(sec_id).is_none());
+    }
+
+    #[test]
+    fn transform_all_and_labels() {
+        assert_eq!(Transform::ALL.len(), 10);
+        for t in Transform::ALL {
+            assert!(!t.label().is_empty());
+        }
+        assert_eq!(Transform::MinifyJson.label(), "Minify JSON");
+        assert_eq!(Transform::DecodeJwt.label(), "Decode JWT");
+        assert_eq!(Transform::Base64Decode.label(), "Base64 decode");
+        assert_eq!(Transform::CleanUrlTracking.label(), "Clean URL tracking");
+        assert_eq!(Transform::CaseCycle.label(), "Cycle case");
+    }
+
+    #[test]
+    fn minify_json_and_invalid_passthrough() {
+        let pretty = "{\n  \"name\": \"Sheen\",\n  \"ver\": 2,\n  \"items\": [1, 2, 3]\n}";
+        assert_eq!(transform_text(pretty, Transform::MinifyJson), "{\"name\":\"Sheen\",\"ver\":2,\"items\":[1,2,3]}");
+        assert_eq!(transform_text("not json at all", Transform::MinifyJson), "not json at all");
+    }
+
+    #[test]
+    fn base64_decode_standard_url_safe_and_edge_cases() {
+        // Standard padded & unpadded
+        assert_eq!(transform_text("SGVsbG8sIFNoZWVuIQ==", Transform::Base64Decode), "Hello, Sheen!");
+        assert_eq!(transform_text("SGVsbG8sIFNoZWVuIQ", Transform::Base64Decode), "Hello, Sheen!");
+        // Multi-line MIME base64
+        assert_eq!(transform_text("SGVs\nbG8=", Transform::Base64Decode), "Hello");
+        // URL-safe alphabet (- and _) encoding UTF-8 with bytes > 0xFB (`~` / `>` / `?`)
+        // ">>>???" -> Pj4+Pz8/ (std) or Pj4-Pz8_ (url)
+        assert_eq!(transform_text("Pj4-Pz8_", Transform::Base64Decode), ">>>???");
+        assert_eq!(transform_text("Pj4+Pz8/", Transform::Base64Decode), ">>>???");
+        // Invalid characters, bad length (rem==1), bad padding, or non-UTF8 fall back unchanged
+        assert_eq!(transform_text("not!base64@", Transform::Base64Decode), "not!base64@");
+        assert_eq!(transform_text("A", Transform::Base64Decode), "A");
+        assert_eq!(transform_text("SG=VsbG8=", Transform::Base64Decode), "SG=VsbG8=");
+        // 0xFF 0xFE is invalid UTF-8 -> "/+4="
+        assert_eq!(transform_text("/+4=", Transform::Base64Decode), "/+4=");
+        assert_eq!(transform_text("", Transform::Base64Decode), "");
+    }
+
+    #[test]
+    fn decode_jwt_with_exp_and_bearer_prefix() {
+        // header: {"alg":"HS256","typ":"JWT"} -> eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9
+        // payload: {"sub":"42","name":"Ada","exp":1798459200} -> eyJzdWIiOiI0MiIsIm5hbWUiOiJBZGEiLCJleHAiOjE3OTg0NTkyMDB9
+        // 1798459200 = 2026-12-28T12:00:00Z
+        let token = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiIsIm5hbWUiOiJBZGEiLCJleHAiOjE3OTg0NTkyMDB9.sig_ignored";
+        let decoded = transform_text(token, Transform::DecodeJwt);
+        let parsed: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(parsed["header"]["alg"], "HS256");
+        assert_eq!(parsed["payload"]["sub"], "42");
+        assert_eq!(parsed["payload"]["name"], "Ada");
+        assert_eq!(parsed["exp_utc"], "2026-12-28T12:00:00Z");
+
+        // Non-JWT falls back unchanged
+        assert_eq!(transform_text("just.two", Transform::DecodeJwt), "just.two");
+        assert_eq!(transform_text("not_a_jwt", Transform::DecodeJwt), "not_a_jwt");
+        assert_eq!(transform_text("a.b.c.d", Transform::DecodeJwt), "a.b.c.d");
+    }
+
+    #[test]
+    fn clean_url_tracking_preserves_params_and_fragment() {
+        let dirty = "https://example.com/post?id=42&utm_source=newsletter&utm_medium=email&fbclid=abc&gclid=xyz&si=123&igshid=99&mc_cid=1&mc_eid=2&ref_src=tw&page=3#comments";
+        assert_eq!(transform_text(dirty, Transform::CleanUrlTracking), "https://example.com/post?id=42&page=3#comments");
+
+        // All params stripped removes `?` while keeping `#fragment`
+        let all_tracking = "https://youtu.be/abc123?si=trackme&UTM_CAMPAIGN=promo#t=42";
+        assert_eq!(transform_text(all_tracking, Transform::CleanUrlTracking), "https://youtu.be/abc123#t=42");
+
+        // Multi-line URLs
+        let multi = "https://a.test/?utm_source=x&q=1\nhttps://b.test/p?fbclid=z";
+        assert_eq!(transform_text(multi, Transform::CleanUrlTracking), "https://a.test/?q=1\nhttps://b.test/p");
+
+        // Plain non-URL text stays intact
+        assert_eq!(transform_text("hello world?utm_source=x", Transform::CleanUrlTracking), "hello world?utm_source=x");
+    }
+
+    #[test]
+    fn case_cycle_full_loop_and_edge_cases() {
+        let s0 = "hello_world_test";
+        let s1 = transform_text(s0, Transform::CaseCycle);
+        assert_eq!(s1, "helloWorldTest");
+        let s2 = transform_text(&s1, Transform::CaseCycle);
+        assert_eq!(s2, "Hello World Test");
+        let s3 = transform_text(&s2, Transform::CaseCycle);
+        assert_eq!(s3, "hello-world-test");
+        let s4 = transform_text(&s3, Transform::CaseCycle);
+        assert_eq!(s4, "hello_world_test");
+
+        // Acronyms & PascalCase
+        assert_eq!(transform_text("HTTPServer", Transform::CaseCycle), "http_server");
+        assert_eq!(transform_text("plain lower words", Transform::CaseCycle), "Plain Lower Words");
+
+        // Single word & empty
+        assert_eq!(transform_text("hello", Transform::CaseCycle), "Hello");
+        assert_eq!(transform_text("Hello", Transform::CaseCycle), "hello");
+        assert_eq!(transform_text("", Transform::CaseCycle), "");
     }
 }
