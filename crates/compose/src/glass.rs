@@ -248,6 +248,10 @@ pub struct Glass {
     calm: Cell<bool>,
     /// When one of the two has covered the other, which can rest from then on.
     turned_at: Cell<Option<Instant>>,
+    /// Base top/bottom tint stops set by `style()`, before any adaptive scrim boost.
+    base_tint: Cell<Option<(Color, Color)>>,
+    /// Adaptive contrast guard alpha offset applied to `base_tint` (clamped within `[0.05, 0.95]`).
+    scrim_boost: Cell<f32>,
 }
 
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
@@ -360,6 +364,8 @@ impl Glass {
             static_backdrop: Cell::new(false),
             calm: Cell::new(false),
             turned_at: Cell::new(None),
+            base_tint: Cell::new(None),
+            scrim_boost: Cell::new(0.0),
         })
     }
 
@@ -446,13 +452,9 @@ impl Glass {
             _ => false,
         };
         self.backdrop.SetOpacity(if clear { 0.64 } else { 1.0 })?;
-        let tint = c.CreateLinearGradientBrush()?;
-        tint.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        tint.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        for (at, col) in [(0.0, p.tint.0), (1.0, p.tint.1)] {
-            tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(col.alpha(col.a.max(body))))?)?;
-        }
-        self.tint.SetBrush(&tint)?;
+        let base_stops = (p.tint.0.alpha(p.tint.0.a.max(body)), p.tint.1.alpha(p.tint.1.a.max(body)));
+        self.base_tint.set(Some(base_stops));
+        self.apply_tint()?;
 
         let top_edge = s.top_edge.get();
         let mut edge_stops = p.edge();
@@ -476,6 +478,46 @@ impl Glass {
         let r = s.shadow_reach;
         self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r}, 0)")))?)?;
         self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
+    }
+
+    /// Apply `base_tint` modulated by `scrim_boost` to the compositor tint brush.
+    fn apply_tint(&self) -> Result<()> {
+        let Some((top, bot)) = self.base_tint.get() else {
+            return Ok(());
+        };
+        let delta = self.scrim_boost.get();
+        let modulate = |col: Color| -> Color {
+            if delta.abs() <= 1e-4 {
+                col
+            } else {
+                col.alpha((col.a + delta).clamp(0.05, 0.95))
+            }
+        };
+        let c = &self.gfx.compositor;
+        let tint = c.CreateLinearGradientBrush()?;
+        tint.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+        tint.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+        for (at, col) in [(0.0, modulate(top)), (1.0, modulate(bot))] {
+            tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(col))?)?;
+        }
+        self.tint.SetBrush(&tint)
+    }
+
+    /// Modulate the glass scrim tint alpha by `delta`, clamping resulting tint alpha within
+    /// `[0.05, 0.95]` when the adaptive contrast guard responds to bright/dark backdrops.
+    /// Returns without touching the compositor when `delta` is unchanged.
+    pub fn set_scrim_boost(&self, delta: f32) -> Result<()> {
+        let delta = if delta.is_finite() { delta.clamp(-0.90, 0.90) } else { 0.0 };
+        if (self.scrim_boost.get() - delta).abs() <= 1e-4 {
+            return Ok(());
+        }
+        self.scrim_boost.set(delta);
+        self.apply_tint()
+    }
+
+    /// Current adaptive scrim alpha boost offset.
+    pub fn scrim_boost(&self) -> f32 {
+        self.scrim_boost.get()
     }
 
     /// What is behind the window, blurred.
@@ -944,4 +986,58 @@ pub fn scale(v: &impl Interface, from: Option<f32>, to: f32, on: Option<Spring>,
 /// Quick start, long soft landing.
 pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
     c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheen_shapes::color::rgb;
+    use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+
+    #[test]
+    fn scrim_boost_clamps_deduplicates_and_updates_tint_safely() {
+        std::thread::spawn(|| {
+            let opts = DispatcherQueueOptions { dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dispatcher queue");
+
+            let gfx = Gfx::new().expect("gfx");
+            let lens = Lens::new(&gfx).expect("lens");
+            let glass = Glass::new(&gfx, (320.0, 120.0), &lens, 1.0).expect("glass");
+
+            // Safe before style() is called, and NaN resets cleanly to 0.0.
+            assert_eq!(glass.scrim_boost(), 0.0);
+            glass.set_scrim_boost(f32::NAN).expect("nan no-op");
+            assert_eq!(glass.scrim_boost(), 0.0);
+
+            let style = GlassStyle::new(&gfx, Backdrop::Solid, 1.0, 0.8).expect("style");
+            let pal = Palette::new(true, rgb(0x3b82f6), 0.35);
+            glass.style(&style, &pal).expect("apply style");
+
+            // Boost up, verify no-op repeat, clamp extreme positive & negative, then reset.
+            glass.set_scrim_boost(0.25).expect("boost +0.25");
+            assert!((glass.scrim_boost() - 0.25).abs() < 1e-5);
+            glass.set_scrim_boost(0.25).expect("repeat no-op");
+
+            glass.set_scrim_boost(5.0).expect("clamp high");
+            assert!((glass.scrim_boost() - 0.90).abs() < 1e-5);
+            let brush: CompositionLinearGradientBrush = glass.tint.Brush().expect("tint brush").cast().expect("linear gradient");
+            let stops = brush.ColorStops().expect("stops");
+            let top_a = stops.GetAt(0).expect("stop 0").Color().expect("color 0").A;
+            let bot_a = stops.GetAt(1).expect("stop 1").Color().expect("color 1").A;
+            let max_u8 = (0.95f32 * 255.0).round() as u8;
+            assert!(top_a <= max_u8 && bot_a <= max_u8, "top_a={top_a} bot_a={bot_a} max={max_u8}");
+
+            glass.set_scrim_boost(-5.0).expect("clamp low");
+            let brush_low: CompositionLinearGradientBrush = glass.tint.Brush().expect("tint brush").cast().expect("linear gradient");
+            let stops_low = brush_low.ColorStops().expect("stops");
+            let low_top_a = stops_low.GetAt(0).expect("stop 0").Color().expect("color 0").A;
+            let min_u8 = (0.05f32 * 255.0).round() as u8;
+            assert!(low_top_a >= min_u8, "low_top_a={low_top_a} min={min_u8}");
+
+            glass.set_scrim_boost(0.0).expect("reset");
+            assert_eq!(glass.scrim_boost(), 0.0);
+        })
+        .join()
+        .expect("scrim boost test thread");
+    }
 }

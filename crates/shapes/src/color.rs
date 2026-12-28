@@ -136,6 +136,76 @@ impl Color {
         let (a, b) = (self.luminance(), o.luminance());
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
+    /// Adjust OKLCH lightness (preserving hue and chroma as far as sRGB gamut permits)
+    /// until `|apca_lc(result, bg)| >= min_abs_lc`.
+    /// For translucent colors whose alpha alone caps contrast, alpha is raised minimally only
+    /// after lightness reaches its bound.
+    pub fn ensure_apca(self, bg: Color, min_abs_lc: f32) -> Color {
+        if !min_abs_lc.is_finite() || min_abs_lc <= 0.0 {
+            return self;
+        }
+        let target = min_abs_lc.min(108.0);
+        if apca_lc(self, bg).abs() >= target {
+            return self;
+        }
+        let alpha = clamp01(self.a);
+        let lch = self.to_oklch();
+        let bg_l = bg.to_oklch().l;
+
+        let make = |l: f32, a: f32| Color::from_oklch(Oklch { l, c: lch.c, h: lch.h }).alpha(a);
+        let solve_dir = |lighter: bool| -> (Color, f32, bool) {
+            let end_l = if lighter { 1.0 } else { 0.0 };
+            let extreme = make(end_l, alpha);
+            let extreme_lc = apca_lc(extreme, bg).abs();
+            if extreme_lc >= target {
+                let mut lo = lch.l;
+                let mut hi = end_l;
+                for _ in 0..20 {
+                    let mid = 0.5 * (lo + hi);
+                    if apca_lc(make(mid, alpha), bg).abs() >= target {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                let best = make(hi, alpha);
+                return (best, apca_lc(best, bg).abs(), true);
+            }
+            if alpha < 1.0 {
+                let opaque = make(end_l, 1.0);
+                let opaque_lc = apca_lc(opaque, bg).abs();
+                if opaque_lc >= target {
+                    let mut lo = alpha;
+                    let mut hi = 1.0;
+                    for _ in 0..18 {
+                        let mid = 0.5 * (lo + hi);
+                        if apca_lc(make(end_l, mid), bg).abs() >= target {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    let best = make(end_l, hi);
+                    return (best, apca_lc(best, bg).abs(), true);
+                }
+                return (opaque, opaque_lc, false);
+            }
+            (extreme, extreme_lc, false)
+        };
+
+        let prefer_lighter = if (lch.l - bg_l).abs() > 1e-3 { lch.l > bg_l } else { apca_lc(make(1.0, 1.0), bg).abs() >= apca_lc(make(0.0, 1.0), bg).abs() };
+
+        let first = solve_dir(prefer_lighter);
+        if first.2 {
+            return first.0;
+        }
+        let second = solve_dir(!prefer_lighter);
+        if second.2 || second.1 > first.1 {
+            second.0
+        } else {
+            first.0
+        }
+    }
     pub fn hsl(self) -> (f32, f32, f32) {
         let (mx, mn) = (self.r.max(self.g).max(self.b), self.r.min(self.g).min(self.b));
         let (l, d) = ((mx + mn) / 2.0, mx - mn);
@@ -174,6 +244,85 @@ impl Color {
     pub fn parse(s: &str) -> Option<Color> {
         let h = s.trim().trim_start_matches('#');
         (h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| u32::from_str_radix(h, 16).ok()).flatten().map(rgb)
+    }
+}
+
+#[inline]
+fn clamp01(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn composite_srgb(fg: Color, bg: Color) -> Color {
+    let a = clamp01(fg.a);
+    let inv = 1.0 - a;
+    Color {
+        r: (clamp01(fg.r) * a + clamp01(bg.r) * inv).clamp(0.0, 1.0),
+        g: (clamp01(fg.g) * a + clamp01(bg.g) * inv).clamp(0.0, 1.0),
+        b: (clamp01(fg.b) * a + clamp01(bg.b) * inv).clamp(0.0, 1.0),
+        a: 1.0,
+    }
+}
+
+/// Soft off-white luminance ceiling for dark-mode body text (`#EEF2F6`) to prevent OLED/LCD halation.
+pub const HALATION_CAP: Color = rgb(0xeef2f6);
+
+/// APCA (SAPC 0.0.98G-4g) perceptual lightness contrast `Lc` in approximately `[-108, +106]`.
+///
+/// Positive `Lc` indicates dark text on a lighter background; negative `Lc` indicates light text
+/// on a darker background. Translucent `text` (`text.a < 1.0`) is alpha-composited over `bg`.
+pub fn apca_lc(text: Color, bg: Color) -> f32 {
+    const MAIN_TRC: f32 = 2.4;
+    const S_RCO: f32 = 0.2126729;
+    const S_GCO: f32 = 0.7151522;
+    const S_BCO: f32 = 0.0721750;
+    const BLK_THRS: f32 = 0.022;
+    const BLK_CLMP: f32 = 1.414;
+    const DELTA_Y_MIN: f32 = 0.0005;
+    const NORM_BG: f32 = 0.56;
+    const NORM_TXT: f32 = 0.57;
+    const REV_BG: f32 = 0.65;
+    const REV_TXT: f32 = 0.62;
+    const SCALE_BOW: f32 = 1.14;
+    const SCALE_WOB: f32 = 1.14;
+    const LO_CLIP: f32 = 0.1;
+    const LO_OFFSET: f32 = 0.027;
+
+    let bg_rgb = Color { r: clamp01(bg.r), g: clamp01(bg.g), b: clamp01(bg.b), a: 1.0 };
+    let txt_rgb = if text.a < 1.0 { composite_srgb(text, bg_rgb) } else { Color { r: clamp01(text.r), g: clamp01(text.g), b: clamp01(text.b), a: 1.0 } };
+
+    let y = |c: Color| {
+        let raw = S_RCO * c.r.powf(MAIN_TRC) + S_GCO * c.g.powf(MAIN_TRC) + S_BCO * c.b.powf(MAIN_TRC);
+        if raw > BLK_THRS {
+            raw
+        } else {
+            raw + (BLK_THRS - raw).powf(BLK_CLMP)
+        }
+    };
+
+    let y_txt = y(txt_rgb);
+    let y_bg = y(bg_rgb);
+    if (y_bg - y_txt).abs() < DELTA_Y_MIN {
+        return 0.0;
+    }
+    if y_bg > y_txt {
+        let sapc = (y_bg.powf(NORM_BG) - y_txt.powf(NORM_TXT)) * SCALE_BOW;
+        if sapc < LO_CLIP {
+            0.0
+        } else {
+            (sapc - LO_OFFSET) * 100.0
+        }
+    } else {
+        let sapc = (y_bg.powf(REV_BG) - y_txt.powf(REV_TXT)) * SCALE_WOB;
+        if sapc > -LO_CLIP {
+            0.0
+        } else {
+            (sapc + LO_OFFSET) * 100.0
+        }
     }
 }
 
@@ -366,6 +515,152 @@ impl Palette {
             }
         }
     }
+
+    /// Adapt foreground contrast tokens, surfaces, and scrim opacity floor for the relative
+    /// luminance (`0.0..=1.0`) of the backdrop currently sitting behind the glass.
+    ///
+    /// - Dark mode caps primary text luminance at soft off-white (`#EEF2F6`) to avoid halation
+    ///   while keeping body text `|Lc| >= 75` and secondary `dim` text `|Lc| >= 60`, boosting
+    ///   scrim opacity when bright windows or wallpapers appear behind the glass.
+    /// - Light mode boosts scrim opacity over dark backdrops to keep body `Lc >= 75` and `dim`
+    ///   `Lc >= 60`, and subtly strengthens card/track separation over bright white backdrops.
+    pub fn for_backdrop_luminance(self, bg_luma: f32) -> Palette {
+        let bg_luma = if bg_luma.is_finite() {
+            bg_luma.clamp(0.0, 1.0)
+        } else if self.dark {
+            0.1
+        } else {
+            0.9
+        };
+        let bg_v = linear_to_srgb(bg_luma);
+        let bg = Color { r: bg_v, g: bg_v, b: bg_v, a: 1.0 };
+
+        let worst_surface = |fg: Color, tint: (Color, Color)| -> (f32, Color) {
+            let candidates = [composite_srgb(tint.0, bg), composite_srgb(tint.1, bg), bg.mix_oklab(tint.0.alpha(1.0), clamp01(tint.0.a)), bg.mix_oklab(tint.1.alpha(1.0), clamp01(tint.1.a))];
+            let mut min_lc = f32::INFINITY;
+            let mut worst_bg = candidates[0];
+            for seen in candidates {
+                let lc = apca_lc(fg, seen).abs();
+                if lc < min_lc {
+                    min_lc = lc;
+                    worst_bg = seen;
+                }
+            }
+            (min_lc, worst_bg)
+        };
+
+        let a0_base = clamp01(self.tint.0.a).clamp(0.05, 0.95);
+        let a1_base = clamp01(self.tint.1.a).clamp(0.05, 0.95);
+        let tint_with = |boost: f32| -> (Color, Color) {
+            let a0 = (a0_base + boost).clamp(0.05, 0.95);
+            let a1 = (a1_base + boost).max(a0).clamp(0.05, 0.95);
+            (self.tint.0.alpha(a0), self.tint.1.alpha(a1))
+        };
+
+        let solve_scrim = |body_ref: Color, dim_ref: Color| -> (Color, Color) {
+            let ok = |boost: f32| {
+                let t = tint_with(boost);
+                worst_surface(body_ref, t).0 >= 76.0 && worst_surface(dim_ref, t).0 >= 61.0
+            };
+            if ok(0.0) {
+                return tint_with(0.0);
+            }
+            let max_boost = (0.95 - a0_base).max(0.0);
+            if !ok(max_boost) {
+                return tint_with(max_boost);
+            }
+            let mut lo = 0.0f32;
+            let mut hi = max_boost;
+            for _ in 0..18 {
+                let mid = 0.5 * (lo + hi);
+                if ok(mid) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            tint_with(hi)
+        };
+
+        let lift_alpha = |base: Color, tint: (Color, Color), target_lc: f32, max_a: f32| -> Color {
+            let min_a = clamp01(base.a);
+            let max_a = max_a.clamp(min_a, 1.0);
+            if worst_surface(base.alpha(min_a), tint).0 >= target_lc {
+                return base.alpha(min_a);
+            }
+            if worst_surface(base.alpha(max_a), tint).0 < target_lc {
+                return base.alpha(max_a);
+            }
+            let mut lo = min_a;
+            let mut hi = max_a;
+            for _ in 0..16 {
+                let mid = 0.5 * (lo + hi);
+                if worst_surface(base.alpha(mid), tint).0 >= target_lc {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            base.alpha(hi)
+        };
+
+        if self.dark {
+            let cap_luma = HALATION_CAP.luminance();
+            let cap_l = HALATION_CAP.to_oklch().l;
+            let mut text = if self.text.to_oklch().c < 0.015 && self.text.luminance() >= cap_luma {
+                HALATION_CAP
+            } else if self.text.luminance() > cap_luma {
+                let lch = self.text.to_oklch();
+                Color::from_oklch(Oklch { l: lch.l.min(cap_l), ..lch }).alpha(self.text.a)
+            } else {
+                self.text
+            };
+
+            let dim_base = if self.dim.to_oklch().c < 0.015 { HALATION_CAP.alpha(self.dim.a) } else { self.dim };
+            let tint = solve_scrim(text, dim_base.alpha(clamp01(dim_base.a).clamp(0.76, 0.86)));
+
+            let (body_lc, worst_bg) = worst_surface(text, tint);
+            if body_lc < 75.0 {
+                text = text.ensure_apca(worst_bg, 75.0);
+                if text.luminance() > cap_luma {
+                    let lch = text.to_oklch();
+                    text = Color::from_oklch(Oklch { l: lch.l.min(cap_l), ..lch }).alpha(text.a);
+                }
+            }
+
+            let dim = lift_alpha(dim_base, tint, 60.5, 0.88);
+            let faint_base = if self.faint.to_oklch().c < 0.015 { HALATION_CAP.alpha(self.faint.a) } else { self.faint };
+            let faint_cap = (dim.a - 0.10).max(faint_base.a).clamp(0.20, 0.76);
+            let faint = lift_alpha(faint_base, tint, 40.0, faint_cap);
+
+            let bright = ((bg_luma - 0.35) / 0.65).clamp(0.0, 1.0);
+            let card = self.card.alpha((self.card.a + 0.045 * bright).clamp(0.04, 0.16));
+            let track = self.track.alpha((self.track.a + 0.06 * bright).clamp(0.08, 0.24));
+            let line = self.line.alpha((self.line.a + 0.04 * bright).clamp(0.06, 0.18));
+
+            Palette { text, dim, faint, card, track, line, tint, ..self }
+        } else {
+            let tint = solve_scrim(self.text, self.dim.alpha(clamp01(self.dim.a).clamp(0.74, 0.86)));
+            let (body_lc, worst_bg) = worst_surface(self.text, tint);
+            let text = if body_lc < 75.0 { self.text.ensure_apca(worst_bg, 75.0) } else { self.text };
+
+            let dim = lift_alpha(self.dim, tint, 60.5, 0.88);
+            let faint_cap = (dim.a - 0.10).max(self.faint.a).clamp(0.20, 0.74);
+            let faint = lift_alpha(self.faint, tint, 40.0, faint_cap);
+
+            let whiteout = ((bg_luma - 0.60) / 0.40).clamp(0.0, 1.0);
+            let dark_behind = ((0.40 - bg_luma) / 0.40).clamp(0.0, 1.0);
+            let card = if whiteout > 0.0 {
+                self.card.mix_oklab(rgb(0xe8edf3).alpha((self.card.a + 0.16 * whiteout).min(0.72)), whiteout * 0.75)
+            } else {
+                self.card.alpha((self.card.a + 0.16 * dark_behind).clamp(0.30, 0.76))
+            };
+            let track = self.track.alpha((self.track.a + 0.06 * whiteout + 0.03 * dark_behind).clamp(0.06, 0.22));
+            let line = self.line.alpha((self.line.a + 0.05 * whiteout + 0.03 * dark_behind).clamp(0.06, 0.20));
+
+            Palette { text, dim, faint, card, track, line, tint, ..self }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -477,5 +772,105 @@ mod tests {
             let p = Palette::new(dark, rgb(0x2ee6d6), f32::NAN);
             assert!(p.tint.0.a.is_finite() && p.tint.1.a.is_finite());
         }
+    }
+
+    #[test]
+    fn apca_lc_polarity_range_and_reference_vectors() {
+        let bow = apca_lc(Color::BLACK, Color::WHITE);
+        let wob = apca_lc(Color::WHITE, Color::BLACK);
+        assert!(bow > 105.0 && bow < 107.0, "black on white should be ~+106.04, got {bow}");
+        assert!(wob < -107.0 && wob > -109.0, "white on black should be ~-107.88, got {wob}");
+        assert_eq!(apca_lc(rgb(0x808080), rgb(0x808080)), 0.0);
+
+        // SAPC 0.0.98G-4g polarity asymmetry on mid-grey (#888888): ~+63.1 on white vs ~-38.6 on black.
+        let mid_on_white = apca_lc(rgb(0x888888), Color::WHITE);
+        let mid_on_black = apca_lc(rgb(0x888888), Color::BLACK);
+        assert!((mid_on_white - 63.1).abs() < 0.6, "expected ~+63.1, got {mid_on_white}");
+        assert!((mid_on_black + 38.6).abs() < 0.6, "expected ~-38.6, got {mid_on_black}");
+
+        // Translucent text composites over bg and reduces contrast monotonically.
+        let opaque = apca_lc(Color::WHITE, rgb(0x131318)).abs();
+        let semi = apca_lc(Color::WHITE.alpha(0.6), rgb(0x131318)).abs();
+        assert!(semi < opaque && semi > 30.0);
+        assert_eq!(apca_lc(Color::WHITE.alpha(0.0), rgb(0x131318)), 0.0);
+    }
+
+    #[test]
+    fn ensure_apca_adjusts_oklch_lightness_preserving_hue_and_chroma() {
+        let dark_bg = rgb(0x14161c);
+        let dull_blue = rgb(0x28458a);
+        let orig_lch = dull_blue.to_oklch();
+        let lifted = dull_blue.ensure_apca(dark_bg, 75.0);
+        let lifted_lch = lifted.to_oklch();
+        assert!(apca_lc(lifted, dark_bg).abs() >= 75.0, "lc={}", apca_lc(lifted, dark_bg));
+        assert!((lifted_lch.h - orig_lch.h).abs() < 2.5, "hue drifted: {} -> {}", orig_lch.h, lifted_lch.h);
+        assert!(lifted_lch.c > 0.04, "chroma collapsed: {}", lifted_lch.c);
+        assert_eq!(lifted.a, 1.0);
+
+        let light_bg = rgb(0xf4f6f9);
+        let pale_green = rgb(0x8ce8a8);
+        let orig_g = pale_green.to_oklch();
+        let darkened = pale_green.ensure_apca(light_bg, 75.0);
+        assert!(apca_lc(darkened, light_bg) >= 75.0, "lc={}", apca_lc(darkened, light_bg));
+        assert!((darkened.to_oklch().h - orig_g.h).abs() < 2.5);
+        assert!(darkened.to_oklch().c > 0.04);
+
+        // Already-compliant color returns unchanged; NaN/non-positive target is a no-op.
+        let high = rgb(0xeef2f6);
+        assert_eq!(high.ensure_apca(dark_bg, 75.0), high);
+        assert_eq!(dull_blue.ensure_apca(dark_bg, 0.0), dull_blue);
+        assert_eq!(dull_blue.ensure_apca(dark_bg, f32::NAN), dull_blue);
+    }
+
+    #[test]
+    fn palette_for_backdrop_luminance_guards_dark_and_light_modes_and_caps_halation() {
+        let accent = vivid(rgb(0x3b82f6));
+        let cap_luma = HALATION_CAP.luminance();
+
+        for dark in [true, false] {
+            for strength in [0.2f32, 0.5, 0.8] {
+                let base = Palette::new(dark, accent, strength);
+                for bg_luma in [0.0f32, 0.15, 0.45, 0.75, 1.0] {
+                    let p = base.for_backdrop_luminance(bg_luma);
+                    let v = linear_to_srgb(bg_luma);
+                    let bg = Color { r: v, g: v, b: v, a: 1.0 };
+
+                    if dark {
+                        assert!(p.text.luminance() <= cap_luma + 1e-4, "dark halation cap exceeded: {:?} luma={} > {}", p.text, p.text.luminance(), cap_luma);
+                    }
+                    assert!((0.05..=0.95).contains(&p.tint.0.a));
+                    assert!((0.05..=0.95).contains(&p.tint.1.a));
+
+                    for t in [p.tint.0, p.tint.1] {
+                        let seen_srgb = composite_srgb(t, bg);
+                        let seen_oklab = bg.mix_oklab(t.alpha(1.0), t.a);
+                        for seen in [seen_srgb, seen_oklab] {
+                            let body_lc = apca_lc(p.text, seen).abs();
+                            let dim_lc = apca_lc(p.dim, seen).abs();
+                            assert!(body_lc >= 75.0, "dark={dark} s={strength} luma={bg_luma}: body |Lc|={body_lc} < 75");
+                            assert!(dim_lc >= 60.0, "dark={dark} s={strength} luma={bg_luma}: dim |Lc|={dim_lc} < 60");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dark glass boosts scrim alpha when a bright white window sits behind clear glass.
+        let dark_clear = Palette::new(true, accent, 0.30);
+        let over_dark = dark_clear.for_backdrop_luminance(0.05);
+        let over_bright = dark_clear.for_backdrop_luminance(0.95);
+        assert!(over_bright.tint.0.a > over_dark.tint.0.a + 0.15, "expected scrim boost over bright backdrop: {} vs {}", over_bright.tint.0.a, over_dark.tint.0.a);
+        assert!(over_bright.card.a > over_dark.card.a && over_bright.track.a > over_dark.track.a);
+
+        // Light glass boosts scrim alpha over dark wallpaper and strengthens track over bright white.
+        let light_clear = Palette::new(false, accent, 0.25);
+        let l_over_dark = light_clear.for_backdrop_luminance(0.02);
+        let l_over_bright = light_clear.for_backdrop_luminance(0.98);
+        assert!(l_over_dark.tint.0.a > l_over_bright.tint.0.a + 0.10, "expected light scrim boost over dark backdrop: {} vs {}", l_over_dark.tint.0.a, l_over_bright.tint.0.a);
+        assert!(l_over_bright.track.a > light_clear.track.a);
+
+        // Non-finite backdrop luminance stays finite and safe.
+        let safe = dark_clear.for_backdrop_luminance(f32::NAN);
+        assert!(safe.tint.0.a.is_finite() && safe.text.r.is_finite());
     }
 }

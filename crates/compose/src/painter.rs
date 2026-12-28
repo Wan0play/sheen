@@ -43,6 +43,40 @@ pub struct TextStyle {
     pub wrap: bool,
 }
 
+/// Optional optical typography controls for `Painter::text_styled` and `Shared::measure_styled`.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct TextOpts {
+    /// Attach OpenType tabular numerals (`tnum` / `DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES`).
+    pub tabular: bool,
+    /// Extra tracking in DIPs via `IDWriteTextLayout1::SetCharacterSpacing` (`0.0` = default).
+    pub letter_spacing: f32,
+}
+
+impl TextOpts {
+    pub const TABULAR: Self = Self { tabular: true, letter_spacing: 0.0 };
+
+    pub const fn tracked(letter_spacing: f32) -> Self {
+        Self { tabular: false, letter_spacing }
+    }
+}
+
+/// Optical centroid nudge `(dx, dy)` in DIPs for visually asymmetric Fluent/MDL2 icon glyphs
+/// so triangles and directional arrows read as centered inside circular or square hit targets.
+pub fn optical_icon_offset(glyph: char, size: f32) -> (f32, f32) {
+    if !size.is_finite() || size <= 0.0 {
+        return (0.0, 0.0);
+    }
+    match glyph {
+        // Play triangle (outline & solid): visual mass sits left of bounding-box center.
+        '\u{E768}' | '\u{F5B0}' => (size * 0.08, 0.0),
+        // Right chevron & forward arrow: open left edge shifts visual centroid slightly left.
+        '\u{E76C}' | '\u{E72A}' => (size * 0.04, 0.0),
+        // Left chevron & back arrow: mirror of right-pointing glyphs.
+        '\u{E76B}' | '\u{E72B}' => (-size * 0.04, 0.0),
+        _ => (0.0, 0.0),
+    }
+}
+
 type Key = (u32, u16, Align, bool, bool);
 
 struct Slot<K, V> {
@@ -186,6 +220,8 @@ struct WidthKey {
     text: Box<str>,
     size_q: u32,
     weight: u16,
+    tabular: bool,
+    spacing_bits: u32,
 }
 
 struct LayoutKey {
@@ -196,6 +232,8 @@ struct LayoutKey {
     wrap: bool,
     max_w_bits: u32,
     max_h_bits: u32,
+    tabular: bool,
+    spacing_bits: u32,
 }
 
 #[inline]
@@ -324,51 +362,73 @@ impl Shared {
             Ok(f)
         }
     }
-    fn text_layout(&self, text: &str, size: f32, weight: u16, align: Align, wrap: bool, bounds: (f32, f32)) -> Result<IDWriteTextLayout> {
+    #[allow(clippy::too_many_arguments)]
+    fn text_layout_ex(&self, text: &str, size: f32, weight: u16, align: Align, wrap: bool, bounds: (f32, f32), opts: TextOpts) -> Result<IDWriteTextLayout> {
         let size_q = (size * 100.0) as u32;
         let (max_w, max_h) = bounds;
         let (max_w_bits, max_h_bits) = (f32_bits(max_w), f32_bits(max_h));
-        let q = (text, size_q, weight, align, wrap, max_w_bits, max_h_bits);
-        if let Some(l) =
-            self.layouts.borrow_mut().get_with(&q, |k, q| k.size_q == q.1 && k.weight == q.2 && k.align == q.3 && k.wrap == q.4 && k.max_w_bits == q.5 && k.max_h_bits == q.6 && k.text.as_ref() == q.0)
-        {
+        let letter_spacing = if opts.letter_spacing.is_finite() { opts.letter_spacing.clamp(-16.0, 64.0) } else { 0.0 };
+        let spacing_bits = f32_bits(letter_spacing);
+        let q = (text, size_q, weight, align, wrap, max_w_bits, max_h_bits, opts.tabular, spacing_bits);
+        if let Some(l) = self.layouts.borrow_mut().get_with(&q, |k, q| {
+            k.size_q == q.1 && k.weight == q.2 && k.align == q.3 && k.wrap == q.4 && k.max_w_bits == q.5 && k.max_h_bits == q.6 && k.tabular == q.7 && k.spacing_bits == q.8 && k.text.as_ref() == q.0
+        }) {
             return Ok(l.clone());
         }
         unsafe {
             let f = self.format(size, weight, align, wrap, false)?;
             let l = with_utf16(text, |utf| -> Result<IDWriteTextLayout> {
                 let l = self.dwrite.CreateTextLayout(utf, &f, max_w, max_h)?;
-                l.SetTypography(&self.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 })?;
+                let range = DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 };
+                if opts.tabular {
+                    l.SetTypography(&self.tabular, range)?;
+                }
+                if letter_spacing != 0.0 {
+                    if let Ok(l1) = l.cast::<IDWriteTextLayout1>() {
+                        let _ = l1.SetCharacterSpacing(0.0, letter_spacing, 0.0, range);
+                    }
+                }
                 Ok(l)
             })?;
             let mut layouts = self.layouts.borrow_mut();
             let h = layouts.hash_key(&q);
-            layouts.insert(LayoutKey { text: text.into(), size_q, weight, align, wrap, max_w_bits, max_h_bits }, l.clone(), h);
+            layouts.insert(LayoutKey { text: text.into(), size_q, weight, align, wrap, max_w_bits, max_h_bits, tabular: opts.tabular, spacing_bits }, l.clone(), h);
             Ok(l)
         }
+    }
+    fn text_layout(&self, text: &str, size: f32, weight: u16, align: Align, wrap: bool, bounds: (f32, f32)) -> Result<IDWriteTextLayout> {
+        self.text_layout_ex(text, size, weight, align, wrap, bounds, TextOpts::TABULAR)
     }
     fn layout(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> Result<IDWriteTextLayout> {
         self.text_layout(text, size, weight, Align::Left, wrap.is_some(), (wrap.unwrap_or(1e5), 1e5))
     }
-    /// Width and height of one line, or of a wrapped paragraph.
-    pub fn measure(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> (f32, f32) {
+    /// Width and height of one line, or of a wrapped paragraph, with optional tabular/tracking settings.
+    pub fn measure_styled(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>, opts: TextOpts) -> (f32, f32) {
         let size_q = (size * 100.0) as u32;
+        let letter_spacing = if opts.letter_spacing.is_finite() { opts.letter_spacing.clamp(-16.0, 64.0) } else { 0.0 };
+        let spacing_bits = f32_bits(letter_spacing);
         if wrap.is_none() {
-            let q = (text, size_q, weight);
-            if let Some(m) = self.widths.borrow_mut().get_with(&q, |k, q| k.size_q == q.1 && k.weight == q.2 && k.text.as_ref() == q.0) {
+            let q = (text, size_q, weight, opts.tabular, spacing_bits);
+            if let Some(m) = self.widths.borrow_mut().get_with(&q, |k, q| k.size_q == q.1 && k.weight == q.2 && k.tabular == q.3 && k.spacing_bits == q.4 && k.text.as_ref() == q.0) {
                 return *m;
             }
         }
         let mut m = DWRITE_TEXT_METRICS::default();
-        let Ok(()) = self.layout(text, size, weight, wrap).and_then(|l| unsafe { l.GetMetrics(&mut m) }) else { return (0.0, 0.0) };
+        let Ok(()) = self.text_layout_ex(text, size, weight, Align::Left, wrap.is_some(), (wrap.unwrap_or(1e5), 1e5), opts).and_then(|l| unsafe { l.GetMetrics(&mut m) }) else {
+            return (0.0, 0.0);
+        };
         let out = (m.widthIncludingTrailingWhitespace, m.height);
         if wrap.is_none() {
-            let q = (text, size_q, weight);
+            let q = (text, size_q, weight, opts.tabular, spacing_bits);
             let mut w = self.widths.borrow_mut();
             let h = w.hash_key(&q);
-            w.insert(WidthKey { text: text.into(), size_q, weight }, out, h);
+            w.insert(WidthKey { text: text.into(), size_q, weight, tabular: opts.tabular, spacing_bits }, out, h);
         }
         out
+    }
+    /// Width and height of one line, or of a wrapped paragraph.
+    pub fn measure(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> (f32, f32) {
+        self.measure_styled(text, size, weight, wrap, TextOpts::TABULAR)
     }
     /// Which character is at `x`.
     pub fn char_at(&self, text: &str, size: f32, weight: u16, x: f32) -> usize {
@@ -623,11 +683,15 @@ impl<'a> Painter<'a> {
     }
     /// One line, vertically centred in `a`, ending with an ellipsis when it does not fit.
     pub fn text(&self, s: &str, a: Rect, t: TextStyle) {
+        self.text_styled(s, a, t, TextOpts::TABULAR);
+    }
+    /// Draw text with explicit optical typography options (tabular numerals and letter tracking).
+    pub fn text_styled(&self, s: &str, a: Rect, t: TextStyle, opts: TextOpts) {
         if s.is_empty() || t.color.a <= 0.0 || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
             return;
         }
         let Some(b) = self.brush(t.color) else { return };
-        let Ok(l) = self.gfx.shared.text_layout(s, t.size, t.weight, t.align, t.wrap, (a.w, a.h)) else { return };
+        let Ok(l) = self.gfx.shared.text_layout_ex(s, t.size, t.weight, t.align, t.wrap, (a.w, a.h), opts) else { return };
         unsafe {
             self.dc.DrawTextLayout(v2(a.x, a.y), &l, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
@@ -635,20 +699,24 @@ impl<'a> Painter<'a> {
     pub fn measure(&self, s: &str, size: f32, weight: u16) -> f32 {
         self.gfx.shared.measure(s, size, weight, None).0
     }
+    pub fn measure_styled(&self, s: &str, size: f32, weight: u16, opts: TextOpts) -> f32 {
+        self.gfx.shared.measure_styled(s, size, weight, None, opts).0
+    }
     /// How high the text gets when it is broken into lines of this width.
     pub fn height(&self, s: &str, size: f32, weight: u16, w: f32) -> f32 {
         self.gfx.shared.measure(s, size, weight, Some(w)).1
     }
-    /// A glyph from the system icon font, centred in `a`.
+    /// A glyph from the system icon font, optically centred in `a`.
     pub fn icon(&self, glyph: char, a: Rect, size: f32, col: Color) {
         if !self.sees(a) || col.a <= 0.0 {
             return;
         }
         let Some(b) = self.brush(col) else { return };
+        let (ox, oy) = optical_icon_offset(glyph, size);
         unsafe {
             let Ok(f) = self.gfx.shared.format(size, 400, Align::Center, false, true) else { return };
             let mut buf = [0u16; 2];
-            let grow = a.inset(-size, -size);
+            let grow = a.offset(ox, oy).inset(-size, -size);
             self.dc.DrawText(glyph.encode_utf16(&mut buf), &f, &r(grow), b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         }
     }
@@ -726,5 +794,65 @@ impl Drop for Painter<'_> {
         while !self.clips.is_empty() {
             self.unclip();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+
+    #[test]
+    fn optical_icon_offset_nudges_asymmetric_glyphs() {
+        let play = optical_icon_offset('\u{E768}', 16.0);
+        let chevron_r = optical_icon_offset('\u{E76C}', 16.0);
+        let forward = optical_icon_offset('\u{E72A}', 16.0);
+        let chevron_l = optical_icon_offset('\u{E76B}', 16.0);
+        let back = optical_icon_offset('\u{E72B}', 16.0);
+
+        assert!(play.0 > 0.5 && play.0 < 2.5 && play.1 == 0.0, "play={play:?}");
+        assert!(chevron_r.0 > 0.2 && chevron_r.0 < play.0 && chevron_r.1 == 0.0);
+        assert!(forward.0 > 0.2 && forward.0 < play.0 && forward.1 == 0.0);
+        assert_eq!(chevron_l, (-chevron_r.0, 0.0));
+        assert_eq!(back, (-forward.0, 0.0));
+        assert_eq!(optical_icon_offset('\u{E713}', 16.0), (0.0, 0.0)); // Settings gear is symmetric
+        assert_eq!(optical_icon_offset('\u{E768}', 0.0), (0.0, 0.0));
+        assert_eq!(optical_icon_offset('\u{E768}', -4.0), (0.0, 0.0));
+        assert_eq!(optical_icon_offset('\u{E768}', f32::NAN), (0.0, 0.0));
+    }
+
+    #[test]
+    fn text_opts_tabular_and_letter_spacing_render_and_measure() {
+        assert_eq!(TextOpts::default(), TextOpts { tabular: false, letter_spacing: 0.0 });
+        assert_eq!(TextOpts::TABULAR, TextOpts { tabular: true, letter_spacing: 0.0 });
+
+        std::thread::spawn(|| {
+            let opts = DispatcherQueueOptions { dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dispatcher queue");
+
+            let gfx = Gfx::new().expect("gfx");
+            let sh = &gfx.shared;
+
+            // Tabular numerals keep narrow and wide digit strings equal width.
+            let w1 = sh.measure_styled("1111", 14.0, 400, None, TextOpts::TABULAR).0;
+            let w8 = sh.measure_styled("8888", 14.0, 400, None, TextOpts::TABULAR).0;
+            assert!((w1 - w8).abs() < 0.5, "tabular widths should match: 1111={w1} vs 8888={w8}");
+
+            // Positive letter_spacing widens layout predictably via IDWriteTextLayout1::SetCharacterSpacing.
+            let base_w = sh.measure_styled("SETTINGS", 11.0, 600, None, TextOpts::default()).0;
+            let tracked_w = sh.measure_styled("SETTINGS", 11.0, 600, None, TextOpts::tracked(1.5)).0;
+            assert!(tracked_w > base_w + 8.0, "expected tracked width ({tracked_w}) > base ({base_w}) + 8");
+
+            let style = TextStyle { size: 12.0, weight: 600, align: Align::Left, color: Color::WHITE, wrap: false };
+            let px = gfx
+                .offscreen(180, 48, 1.0, |p| {
+                    p.text_styled("12:34:56", rect(4.0, 4.0, 160.0, 18.0), style, TextOpts::TABULAR);
+                    p.text_styled("SECTION", rect(4.0, 24.0, 160.0, 18.0), style, TextOpts::tracked(1.2));
+                })
+                .expect("styled text offscreen");
+            assert!(px.as_chunks::<4>().0.iter().any(|c| c[3] > 0));
+        })
+        .join()
+        .expect("painter styled test thread");
     }
 }
