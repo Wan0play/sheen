@@ -14,6 +14,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Time::*;
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::Ime::*;
@@ -240,7 +241,35 @@ pub fn monitor_at(x: i32, y: i32) -> isize {
 pub fn open(target: &str) -> bool {
     run(target, "", false)
 }
+/// Launch a program or shell target through Explorer's desktop shell (`IShellDispatch2`) so that
+/// when Sheen runs elevated (administrator), child apps still launch at normal Medium-IL user
+/// privileges instead of inheriting administrator access.
+pub fn run_unelevated(target: &str, args: &str) -> bool {
+    let dir = std::path::Path::new(target).parent().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let _com = CoInitGuard::sta();
+    let try_shell = || -> Result<()> {
+        unsafe {
+            let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+            let empty = VARIANT::default();
+            let mut hwnd = 0i32;
+            let disp: IDispatch = windows.FindWindowSW(&empty, &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)?;
+            let sp: IServiceProvider = disp.cast()?;
+            let browser: IShellBrowser = sp.QueryService(&SID_STopLevelBrowser)?;
+            let view: IShellView = browser.QueryActiveShellView()?;
+            let bg: IDispatch = view.GetItemObject(SVGIO_BACKGROUND)?;
+            let folder_view: IShellFolderViewDual = bg.cast()?;
+            let app: IDispatch = folder_view.Application()?;
+            let shell: IShellDispatch2 = app.cast()?;
+            shell.ShellExecute(&BSTR::from(target), &VARIANT::from(args), &VARIANT::from(dir.as_str()), &VARIANT::from("open"), &VARIANT::from(SW_SHOWNORMAL.0))?;
+            Ok(())
+        }
+    };
+    try_shell().is_ok()
+}
 pub fn run(target: &str, args: &str, admin: bool) -> bool {
+    if !admin && crate::wins::self_elevated() && run_unelevated(target, args) {
+        return true;
+    }
     let dir = std::path::Path::new(target).parent().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let target_h = HSTRING::from(target);
     let args_h = (!args.is_empty()).then(|| HSTRING::from(args));

@@ -37,6 +37,14 @@ impl<M> Link<M> {
     }
 }
 
+fn quote_arg(s: &str) -> String {
+    if s.is_empty() || s.contains([' ', '\t', '"']) {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        s.to_string()
+    }
+}
+
 fn start(args: &[&str]) {
     if let Ok(exe) = std::env::current_exe() {
         // The new window may come to the front. Keys that the hook kept to itself do not count as input for us.
@@ -45,13 +53,26 @@ fn start(args: &[&str]) {
         let _ = Command::new(exe).args(args).spawn();
     }
 }
+fn start_unelevated(args: &[&str]) {
+    if sheen_platform::wins::self_elevated() {
+        if let Ok(exe) = std::env::current_exe() {
+            util::earn_foreground();
+            sheen_platform::wins::let_forward();
+            let line = args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
+            if util::run_unelevated(&exe.to_string_lossy(), &line) {
+                return;
+            }
+        }
+    }
+    start(args);
+}
 /// A window with a folder, or with `home`, `pc` or `bin`.
 pub fn open_files(what: &str) {
-    start(&["--files", what]);
+    start_unelevated(&["--files", what]);
 }
 /// The folder something is in, with that selected.
 pub fn show_in_files(path: &str) {
-    start(&["--files", "--select", path]);
+    start_unelevated(&["--files", "--select", path]);
 }
 /// Choose files for another program, which asks with this dialog of Windows. Comes back when that is over.
 pub fn ask_files(dialog: isize) {

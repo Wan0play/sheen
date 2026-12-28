@@ -227,6 +227,8 @@ pub enum Act {
     Autostart(bool),
     /// Whether folders open in Files wherever they are opened from.
     TasksEverywhere(bool),
+    /// Run elevated (`HighestAvailable`) so global keys work in admin games with zero Start flash.
+    ElevatedMode(bool),
     ClaudeSetup,
     /// Ask for a new version now.
     LookForUpdate,
@@ -582,6 +584,10 @@ pub struct State {
     pub autostart: bool,
     /// Our Task Manager opens wherever that of Windows would.
     pub tasks_everywhere: bool,
+    /// Whether this process itself is running elevated (administrator).
+    pub elevated_running: bool,
+    /// Whether the elevated logon scheduled task is registered.
+    pub elevated_task: bool,
     /// Topic bits read during the current surface paint pass.
     pub read_topics: Cell<u32>,
     /// Preserved scroll offset for the Settings navigation sidebar when overflowing.
@@ -699,6 +705,8 @@ impl State {
             claude_ready: false,
             autostart: false,
             tasks_everywhere: false,
+            elevated_running: os::wins::self_elevated(),
+            elevated_task: false,
             read_topics: Cell::new(0),
             nav_scroll: Cell::new(0.0),
             desktops: vec![],

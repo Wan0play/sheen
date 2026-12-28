@@ -572,6 +572,11 @@ pub fn elevated(pid: u32) -> bool {
         !ok || e.TokenIsElevated != 0
     }
 }
+/// Whether this process itself is running elevated (administrator). Cached once per process.
+pub fn self_elevated() -> bool {
+    static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OWN.get_or_init(|| elevated(std::process::id()))
+}
 
 fn is_fullscreen_window(class: &str, style: WINDOW_STYLE, zoomed: bool, r: RECT, q: RECT) -> bool {
     if matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "XamlExplorerHostIslandWindow" | "IslandWindow" | "Windows.UI.Core.CoreWindow" | "ForegroundStaging" | "MultitaskingViewFrame") {
@@ -728,6 +733,8 @@ pub fn watch_guarded(post: Post<Change>) -> crate::util::WatchGuard {
                 follow(h);
                 Change::Foreground
             }
+            // Windows 11's Start menu is a pre-launched cloaked XAML window that uncloaks right as it opens.
+            EVENT_OBJECT_UNCLOAKED if is_start(id(h)) => Change::Foreground,
             // It may be on another screen now, which changes the list.
             EVENT_SYSTEM_MOVESIZEEND => {
                 if FOLLOW.load(Relaxed) != FOLLOW_ATTACHED.load(Relaxed) {

@@ -118,6 +118,7 @@ pub enum Msg {
     /// Installed apps changed on this computer.
     AppsChanged,
     TasksEverywhere(bool),
+    ElevatedMode(bool),
     /// What is pinned to the Windows taskbar.
     Pins(Vec<sheen_core::tasks::Shortcut>),
     Name(String, String),

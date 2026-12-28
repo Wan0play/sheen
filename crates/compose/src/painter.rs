@@ -500,6 +500,9 @@ impl<'a> Painter<'a> {
         }
     }
     pub fn fill_gradient(&self, a: Rect, radius: f32, stops: &[(f32, Color)], horizontal: bool) {
+        if stops.is_empty() || a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
+            return;
+        }
         let q = radius.min(a.w / 2.0).min(a.h / 2.0);
         let end = if horizontal { (a.right(), a.y) } else { (a.x, a.bottom()) };
         if let Some(b) = self.gradient(stops, (a.x, a.y), end) {
@@ -525,6 +528,9 @@ impl<'a> Painter<'a> {
         }
     }
     pub fn circle(&self, x: f32, y: f32, radius: f32, col: Color) {
+        if col.a <= 0.0 || radius <= 0.0 || !self.sees(rect(x - radius, y - radius, radius * 2.0, radius * 2.0)) {
+            return;
+        }
         if let Some(b) = self.brush(col) {
             unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: radius, radiusY: radius }, b) }
         }
@@ -542,7 +548,8 @@ impl<'a> Painter<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn arc(&self, x: f32, y: f32, radius: f32, width: f32, from: f32, to: f32, col: Color) {
         let len = (to - from).clamp(0.0, 1.0);
-        if len <= 0.002 {
+        let ext = radius + width;
+        if len <= 0.002 || col.a <= 0.0 || radius <= 0.0 || !self.sees(rect(x - ext, y - ext, ext * 2.0, ext * 2.0)) {
             return;
         }
         if len >= 0.999 {

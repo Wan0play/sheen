@@ -396,8 +396,32 @@ impl App {
                     link.send(crate::jobs::Msg::TasksEverywhere(crate::install::tasks_everywhere()));
                 });
             }
+            Act::ElevatedMode(on) => {
+                let link = self.link.clone();
+                util::thread("elevated mode", move || {
+                    let exe = std::env::current_exe().unwrap_or_default();
+                    let _ = util::run(&exe.to_string_lossy(), &format!("{} {}", crate::install::ELEVATED, if on { "on" } else { "off" }), true);
+                    for _ in 0..20 {
+                        std::thread::sleep(Duration::from_millis(150));
+                        if crate::install::elevated_task() == on {
+                            break;
+                        }
+                    }
+                    link.send(crate::jobs::Msg::ElevatedMode(crate::install::elevated_task()));
+                });
+            }
             Act::Autostart(on) => {
-                if let Err(e) = crate::install::set_autostart(on) {
+                if on && self.st.elevated_task {
+                    // Already launched at logon via the elevated scheduled task.
+                } else if !on && self.st.elevated_task {
+                    let _ = crate::install::set_autostart(false);
+                    let link = self.link.clone();
+                    util::thread("elevated-off", move || {
+                        let exe = std::env::current_exe().unwrap_or_default();
+                        let _ = util::run(&exe.to_string_lossy(), &format!("{} off --no-relaunch", crate::install::ELEVATED), true);
+                        link.send(crate::jobs::Msg::ElevatedMode(crate::install::elevated_task()));
+                    });
+                } else if let Err(e) = crate::install::set_autostart(on) {
                     self.say(tr("That did not work"), &e.message());
                 }
                 self.st.autostart = crate::install::autostart();

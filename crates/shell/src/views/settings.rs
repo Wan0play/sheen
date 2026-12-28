@@ -225,6 +225,7 @@ fn search_index() -> Vec<(Page, &'static str, &'static str, &'static str)> {
         (Page::Keys, "Win+V", "", "clipboard shortcut"),
         (Page::Keys, "Win+E", "", "files shortcut"),
         (Page::Keys, "Ctrl+Shift+Esc", "", "task manager shortcut"),
+        (Page::Keys, tr("Run as administrator"), "", "admin elevated game win key start flash"),
         (Page::Keys, tr("Shortcuts"), "", "rebind hotkey record reset"),
         (Page::Ai, tr("Where the numbers come from"), "", "claude codex gemini antigravity t3"),
         (Page::Ai, tr("How much to show"), "", "ai rings numbers names"),
@@ -354,22 +355,21 @@ struct List<'u, 'a, 'p> {
 }
 
 impl List<'_, '_, '_> {
-    fn card_seen(&mut self, title: &str, sub: &str, ctl: f32) -> (Rect, bool) {
+    fn card(&mut self, title: &str, sub: &str, ctl: f32) -> Rect {
         let r = self.a.cut_top(card_h(sub)).inset(0.0, 3.0);
-        if !self.ui.p.sees(r) {
-            return (r, false);
+        if self.ui.p.sees(r) {
+            let c = self.ui.c;
+            self.ui.p.fill(r, ROW_RADIUS, c.card);
+            let q = r.inset(ROW_PAD, 0.0);
+            let w = q.w - ctl - 14.0;
+            if sub.is_empty() {
+                self.ui.text(title, rect(q.x, q.y, w, q.h), 13.5, 400, c.text);
+            } else {
+                self.ui.text(title, rect(q.x, q.y + 9.0, w, 20.0), 13.5, 400, c.text);
+                self.ui.text(sub, rect(q.x, q.y + 29.0, w, 18.0), 12.0, 400, c.faint);
+            }
         }
-        let c = self.ui.c;
-        self.ui.p.fill(r, ROW_RADIUS, c.card);
-        let q = r.inset(ROW_PAD, 0.0);
-        let w = q.w - ctl - 14.0;
-        if sub.is_empty() {
-            self.ui.text(title, rect(q.x, q.y, w, q.h), 13.5, 400, c.text);
-        } else {
-            self.ui.text(title, rect(q.x, q.y + 9.0, w, 20.0), 13.5, 400, c.text);
-            self.ui.text(sub, rect(q.x, q.y + 29.0, w, 18.0), 12.0, 400, c.faint);
-        }
-        (r, true)
+        r
     }
 }
 
@@ -395,33 +395,20 @@ impl<'a, 'p: 'a> Sink<'a, 'p> for List<'_, 'a, 'p> {
         paint(self.ui, r);
     }
     fn row(&mut self, title: &str, sub: &str, ctl: f32, paint: impl FnOnce(&mut Ui, Rect)) {
-        let (r, seen) = self.card_seen(title, sub, ctl);
-        if seen {
-            paint(self.ui, r.inset(ROW_PAD, 0.0));
-        }
+        let r = self.card(title, sub, ctl);
+        // Always emit interactive spots/edits across every vertical strip; Painter skips off-strip drawing.
+        paint(self.ui, r.inset(ROW_PAD, 0.0));
     }
     fn toggle(&mut self, title: &str, sub: &str, on: bool, f: fn(&mut Config)) {
-        let (r, seen) = self.card_seen(title, sub, 44.0);
-        if seen {
-            self.ui.toggle(r, ROW_PAD, ROW_RADIUS, on, title, Act::Set(Rc::new(f)));
-        } else {
-            self.ui.spot(r, title, ROW_RADIUS, Act::Set(Rc::new(f))).role = Role::Toggle(on);
-        }
+        let r = self.card(title, sub, 44.0);
+        self.ui.toggle(r, ROW_PAD, ROW_RADIUS, on, title, Act::Set(Rc::new(f)));
     }
     fn switch(&mut self, title: &str, sub: &str, on: bool, act: impl FnOnce() -> Act) {
-        let (r, seen) = self.card_seen(title, sub, 44.0);
-        if seen {
-            self.ui.toggle(r, ROW_PAD, ROW_RADIUS, on, title, act());
-        } else {
-            self.ui.spot(r, title, ROW_RADIUS, act()).role = Role::Toggle(on);
-        }
+        let r = self.card(title, sub, 44.0);
+        self.ui.toggle(r, ROW_PAD, ROW_RADIUS, on, title, act());
     }
     fn pick(&mut self, title: &str, sub: &str, items: impl FnOnce() -> Vec<(String, bool, Change)>) {
-        let (r, seen) = self.card_seen(title, sub, (self.a.w - 2.0 * ROW_PAD) * 0.45);
-        if !seen {
-            self.ui.spot(r, title, ROW_RADIUS, Act::None);
-            return;
-        }
+        let r = self.card(title, sub, (self.a.w - 2.0 * ROW_PAD) * 0.45);
         let items = items();
         let w = items.iter().map(|i| self.ui.p.measure(&i.0, 12.5, 600)).fold(0.0, f32::max) + 26.0;
         let w = (w * items.len() as f32).min((self.a.w - 2.0 * ROW_PAD) * 0.62);
@@ -434,28 +421,18 @@ impl<'a, 'p: 'a> Sink<'a, 'p> for List<'_, 'a, 'p> {
         self.ui.out.spots[from..].iter_mut().for_each(|s| s.detail = title.into());
     }
     fn button(&mut self, title: &str, sub: &str, label: &str, act: impl FnOnce() -> Act) {
-        let (r, seen) = self.card_seen(title, sub, 120.0);
-        if seen {
-            let w = self.ui.p.measure(label, 13.0, 600) + 32.0;
-            let q = r.inset(ROW_PAD, 0.0);
-            self.ui.button(rect(q.right() - w, q.cy() - 16.0, w, 32.0), None, label, Kind::Normal, act()).detail =
-                [title, sub].iter().filter(|s| !s.is_empty()).map(|s| s.to_string()).collect::<Vec<_>>().join(", ");
-        } else {
-            self.ui.spot(r, label, ROW_RADIUS, act()).detail = title.into();
-        }
+        let r = self.card(title, sub, 120.0);
+        let w = self.ui.p.measure(label, 13.0, 600) + 32.0;
+        let q = r.inset(ROW_PAD, 0.0);
+        self.ui.button(rect(q.right() - w, q.cy() - 16.0, w, 32.0), None, label, Kind::Normal, act()).detail =
+            [title, sub].iter().filter(|s| !s.is_empty()).map(|s| s.to_string()).collect::<Vec<_>>().join(", ");
     }
     fn field(&mut self, title: &str, sub: &str, f: Field, hint: &str) {
         let w = (self.a.w - 2.0 * ROW_PAD) * 0.36;
-        let (r, seen) = self.card_seen(title, sub, w);
-        if seen {
-            let q = r.inset(ROW_PAD, 0.0);
-            self.ui.field(rect(q.right() - w, q.cy() - 17.0, w, 34.0), f, hint, None, 13.0);
-            if let Some(s) = self.ui.out.spots.last_mut() {
-                s.detail = title.into();
-            }
-        } else {
-            let s = self.ui.spot(r, hint, ROW_RADIUS, Act::Field(f));
-            s.role = Role::Field;
+        let r = self.card(title, sub, w);
+        let q = r.inset(ROW_PAD, 0.0);
+        self.ui.field(rect(q.right() - w, q.cy() - 17.0, w, 34.0), f, hint, None, 13.0);
+        if let Some(s) = self.ui.out.spots.last_mut() {
             s.detail = title.into();
         }
     }
@@ -538,7 +515,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.pick(tr("Clock"), "", picks!(cfg.general.clock, general.clock; tr("Automatic") => Clock::Auto, "24 h" => Clock::H24, "12 h" => Clock::H12));
             l.toggle(tr("Week starts on Monday"), "", cfg.general.week_starts_monday, |c| c.general.week_starts_monday ^= true);
             l.section("Windows");
-            let autostart = l.st().autostart;
+            let autostart = l.st().autostart || l.st().elevated_task;
             l.switch(tr("Start with Windows"), "", autostart, || Act::Autostart(!autostart));
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
             l.toggle(tr("Open all folders in Files"), tr("Also from other programs, as long as this runs"), cfg.general.folders, |c| c.general.folders ^= true);
@@ -588,9 +565,6 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             let cur_look = cfg.look.clone();
             let fallback_accent = l.st().accent;
             l.block(176.0, move |ui, mut area| {
-                if !ui.p.sees(area) {
-                    return;
-                }
                 let c = ui.c;
                 for (row_idx, chunk) in looks::PRESETS.chunks(3).enumerate() {
                     let row_r = area.cut_top(82.0);
@@ -602,24 +576,26 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                         let mut expected = cur_look.clone();
                         looks::apply_preset(&mut expected, preset);
                         let active = expected == cur_look;
-                        ui.p.fill(card, 13.0, c.card);
-                        if active {
-                            ui.p.stroke(card, 13.0, 1.8, c.accent);
+                        if ui.p.sees(card) {
+                            ui.p.fill(card, 13.0, c.card);
+                            if active {
+                                ui.p.stroke(card, 13.0, 1.8, c.accent);
+                            }
+                            let mut inner = card.inset(10.0, 9.0);
+                            let preview = inner.cut_top(38.0);
+                            let dark_p = preset.theme != Theme::Light;
+                            let acc = sheen_core::color::Color::parse(preset.accent).unwrap_or(fallback_accent);
+                            let pal = sheen_core::color::Palette::new(dark_p, acc, preset.tint).lit(preset.light);
+                            ui.p.fill_gradient(preview, 8.0, &[(0.0, pal.tint.0), (1.0, pal.tint.1)], false);
+                            ui.p.stroke(preview, 8.0, 1.0, pal.rim);
+                            let mini_pill = preview.center(46.0, 14.0);
+                            ui.p.fill(mini_pill, 7.0, pal.card);
+                            ui.p.circle(mini_pill.x + 8.0, mini_pill.cy(), 3.0, pal.accent);
+                            ui.p.fill(rect(mini_pill.x + 15.0, mini_pill.cy() - 1.5, 22.0, 3.0), 1.5, pal.text.alpha(0.7));
+                            inner.cut_top(6.0);
+                            ui.center(tr(preset.name), inner, 12.0, if active { 600 } else { 400 }, if active { c.text } else { c.dim });
                         }
-                        let mut inner = card.inset(10.0, 9.0);
-                        let preview = inner.cut_top(38.0);
-                        let dark_p = preset.theme != Theme::Light;
-                        let acc = sheen_core::color::Color::parse(preset.accent).unwrap_or(fallback_accent);
-                        let pal = sheen_core::color::Palette::new(dark_p, acc, preset.tint).lit(preset.light);
-                        ui.p.fill_gradient(preview, 8.0, &[(0.0, pal.tint.0), (1.0, pal.tint.1)], false);
-                        ui.p.stroke(preview, 8.0, 1.0, pal.rim);
-                        let mini_pill = preview.center(46.0, 14.0);
-                        ui.p.fill(mini_pill, 7.0, pal.card);
-                        ui.p.circle(mini_pill.x + 8.0, mini_pill.cy(), 3.0, pal.accent);
-                        ui.p.fill(rect(mini_pill.x + 15.0, mini_pill.cy() - 1.5, 22.0, 3.0), 1.5, pal.text.alpha(0.7));
-                        inner.cut_top(6.0);
-                        ui.center(tr(preset.name), inner, 12.0, if active { 600 } else { 400 }, if active { c.text } else { c.dim });
-                        ui.spot(card, tr(preset.name), 13.0, Act::ApplyLookPreset(idx));
+                        ui.spot(card, tr(preset.name), 13.0, Act::ApplyLookPreset(idx)).role = Role::Radio(active);
                     }
                 }
             });
@@ -769,6 +745,13 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             if cfg.general.tasks_app || tasks_everywhere {
                 l.switch(tr("Our Task Manager everywhere"), tr("From Ctrl+Alt+Del and other programs too; needs an administrator"), tasks_everywhere, move || Act::TasksEverywhere(!tasks_everywhere));
             }
+            let elevated_on = l.st().elevated_running || l.st().elevated_task;
+            let elevated_sub = if l.st().elevated_running {
+                tr("Running as administrator — Windows key works in games and admin apps with no Start flash")
+            } else {
+                tr("Intercepts the Windows key in games and admin apps with no Start flash; needs an administrator")
+            };
+            l.switch(tr("Run as administrator"), elevated_sub, elevated_on, move || Act::ElevatedMode(!elevated_on));
             l.section(tr("All shortcuts"));
             let conflicts = cfg.hotkeys.conflicts();
             let recording = l.st().recording_hotkey.clone();
@@ -996,19 +979,21 @@ fn accent<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>) {
         for hex in choices.iter().rev() {
             let r = rect(x - side - 2.0, q.cy() - side / 2.0, side, side);
             x -= step;
-            let letter = match *hex {
-                "" => "A",
-                "windows" => "W",
-                _ => "",
-            };
-            let own = win_accent.filter(|_| *hex == "windows").map(|c| sheen_core::color::readable(sheen_core::color::rgb(c)));
-            let col = own.or(sheen_core::color::Color::parse(hex)).unwrap_or(fallback_accent);
-            ui.p.circle(r.cx(), r.cy(), side * (10.0 / 26.0), col);
-            if !letter.is_empty() {
-                ui.center(letter, r, 11.0, 600, sheen_core::color::rgb(0x101014));
-            }
-            if *hex == cur {
-                ui.p.ring(r.cx(), r.cy(), side * (12.6 / 26.0), 1.8, 1.0, c.text, c.text);
+            if ui.p.sees(r) {
+                let letter = match *hex {
+                    "" => "A",
+                    "windows" => "W",
+                    _ => "",
+                };
+                let own = win_accent.filter(|_| *hex == "windows").map(|c| sheen_core::color::readable(sheen_core::color::rgb(c)));
+                let col = own.or(sheen_core::color::Color::parse(hex)).unwrap_or(fallback_accent);
+                ui.p.circle(r.cx(), r.cy(), side * (10.0 / 26.0), col);
+                if !letter.is_empty() {
+                    ui.center(letter, r, 11.0, 600, sheen_core::color::rgb(0x101014));
+                }
+                if *hex == cur {
+                    ui.p.ring(r.cx(), r.cy(), side * (12.6 / 26.0), 1.8, 1.0, c.text, c.text);
+                }
             }
             let v = hex.to_string();
             let name = match *hex {

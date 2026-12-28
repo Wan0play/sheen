@@ -529,9 +529,9 @@ mod tests {
                 ui.p.inner(sheen_core::rect(0.0, 0.0, 320.0, 500.0), |p| {
                     let mut b_ui = Ui::new(p, st, ctx);
                     settings::body(&mut b_ui, Page::Look);
-                    let radios: Vec<_> = b_ui.out.spots.iter().filter(|s| matches!(s.role, Role::Radio(_))).collect();
-                    assert!(!radios.is_empty());
-                    let min_x = radios.iter().map(|s| s.r.x).fold(f32::MAX, f32::min);
+                    let swatches: Vec<_> = b_ui.out.spots.iter().filter(|s| matches!(s.role, Role::Radio(_)) && !matches!(s.act, Act::ApplyLookPreset(_)) && s.r.w <= 32.0).collect();
+                    assert_eq!(swatches.len(), 10);
+                    let min_x = swatches.iter().map(|s| s.r.x).fold(f32::MAX, f32::min);
                     assert!(min_x > 80.0, "Accent swatches intruded on title area: min_x={min_x}");
                 });
             },
@@ -566,6 +566,72 @@ mod tests {
                     let mut qb_ui = Ui::new(p, st, ctx);
                     quick::body(&mut qb_ui, Quick::Main);
                 });
+            },
+        );
+    }
+
+    #[test]
+    fn settings_multi_strip_retains_all_spots_edits_and_looks_gallery() {
+        let ctx = Ctx { apps: 0, monitor: 1, w: 1280.0, h: 720.0 };
+        with_ui(
+            ctx,
+            |st| {
+                st.field = Some(Field::Font);
+            },
+            move |st, ui| {
+                // Simulate Body::paint multi-strip rendering: strip 0 (0..480) then strip 1 (480..960).
+                // Only the final strip's `Out` survives in surface::Body, so every strip MUST emit
+                // identical, complete interactive spots and text-field edits for the full page.
+                let body_w = settings::W - settings::NAV - 52.0;
+                for page in Page::ALL {
+                    let mut out0 = crate::ui::Out::default();
+                    let mut out1 = crate::ui::Out::default();
+                    let mut total = 1000.0;
+                    ui.p.inner(sheen_core::rect(0.0, 0.0, settings::W, settings::H), |p| {
+                        let mut d_ui = Ui::new(p, st, ctx);
+                        settings::draw(&mut d_ui, page);
+                        if let Some((_, h)) = d_ui.out.body {
+                            total = h;
+                        }
+                    });
+                    // Strip 0: visible y in [0, 480]
+                    ui.p.inner(sheen_core::rect(0.0, 0.0, body_w, 480.0), |strip_p| {
+                        strip_p.inner(sheen_core::rect(0.0, 0.0, body_w, total), |p| {
+                            let mut b_ui = Ui::new(p, st, ctx);
+                            settings::body(&mut b_ui, page);
+                            out0 = b_ui.out;
+                        });
+                    });
+                    // Strip 1: visible y in [480, 960]
+                    ui.p.inner(sheen_core::rect(0.0, 0.0, body_w, 480.0), |strip_p| {
+                        strip_p.inner(sheen_core::rect(0.0, -480.0, body_w, total), |p| {
+                            let mut b_ui = Ui::new(p, st, ctx);
+                            settings::body(&mut b_ui, page);
+                            out1 = b_ui.out;
+                        });
+                    });
+                    assert_eq!(out0.spots.len(), out1.spots.len(), "page {page:?} lost spots on strip 1");
+                    assert_eq!(out0.edits.len(), out1.edits.len(), "page {page:?} lost edits on strip 1");
+                    assert_eq!(out0.caret, out1.caret, "page {page:?} lost caret on strip 1");
+                    for (idx, (a, b)) in out0.spots.iter().zip(out1.spots.iter()).enumerate() {
+                        assert_eq!(a.r, b.r, "page {page:?} spot {idx} rect mismatch across strips");
+                        assert_eq!(a.label, b.label, "page {page:?} spot {idx} label mismatch across strips");
+                        assert!(!matches!(b.act, Act::None), "page {page:?} spot {idx} ({}) degraded to Act::None on strip 1", b.label);
+                    }
+                    if page == Page::Look {
+                        for preset_idx in 0..sheen_core::looks::PRESETS.len() {
+                            assert!(out1.spots.iter().any(|s| matches!(s.act, Act::ApplyLookPreset(i) if i == preset_idx)), "Page::Look strip 1 missing Looks Gallery preset {preset_idx}");
+                        }
+                        assert!(out1.spots.iter().any(|s| matches!(s.act, Act::Slide(Slide::Tint))), "Page::Look strip 1 missing Tint slider");
+                        assert!(out1.spots.iter().any(|s| matches!(s.act, Act::Slide(Slide::Light))), "Page::Look strip 1 missing Light slider");
+                        assert!(out1.edits.iter().any(|(f, _, _)| *f == Field::Font), "Page::Look strip 1 missing Font field edit rect");
+                        assert!(out1.caret.is_some(), "Page::Look strip 1 lost caret for active Field::Font");
+                    }
+                    if page == Page::Keys {
+                        assert!(out1.spots.iter().any(|s| matches!(s.act, Act::ElevatedMode(_))), "Page::Keys strip 1 missing Run as administrator switch");
+                        assert!(out1.spots.iter().any(|s| matches!(s.act, Act::RecordHotkey(_))), "Page::Keys strip 1 missing hotkey record spots");
+                    }
+                }
             },
         );
     }

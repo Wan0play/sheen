@@ -67,6 +67,8 @@ pub fn forget_folders() {
 /// "Replace Task Manager". It belongs to the whole computer, so only an administrator can write there.
 const INSTEAD: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
 pub const EVERYWHERE: &str = "--tasks-everywhere";
+pub const ELEVATED: &str = "--elevated";
+const ELEVATED_TASK: &str = "Sheen";
 
 fn debugger() -> Option<String> {
     util::reg_text(HKEY_LOCAL_MACHINE, INSTEAD, "Debugger")
@@ -120,6 +122,143 @@ pub fn set_tasks_everywhere(on: bool) -> Done {
     // Somebody else's entry stays.
     if debugger().is_some_and(|c| is_sheen_debugger(&c)) {
         util::reg_delete(HKEY_LOCAL_MACHINE, INSTEAD, "Debugger");
+    }
+    Ok(())
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let rep = match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            _ => {
+                out.push(ch);
+                continue;
+            }
+        };
+        out.push_str(rep);
+    }
+    out
+}
+
+fn current_user_id() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+    if !domain.is_empty() && !user.is_empty() {
+        format!("{domain}\\{user}")
+    } else {
+        user
+    }
+}
+
+/// Build Task Scheduler XML for starting Sheen elevated (`HighestAvailable`) at logon without UAC prompts.
+pub(crate) fn build_elevated_task_xml(exe_path: &Path, user_id: &str) -> String {
+    let cmd = xml_escape(&exe_path.to_string_lossy());
+    let work = exe_path.parent().map(|p| xml_escape(&p.to_string_lossy())).unwrap_or_default();
+    let user_xml = if user_id.is_empty() { String::new() } else { format!("<UserId>{}</UserId>", xml_escape(user_id)) };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+         <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+           <Triggers>\r\n\
+             <LogonTrigger>\r\n\
+               <Enabled>true</Enabled>\r\n\
+               {user_xml}\r\n\
+             </LogonTrigger>\r\n\
+           </Triggers>\r\n\
+           <Principals>\r\n\
+             <Principal id=\"Author\">\r\n\
+               {user_xml}\r\n\
+               <LogonType>InteractiveToken</LogonType>\r\n\
+               <RunLevel>HighestAvailable</RunLevel>\r\n\
+             </Principal>\r\n\
+           </Principals>\r\n\
+           <Settings>\r\n\
+             <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+             <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+             <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+             <AllowHardTerminate>false</AllowHardTerminate>\r\n\
+             <StartWhenAvailable>false</StartWhenAvailable>\r\n\
+             <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+             <Priority>5</Priority>\r\n\
+           </Settings>\r\n\
+           <Actions Context=\"Author\">\r\n\
+             <Exec>\r\n\
+               <Command>{cmd}</Command>\r\n\
+               <WorkingDirectory>{work}</WorkingDirectory>\r\n\
+             </Exec>\r\n\
+           </Actions>\r\n\
+         </Task>\r\n"
+    )
+}
+
+/// Whether the elevated logon scheduled task (`Sheen`) is registered.
+pub fn elevated_task() -> bool {
+    Command::new(system32("schtasks.exe"))
+        .args(["/Query", "/TN", ELEVATED_TASK])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Register or remove the elevated logon scheduled task (`HighestAvailable`) and optionally
+/// restart the running shell instance at the requested privilege level.
+pub fn set_elevated_task(on: bool, relaunch: bool) -> Done {
+    let exe_path = exe();
+    if on {
+        let xml = build_elevated_task_xml(&exe_path, &current_user_id());
+        let mut bytes = Vec::with_capacity(2 + xml.len() * 2);
+        bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for u in xml.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let tmp = std::env::temp_dir().join(format!("sheen-task-{}.xml", std::process::id()));
+        std::fs::write(&tmp, &bytes).map_err(wrong)?;
+        let out = Command::new(system32("schtasks.exe"))
+            .args(["/Create", "/F", "/TN", ELEVATED_TASK, "/XML"])
+            .arg(&tmp)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .output();
+        let _ = std::fs::remove_file(&tmp);
+        let out = out.map_err(wrong)?;
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(wrong(if msg.is_empty() { "schtasks /Create failed".into() } else { msg }));
+        }
+        // Avoid launching a second non-elevated copy at login.
+        util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
+        util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
+        if relaunch {
+            if let Some(pid) = call(Call::Quit) {
+                crate::guard::ended(pid, Duration::from_secs(5));
+            }
+            Command::new(&exe_path).spawn().map_err(wrong)?;
+        }
+        return Ok(());
+    }
+    let _ = Command::new(system32("schtasks.exe"))
+        .args(["/Delete", "/F", "/TN", ELEVATED_TASK])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .status();
+    if relaunch {
+        if let Some(pid) = call(Call::Quit) {
+            crate::guard::ended(pid, Duration::from_secs(5));
+        }
+        if !util::run_unelevated(&exe_path.to_string_lossy(), "") {
+            let _ = Command::new(&exe_path).spawn();
+        }
     }
     Ok(())
 }
@@ -180,6 +319,9 @@ pub fn install() -> Done {
         if debugger().is_some_and(|c| is_sheen_debugger(&c) && !matches_exe_debugger(&c, &to)) {
             run_elevated(&to, &format!("{EVERYWHERE} on"));
         }
+        if elevated_task() {
+            run_elevated(&to, &format!("{ELEVATED} on --no-relaunch"));
+        }
         Command::new(&to).spawn().map_err(wrong)?;
     }
     Ok(())
@@ -213,6 +355,9 @@ pub fn uninstall() -> Done {
     if debugger().is_some_and(|c| is_sheen_debugger(&c)) {
         // Without this, Windows would look for a Task Manager that is gone.
         run_elevated(&exe(), &format!("{EVERYWHERE} off"));
+    }
+    if elevated_task() {
+        run_elevated(&exe(), &format!("{ELEVATED} off --no-relaunch"));
     }
     let _ = std::fs::remove_file(shortcut());
     if exe() == to {
@@ -363,4 +508,20 @@ pub fn claude_line() {
         out += &format!(" · {} {:.0}%{left}", if w.length < 86400 { "5h" } else { "7d" }, ai.shown(w.used / 100.0) * 100.0);
     }
     println!("{out}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elevated_task_xml_escapes_and_allows_unlimited_battery_runtime() {
+        let xml = build_elevated_task_xml(Path::new(r#"E:\Apps & Games\Sheen's <1>\sheen.exe"#), r"PC\Wano&1");
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("E:\\Apps &amp; Games\\Sheen&apos;s &lt;1&gt;\\sheen.exe"));
+        assert!(xml.contains("<UserId>PC\\Wano&amp;1</UserId>"));
+    }
 }

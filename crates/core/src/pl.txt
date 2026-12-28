@@ -643,3 +643,5 @@ Center focus = Wyśrodkowany fokus
 Reminder = Przypomnienie
 Alarm = Alarm
 Add = Dodaj
+Intercepts the Windows key in games and admin apps with no Start flash; needs an administrator = Przechwytuje klawisz Windows w grach i aplikacjach administratora bez migania menu Start; wymaga administratora
+Running as administrator — Windows key works in games and admin apps with no Start flash = Działa jako administrator — klawisz Windows działa w grach i aplikacjach administratora bez migania menu Start

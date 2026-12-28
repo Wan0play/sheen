@@ -837,7 +837,7 @@ impl App {
                         }
                         if self.instead.is_none() {
                             self.instead = Some(Instead { under: self.before, tries: 0, reopen_only: true });
-                            self.after(Tick::Instead, 40);
+                            self.after(Tick::Instead, 20);
                         }
                     } else {
                         self.close(false);
@@ -1103,14 +1103,14 @@ impl App {
                 if self.mixed_glass() || self.game {
                     self.after(Tick::Look, 40);
                 }
-                // Hide Explorer's taskbar immediately if Windows Start pops up, and hand off
-                // cleanly once Start finishes its opening focus transition.
+                // Hide Explorer's taskbar and dismiss Windows Start immediately when Windows opens
+                // its own Start menu (e.g. while an elevated game had focus), avoiding a visible flash.
                 if self.st.cfg.general.win_key && !self.run.trial && wins::is_start(wins::foreground()) {
                     if self.st.cfg.general.replace_taskbar {
                         taskbar::cover();
                     }
                     if self.instead.is_none() {
-                        self.after(Tick::Instead, 80);
+                        self.instead_of_start();
                     }
                 }
             }
@@ -1191,6 +1191,11 @@ impl App {
             }
             Msg::TasksEverywhere(on) => {
                 st.tasks_everywhere = on;
+                self.dirty |= topic::VIEW;
+            }
+            Msg::ElevatedMode(task) => {
+                st.elevated_task = task;
+                st.autostart = crate::install::autostart();
                 self.dirty |= topic::VIEW;
             }
             Msg::AppsChanged => {
@@ -1815,9 +1820,10 @@ impl App {
         }
     }
     /// Keys never reach us from a program that runs as administrator, and some games do. Windows then opens its own Start
-    /// menu, so ours dismisses it cleanly and takes its place without both overlapping.
+    /// menu, so ours dismisses it immediately and takes its place without both overlapping.
     fn instead_of_start(&mut self) {
-        const MAX_DISMISS_TRIES: u8 = 4;
+        const MAX_DISMISS_TRIES: u8 = 8;
+        const POLL_MS: u64 = 20;
         if let Some(mut state) = self.instead.take() {
             if !self.run.trial && self.st.cfg.general.replace_taskbar {
                 taskbar::cover();
@@ -1827,7 +1833,7 @@ impl App {
                 keys::escape();
                 state.tries += 1;
                 self.instead = Some(state);
-                self.after(Tick::Instead, 60);
+                self.after(Tick::Instead, POLL_MS);
                 return;
             }
             self.step_in();
@@ -1861,16 +1867,22 @@ impl App {
             self.st.wins.iter().find(|w| !w.minimized && !wins::is_start(w.hwnd)).map(|w| w.hwnd).unwrap_or(0)
         };
         let under_pid = if under != 0 { wins::pid(util::hwnd(under)) } else { 0 };
-        let replace =
-            should_replace_windows_start(self.game, !self.covered.is_empty(), wins::game_running(), under != 0 && wins::fullscreen(under).is_some(), under_pid != 0 && wins::elevated(under_pid));
+        let replace = should_replace_windows_start(
+            self.game,
+            !self.covered.is_empty(),
+            wins::game_running(),
+            under != 0 && wins::fullscreen(under).is_some(),
+            under_pid != 0 && wins::elevated(under_pid),
+            self.st.cfg.general.replace_taskbar,
+        );
         if replace {
             if !self.run.trial && self.st.cfg.general.replace_taskbar {
                 taskbar::cover();
             }
-            // Windows Start owns foreground right now; dismiss it and confirm it closed before opening ours.
+            // Windows Start owns foreground right now; dismiss it immediately and confirm closure before opening ours.
             keys::escape();
             self.instead = Some(Instead { under, tries: 1, reopen_only: false });
-            self.after(Tick::Instead, 60);
+            self.after(Tick::Instead, POLL_MS);
         }
     }
     /// Show as much of the bar on each screen as is wanted there.
@@ -2152,6 +2164,10 @@ impl App {
                 self.st.tasks_everywhere = crate::install::tasks_everywhere();
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
+                let link = self.link.clone();
+                util::thread("elevated-check", move || {
+                    link.send(crate::jobs::Msg::ElevatedMode(crate::install::elevated_task()));
+                });
                 jobs::display_rates(&self.link);
                 if *page == Page::Bar {
                     self.st.maybe_show_tip("customize_bar", tr("Tip: choose Customize Bar to drag or add islands"));
@@ -2765,8 +2781,8 @@ fn code_pill_deadline(c: &Code, now: Instant, secs: Duration) -> Option<Instant>
     Some(c.until)
 }
 
-fn should_replace_windows_start(game: bool, covered: bool, quns_game: bool, under_fullscreen: bool, under_elevated: bool) -> bool {
-    game || covered || quns_game || under_fullscreen || under_elevated
+fn should_replace_windows_start(game: bool, covered: bool, quns_game: bool, under_fullscreen: bool, under_elevated: bool, replace_taskbar: bool) -> bool {
+    game || covered || quns_game || under_fullscreen || under_elevated || replace_taskbar
 }
 
 fn matches_game_exe(exe: &str, exes: &[String]) -> bool {
@@ -2821,11 +2837,12 @@ mod tests {
 
     #[test]
     fn windows_start_replacement_triggers_in_fullscreen_and_elevated_contexts() {
-        assert!(!should_replace_windows_start(false, false, false, false, false));
-        assert!(should_replace_windows_start(true, false, false, false, false));
-        assert!(should_replace_windows_start(false, true, false, false, false));
-        assert!(should_replace_windows_start(false, false, true, false, false));
-        assert!(should_replace_windows_start(false, false, false, true, false));
-        assert!(should_replace_windows_start(false, false, false, false, true));
+        assert!(!should_replace_windows_start(false, false, false, false, false, false));
+        assert!(should_replace_windows_start(true, false, false, false, false, false));
+        assert!(should_replace_windows_start(false, true, false, false, false, false));
+        assert!(should_replace_windows_start(false, false, true, false, false, false));
+        assert!(should_replace_windows_start(false, false, false, true, false, false));
+        assert!(should_replace_windows_start(false, false, false, false, true, false));
+        assert!(should_replace_windows_start(false, false, false, false, false, true));
     }
 }

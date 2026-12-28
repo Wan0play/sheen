@@ -225,7 +225,7 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// Physical-pixel-snapped 1 px inner top specular sheen clipped cleanly inside rounded corners.
     pub fn top_sheen(&mut self, r: Rect, radius: f32) {
-        if r.w <= 2.0 || r.h <= 2.0 {
+        if r.w <= 2.0 || r.h <= 2.0 || !self.p.sees(r) {
             return;
         }
         let s = if self.p.scale.is_finite() && self.p.scale > 0.0 { self.p.scale } else { 1.0 };
@@ -387,17 +387,19 @@ impl<'a, 'p> Ui<'a, 'p> {
         // Keep the caret in view.
         let shift = (caret - a.w + 4.0).max(0.0);
         self.out.edits.push((f, rect(a.x - shift, a.y, a.w + shift, a.h), size));
-        self.p.clip(a.inset(-1.0, 0.0));
-        if let Some((l, r)) = marked.filter(|_| on) {
-            self.p.fill(rect(a.x + l - shift, a.cy() - size * 0.75, r - l, size * 1.5), 4.0, self.c.accent.alpha(0.35));
+        if self.p.sees(a) {
+            self.p.clip(a.inset(-1.0, 0.0));
+            if let Some((l, r)) = marked.filter(|_| on) {
+                self.p.fill(rect(a.x + l - shift, a.cy() - size * 0.75, r - l, size * 1.5), 4.0, self.c.accent.alpha(0.35));
+            }
+            if preedit.is_some() && pre_w > 0.0 {
+                self.p.fill(rect(a.x + pre_l - shift, a.cy() + size * 0.58, pre_w, 1.5), 0.75, self.c.accent);
+            }
+            if !shown.is_empty() {
+                self.text(&shown, rect(a.x - shift, a.y, a.w + shift + 1000.0, a.h), size, 400, self.c.text);
+            }
+            self.p.unclip();
         }
-        if preedit.is_some() && pre_w > 0.0 {
-            self.p.fill(rect(a.x + pre_l - shift, a.cy() + size * 0.58, pre_w, 1.5), 0.75, self.c.accent);
-        }
-        if !shown.is_empty() {
-            self.text(&shown, rect(a.x - shift, a.y, a.w + shift + 1000.0, a.h), size, 400, self.c.text);
-        }
-        self.p.unclip();
         if on {
             self.out.caret = Some(rect(a.x + caret - shift, a.cy() - size * 0.7, 1.6, size * 1.4));
         }
