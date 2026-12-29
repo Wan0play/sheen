@@ -55,7 +55,21 @@ You need Windows 11 on x64.
 2. Run `sheen.exe --try`. It appears next to your normal taskbar and takes none of your keys.
 3. If you like it, close it from its settings and run `sheen.exe` without `--try`.
 
-The file is not signed, so Windows may warn you the first time.
+While SignPath Foundation code-signing onboarding is in progress, releases may trigger a first-run Windows SmartScreen warning. Every release includes `SHA256SUMS.txt` so you can verify the download.
+
+## Uninstalling
+
+Sheen is a portable single-file executable and writes no system files outside its own data folder (unless you opt into autostart or system-wide Task Manager replacement).
+
+1. **Undo optional Windows integrations** (if you turned them on):
+   - Open *Settings → Shortcuts* and turn off **Our Task Manager everywhere** and **Run as administrator** (this removes the `taskmgr.exe` debugger entry and the elevated scheduled task).
+   - Open *Settings → General* and turn off **Start with Windows**.
+2. **Quit Sheen cleanly:** Click **Quit** under *Settings → About* (or right-click the bar → **Quit**, or run `sheen.exe --quit`). The Windows taskbar returns immediately.
+3. **Delete the program and its data:**
+   - Delete `sheen.exe`.
+   - Delete the portable `data` folder next to `sheen.exe` (if you created one) or `%LOCALAPPDATA%\Sheen` to remove saved settings, clipboard history, notes, and logs.
+
+If the Windows taskbar ever fails to reappear after a forced termination, run `sheen.exe --restore` before deleting it, or restart `explorer.exe` from Task Manager (`Ctrl+Shift+Esc` / `Ctrl+Alt+Del`).
 
 ## Updates
 
