@@ -204,6 +204,24 @@ pub fn is_start(h: isize) -> bool {
 fn start_menu(exe: &str) -> bool {
     matches!(file_stem(exe).to_lowercase().as_str(), "startmenuexperiencehost" | "searchhost" | "searchapp")
 }
+/// Whether `h` is Windows' built-in Alt+Tab / Task Switching host window owned by `explorer.exe`.
+/// Callers combine this with `keys::alt_held()` so `Win+Tab` Task View is never confused with Alt+Tab.
+pub fn is_task_switcher(h: isize) -> bool {
+    if h == 0 {
+        return false;
+    }
+    let w = hwnd(h);
+    let mut cls = [0u16; 64];
+    let n = unsafe { GetClassNameW(w, &mut cls) } as usize;
+    if n == 0 {
+        return false;
+    }
+    let class = text(&cls[..n]);
+    if !matches!(class.as_str(), "XamlExplorerHostIslandWindow" | "MultitaskingViewFrame" | "TaskSwitcherWnd") {
+        return false;
+    }
+    crate::util::process_path(pid(w)).is_some_and(|p| file_stem(&p).eq_ignore_ascii_case("explorer"))
+}
 /// The window itself, or the main one if it is a dialog of it.
 pub fn root_owner(h: isize) -> isize {
     unsafe { id(GetAncestor(hwnd(h), GA_ROOTOWNER)) }

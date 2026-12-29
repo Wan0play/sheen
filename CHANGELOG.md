@@ -3,6 +3,12 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.0.3
+
+### Fixed
+
+- **Reliable `Alt+Tab` interception:** Honored the Windows kernel `LLKHF_ALTDOWN` flag inside `WH_KEYBOARD_LL` so fast `Alt+Tab` presses or `Alt` keydowns started in elevated windows never leak through to Windows' built-in Task Switcher, tracked left/right `Alt` and `Shift` independently, kept `Alt+Tab` enabled during fullscreen/game mode (matching the Windows key), added an Explorer Task Switcher foreground handoff for administrator windows blocked by UIPI (without affecting `Win+Tab` Task View), and refreshed the keyboard hook on wake from sleep/hibernate.
+
 ## 2.0.2
 
 ### Fixed

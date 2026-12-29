@@ -1077,6 +1077,10 @@ impl App {
             }
             Ev::Resumed => {
                 self.behind_dirty = true;
+                // Re-register the low-level keyboard hook after sleep/hibernate in case Windows
+                // dropped or desynced the hook across power transitions.
+                keys::stop();
+                self.take_keys();
                 self.after(Tick::Display, 800);
                 self.after(Tick::Minute, 0);
                 for t in [Tick::Weather, Tick::Calendars, Tick::Github] {
@@ -1316,12 +1320,24 @@ impl App {
                 }
                 // Hide Explorer's taskbar and dismiss Windows Start immediately when Windows opens
                 // its own Start menu (e.g. while an elevated game had focus), avoiding a visible flash.
-                if self.st.cfg.general.win_key && !self.run.trial && wins::is_start(wins::foreground()) {
+                let fg = wins::foreground();
+                if self.st.cfg.general.win_key && !self.run.trial && wins::is_start(fg) {
                     if self.st.cfg.general.replace_taskbar {
                         taskbar::cover();
                     }
                     if self.instead.is_none() {
                         self.instead_of_start();
+                    }
+                } else if self.st.cfg.general.alt_tab && !self.run.trial && !self.run.hands_off && !keys::SWITCHING.load(Relaxed) && keys::alt_held() && wins::is_task_switcher(fg) {
+                    // An elevated foreground window blocked WH_KEYBOARD_LL via UIPI so Windows opened
+                    // its own Alt+Tab overlay. Explorer's overlay is Medium-IL, so dismiss it immediately
+                    // and hand off cleanly to Sheen's switcher while Alt is still held.
+                    keys::escape();
+                    keys::SWITCHING.store(true, Relaxed);
+                    self.key(keys::Key::Switch(keys::shift_held()));
+                    self.open_switcher();
+                    if !keys::alt_held() {
+                        self.key(keys::Key::SwitchDone);
                     }
                 }
             }
@@ -1949,14 +1965,15 @@ impl App {
         self.reserve();
         self.take_folders();
     }
-    /// The keys that are ours. During a game those are only the ones with the Windows key: without them it would open the
-    /// Start menu of Windows, and there would be no way to the bar.
+    /// The keys that are ours. Keep Windows key and Alt+Tab intercepted even when a fullscreen
+    /// app or game is active so pressing either switches cleanly via Sheen instead of leaking
+    /// Windows' Start menu or Task Switcher.
     fn take_keys(&mut self) {
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
         let calm = on && !self.game;
         keys::WIN.store(on && g.win_key, Relaxed);
-        keys::ALT_TAB.store(calm && g.alt_tab, Relaxed);
+        keys::ALT_TAB.store(on && g.alt_tab, Relaxed);
         keys::VOLUME.store(calm && g.media_keys, Relaxed);
         // The list of Windows does the job when ours has nothing to show.
         let clips = g.clips_key && self.st.cfg.feeds.clipboard;
@@ -1965,7 +1982,7 @@ impl App {
         keys::TASKS.store(on && g.tasks_app, Relaxed);
         let snippets_on = calm && g.snippets && self.st.snippets.items.iter().any(|s| s.enabled && !s.trigger.is_empty());
         self.sync_snippet_hooks();
-        if on && g.win_key || calm && (g.alt_tab || g.media_keys || clips || g.files_app || g.tasks_app) || snippets_on {
+        if on && (g.win_key || g.alt_tab) || calm && (g.media_keys || clips || g.files_app || g.tasks_app) || snippets_on {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();

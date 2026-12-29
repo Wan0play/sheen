@@ -680,8 +680,9 @@ fn stage3_app_runtime_handlers_and_prior_invariants() {
 
 #[test]
 fn version_is_2_0_0_and_changelog_documents_release() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.2");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.3");
     let changelog = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../CHANGELOG.md")).expect("CHANGELOG.md");
+    assert!(changelog.contains("## 2.0.3"), "CHANGELOG.md must contain ## 2.0.3 section");
     assert!(changelog.contains("## 2.0.2"), "CHANGELOG.md must contain ## 2.0.2 section");
     assert!(changelog.contains("## 2.0.1"), "CHANGELOG.md must contain ## 2.0.1 section");
     assert!(changelog.contains("## 2.0.0"), "CHANGELOG.md must contain ## 2.0.0 section");

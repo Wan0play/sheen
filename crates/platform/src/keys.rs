@@ -303,6 +303,9 @@ struct On {
 struct Held {
     win: bool,
     alt: bool,
+    /// `LLKHF_ALTDOWN` from `KBDLLHOOKSTRUCT.flags`: the exact bit the Windows kernel uses to
+    /// decide whether this keystroke has Alt active (e.g. `WM_SYSKEYDOWN` on `VK_TAB`).
+    alt_flag: bool,
     shift: bool,
     ctrl: bool,
 }
@@ -317,8 +320,25 @@ impl Machine {
             return;
         }
         self.win &= h.win;
-        self.alt &= h.alt;
-        self.shift &= h.shift;
+        if h.alt_flag {
+            // Trust the kernel's `LLKHF_ALTDOWN` bit on this exact event so `GetAsyncKeyState`
+            // latency on fast Alt+Tab or an Alt press started in an elevated window never lets
+            // Alt+Tab leak to Windows.
+            self.alt = true;
+        } else if !h.alt {
+            self.alt = false;
+            self.down[VK_LMENU.0 as usize] = false;
+            self.down[VK_RMENU.0 as usize] = false;
+            self.down[VK_MENU.0 as usize] = false;
+        } else if vk == VK_TAB.0 {
+            self.alt = true;
+        }
+        self.shift = h.shift;
+        if !h.shift {
+            self.down[VK_LSHIFT.0 as usize] = false;
+            self.down[VK_RSHIFT.0 as usize] = false;
+            self.down[VK_SHIFT.0 as usize] = false;
+        }
         self.ctrl = h.ctrl;
         if !h.ctrl {
             self.down[VK_LCONTROL.0 as usize] = false;
@@ -367,20 +387,20 @@ impl Machine {
                 return out;
             }
             VK_LMENU | VK_RMENU | VK_MENU => {
-                if !down {
+                self.alt = self.down[VK_LMENU.0 as usize] || self.down[VK_RMENU.0 as usize] || self.down[VK_MENU.0 as usize];
+                if !down && !self.alt {
                     if on.switching {
                         out.key = Some(Key::SwitchDone);
                     }
-                    out.mask = std::mem::take(&mut self.alt_kept);
+                    out.mask = std::mem::take(&mut self.alt_kept) || on.switching;
                 }
-                self.alt = down;
                 if self.win {
                     self.used = true;
                 }
                 return out;
             }
             VK_LSHIFT | VK_RSHIFT | VK_SHIFT => {
-                self.shift = down;
+                self.shift = self.down[VK_LSHIFT.0 as usize] || self.down[VK_RSHIFT.0 as usize] || self.down[VK_SHIFT.0 as usize];
                 return out;
             }
             VK_LCONTROL | VK_RCONTROL | VK_CONTROL => {
@@ -721,6 +741,14 @@ fn feed_snippet_ring(ring: &mut sheen_core::snippets::TriggerRing, store: &sheen
 pub fn busy() -> bool {
     [VK_LWIN, VK_RWIN, VK_SHIFT, VK_CONTROL, VK_MENU, VK_RETURN, VK_V].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
 }
+/// Whether either Alt key is currently held down according to Windows.
+pub fn alt_held() -> bool {
+    [VK_LMENU, VK_RMENU, VK_MENU].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
+}
+/// Whether either Shift key is currently held down according to Windows.
+pub fn shift_held() -> bool {
+    [VK_LSHIFT, VK_RSHIFT, VK_SHIFT].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
+}
 
 unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
@@ -754,12 +782,16 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         }
                     }
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
+                    let alt_held_now = held(VK_LMENU) || held(VK_RMENU) || held(VK_MENU);
+                    let shift_held_now = held(VK_LSHIFT) || held(VK_RSHIFT) || held(VK_SHIFT);
+                    let ctrl_held_now = held(VK_LCONTROL) || held(VK_RCONTROL) || held(VK_CONTROL);
+                    let alt_flag = (k.flags.0 & LLKHF_ALTDOWN.0) != 0;
                     let v = VIRTUAL_KEY(k.vkCode as u16);
-                    if v == VK_SNAPSHOT || down && v == VK_S && held(VK_SHIFT) && (held(VK_LWIN) || held(VK_RWIN)) {
+                    if v == VK_SNAPSHOT || down && v == VK_S && shift_held_now && (held(VK_LWIN) || held(VK_RWIN)) {
                         SNIP.store(GetTickCount64(), Relaxed);
                     }
-                    st.machine.agree(k.vkCode as u16, Held { win: held(VK_LWIN) || held(VK_RWIN), alt: held(VK_MENU), shift: held(VK_SHIFT), ctrl: held(VK_CONTROL) });
-                    if on.switching && !st.machine.alt && !held(VK_MENU) {
+                    st.machine.agree(k.vkCode as u16, Held { win: held(VK_LWIN) || held(VK_RWIN), alt: alt_held_now, alt_flag, shift: shift_held_now, ctrl: ctrl_held_now });
+                    if on.switching && !alt_flag && !st.machine.alt && !alt_held_now {
                         // Alt was released where we could not see it.
                         SWITCHING.store(false, Relaxed);
                         if let Some(tx) = st.post.as_ref() {
@@ -1021,7 +1053,7 @@ mod tests {
         let mut m = Machine::default();
         // Win+L; Win is let go on the lock screen.
         run(&mut m, &ALL, &[(LWIN, true), (0x4C, true)]);
-        m.agree(0x41, Held { win: false, alt: false, shift: false, ctrl: false });
+        m.agree(0x41, Held { win: false, alt: false, alt_flag: false, shift: false, ctrl: false });
         assert_eq!(m.step(0x41, true, &ALL, &Bindings::default()), Verdict::default(), "just the letter a");
     }
     #[test]
@@ -1035,7 +1067,7 @@ mod tests {
         // Also if Win was released while an elevated window was focused and agree observed !h.win.
         let mut m = Machine::default();
         run(&mut m, &ALL, &[(LWIN, true), (0x45, true)]);
-        m.agree(0x41, Held { win: false, alt: false, shift: false, ctrl: false });
+        m.agree(0x41, Held { win: false, alt: false, alt_flag: false, shift: false, ctrl: false });
         let v = run(&mut m, &ALL, &[(LWIN, true), (LWIN, false)]);
         assert_eq!(v[1], Verdict { swallow: false, mask: true, key: Some(Key::Win) });
     }
@@ -1046,11 +1078,32 @@ mod tests {
             let v = run(&mut m, &ALL, &[(ctrl, true), (alt, true), (TAB, true), (TAB, false), (alt, false), (ctrl, false)]);
             assert!(v.iter().all(|v| *v == Verdict::default()), "must not intercept Ctrl+Alt+Tab");
         }
-        // Also when Ctrl was held before focus left an elevated window (agree sees h.ctrl == true).
+        // Also when Ctrl was held before focus left an elevated window (agree sees h.ctrl == true),
+        // even with LLKHF_ALTDOWN set.
         let mut m = Machine::default();
         run(&mut m, &ALL, &[(ALT, true)]);
-        m.agree(TAB, Held { win: false, alt: true, shift: false, ctrl: true });
+        m.agree(TAB, Held { win: false, alt: true, alt_flag: true, shift: false, ctrl: true });
         assert_eq!(m.step(TAB, true, &ALL, &Bindings::default()), Verdict::default());
+    }
+    #[test]
+    fn alt_tab_survives_async_key_state_lag_and_missed_alt_keydown() {
+        // Case 1: Fast Alt+Tab where GetAsyncKeyState(VK_MENU) has not updated yet,
+        // but kernel sets LLKHF_ALTDOWN on the Tab event.
+        let mut m = Machine::default();
+        run(&mut m, &ALL, &[(ALT, true)]);
+        m.agree(TAB, Held { win: false, alt: false, alt_flag: true, shift: false, ctrl: false });
+        assert_eq!(m.step(TAB, true, &ALL, &Bindings::default()), Verdict { swallow: true, mask: false, key: Some(Key::Switch(false)) });
+
+        // Case 2: Alt went down while an elevated window had focus (hook missed Alt down),
+        // then Tab arrives with LLKHF_ALTDOWN and Shift held.
+        let mut m = Machine::default();
+        m.agree(TAB, Held { win: false, alt: true, alt_flag: true, shift: true, ctrl: false });
+        assert_eq!(m.step(TAB, true, &ALL, &Bindings::default()), Verdict { swallow: true, mask: false, key: Some(Key::Switch(true)) });
+
+        // Case 3: Releasing RAlt while LAlt is still held keeps alt active.
+        let mut m = Machine::default();
+        run(&mut m, &ALL, &[(VK_LMENU.0, true), (VK_RMENU.0, true), (VK_RMENU.0, false)]);
+        assert_eq!(m.step(TAB, true, &ALL, &Bindings::default()), Verdict { swallow: true, mask: false, key: Some(Key::Switch(false)) });
     }
     #[test]
     fn everything_off_changes_nothing() {
