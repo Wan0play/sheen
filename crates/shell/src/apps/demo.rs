@@ -16,13 +16,16 @@ const MB: u64 = 1 << 20;
 /// Enough pictures for everything to have arrived where it is going.
 const FRAMES: usize = 90;
 
+/// Paints the next picture, of which this is the number.
+type Paint<'a> = Box<dyn FnMut(&mut dyn Canvas, usize) + 'a>;
+
 pub fn known(name: &str) -> bool {
     name == "files" || name == "tasks" || name.starts_with("files-") || name.starts_with("tasks-")
 }
 
 pub fn picture(gfx: &Rc<Gfx>, pal: &Palette, name: &str, now: i64, scale: f32) -> Result<Option<Pixels>> {
     let mut i = Input { now: 1.0, dt: 0.016, inside: true, focused: true, mouse: (1.0, 1.0), ..Default::default() };
-    let mut paint: Box<dyn FnMut(&mut dyn Canvas, usize)> = match name {
+    let mut paint: Paint = match name {
         "files" | "files-icons" | "files-look" | "files-online" => {
             let mut f = files(now);
             let name = name.to_string();
