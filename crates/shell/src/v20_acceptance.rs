@@ -643,6 +643,27 @@ fn stage3_app_runtime_handlers_and_prior_invariants() {
             app.key_down_mods(VK_A.0, true, false, false, false);
             assert!(app.st.drafts.get(&Field::Search).is_some_and(|tb| tb.caret != tb.anchor), "Ctrl+A must select all text");
             app.close(false);
+
+            // Pressing Esc while recording a hotkey clears that slot to "" ("None") instead of leaving it stuck.
+            app.st.recording_hotkey = Some("files".into());
+            app.key_down_mods(VK_ESCAPE.0, false, false, false, false);
+            assert_eq!(app.st.recording_hotkey, None);
+            assert_eq!(app.st.cfg.hotkeys.files, "");
+
+            // Deactivating files_app immediately releases Win+E, folder interception, and Open/Save dialogs.
+            app.run.trial = false;
+            app.st.cfg.general.files_app = true;
+            app.st.cfg.general.folders = true;
+            app.st.cfg.general.uploads = true;
+            app.take_folders();
+            assert!(os::wins::CATCH.load(std::sync::atomic::Ordering::Relaxed));
+            assert!(os::wins::ASKED.load(std::sync::atomic::Ordering::Relaxed));
+            app.set(|c| c.general.files_app = false);
+            assert!(!keys::FILES.load(std::sync::atomic::Ordering::Relaxed), "deactivating files_app must immediately disable Win+E");
+            assert!(!os::wins::CATCH.load(std::sync::atomic::Ordering::Relaxed), "deactivating files_app must stop catching Explorer folders");
+            assert!(!os::wins::ASKED.load(std::sync::atomic::Ordering::Relaxed), "deactivating files_app must stop catching file dialogs");
+            app.run.trial = true;
+            app.take_folders();
         }
 
         app.look_around();
@@ -680,8 +701,9 @@ fn stage3_app_runtime_handlers_and_prior_invariants() {
 
 #[test]
 fn version_is_2_0_0_and_changelog_documents_release() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.3");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.4");
     let changelog = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../CHANGELOG.md")).expect("CHANGELOG.md");
+    assert!(changelog.contains("## 2.0.4"), "CHANGELOG.md must contain ## 2.0.4 section");
     assert!(changelog.contains("## 2.0.3"), "CHANGELOG.md must contain ## 2.0.3 section");
     assert!(changelog.contains("## 2.0.2"), "CHANGELOG.md must contain ## 2.0.2 section");
     assert!(changelog.contains("## 2.0.1"), "CHANGELOG.md must contain ## 2.0.1 section");

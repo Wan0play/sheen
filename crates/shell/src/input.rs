@@ -43,8 +43,9 @@ pub enum Grab {
     /// The slider and its box, and whether it is one of the thick ones.
     Slide(Slide, Rect, bool),
     Text(Field, Slot),
-    /// An app being moved along the bar.
-    App(String, isize),
+    /// An app being moved along the bar (or promoted from the extended apps list / Start).
+    /// The third field pins the app to the bar on drop when dragged from Start.
+    App(String, isize, bool),
     Island(Island),
     /// A window hanging on the pointer by its picture.
     Window,
@@ -227,7 +228,17 @@ impl App {
                         let place = *place;
                         self.hide_tip();
                         self.feel(n, Slot::Bar(Island::Apps), place, None);
-                        self.grab = Grab::App(key, h);
+                        self.grab = Grab::App(key, h, false);
+                        self.drag_app(n, x);
+                    }
+                    (Slot::Pop, Some(key)) if far > ISLAND_DRAG && matches!(self.panel(), Some(What::Widget(Island::Apps) | What::Start)) => {
+                        let place = *place;
+                        let from_start = matches!(self.panel(), Some(What::Start));
+                        self.hide_tip();
+                        self.feel(n, Slot::Pop, place, None);
+                        self.close(false);
+                        self.point(n, None);
+                        self.grab = Grab::App(key, h, from_start);
                         self.drag_app(n, x);
                     }
                     (Slot::Bar(i), None) if far > ISLAND_DRAG && *i != Island::Pill && (self.shown.panel.is_none() || self.st.customize) => {
@@ -619,7 +630,7 @@ impl App {
                 self.feel(n, slot, place, None);
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
-            Grab::App(id, _) => self.drop_app(n, &id),
+            Grab::App(id, _, pin) => self.drop_app(n, &id, pin),
             Grab::Island(..) => {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
@@ -643,9 +654,9 @@ impl App {
                 }
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
-            Grab::App(id, win) => {
+            Grab::App(id, win, pin) => {
                 if let Some(n) = self.index(win) {
-                    self.drop_app(n, &id);
+                    self.drop_app(n, &id, pin);
                 }
             }
             Grab::Island(..) => {
@@ -730,8 +741,8 @@ impl App {
     }
 
     fn drag_app(&mut self, n: usize, x: f32) {
-        let Grab::App(id, _) = &self.grab else { return };
-        let id = id.clone();
+        let Grab::App(id, _, pin_on_drop) = &self.grab else { return };
+        let (id, pin_on_drop) = (id.clone(), *pin_on_drop);
         let scale = self.screens[n].scale;
         let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Apps), |_, s| {
             s.page.held = Some(id.clone());
@@ -740,23 +751,47 @@ impl App {
         // The others make room.
         let Some(s) = self.screens[n].surface(Slot::Bar(Island::Apps)) else { return };
         let centres: Vec<(String, f32)> = s.page.out.spots.iter().filter_map(|p| Some((p.drag.clone()?, p.r.cx() + s.rect.x))).collect();
-        let Some(from) = centres.iter().position(|c| c.0 == id) else { return };
-        let to = drop_index(&centres.iter().map(|c| c.1).collect::<Vec<_>>(), from, x);
-        if to != from {
-            let place = |st: &State, k: &str| st.order.iter().position(|o| o == k);
-            if let (Some(a), Some(b)) = (place(&self.st, &id), place(&self.st, &centres[to].0)) {
-                move_item(&mut self.st.order, a, b);
-                self.windows();
+        if let Some(from) = centres.iter().position(|c| c.0 == id) {
+            let to = drop_index(&centres.iter().map(|c| c.1).collect::<Vec<_>>(), from, x);
+            if to != from {
+                let place = |st: &State, k: &str| st.order.iter().position(|o| o == k);
+                if let (Some(a), Some(b)) = (place(&self.st, &id), place(&self.st, &centres[to].0)) {
+                    move_item(&mut self.st.order, a, b);
+                    self.windows();
+                }
             }
+            return;
+        }
+        // Dragged from the extended "More apps" list or Start menu: promote straight into the
+        // visible taskbar slot under the pointer so it immediately appears and slides with it.
+        if self.st.cfg.bar.hidden_apps.contains(&id) {
+            self.st.cfg.bar.hidden_apps.retain(|h| h != &id);
+        }
+        let monitor = self.screens[n].m.id;
+        let has_overflow = self.st.tasks_on(monitor).len() > centres.len();
+        if promote_app_into_order(&mut self.st.order, &centres, &id, x, has_overflow) {
+            if pin_on_drop && !self.st.pins().contains(&id) {
+                let mut pins = self.st.pins().to_vec();
+                pins.push(id.clone());
+                let ordered: Vec<String> = self.st.order.iter().filter(|o| pins.contains(o)).cloned().collect();
+                self.st.cfg.bar.pins = Some(ordered);
+            }
+            self.windows();
         }
     }
-    fn drop_app(&mut self, n: usize, _id: &str) {
+    fn drop_app(&mut self, n: usize, id: &str, pin_on_drop: bool) {
         let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Apps), |_, s| s.page.held = None);
         self.dirty |= topic::APPS;
-        let pins: Vec<String> = self.st.order.iter().filter(|o| self.st.pins().contains(o)).cloned().collect();
-        if pins != self.st.pins() {
-            self.set(|c| c.bar.pins = Some(pins));
+        let mut pin_set = self.st.pins().to_vec();
+        if pin_on_drop && !pin_set.iter().any(|p| p == id) {
+            pin_set.push(id.to_string());
         }
+        let pins: Vec<String> = self.st.order.iter().filter(|o| pin_set.contains(o)).cloned().collect();
+        if pins != self.st.pins() || pin_on_drop {
+            self.set(|c| c.bar.pins = Some(pins));
+            crate::search::pins_changed(&mut self.st);
+        }
+        self.play_cue(sheen_platform::sound_fx::Cue::Snap);
     }
     fn drag_island(&mut self, n: usize, i: Island, x: f32) {
         self.shown.held = Some((i, x));
@@ -1012,43 +1047,21 @@ impl App {
     pub(crate) fn key_down_mods(&mut self, k: u16, raw_ctrl: bool, shift: bool, alt: bool, win_held: bool) {
         let k = VIRTUAL_KEY(k);
         if let Some(slot_name) = self.st.recording_hotkey.clone() {
-            if k == VK_ESCAPE {
+            if matches!(k, VK_ESCAPE | VK_BACK | VK_DELETE) && !raw_ctrl && !shift && !alt && !win_held {
                 self.st.recording_hotkey = None;
-                self.dirty |= topic::CUSTOMIZE | topic::VIEW;
+                self.set(move |c| {
+                    c.hotkeys.set_slot(&slot_name, String::new());
+                });
+                self.play_cue(sheen_platform::sound_fx::Cue::Click);
                 return;
             }
             if !matches!(k, VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN) {
                 if let Some(combo) = format_hotkey(k, raw_ctrl, shift, alt, win_held) {
                     self.st.recording_hotkey = None;
                     self.set(move |c| {
-                        let hk = &mut c.hotkeys;
-                        match slot_name.as_str() {
-                            "start" => hk.start = combo,
-                            "switcher" => hk.switcher = combo,
-                            "clipboard" => hk.clipboard = combo,
-                            "files" => hk.files = combo,
-                            "tasks" => hk.tasks = combo,
-                            "quick" => hk.quick = combo,
-                            "home" => hk.home = combo,
-                            "search" => hk.search = combo,
-                            "shortcuts" => hk.shortcuts = combo,
-                            "mic_mute" => hk.mic_mute = combo,
-                            "snap_left" => hk.snap_left = combo,
-                            "snap_right" => hk.snap_right = combo,
-                            "snap_up" => hk.snap_up = combo,
-                            "snap_down" => hk.snap_down = combo,
-                            "ocr" => hk.ocr = combo,
-                            "eyedropper" => hk.eyedropper = combo,
-                            "paste_plain" => hk.paste_plain = combo,
-                            "pin_top" => hk.pin_top = combo,
-                            "pip" => hk.pip = combo,
-                            "hud" => hk.hud = combo,
-                            "tile_toggle" => hk.tile_toggle = combo,
-                            "tile_scroll_left" => hk.tile_scroll_left = combo,
-                            "tile_scroll_right" => hk.tile_scroll_right = combo,
-                            _ => {}
-                        }
+                        c.hotkeys.set_slot(&slot_name, combo);
                     });
+                    self.play_cue(sheen_platform::sound_fx::Cue::Done);
                 }
             }
             return;
@@ -1699,6 +1712,30 @@ fn format_hotkey(k: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool, win: bool) 
     Some(parts.join("+"))
 }
 
+/// Promote an app dragged from the extended "More apps" overflow list or Start menu into
+/// `order` at the visible taskbar slot nearest `x`. When the taskbar already overflows, clamps
+/// the insertion inside the visible slots so the app lands directly on the bar instead of
+/// falling back into overflow.
+pub(crate) fn promote_app_into_order(order: &mut Vec<String>, visible: &[(String, f32)], id: &str, x: f32, has_overflow: bool) -> bool {
+    if visible.iter().any(|(k, _)| k == id) {
+        return false;
+    }
+    let mut vis_idx = visible.iter().position(|(_, cx)| x < *cx).unwrap_or(visible.len());
+    if has_overflow && !visible.is_empty() && vis_idx >= visible.len() {
+        vis_idx = visible.len() - 1;
+    }
+    order.retain(|o| o != id);
+    let ins = if visible.is_empty() {
+        0
+    } else if vis_idx < visible.len() {
+        order.iter().position(|o| o == &visible[vis_idx].0).unwrap_or(0)
+    } else {
+        order.iter().position(|o| o == &visible[visible.len() - 1].0).map_or(order.len(), |i| i + 1)
+    };
+    order.insert(ins, id.to_string());
+    true
+}
+
 fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<Place> {
     spots.find_map(|(p, a)| matches!(a, Act::Tray(_)).then_some(p))
 }
@@ -1791,5 +1828,28 @@ mod tests {
         assert!(pointer_moved(&mut origin, (505, 300)));
         assert_eq!(origin, None);
         assert!(pointer_moved(&mut origin, (500, 300)));
+    }
+
+    #[test]
+    fn promote_app_moves_overflow_and_start_apps_into_visible_bar() {
+        let visible = vec![("A".into(), 100.0), ("B".into(), 150.0), ("C".into(), 200.0)];
+
+        // Overflow app "E" dragged between A and B lands before B.
+        let mut order = vec!["A".into(), "B".into(), "C".into(), "D".into(), "E".into()];
+        assert!(promote_app_into_order(&mut order, &visible, "E", 130.0, true));
+        assert_eq!(order, vec!["A", "E", "B", "C", "D"]);
+
+        // Overflow app "E" dragged past the right edge of a full bar clamps into the last visible slot (before C).
+        let mut order = vec!["A".into(), "B".into(), "C".into(), "D".into(), "E".into()];
+        assert!(promote_app_into_order(&mut order, &visible, "E", 300.0, true));
+        assert_eq!(order, vec!["A", "B", "E", "C", "D"]);
+
+        // New app "Notepad" dragged from Start past the right edge of a non-full bar appends right after C.
+        let mut order = vec!["A".into(), "B".into(), "C".into()];
+        assert!(promote_app_into_order(&mut order, &visible, "Notepad", 300.0, false));
+        assert_eq!(order, vec!["A", "B", "C", "Notepad"]);
+
+        // Already-visible app returns false (handled by normal live reorder).
+        assert!(!promote_app_into_order(&mut order, &visible, "B", 110.0, false));
     }
 }

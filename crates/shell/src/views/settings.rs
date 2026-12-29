@@ -177,6 +177,7 @@ fn search_index() -> Vec<(Page, &'static str, &'static str, &'static str)> {
         (Page::General, tr("Week starts on Monday"), "", "week monday sunday calendar"),
         (Page::General, tr("Start with Windows"), "", "autostart boot login startup"),
         (Page::General, tr("Replace the taskbar"), "", "taskbar windows shell"),
+        (Page::General, tr("Use Files instead of File Explorer"), "", "files explorer alternative deactivate disable win+e"),
         (Page::General, tr("Open all folders in Files"), "", "files explorer folders"),
         (Page::General, tr("Choose files in Files"), "", "files dialog upload picker"),
         (Page::General, tr("Step aside for games"), "", "games fullscreen"),
@@ -559,6 +560,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             let autostart = l.st().autostart || l.st().elevated_task;
             l.switch(tr("Start with Windows"), "", autostart, || Act::Autostart(!autostart));
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
+            l.toggle(tr("Use Files instead of File Explorer"), tr("Replaces File Explorer (Win+E, folders, and file dialogs)"), cfg.general.files_app, |c| c.general.files_app ^= true);
             l.toggle(tr("Open all folders in Files"), tr("Also from other programs, as long as this runs"), cfg.general.folders, |c| c.general.folders ^= true);
             l.toggle(tr("Choose files in Files"), tr("When a browser or another program asks for a file"), cfg.general.uploads, |c| c.general.uploads ^= true);
             l.toggle(tr("Step aside for games"), tr("Hides everything while a game is full screen; the Windows key brings it back"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
@@ -1028,24 +1030,63 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 let title = labels.iter().find(|x| x.0 == slot).map_or(slot, |x| x.1);
                 let has_conflict = conflicts.iter().any(|(a, b, _)| *a == slot || *b == slot);
                 let is_rec = recording.as_deref() == Some(slot);
-                let cap = if is_rec { tr("Press shortcut...").to_string() } else { val.to_string() };
+                let is_none = val.trim().is_empty();
+                let cap = if is_rec {
+                    tr("Press key (Esc: None)").to_string()
+                } else if is_none {
+                    tr("None").to_string()
+                } else {
+                    val.to_string()
+                };
                 let sub = if has_conflict { tr("Shortcut conflict") } else { "" };
                 let slot_owned = slot.to_string();
+                let clear_slot = slot.to_string();
+                let alt_clear_slot = slot.to_string();
+                let show_clear = !is_rec && !is_none;
+                let clear_w = if show_clear { 26.0 } else { 0.0 };
+                let clear_gap = if show_clear { 6.0 } else { 0.0 };
                 let key_w = (l.ui().p.measure(&cap, 12.5, 600) + 22.0).max(80.0);
                 let cw = if has_conflict { l.ui().p.measure(tr("Shortcut conflict"), 11.0, 600) + 14.0 } else { 0.0 };
-                let row_ctl = (if has_conflict { key_w + 8.0 + cw } else { key_w }).min(inner_w);
+                let right_w = key_w + clear_gap + clear_w;
+                let row_ctl = (if has_conflict { right_w + 8.0 + cw } else { right_w }).min(inner_w);
                 l.row(title, sub, row_ctl, move |ui, q| {
-                    let w = key_w.min(q.w);
-                    if has_conflict && q.w > w + 24.0 {
-                        let c_w = cw.min((q.w - w - 8.0).max(0.0));
-                        let cr = rect(q.right() - w - 8.0 - c_w, q.cy() - 11.0, c_w, 22.0);
+                    let clr_total = if show_clear && q.w > clear_w + 64.0 { clear_w + clear_gap } else { 0.0 };
+                    let w = key_w.min((q.w - clr_total).max(48.0));
+                    let pill_right = q.right() - clr_total;
+                    if has_conflict && pill_right - w > q.x + 24.0 {
+                        let c_w = cw.min((pill_right - w - q.x - 8.0).max(0.0));
+                        let cr = rect(pill_right - w - 8.0 - c_w, q.cy() - 11.0, c_w, 22.0);
                         ui.p.fill(cr, 7.0, ui.c.warn.alpha(0.2));
                         ui.center(tr("Shortcut conflict"), cr.inset(4.0, 0.0), 11.0, 600, ui.c.warn);
                     }
-                    let r = rect(q.right() - w, q.cy() - 14.0, w, 28.0);
+                    let r = rect(pill_right - w, q.cy() - 14.0, w, 28.0);
                     ui.p.fill(r, 8.0, if is_rec { ui.c.accent } else { ui.c.track });
-                    ui.center(&cap, r.inset(6.0, 0.0), 12.5, 600, if is_rec { ui.c.on_accent } else { ui.c.text });
-                    ui.spot(r, title, 8.0, Act::RecordHotkey(if is_rec { None } else { Some(slot_owned) }));
+                    let ink = if is_rec {
+                        ui.c.on_accent
+                    } else if is_none {
+                        ui.c.faint
+                    } else {
+                        ui.c.text
+                    };
+                    ui.center(&cap, r.inset(6.0, 0.0), 12.5, 600, ink);
+                    let spot = ui.spot(r, title, 8.0, Act::RecordHotkey(if is_rec { None } else { Some(slot_owned) }));
+                    if !is_none {
+                        spot.alt = Act::Set(Rc::new(move |c| {
+                            c.hotkeys.set_slot(&alt_clear_slot, String::new());
+                        }));
+                    }
+                    if clr_total > 0.0 {
+                        let cr = rect(q.right() - clear_w, q.cy() - 13.0, clear_w, 26.0);
+                        let cb = ui.icon_button(
+                            cr,
+                            g::CLOSE,
+                            tr("Clear shortcut"),
+                            Act::Set(Rc::new(move |c| {
+                                c.hotkeys.set_slot(&clear_slot, String::new());
+                            })),
+                        );
+                        cb.tip = Some(tr("Clear shortcut").into());
+                    }
                 });
             }
             l.button(tr("Shortcuts"), "", tr("Reset shortcuts"), || Act::ResetHotkeys);

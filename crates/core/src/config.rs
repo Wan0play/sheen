@@ -300,6 +300,36 @@ impl Hotkeys {
         out
     }
 
+    pub fn set_slot(&mut self, slot: &str, value: String) -> bool {
+        match slot {
+            "start" => self.start = value,
+            "switcher" => self.switcher = value,
+            "clipboard" => self.clipboard = value,
+            "files" => self.files = value,
+            "tasks" => self.tasks = value,
+            "quick" => self.quick = value,
+            "home" => self.home = value,
+            "search" => self.search = value,
+            "shortcuts" => self.shortcuts = value,
+            "mic_mute" => self.mic_mute = value,
+            "snap_left" => self.snap_left = value,
+            "snap_right" => self.snap_right = value,
+            "snap_up" => self.snap_up = value,
+            "snap_down" => self.snap_down = value,
+            "ocr" => self.ocr = value,
+            "eyedropper" => self.eyedropper = value,
+            "paste_plain" => self.paste_plain = value,
+            "pin_top" => self.pin_top = value,
+            "pip" => self.pip = value,
+            "hud" => self.hud = value,
+            "tile_toggle" => self.tile_toggle = value,
+            "tile_scroll_left" => self.tile_scroll_left = value,
+            "tile_scroll_right" => self.tile_scroll_right = value,
+            _ => return false,
+        }
+        true
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }

@@ -3,6 +3,14 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.0.4
+
+### Improved & Fixed
+
+- **Deactivatable File Explorer alternative:** Turning off `Win+E` in *Settings → Shortcuts* or the new **Use Files instead of File Explorer** toggle in *Settings → General* now immediately stops intercepting `Win+E`, Explorer folders, *"Show in folder"*, and Open/Save file dialogs without restarting Sheen or flickering the taskbar.
+- **Unbind any shortcut to `None`:** Under *Settings → Shortcuts → All shortcuts*, pressing `Esc` (or `Backspace` / `Delete`) while recording clears a shortcut to `None`, every bound shortcut also has a one-click clear (`×`) button and right-click clear, and unbound *Start* / *Switch windows* / *Files* slots pass straight through to Windows cleanly.
+- **Drag apps from the extended list & Start onto the taskbar:** Apps in the taskbar **"More apps"** overflow popup and the **Start** menu can now be dragged directly onto any taskbar slot, sliding smoothly into place and persisting the updated bar order.
+
 ## 2.0.3
 
 ### Fixed

@@ -1321,14 +1321,21 @@ impl App {
                 // Hide Explorer's taskbar and dismiss Windows Start immediately when Windows opens
                 // its own Start menu (e.g. while an elevated game had focus), avoiding a visible flash.
                 let fg = wins::foreground();
-                if self.st.cfg.general.win_key && !self.run.trial && wins::is_start(fg) {
+                if self.st.cfg.general.win_key && !self.st.cfg.hotkeys.start.trim().is_empty() && !self.run.trial && wins::is_start(fg) {
                     if self.st.cfg.general.replace_taskbar {
                         taskbar::cover();
                     }
                     if self.instead.is_none() {
                         self.instead_of_start();
                     }
-                } else if self.st.cfg.general.alt_tab && !self.run.trial && !self.run.hands_off && !keys::SWITCHING.load(Relaxed) && keys::alt_held() && wins::is_task_switcher(fg) {
+                } else if self.st.cfg.general.alt_tab
+                    && !self.st.cfg.hotkeys.switcher.trim().is_empty()
+                    && !self.run.trial
+                    && !self.run.hands_off
+                    && !keys::SWITCHING.load(Relaxed)
+                    && keys::alt_held()
+                    && wins::is_task_switcher(fg)
+                {
                     // An elevated foreground window blocked WH_KEYBOARD_LL via UIPI so Windows opened
                     // its own Alt+Tab overlay. Explorer's overlay is Medium-IL, so dismiss it immediately
                     // and hand off cleanly to Sheen's switcher while Alt is still held.
@@ -2021,10 +2028,11 @@ impl App {
         }
     }
 
-    /// Folders open in Files as long as this runs, if that is wanted.
+    /// Folders and file dialogs open in Files as long as the Files alternative is active.
     pub fn take_folders(&mut self) {
-        wins::CATCH.store(self.st.cfg.general.folders && !self.run.trial, Relaxed);
-        wins::ASKED.store(self.st.cfg.general.uploads && !self.run.trial, Relaxed);
+        let files_on = self.st.cfg.general.files_app && !self.run.trial;
+        wins::CATCH.store(files_on && self.st.cfg.general.folders, Relaxed);
+        wins::ASKED.store(files_on && self.st.cfg.general.uploads, Relaxed);
     }
     /// A program asks for a file. Files asks instead, and if anything goes wrong with that, the dialog is there again.
     fn choose_files(&mut self, h: isize) {
@@ -3102,13 +3110,17 @@ impl App {
                 self.open(p.what, Some(p.monitor), None);
             }
         }
-        let g = |c: &Config| {
+        let bar_takeover = |c: &Config| (c.general.replace_taskbar, c.bar.reserve_space, c.bar.hide);
+        let key_or_files = |c: &Config| {
             let g = &c.general;
-            (g.replace_taskbar, g.win_key, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, c.bar.reserve_space, c.bar.hide)
+            (g.win_key, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, g.files_app, g.folders, g.uploads, g.tasks_app)
         };
-        if g(was) != g(now) {
+        if bar_takeover(was) != bar_takeover(now) {
             self.take_over();
             self.look_around();
+        } else if key_or_files(was) != key_or_files(now) {
+            self.take_keys();
+            self.take_folders();
         }
         if !now.alerts.shots || !now.feeds.clipboard {
             self.drop_shot();

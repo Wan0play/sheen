@@ -163,6 +163,11 @@ pub fn parse_combo(s: &str) -> Option<Combo> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bindings {
     pub start: Option<Combo>,
+    /// Whether bare `Win` opens Start (true when `hotkeys.start` is `"Win"`, false when unbound or rebound).
+    pub start_win_key: bool,
+    pub switcher: Option<Combo>,
+    /// Whether `Alt+Tab` (and `Shift+Alt+Tab`) triggers the switcher.
+    pub switcher_alt_tab: bool,
     pub clipboard: Option<Combo>,
     pub files: Option<Combo>,
     pub tasks: Option<Combo>,
@@ -197,8 +202,15 @@ impl Bindings {
     pub fn from_hotkeys(h: &sheen_core::config::Hotkeys) -> Self {
         let search = parse_combo(&h.search);
         let default_search = parse_combo("Win+S");
+        let start_trimmed = h.start.trim();
+        let start_win_key = start_trimmed.eq_ignore_ascii_case("win") || start_trimmed.eq_ignore_ascii_case("lwin") || start_trimmed.eq_ignore_ascii_case("rwin");
+        let switcher = parse_combo(&h.switcher);
+        let switcher_alt_tab = switcher == Some(Combo { vk: VK_TAB.0, win: false, ctrl: false, alt: true, shift: false });
         Self {
             start: parse_combo(&h.start),
+            start_win_key,
+            switcher,
+            switcher_alt_tab,
             clipboard: parse_combo(&h.clipboard),
             files: parse_combo(&h.files),
             tasks: parse_combo(&h.tasks),
@@ -377,7 +389,7 @@ impl Machine {
                     }
                 } else {
                     self.win = false;
-                    if !self.used && (on.win || self.kept) {
+                    if !self.used && ((on.win && bindings.start_win_key) || self.kept) {
                         out.mask = true;
                         if !self.kept {
                             out.key = Some(Key::Win);
@@ -422,7 +434,7 @@ impl Machine {
             }
         }
         let ctrl = self.ctrl || self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize];
-        if v == VK_TAB && self.alt && !ctrl && !self.win && on.alt_tab {
+        if v == VK_TAB && self.alt && !ctrl && !self.win && on.alt_tab && bindings.switcher_alt_tab {
             self.alt_kept = true;
             return Verdict { swallow: true, mask: false, key: down.then_some(Key::Switch(self.shift)) };
         }
@@ -442,6 +454,8 @@ impl Machine {
             Some(Key::Tasks)
         } else if on.win && matches(bindings.start) {
             Some(Key::Win)
+        } else if on.alt_tab && !bindings.switcher_alt_tab && matches(bindings.switcher) {
+            Some(Key::Switch(false))
         } else if on.win && matches(bindings.quick) {
             Some(Key::Quick)
         } else if on.win && matches(bindings.home) {
@@ -1104,6 +1118,39 @@ mod tests {
         let mut m = Machine::default();
         run(&mut m, &ALL, &[(VK_LMENU.0, true), (VK_RMENU.0, true), (VK_RMENU.0, false)]);
         assert_eq!(m.step(TAB, true, &ALL, &Bindings::default()), Verdict { swallow: true, mask: false, key: Some(Key::Switch(false)) });
+    }
+    #[test]
+    fn unbound_hotkeys_pass_through_to_windows() {
+        let mut hk = sheen_core::config::Hotkeys::default();
+        assert!(hk.set_slot("start", String::new()));
+        assert!(hk.set_slot("switcher", String::new()));
+        assert!(hk.set_slot("files", String::new()));
+        assert!(hk.conflicts().is_empty(), "multiple unbound shortcuts must never conflict");
+
+        let b = Bindings::from_hotkeys(&hk);
+        assert!(!b.start_win_key);
+        assert!(!b.switcher_alt_tab);
+        assert_eq!(b.files, None);
+
+        let on = On { files: true, ..ALL };
+        // Bare Win passes through when start == ""
+        let mut m = Machine::default();
+        assert_eq!(m.step(LWIN, true, &on, &b), Verdict::default());
+        assert_eq!(m.step(LWIN, false, &on, &b), Verdict::default());
+        // Alt+Tab passes through when switcher == ""
+        let mut m = Machine::default();
+        assert_eq!(m.step(ALT, true, &on, &b), Verdict::default());
+        assert_eq!(m.step(TAB, true, &on, &b), Verdict::default());
+        // Win+E passes through when files == ""
+        let mut m = Machine::default();
+        assert_eq!(m.step(LWIN, true, &on, &b), Verdict::default());
+        assert_eq!(m.step(0x45, true, &on, &b), Verdict::default());
+        // Other Win shortcuts (e.g. Win+A) still work and still mask Win release cleanly!
+        let mut m = Machine::default();
+        assert_eq!(m.step(LWIN, true, &on, &b), Verdict::default());
+        assert_eq!(m.step(0x41, true, &on, &b), Verdict { swallow: true, mask: false, key: Some(Key::Quick) });
+        assert!(m.step(0x41, false, &on, &b).swallow);
+        assert_eq!(m.step(LWIN, false, &on, &b), Verdict { swallow: false, mask: true, key: None });
     }
     #[test]
     fn everything_off_changes_nothing() {
