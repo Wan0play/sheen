@@ -491,7 +491,7 @@ mod tests {
         let exe = dir.join("sheen.exe");
         std::fs::write(&exe, "the old one").unwrap();
         let r = Release { version: release::Version(9, 9, 9), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new(), sig_url: None };
-        assert!(replace(&exe, b"not a program", &r, false).is_err());
+        assert!(replace(&exe, b"not a program", &r, false, &|| false).is_err());
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "the old one");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
