@@ -593,6 +593,8 @@ pub struct Bar {
     pub magnify: bool,
     pub middle_click_closes: bool,
     pub labels: bool,
+    /// Progress and unread counts on the icons of apps, as the apps report them.
+    pub badges: bool,
     pub disk: DiskShows,
     /// App ids. `None` until the first change: then the taskbar's own pins are used.
     pub pins: Option<Vec<String>>,
@@ -783,6 +785,7 @@ impl Default for Bar {
             magnify: true,
             middle_click_closes: false,
             labels: true,
+            badges: true,
             disk: DiskShows::Free,
             pins: None,
             hidden_apps: vec![],

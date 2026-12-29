@@ -803,3 +803,5 @@ Windows behind them shimmer through. A still picture is calmer and asks less of 
 In Start, and with a right-click on an app = W Starcie i po kliknięciu aplikacji prawym przyciskiem
 Often used = Często używane
 Recent files = Ostatnie pliki
+Badges and progress = Plakietki i postęp
+What apps report: unread messages, how far a download is = To, co zgłaszają aplikacje: nieprzeczytane wiadomości, postęp pobierania

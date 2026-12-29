@@ -818,6 +818,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             });
             l.toggle(tr("Magnify icons"), "", cfg.bar.magnify, |c| c.bar.magnify ^= true);
             l.toggle(tr("Show names while pointing"), "", cfg.bar.labels, |c| c.bar.labels ^= true);
+            l.toggle(tr("Badges and progress"), tr("What apps report: unread messages, how far a download is"), cfg.bar.badges, |c| c.bar.badges ^= true);
             for id in &cfg.bar.hidden_apps {
                 let name = l.st().app_name(id);
                 let k = id.clone();

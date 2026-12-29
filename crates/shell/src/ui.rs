@@ -157,6 +157,8 @@ pub enum Drawn {
     Dot(Color),
     /// The mark of Start.
     Mark,
+    /// With a small picture on its corner. In one piece, so that it stays there when the icon grows or is dragged.
+    Badged(Box<Drawn>, Rc<Bitmap>),
 }
 impl PartialEq for Drawn {
     fn eq(&self, o: &Self) -> bool {
@@ -165,6 +167,7 @@ impl PartialEq for Drawn {
             (Drawn::Letter(a), Drawn::Letter(b)) => a == b,
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
             (Drawn::Mark, Drawn::Mark) => true,
+            (Drawn::Badged(a, x), Drawn::Badged(b, y)) => a == b && Rc::ptr_eq(x, y),
             _ => false,
         }
     }
@@ -653,6 +656,11 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
         Drawn::Letter(n) => letter(p, c, n, r),
         Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
+        Drawn::Badged(d, b) => {
+            draw_sprite(p, c, d, r);
+            let s = (r.w * 0.56).round();
+            p.image_fit(b, rect(r.right() - s, r.bottom() - s, s, s), 1.0);
+        }
         // Four drops around a point.
         Drawn::Mark => {
             for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {

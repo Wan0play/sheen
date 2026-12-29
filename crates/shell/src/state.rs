@@ -562,6 +562,8 @@ pub struct State {
     names_order: VecDeque<String>,
     pub active: isize,
     pub attention: HashSet<isize>,
+    /// Progress and badges the apps want on their icons.
+    pub marks: sheen_core::marks::Marks<Rc<Bitmap>>,
     pub tasks: Vec<Task>,
     pub order: Vec<String>,
     pub taskbar_pins: Vec<String>,
@@ -724,6 +726,7 @@ impl State {
             names_order: Default::default(),
             active: 0,
             attention: Default::default(),
+            marks: Default::default(),
             agents: None,
             tasks: vec![],
             order: vec![],

@@ -2121,6 +2121,7 @@ impl App {
             self.after(Tick::Cover, 500);
             // Better before there is a tray host of ours in between, but not at any price.
             taskbar::finish(Duration::from_millis(300));
+            tray::listen(self.st.cfg.bar.badges);
             tray::start(self.link.post(Msg::Tray));
         } else if on {
             tray::stop();
@@ -2303,6 +2304,7 @@ impl App {
             self.dirty |= topic::APPS;
         }
         st.attention.retain(|h| owner.contains_key(h));
+        st.marks.retain(|h| owner.contains_key(&h) || wins::exists(h));
         st.pinned_top.retain(|h| owner.contains_key(h));
         if let Some((pip_h, _)) = st.pip_win {
             if !wins::exists(pip_h) {
@@ -3084,6 +3086,18 @@ impl App {
                 self.st.tray = v;
                 self.dirty |= topic::TRAY;
             }
+            tray::Event::Said(..) if !self.st.cfg.bar.badges => {}
+            tray::Event::Said(h, said) => {
+                use sheen_platform::band::Said;
+                let marks = &mut self.st.marks;
+                match said {
+                    Said::Value(v) => marks.value(h, v),
+                    Said::Stage(s) => marks.stage(h, s),
+                    Said::Badge(p) => marks.badge(h, p.map(|p| Bitmap::new(p.w, p.h, p.bgra.clone()))),
+                    Said::Label(t) => marks.label(h, &t),
+                }
+                self.dirty |= topic::APPS;
+            }
             tray::Event::Balloon { hwnd, title, body } => {
                 let exe = self.st.tray.iter().find(|i| i.hwnd == hwnd).and_then(|i| util::process_path(tray::owner_pid(i))).unwrap_or_default();
                 let id = self.st.apps.iter().find(|a| a.target.eq_ignore_ascii_case(&exe)).map_or(exe, |a| a.id.clone());
@@ -3404,6 +3418,11 @@ impl App {
         }
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify || was.bar.icon_size != now.bar.icon_size {
             self.after(Tick::Restyle, 0);
+        }
+        if was.bar.badges != now.bar.badges {
+            tray::listen(now.bar.badges);
+            self.st.marks.clear();
+            self.dirty |= topic::APPS;
         }
         if was.look.adaptive_contrast != now.look.adaptive_contrast {
             for s in &self.screens {
