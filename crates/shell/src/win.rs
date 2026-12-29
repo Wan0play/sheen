@@ -386,12 +386,20 @@ pub fn capture(h: Option<isize>) {
         }
     }
 }
-/// Take the keyboard.
+/// Take the keyboard (releasing any game cursor confinement and falling back to Windows'
+/// Alt+Tab activation path if a fullscreen game currently holds the foreground lock).
 pub fn focus(h: isize) {
     unsafe {
+        let w = hwnd(h);
+        let _ = ClipCursor(None);
         sheen_platform::util::earn_foreground();
-        let _ = SetForegroundWindow(hwnd(h));
-        let _ = SetFocus(Some(hwnd(h)));
+        let _ = SetForegroundWindow(w);
+        if GetForegroundWindow() != w {
+            SwitchToThisWindow(w, true);
+            let _ = SetForegroundWindow(w);
+        }
+        let _ = SetFocus(Some(w));
+        let _ = ClipCursor(None);
     }
 }
 pub fn held(k: VIRTUAL_KEY) -> bool {

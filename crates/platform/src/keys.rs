@@ -644,15 +644,33 @@ fn mask_release(vk: VIRTUAL_KEY) -> bool {
     unsafe { SendInput(&batch, size_of::<INPUT>() as i32) as usize == batch.len() }
 }
 
+/// Inject a dummy mask key pair (`0xE8` down/up) while Alt is held so Windows does not activate
+/// the foreground window's menu bar when the user physically releases Alt — without ever
+/// swallowing physical Alt key-up or calling `SendInput` synchronously inside `WH_KEYBOARD_LL`.
+fn mask_alt_menu() {
+    const NOTHING: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+    let batch = [press_with_scan(NOTHING, false), press_with_scan(NOTHING, true)];
+    unsafe {
+        let _ = SendInput(&batch, size_of::<INPUT>() as i32);
+    }
+}
+
 /// Resolve a hook verdict into `(key_to_post, swallow_physical_event)`.
-/// When `v.mask` is requested on a modifier release, we inject `[mask down, mask up, vk up]`
-/// atomically and swallow the physical release so the release can never race ahead of the mask.
-/// If UIPI/elevation blocks `SendInput`, we let the physical release pass through (avoiding a
-/// stuck modifier) and suppress immediate `Key::Win` so `instead_of_start` replaces Windows
-/// Start cleanly instead of opening both Start menus at once.
+/// For `Win` releases, we inject `[mask down, mask up, vk up]` atomically and swallow the
+/// physical release so Windows Start never flashes. If UIPI blocks `SendInput`, we let the
+/// physical release pass through (avoiding a stuck modifier) and let `instead_of_start` replace
+/// Windows Start cleanly.
+/// For `Alt` releases (`VK_LMENU`/`VK_RMENU`/`VK_MENU`), we NEVER swallow the physical key-up
+/// and never call `SendInput` synchronously in `WH_KEYBOARD_LL`: if UIPI silently dropped an
+/// injected `Alt` key-up to an elevated window/game, swallowing the physical release would leave
+/// `Alt` permanently stuck down and lock/freeze mouse interaction.
 fn resolve_verdict(v: &Verdict, down: bool, vk: u16, mask_ok: impl FnOnce(VIRTUAL_KEY) -> bool) -> (Option<Key>, bool) {
+    let key_vk = VIRTUAL_KEY(vk);
+    if matches!(key_vk, VK_LMENU | VK_RMENU | VK_MENU) && !down {
+        return (v.key.clone(), false);
+    }
     if v.mask && !down && !v.swallow {
-        if mask_ok(VIRTUAL_KEY(vk)) {
+        if mask_ok(key_vk) {
             return (v.key.clone(), true);
         }
         let key = match v.key.clone() {
@@ -835,9 +853,12 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 });
                 let (key, swallow) = resolve_verdict(&v, down, k.vkCode as u16, mask_release);
                 if let (Some(key), Some(tx)) = (key, tx.as_ref()) {
-                    // Before the shell gets to it, so the next key already goes to the switcher.
-                    if matches!(key, Key::Switch(_)) {
-                        SWITCHING.store(true, Relaxed);
+                    // Before the shell gets to it, so the next key already goes to the switcher
+                    // (or stops going to it immediately once Alt is released).
+                    match key {
+                        Key::Switch(_) => SWITCHING.store(true, Relaxed),
+                        Key::SwitchDone => SWITCHING.store(false, Relaxed),
+                        _ => {}
                     }
                     tx.send(key);
                 }
@@ -873,6 +894,9 @@ pub fn start(post: Post<Key>) {
         let handles = [post_stop.handle(), post_wake.handle()];
         loop {
             while let Some(key) = post_ring.pop() {
+                if matches!(key, Key::Switch(_) | Key::SwitchKey(_)) {
+                    mask_alt_menu();
+                }
                 post(key);
             }
             if post_stop.wait(0) {
@@ -1211,10 +1235,19 @@ mod tests {
         let kept_up = Verdict { swallow: false, mask: true, key: None };
         assert_eq!(resolve_verdict(&kept_up, false, LWIN, |_| true), (None, true));
 
-        // Alt+Tab SwitchDone still fires even if SendInput is blocked so switcher never sticks.
+        // Alt+Tab SwitchDone always fires and NEVER swallows the physical Alt key-up (nor calls
+        // synchronous SendInput in WH_KEYBOARD_LL), preventing stuck Alt over elevated apps/games.
         let alt_up = Verdict { swallow: false, mask: true, key: Some(Key::SwitchDone) };
-        assert_eq!(resolve_verdict(&alt_up, false, ALT, |_| false), (Some(Key::SwitchDone), false));
-        assert_eq!(resolve_verdict(&alt_up, false, ALT, |_| true), (Some(Key::SwitchDone), true));
+        let mut alt_mask_called = false;
+        assert_eq!(
+            resolve_verdict(&alt_up, false, ALT, |_| {
+                alt_mask_called = true;
+                true
+            }),
+            (Some(Key::SwitchDone), false)
+        );
+        assert!(!alt_mask_called, "Alt key-up must not run synchronous SendInput mask_release");
+        assert_eq!(resolve_verdict(&alt_up, false, VK_RMENU.0, |_| true), (Some(Key::SwitchDone), false));
     }
 
     #[test]

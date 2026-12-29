@@ -714,6 +714,31 @@ fn stage3_app_runtime_handlers_and_prior_invariants() {
             app.open(What::Update, Some(mon), None);
             assert!(cancel.load(std::sync::atomic::Ordering::SeqCst), "opening What::Update must cancel any in-flight quiet background update");
             app.close(false);
+
+            // Alt+Tab mouse-freeze fix: closing What::Switcher mid-click clears Grab::Press,
+            // drops Slot::Sheet synchronously before window activation, and clears keys::SWITCHING.
+            {
+                let _sw_lock = crate::input::SWITCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                app.open(What::Switcher, Some(mon), None);
+                keys::SWITCHING.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = app.screens[0].refresh(&app.st, app.motion, &app.shown, crate::views::topic::ALL);
+                assert!(app.screens[0].surface(Slot::Sheet).is_some(), "switcher sheet should be rendered before closing");
+                app.grab = crate::input::Grab::Press {
+                    win: app.screens[0].input,
+                    slot: Slot::Sheet,
+                    place: crate::surface::Place::Chrome(0),
+                    label: "Window".into(),
+                    button: crate::win::Button::Left,
+                    x: 100.0,
+                    y: 100.0,
+                    drag: None,
+                    take: None,
+                };
+                app.end_switch();
+                assert!(matches!(app.grab, crate::input::Grab::None), "end_switch must clear active mouse grab");
+                assert!(!keys::SWITCHING.load(std::sync::atomic::Ordering::Relaxed), "end_switch must clear SWITCHING flag");
+                assert!(app.screens[0].surface(Slot::Sheet).is_none(), "end_switch must synchronously drop Slot::Sheet and shrink input mask");
+            }
         }
 
         app.look_around();
@@ -751,8 +776,9 @@ fn stage3_app_runtime_handlers_and_prior_invariants() {
 
 #[test]
 fn version_is_2_0_0_and_changelog_documents_release() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.6");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.7");
     let changelog = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../CHANGELOG.md")).expect("CHANGELOG.md");
+    assert!(changelog.contains("## 2.0.7"), "CHANGELOG.md must contain ## 2.0.7 section");
     assert!(changelog.contains("## 2.0.6"), "CHANGELOG.md must contain ## 2.0.6 section");
     assert!(changelog.contains("## 2.0.5"), "CHANGELOG.md must contain ## 2.0.5 section");
     assert!(changelog.contains("## 2.0.4"), "CHANGELOG.md must contain ## 2.0.4 section");

@@ -3,6 +3,16 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.0.7
+
+### Fixed
+
+- **Fixed mouse freezing after `Alt+Tab` out of fullscreen games and windows:**
+  - Opening the `Alt+Tab` switcher now immediately releases any cursor confinement (`ClipCursor(None)`), raises the overlay, and takes foreground focus (with `SwitchToThisWindow` fallback) so fullscreen games like Counter-Strike 2 immediately deactivate and unlock the mouse — and pressing `Esc` returns focus cleanly back to the previous window.
+  - `wins::activate()` now releases `ClipCursor(None)` and falls back to Windows' native `SwitchToThisWindow(..., true)` Alt+Tab activation path whenever `SetForegroundWindow` cannot pull focus away from a fullscreen game (fixing quick `< 90 ms` `Alt+Tab` taps as well).
+  - Released held `SetCapture` mouse grabs (`cancel_grab()`) and synchronously shrank the Switcher's center input mask (`clear_sheet_mask()`) before activating the target window, preventing stuck capture or stale click-blocking regions on GPU/fullscreen switches.
+  - Stopped swallowing physical `Alt` key-up in `WH_KEYBOARD_LL` (moving the `0xE8` menu-bar mask off the hook thread) and added a 60 ms `Alt`-release watchdog so `Alt` and the Switcher can never get stuck over elevated windows or games.
+
 ## 2.0.6
 
 ### Fixed

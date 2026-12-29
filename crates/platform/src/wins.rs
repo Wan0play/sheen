@@ -234,24 +234,46 @@ pub fn pid(h: HWND) -> u32 {
 pub fn exists(h: isize) -> bool {
     unsafe { IsWindow(Some(hwnd(h))).as_bool() }
 }
+/// Release any global `ClipCursor` confinement rectangle left behind by a fullscreen game or app.
+pub fn release_cursor_clip() {
+    unsafe {
+        let _ = ClipCursor(None);
+    }
+}
 pub fn activate(h: isize) {
     unsafe {
         let w = hwnd(h);
-        // Windows refuses this for programs that run as administrator, but lets us switch to them,
-        // which brings them back as well.
-        if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() {
-            crate::util::earn_foreground();
-            SwitchToThisWindow(w, true);
+        if !IsWindow(Some(w)).as_bool() {
+            return;
         }
+        // Release any cursor confinement held by a fullscreen game before switching windows.
+        let _ = ClipCursor(None);
+        let iconic = IsIconic(w).as_bool();
+        if iconic {
+            let _ = ShowWindowAsync(w, SW_RESTORE);
+        }
+        let target = GetLastActivePopup(w);
+        let target = if target.is_invalid() || !IsWindow(Some(target)).as_bool() { w } else { target };
+        crate::util::earn_foreground();
+        let _ = SetForegroundWindow(target);
+        let fg = GetForegroundWindow();
+        if (fg != target && fg != w) || iconic {
+            // Windows' native Alt+Tab activation path cleanly deactivates fullscreen/DirectX
+            // games (releasing raw mouse lock / ClipCursor) and handles elevated targets.
+            SwitchToThisWindow(target, true);
+            let _ = SetForegroundWindow(target);
+        }
+        let _ = ClipCursor(None);
     }
-    front(h);
 }
 /// Give it the keyboard, whatever state it is in.
 pub fn front(h: isize) {
     crate::util::earn_foreground();
     unsafe {
-        // Bring its open dialog, if there is one.
-        let _ = SetForegroundWindow(GetLastActivePopup(hwnd(h)));
+        let w = hwnd(h);
+        let target = GetLastActivePopup(w);
+        let target = if target.is_invalid() || !IsWindow(Some(target)).as_bool() { w } else { target };
+        let _ = SetForegroundWindow(target);
     }
 }
 

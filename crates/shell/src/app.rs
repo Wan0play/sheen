@@ -1041,8 +1041,12 @@ impl App {
                 }
                 // Clicking anywhere else closes what is open — unless Windows Start just popped up
                 // on top of our Start menu, in which case dismiss Windows Start and reclaim focus.
-                if !on && !self.soft && self.shown.panel.is_some() && !matches!(self.panel(), Some(What::Switcher | What::Welcome(_))) {
-                    if self.st.cfg.general.win_key && !self.run.trial && self.panel() == Some(&What::Start) && wins::is_start(wins::foreground()) {
+                if !on && !self.soft && self.shown.panel.is_some() && !matches!(self.panel(), Some(What::Welcome(_))) {
+                    if self.panel() == Some(&What::Switcher) {
+                        if !keys::alt_held() {
+                            self.end_switch();
+                        }
+                    } else if self.st.cfg.general.win_key && !self.run.trial && self.panel() == Some(&What::Start) && wins::is_start(wins::foreground()) {
                         if self.st.cfg.general.replace_taskbar {
                             taskbar::cover();
                         }
@@ -2631,8 +2635,11 @@ impl App {
         }
         self.dirty |= topic::VIEW;
         self.aside();
-        if what != What::Switcher && !self.run.hands_off {
+        if !self.run.hands_off {
             if let Some(s) = self.screen(monitor) {
+                if what == What::Switcher {
+                    wins::release_cursor_clip();
+                }
                 s.raise();
                 let h = s.input;
                 let front = wins::foreground();
@@ -2727,12 +2734,19 @@ impl App {
     }
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
+        self.cancel_grab();
         self.clear_tray_menu();
         self.close_menu();
         self.cancel(Tick::Instead);
         self.instead = None;
         self.shown.tip = None;
         let Some(p) = self.shown.panel.take() else { return };
+        if matches!(p.what, What::Switcher) {
+            crate::input::clear_switcher_state(&mut self.timers, &mut self.st, &mut self.switch_all);
+            for s in &mut self.screens {
+                s.clear_sheet_mask(&self.st, self.motion);
+            }
+        }
         if matches!(p.what, What::Customize) && self.st.customize {
             self.st.customize = false;
             self.dirty |= topic::CUSTOMIZE;

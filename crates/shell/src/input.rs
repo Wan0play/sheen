@@ -207,6 +207,7 @@ impl App {
                 if (x - px).hypot(y - py) > TAKE_DRAG {
                     let (id, slot, place, scale) = (*id, *slot, *place, self.screens[n].scale);
                     let is_shelf = self.panel() == Some(&What::Shelf);
+                    win::capture(None);
                     self.grab = Grab::None;
                     self.squeeze(n, slot, false);
                     self.feel(n, slot, place, None);
@@ -238,6 +239,7 @@ impl App {
                         self.feel(n, Slot::Pop, place, None);
                         self.close(false);
                         self.point(n, None);
+                        win::capture(Some(h));
                         self.grab = Grab::App(key, h, from_start);
                         self.drag_app(n, x);
                     }
@@ -259,6 +261,7 @@ impl App {
                         self.point(n, None);
                         // An earlier press does not count.
                         util::pressed(VK_ESCAPE);
+                        win::capture(Some(h));
                         self.grab = Grab::Window;
                         self.shown.cargo = Some(Cargo { win, at: self.last, grip: (px - r.x, py - r.y), home, to: None });
                         self.haul();
@@ -641,6 +644,32 @@ impl App {
         // What was pressed may have taken the bar off this screen.
         if let Some(n) = self.screens.iter().position(|s| s.m.id == monitor) {
             self.point(n, Some((x, y)));
+        }
+    }
+    /// Release any held mouse capture and clear in-flight pointer grabs without firing drops.
+    /// Must be called when closing panels or ending the Alt+Tab switcher so `SetCapture` can
+    /// never remain glued to Sheen's overlay window after switching away.
+    pub fn cancel_grab(&mut self) {
+        if win::captured() {
+            win::capture(None);
+        }
+        match std::mem::replace(&mut self.grab, Grab::None) {
+            Grab::None => {}
+            Grab::Press { win, slot, place, .. } => {
+                if let Some(n) = self.index(win) {
+                    self.squeeze(n, slot, false);
+                    self.feel(n, slot, place, None);
+                }
+            }
+            Grab::Slide(..) | Grab::Text(..) => {}
+            Grab::App(..) | Grab::Island(..) => {
+                self.shown.held = None;
+                self.dirty |= topic::VIEW;
+            }
+            Grab::Window => {
+                self.shown.cargo = None;
+                self.dirty |= topic::VIEW;
+            }
         }
     }
     /// The button was released where we could not see it.
@@ -1071,6 +1100,9 @@ impl App {
             return;
         }
         let menu = self.shown.menu.is_some();
+        if !menu && self.panel() == Some(&What::Switcher) {
+            return self.switch_key(k);
+        }
         let searching = self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
         if self.st.action_palette.is_some() && !menu {
             match k {
@@ -1515,21 +1547,45 @@ impl App {
             self.dirty |= topic::VIEW;
         }
     }
+    fn switcher_uses_alt(&self) -> bool {
+        self.st.cfg.hotkeys.switcher.split('+').any(|p| p.trim().eq_ignore_ascii_case("alt"))
+    }
     pub fn open_switcher(&mut self) {
-        if keys::SWITCHING.load(Relaxed) && !self.switch_all.is_empty() {
+        if !self.run.hands_off && self.switcher_uses_alt() && !keys::alt_held() {
+            if keys::SWITCHING.load(Relaxed) || self.panel() == Some(&What::Switcher) {
+                self.key(keys::Key::SwitchDone);
+            }
+            return;
+        }
+        if self.panel() != Some(&What::Switcher) && keys::SWITCHING.load(Relaxed) && !self.switch_all.is_empty() {
             self.open(What::Switcher, Some(self.here()), None);
+        }
+        if !self.run.hands_off && self.switcher_uses_alt() && (keys::SWITCHING.load(Relaxed) || self.panel() == Some(&What::Switcher)) {
+            // Watchdog in case Alt is released while an elevated window blocks WH_KEYBOARD_LL.
+            self.after(Tick::Switcher, 60);
         }
     }
     pub fn end_switch(&mut self) {
+        self.end_switch_with(false);
+    }
+    pub fn cancel_switch(&mut self) {
+        self.end_switch_with(true);
+    }
+    fn end_switch_with(&mut self, restore_before: bool) {
+        self.cancel_grab();
         clear_switcher_state(&mut self.timers, &mut self.st, &mut self.switch_all);
         if self.panel() == Some(&What::Switcher) {
-            self.close(false);
+            self.close(restore_before);
+        }
+        // Shrink the Switcher's input region synchronously BEFORE `wins::activate(h)` runs.
+        for s in &mut self.screens {
+            s.clear_sheet_mask(&self.st, self.motion);
         }
     }
     fn switch_key(&mut self, k: VIRTUAL_KEY) {
         let filter = !self.st.draft(Field::Filter).is_empty();
         match k {
-            VK_ESCAPE => return self.end_switch(),
+            VK_ESCAPE => return self.cancel_switch(),
             VK_LEFT => return self.choose(-1),
             VK_RIGHT => return self.choose(1),
             VK_UP | VK_DOWN => return self.go_switcher(if k == VK_UP { -1.0 } else { 1.0 }),

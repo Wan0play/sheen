@@ -544,14 +544,31 @@ impl Overlay {
                 (None, None) => {}
             }
         }
-        self.settle(motion.popover())?;
-        self.sync_scrim_boost(st);
-        self.haul(st, motion, shown.cargo.as_ref(), dirty)?;
-        if self.cargo.is_none() {
-            self.pictures(motion);
-        }
+        let res = (|| -> Result<()> {
+            self.settle(motion.popover())?;
+            self.sync_scrim_boost(st);
+            self.haul(st, motion, shown.cargo.as_ref(), dirty)?;
+            if self.cargo.is_none() {
+                self.pictures(motion);
+            }
+            Ok(())
+        })();
+        // Always update the click-capture window region even if a DComp call returned an error,
+        // so a closed panel/switcher can never leave an invisible topmost region blocking mouse clicks.
         self.mask(st);
-        Ok(())
+        res
+    }
+
+    /// Synchronously drop any open center sheet (such as the Alt+Tab Switcher) from hit-testing
+    /// and shrink the input window's `SetWindowRgn` immediately before activating another window.
+    pub fn clear_sheet_mask(&mut self, st: &State, motion: Motion) {
+        if let Some(s) = self.sheet.take() {
+            let _ = s.glass.pop_out(motion.popover().mul_f32(0.8));
+            self.leaving.push((s, None));
+            self.thumbs.clear();
+            self.thumbs_at = None;
+            self.mask(st);
+        }
     }
 
     /// The picture of a carried window, if any of it is on this screen.
