@@ -1029,23 +1029,25 @@ mod tests {
     #[test]
     fn run_extension_passes_env_var_parses_output_and_enforces_timeout() {
         // Verify SHEEN_QUERY is passed safely via env var without command injection.
+        // Use a tiny .cmd script with delayed expansion (/V:ON) rather than powershell.exe so CI
+        // runners never flake on cold .NET CLR startup under parallel test load.
+        let echo_dir = temp_dir("echo");
+        let echo_cmd = echo_dir.join("echo_env.cmd");
+        std::fs::write(&echo_cmd, "@echo off\r\necho {\"items\":[{\"title\":\"!SHEEN_QUERY!\",\"subtitle\":\"ok\",\"badge\":\"env\",\"action_type\":\"copy\",\"target\":\"!SHEEN_QUERY!\"}]}\r\n")
+            .unwrap();
         let ext = ExtensionManifest {
             id: "echo-env".into(),
             name: "Echo".into(),
             prefix: ">e".into(),
-            command: "powershell.exe".into(),
-            args: vec![
-                "-NoProfile".into(),
-                "-NonInteractive".into(),
-                "-Command".into(),
-                r#"@{ items = @(@{ title = $env:SHEEN_QUERY; subtitle = "ok"; badge = "env"; action_type = "copy"; target = $env:SHEEN_QUERY }) } | ConvertTo-Json -Compress -Depth 4"#.into(),
-            ],
+            command: "cmd.exe".into(),
+            args: vec!["/D".into(), "/V:ON".into(), "/C".into(), echo_cmd.to_string_lossy().into_owned()],
             timeout_ms: 8000,
             widget_interval_secs: 0,
             enabled: true,
         };
         let payload = "hello & calc.exe | $(whoami)";
         let items = run_extension(&ext, payload).unwrap();
+        let _ = std::fs::remove_dir_all(&echo_dir);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, payload);
         assert_eq!(items[0].action, ExtAction::Copy(payload.into()));
@@ -1055,8 +1057,8 @@ mod tests {
             id: "slow".into(),
             name: "Slow".into(),
             prefix: ">s".into(),
-            command: "powershell.exe".into(),
-            args: vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), "Start-Sleep -Seconds 15".into()],
+            command: "ping.exe".into(),
+            args: vec!["-n".into(), "20".into(), "127.0.0.1".into()],
             timeout_ms: 300,
             widget_interval_secs: 0,
             enabled: true,
@@ -1067,17 +1069,21 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(4), "timeout took too long: {:?}", t0.elapsed());
 
         // Verify strict 256 KB stdout cap.
+        let dir = temp_dir("noisy");
+        let big = dir.join("big.txt");
+        std::fs::write(&big, vec![b'x'; 300_000]).unwrap();
         let noisy = ExtensionManifest {
             id: "noisy".into(),
             name: "Noisy".into(),
             prefix: ">n".into(),
-            command: "powershell.exe".into(),
-            args: vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), "[Console]::Write('x' * 300000)".into()],
+            command: "cmd.exe".into(),
+            args: vec!["/D".into(), "/C".into(), "type".into(), big.to_string_lossy().into_owned()],
             timeout_ms: 8000,
             widget_interval_secs: 0,
             enabled: true,
         };
         let cap_err = run_extension(&noisy, "").unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(cap_err.contains("exceed"), "unexpected cap error: {cap_err}");
     }
 
