@@ -151,6 +151,15 @@ fn present_cadence(skip_wait: bool, has_clock: bool, clock_wait: ClockWait) -> (
     (hurry, need_occluded_guard)
 }
 
+/// Sleep until there is something to do: nothing runs meanwhile. Not in `GetMessageW`, which deals with messages that
+/// are *sent* without coming back. Losing the focus, another theme and what a second copy hands over all come that
+/// way, and would not be drawn until the mouse moves.
+fn rest(ms: u32) {
+    unsafe {
+        MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+}
+
 /// Converts a `WM_MOUSEWHEEL` raw delta (`120` = one standard notch) and `SPI_GETWHEELSCROLLLINES`
 /// directly into wheel units for `sheen_apps::ui::Scroll::run` (which performs single-stage smooth
 /// scrolling). Passing every discrete and Precision Touchpad sub-notch delta directly conserves
@@ -1294,20 +1303,7 @@ pub fn run(kind: Kind, app: impl FnOnce(isize) -> Box<dyn App>) -> Result<()> {
                 }
             } else {
                 in_burst = false;
-                if wait == INFINITE {
-                    // Pure zero-CPU Win32 idle: no timers, no compositor clock waits, VRR drops cleanly.
-                    let gm = GetMessageW(&mut m, None, 0, 0);
-                    if gm.0 <= 0 {
-                        CLOSING.set(false);
-                        LAST_PRESENT.set(None);
-                        HOST.with(|h| h.replace(None));
-                        return Ok(());
-                    }
-                    let _ = TranslateMessage(&m);
-                    DispatchMessageW(&m);
-                } else {
-                    MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                }
+                rest(wait);
             }
         }
     }
@@ -1329,6 +1325,26 @@ mod tests {
         assert_eq!(classify_clock_wait(WAIT_TIMEOUT.0), ClockWait::Timeout);
         assert_eq!(classify_clock_wait(u32::MAX), ClockWait::Unavailable);
         const { assert!(COMPOSITOR_CLOCK_TIMEOUT_MS <= 30) };
+    }
+
+    /// `SendMessageW` from elsewhere has to end the rest just like a posted message, or its change stays undrawn.
+    #[test]
+    fn a_sent_message_ends_the_rest() {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || unsafe {
+            let h = CreateWindowExW(Default::default(), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).expect("window");
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {}
+            let to = id(h);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                SendMessageTimeoutW(hwnd(to), WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 5000, None);
+            });
+            rest(INFINITE);
+            let _ = tx.send(());
+            let _ = PeekMessageW(&mut m, None, 0, 0, PM_REMOVE);
+        });
+        rx.recv_timeout(Duration::from_secs(10)).expect("a sent message must wake the window");
     }
 
     #[test]

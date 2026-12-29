@@ -554,7 +554,8 @@ pub struct Look {
     pub sound_fx: bool,
     #[serde(default = "default_sound_volume")]
     pub sound_volume: f32,
-    /// Bends live backdrop along curved glass edges (opt-in; uses extra GPU).
+    /// A brighter, faintly tinted rim. Bending what is behind would need a displacement map, which the compositor of
+    /// Windows does not take in its effects.
     #[serde(default)]
     pub liquid_refraction: bool,
     /// Soft micro-blur when panels crossfade (opt-in; uses extra GPU).

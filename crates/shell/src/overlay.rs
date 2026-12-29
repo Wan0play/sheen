@@ -852,6 +852,21 @@ impl Overlay {
         }
     }
 
+    /// The held slider, wherever on this screen it is, is dragged past its end by `by` of its length.
+    pub fn pull_slider(&self, by: f32, motion: Motion) {
+        for s in self.controlled() {
+            let _ = s.page.pull_slider(by, motion.effects());
+        }
+    }
+    pub fn drop_slider(&self, motion: Motion) {
+        for s in self.controlled() {
+            let _ = s.page.drop_slider(motion.follow());
+        }
+    }
+    fn controlled(&self) -> impl Iterator<Item = &Surface> {
+        self.bar.iter().map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu].into_iter().flatten())
+    }
+
     /// The pointer is over the apps, at `x` in units of the interface, or no longer there.
     pub fn magnify(&self, x: Option<f32>, motion: Motion) {
         let k = x.is_some() as u8 as f32;

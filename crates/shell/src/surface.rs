@@ -218,6 +218,8 @@ struct ControlBank {
     pressed_toggle: RefCell<Option<String>>,
     pressed_seg: RefCell<Option<String>>,
     pressed_slider: RefCell<Option<String>>,
+    /// How far the pointer has pulled the pressed slider past its end, as a part of its length.
+    pull: Cell<f32>,
     odo_gc_at: Option<Instant>,
 }
 
@@ -234,6 +236,7 @@ impl ControlBank {
             pressed_toggle: RefCell::new(None),
             pressed_seg: RefCell::new(None),
             pressed_slider: RefCell::new(None),
+            pull: Cell::new(0.0),
             odo_gc_at: None,
         })
     }
@@ -369,6 +372,7 @@ impl ControlBank {
         let mut old_sliders = std::mem::take(&mut self.sliders);
         for d in &out.sliders {
             let pr = px(d.r, k);
+            let pulled = if self.pressed_slider.borrow().as_deref() == Some(d.key.as_str()) { self.pull.get() } else { 0.0 };
             let glyph_col = if d.value <= 1e-4 { pal.text } else { pal.on_accent };
             let (mut live, rect_changed, needs_fade) = match old_sliders.remove(&d.key) {
                 Some(mut existing) => {
@@ -383,7 +387,7 @@ impl ControlBank {
                         existing.visual.set_expand(2.0 * k);
                         existing.rect = pr;
                     }
-                    existing.visual.set_value(d.value, cx.motion.effects())?;
+                    existing.visual.set_value(d.value + pulled, cx.motion.effects())?;
                     (existing, rc, fade_changed || y_changed)
                 }
                 None => {
@@ -485,6 +489,7 @@ impl ControlBank {
         }
         if self.pressed_slider.borrow().as_ref().is_some_and(|key| !self.sliders.contains_key(key)) {
             *self.pressed_slider.borrow_mut() = None;
+            self.pull.set(0.0);
         }
         Ok(())
     }
@@ -577,7 +582,31 @@ impl ControlBank {
         Ok(())
     }
 
+    /// The pointer drags the pressed slider past an end by `by` of its length: that end gives a little.
+    fn pull(&self, by: f32, spring: Option<Spring>) -> Result<()> {
+        if let Some(live) = self.pressed_slider.borrow().as_ref().and_then(|key| self.sliders.get(key)) {
+            self.pull.set(by);
+            let end = if by > 0.0 {
+                1.0
+            } else if by < 0.0 {
+                0.0
+            } else {
+                live.visual.value()
+            };
+            live.visual.set_value(end + by, spring)?;
+        }
+        Ok(())
+    }
+
+    /// Let go of the slider. It springs back, and stays thick while the pointer is on it.
+    fn drop_slider(&self, spring: Option<Spring>) -> Result<()> {
+        self.pull(0.0, spring)?;
+        *self.pressed_slider.borrow_mut() = None;
+        Ok(())
+    }
+
     fn release_all(&self, spring: Option<Spring>) -> Result<()> {
+        self.pull(0.0, spring)?;
         if let Some(key) = self.pressed_toggle.borrow_mut().take() {
             if let Some(live) = self.toggles.get(&key) {
                 live.visual.set_pressed(false, spring)?;
@@ -1477,6 +1506,26 @@ impl Page {
         Ok(())
     }
 
+    /// The slider at `p` is held from now on.
+    pub fn hold_slider(&self, cx: &Cx, p: Place) -> Result<()> {
+        let Some(r) = self.spot(p).filter(|s| s.role == Role::Slider).map(|s| s.r) else { return Ok(()) };
+        let bank = match (p, &self.body) {
+            (Place::Body(_), Some(b)) => &b.controls,
+            _ => &self.controls,
+        };
+        bank.press(r, Role::Slider, cx.scale, true, cx.motion.feedback())
+    }
+    /// The held slider is dragged past its end by `by` of its length, or no longer.
+    pub fn pull_slider(&self, by: f32, spring: Option<Spring>) -> Result<()> {
+        self.banks().try_for_each(|b| b.pull(by, spring))
+    }
+    pub fn drop_slider(&self, spring: Option<Spring>) -> Result<()> {
+        self.banks().try_for_each(|b| b.drop_slider(spring))
+    }
+    fn banks(&self) -> impl Iterator<Item = &ControlBank> {
+        std::iter::once(&self.controls).chain(self.body.as_ref().map(|b| &b.controls))
+    }
+
     /// Clear any stuck pressed toggle, segment, or slider visual and reset hover visual scale to `1.0`.
     pub fn release_controls(&self, cx: &Cx) -> Result<()> {
         let fb = cx.motion.feedback();
@@ -1999,6 +2048,22 @@ mod tests {
                 settings_surf.page.release_controls(&cx).expect("release_controls");
                 assert!(settings_surf.page.body.as_ref().unwrap().controls.pressed_toggle.borrow().is_none());
                 assert!(!settings_surf.page.body.as_ref().unwrap().hover_pressed.get());
+            }
+
+            // A held slider gives at its ends while it is pulled past them, and springs back when it is let go.
+            if let Some(idx) = settings_surf.page.body.as_ref().unwrap().out.spots.iter().position(|s| s.role == Role::Slider) {
+                let raw = |s: &Surface| s.page.body.as_ref().unwrap().controls.sliders.values().map(|l| l.visual.raw_value()).fold((1.0f32, 0.0f32), |(a, b), v| (a.min(v), b.max(v)));
+                settings_surf.page.pull_slider(0.4, cx.motion.effects()).expect("nothing is held yet");
+                assert!(raw(&settings_surf).1 <= 1.0);
+                settings_surf.page.hold_slider(&cx, Place::Body(idx)).expect("hold");
+                settings_surf.page.pull_slider(0.4, cx.motion.effects()).expect("pull right");
+                assert!((raw(&settings_surf).1 - 1.4).abs() < 1e-3);
+                settings_surf.page.pull_slider(-0.3, cx.motion.effects()).expect("pull left");
+                assert!((raw(&settings_surf).0 + 0.3).abs() < 1e-3);
+                settings_surf.page.drop_slider(cx.motion.effects()).expect("drop");
+                let (least, most) = raw(&settings_surf);
+                assert!(least >= 0.0 && most <= 1.0);
+                assert!(settings_surf.page.body.as_ref().unwrap().controls.pressed_slider.borrow().is_none());
             }
 
             // P2-8: Page::inner uses ContainerVisual when blur_bridge == false and LayerVisual when true.

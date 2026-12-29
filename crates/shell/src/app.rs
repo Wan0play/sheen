@@ -875,7 +875,12 @@ impl App {
             Tick::TipHide => self.dismiss_tip(),
             Tick::Unhover => {
                 if self.soft {
-                    self.close(false);
+                    if matches!(self.grab, crate::input::Grab::None) {
+                        self.close(false);
+                    } else {
+                        // Closing lets go of whatever is pressed, and the click would be lost.
+                        self.after(Tick::Unhover, 120);
+                    }
                 }
             }
             Tick::Reveal => {

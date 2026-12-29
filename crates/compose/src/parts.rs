@@ -927,6 +927,11 @@ pub(crate) fn clamped_soft(view: f32, soft: f32) -> f32 {
     soft.clamp(0.0, view * 0.49)
 }
 
+/// Whether a caret going from `a` to `b` stays on its line. Lines are little more than a caret apart.
+fn same_line(a: Rect, b: Rect) -> bool {
+    (b.y - a.y).abs() < b.h.max(1.0) * 0.5
+}
+
 /// The gliding, organically breathing caret in a text field.
 pub struct Caret {
     pub visual: SpriteVisual,
@@ -951,8 +956,7 @@ impl Caret {
     pub fn place(&self, r: Rect) -> Result<()> {
         self.place_smooth(r, true)
     }
-    /// Place the caret at `r`. When `smooth` is `true` and moving on the same line
-    /// (`(r.y - prev.y).abs() < r.h * 1.5`), glides `Offset.X/Y` on a critically damped spring
+    /// Place the caret at `r`. When `smooth` is `true` and moving on the same line, glides `Offset.X/Y` on a critically damped spring
     /// (`omega=56.0, zeta=1.0`) instead of teleporting.
     pub fn place_smooth(&self, r: Rect, smooth: bool) -> Result<()> {
         self.place_spring(r, smooth.then_some(Spring::new(56.0, 1.0)), false)
@@ -974,7 +978,7 @@ impl Caret {
         let (tw, th) = (r.w.max(1.0).round(), r.h.max(1.0).round());
         let pos_changed = prev.is_none_or(|p| (p.x.round() - tx).abs() > 0.5 || (p.y.round() - ty).abs() > 0.5);
         if pos_changed {
-            let same_line = prev.is_some_and(|p| (r.y - p.y).abs() < r.h.max(1.0) * 1.5);
+            let same_line = prev.is_some_and(|p| same_line(p, r));
             match spring.filter(|_| same_line) {
                 Some(s) => {
                     go(&self.visual, h!("Offset.X"), None, tx, Some(s), Duration::ZERO)?;
@@ -1122,22 +1126,23 @@ pub(crate) enum OdometerAction {
     RollDown,
 }
 
-/// Pure character-slot diff for `Odometer`: unchanged slots are `Keep` (never repainted),
-/// changed ASCII digit pairs `'0'..='9'` roll up when `new > old` and down when `new < old`,
-/// and all other changes update in place.
+/// Pure character-slot diff for `Odometer`: unchanged slots are `Keep` (never repainted), changed
+/// ASCII digit pairs `'0'..='9'` roll, and all other changes update in place.
+/// The digits of one number all roll the same way, up when it grows and down when it shrinks, so
+/// `09:59` turns into `10:00` in one movement. The first digit that differs says which it is.
 pub(crate) fn odometer_diff(old: &[char], new: &[char], animate: bool) -> Vec<OdometerAction> {
+    let mut way = None;
     new.iter()
         .enumerate()
-        .map(|(i, &nc)| match old.get(i).copied() {
-            Some(oc) if oc == nc => OdometerAction::Keep,
-            Some(oc) if animate && oc.is_ascii_digit() && nc.is_ascii_digit() => {
-                if nc > oc {
-                    OdometerAction::RollUp
-                } else {
-                    OdometerAction::RollDown
-                }
+        .map(|(i, &nc)| {
+            if !(nc.is_ascii_digit() || matches!(nc, '.' | ',' | ':')) {
+                way = None;
             }
-            _ => OdometerAction::Replace,
+            match old.get(i).copied() {
+                Some(oc) if oc == nc => OdometerAction::Keep,
+                Some(oc) if animate && oc.is_ascii_digit() && nc.is_ascii_digit() => *way.get_or_insert(if nc > oc { OdometerAction::RollUp } else { OdometerAction::RollDown }),
+                _ => OdometerAction::Replace,
+            }
         })
         .collect()
 }
@@ -1520,6 +1525,25 @@ mod tests {
             vec![OdometerAction::Keep, OdometerAction::Keep, OdometerAction::Replace, OdometerAction::Keep, OdometerAction::Keep, OdometerAction::Replace]
         );
 
+        // One number moves one way, whatever its single digits do.
+        let ways = |a: &str, b: &str| -> String {
+            let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+            odometer_diff(&a, &b, true)
+                .into_iter()
+                .map(|w| match w {
+                    OdometerAction::Keep => '=',
+                    OdometerAction::Replace => 'x',
+                    OdometerAction::RollUp => '+',
+                    OdometerAction::RollDown => '-',
+                })
+                .collect()
+        };
+        assert_eq!(ways("09:59", "10:00"), "++=++");
+        assert_eq!(ways("10:00", "09:59"), "--=--");
+        assert_eq!(ways("7.9 GB", "8.1 GB"), "+=+===");
+        // Two numbers in one text each go their own way.
+        assert_eq!(ways("↓1.9M ↑3.1M", "↓2.0M ↑2.9M"), "=+=+===-=-=");
+
         // Disabled animation replaces in place with zero rolling.
         assert_eq!(odometer_diff(&old, &up, false), vec![OdometerAction::Keep, OdometerAction::Keep, OdometerAction::Keep, OdometerAction::Keep, OdometerAction::Replace]);
     }
@@ -1610,6 +1634,10 @@ mod tests {
             assert!(caret.visual.TryGetAnimationController(h!("Offset.X")).is_err(), "same-line glide should replace keyframe with SpringScalarAnimation");
             let op_ctrl_slow = caret.visual.TryGetAnimationController(h!("Opacity")).expect("slow_mo opacity ctrl");
             assert_ne!(op_ctrl, op_ctrl_slow, "slow_mo toggle/move should start fresh breathing animation");
+
+            // The very next line is another line too, or the caret would sweep back across the text after Enter.
+            assert!(same_line(r0, r1));
+            assert!(!same_line(r1, rect(12.0, 40.0, 2.0, 18.0)));
 
             // Multi-line jump snaps instead of gliding across lines.
             let r2 = rect(24.0, 64.0, 2.0, 18.0);

@@ -257,6 +257,11 @@ pub(crate) fn nav_scroll_step(burst: &mut Option<(Instant, f32, i32)>, delta: i3
     if dir == 0 {
         return 0.0;
     }
+    // A touchpad sends many small steps, and those already say how fast it is.
+    if delta.abs() < 60 {
+        *burst = None;
+        return -(delta as f32 / 120.0) * NOTCH;
+    }
     let mult = match *burst {
         Some((prev_at, prev_mult, prev_dir)) if prev_dir == dir && now.saturating_duration_since(prev_at) <= Duration::from_millis(180) => (prev_mult + 0.30).min(2.2),
         _ => 1.0,
@@ -756,6 +761,7 @@ impl App {
         self.grab = match (&spot.act, button) {
             (Act::Slide(s), Button::Left) => {
                 let thick = spot.r.h > 26.0;
+                let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hold_slider(cx, place));
                 self.slide(s, r, thick, x);
                 Grab::Slide(s.clone(), r, thick)
             }
@@ -870,7 +876,12 @@ impl App {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
             }
-            Grab::Slide(s, ..) => self.slide_end(&s),
+            Grab::Slide(s, ..) => {
+                self.slide_end(&s);
+                for s in &self.screens {
+                    s.drop_slider(self.motion);
+                }
+            }
             Grab::App(id, _, pin) => self.drop_app(n, &id, pin),
             Grab::Island(..) => {
                 self.shown.held = None;
@@ -908,7 +919,8 @@ impl App {
                 }
             }
             Grab::Slide(..) | Grab::Text(..) => {}
-            Grab::App(..) | Grab::Island(..) => {
+            Grab::App(..) => self.forget_held_app(),
+            Grab::Island(..) => {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
             }
@@ -932,11 +944,10 @@ impl App {
                 }
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
-            Grab::App(id, win, pin) => {
-                if let Some(n) = self.index(win) {
-                    self.drop_app(n, &id, pin);
-                }
-            }
+            Grab::App(id, win, pin) => match self.index(win) {
+                Some(n) => self.drop_app(n, &id, pin),
+                None => self.forget_held_app(),
+            },
             Grab::Island(..) => {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
@@ -958,6 +969,11 @@ impl App {
         self.slide_to(s, v);
         if hit_bound && !suppress_slider_bound_click(s, was_sound_fx, self.st.cfg.look.sound_fx) {
             self.play_cue(sheen_platform::sound_fx::Cue::Click);
+        }
+        // Past the end the bar stretches a little instead of standing still.
+        let past = if raw.is_finite() && !self.motion.reduced { raw - v } else { 0.0 };
+        for s in &self.screens {
+            s.pull_slider(past, self.motion);
         }
     }
     pub fn slide_to(&mut self, s: &Slide, v: f32) {
@@ -1069,6 +1085,14 @@ impl App {
             self.windows();
             self.play_cue(sheen_platform::sound_fx::Cue::Click);
         }
+    }
+    /// The drag of an app is over without a drop, because something opened or closed meanwhile. A held icon goes only
+    /// where the pointer takes it, so it would hang where it was forever.
+    fn forget_held_app(&mut self) {
+        for n in 0..self.screens.len() {
+            let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Apps), |_, s| s.page.held = None);
+        }
+        self.dirty |= topic::APPS;
     }
     fn drop_app(&mut self, n: usize, id: &str, pin_on_drop: bool) {
         let (vx, _) = self.pointer_vel.velocity(Instant::now());
@@ -2294,6 +2318,9 @@ mod tests {
         assert!((rev + NOTCH).abs() < 1e-3, "direction flip must reset momentum: {rev}");
         let stale = nav_scroll_step(&mut burst, -120, t0 + Duration::from_millis(400));
         assert!((stale - NOTCH).abs() < 1e-3, "gap > 180 ms must reset momentum: {stale}");
+        // A touchpad moves the list exactly as far as the fingers go.
+        let pad: f32 = (0..12).map(|i| nav_scroll_step(&mut burst, -10, t0 + Duration::from_millis(500 + i * 8))).sum();
+        assert!((pad - NOTCH).abs() < 1e-2, "twelve twelfths of a notch are one notch: {pad}");
 
         // Slider boundary hit: debounced per edge entry while dragging.
         let mut b = None;
