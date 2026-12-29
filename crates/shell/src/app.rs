@@ -283,6 +283,8 @@ pub struct App {
     apps_again: Vec<u64>,
     /// About updates, from one run to the next.
     memory: Memory,
+    /// Cancellation token for an in-flight quiet background auto-update (cancelled if the user interacts).
+    pub(crate) auto_update_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
     /// RAII watcher handles stopped on clean shutdown.
@@ -419,6 +421,7 @@ impl App {
             apps_at: None,
             apps_again: vec![],
             memory: store::load(&crate::update::memory_file()),
+            auto_update_cancel: None,
             pins_were: vec![],
             watchers: vec![],
             behind: HashMap::new(),
@@ -912,7 +915,7 @@ impl App {
             }
             Tick::Install => self.install_quietly(),
             Tick::Clean if self.st.update.busy() => {}
-            Tick::Clean => crate::update::clean(),
+            Tick::Clean => crate::update::clean_temp(),
             Tick::Save => self.save(),
             Tick::Restyle => self.restyle(),
             Tick::Display => self.rebuild(),
@@ -1565,13 +1568,24 @@ impl App {
                     self.dirty |= topic::UPDATE;
                 }
             }
-            Msg::Updated(Ok(())) => {
+            Msg::Updated(Ok(true)) => {
+                self.auto_update_cancel = None;
                 st.update.stage = Stage::Ready;
                 self.dirty |= topic::UPDATE;
                 self.keep_timer();
                 self.quit();
             }
+            Msg::Updated(Ok(false)) => {
+                // Quiet background update was cancelled because the user started interacting (e.g. reading release notes).
+                self.auto_update_cancel = None;
+                st.update.stage = Stage::Rest;
+                self.dirty |= topic::UPDATE;
+                if self.st.update.newer().is_some_and(|r| self.installs(r.version)) {
+                    self.after(Tick::Install, 60_000);
+                }
+            }
             Msg::Updated(Err(e)) => {
+                self.auto_update_cancel = None;
                 if self.panel() != Some(&What::Update) {
                     self.say(tr("That did not work"), &e);
                 }
@@ -2570,6 +2584,9 @@ impl App {
 
     /// Open a panel. `from`: what it belongs to; found out when not given.
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
+        if let Some(cancel) = self.auto_update_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         self.clear_tray_menu();
         self.close_menu();
         self.cancel(Tick::Unhover);
@@ -3088,9 +3105,11 @@ impl App {
         if !free {
             return self.after(Tick::Install, 20_000);
         }
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.auto_update_cancel = Some(cancel.clone());
         self.st.update.stage = Stage::Fetching(0.0);
         self.dirty |= topic::UPDATE;
-        crate::update::fetch(&self.link, r, self.run.trial);
+        crate::update::fetch(&self.link, r, self.run.trial, Some(cancel));
     }
     /// A timer goes on in the next copy.
     fn keep_timer(&self) {

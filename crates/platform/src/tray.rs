@@ -11,12 +11,8 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ};
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::Controls::{TBBUTTON, TB_BUTTONCOUNT, TB_GETBUTTON};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -418,16 +414,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct TrayData {
-    hwnd: usize,
-    uid: u32,
-    callback: u32,
-    reserved: [u32; 2],
-    hicon: usize,
-}
-
 fn is_system_tray_name(tip: &str) -> bool {
     let low = tip.trim().to_lowercase();
     low.is_empty()
@@ -446,95 +432,11 @@ fn icon_from_window(h: HWND) -> Option<Pixels> {
     }
 }
 
-fn read_toolbar_buttons(tb: HWND, out: &mut Vec<Icon>, seen_tips: &mut Vec<String>) {
-    unsafe {
-        let count = SendMessageTimeoutW(tb, TB_BUTTONCOUNT, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, None);
-        if count.0 <= 0 {
-            return;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(tb, Some(&mut pid));
-        if pid == 0 {
-            return;
-        }
-        let Ok(proc_h) = OpenProcess(PROCESS_VM_READ | PROCESS_VM_OPERATION, false, pid) else { return };
-        let remote = VirtualAllocEx(proc_h, None, size_of::<TBBUTTON>(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        if !remote.is_null() {
-            let n = (count.0 as usize).min(128);
-            for i in 0..n {
-                let mut res = 0usize;
-                let ok = SendMessageTimeoutW(tb, TB_GETBUTTON, WPARAM(i), LPARAM(remote as isize), SMTO_ABORTIFHUNG, 300, Some(&mut res));
-                if ok.0 == 0 || res == 0 {
-                    continue;
-                }
-                let mut btn = TBBUTTON::default();
-                let mut read_n = 0usize;
-                if ReadProcessMemory(proc_h, remote, &mut btn as *mut _ as _, size_of::<TBBUTTON>(), Some(&mut read_n)).is_err() || btn.dwData == 0 {
-                    continue;
-                }
-                let mut td = TrayData { hwnd: 0, uid: 0, callback: 0, reserved: [0; 2], hicon: 0 };
-                if ReadProcessMemory(proc_h, btn.dwData as *const _, &mut td as *mut _ as _, size_of::<TrayData>(), Some(&mut read_n)).is_err() {
-                    continue;
-                }
-                let owner_hwnd = td.hwnd as isize;
-                if owner_hwnd == 0 || !IsWindow(Some(hwnd(owner_hwnd))).as_bool() {
-                    continue;
-                }
-                let tip = if btn.iString > 0xFFFF {
-                    let mut buf = [0u16; 128];
-                    let _ = ReadProcessMemory(proc_h, btn.iString as *const _, buf.as_mut_ptr() as _, size_of_val(&buf), Some(&mut read_n));
-                    text(&buf)
-                } else {
-                    String::new()
-                };
-                if !tip.is_empty() {
-                    seen_tips.push(tip.to_lowercase());
-                }
-                let img = (td.hicon != 0).then(|| image::from_hicon(HICON(td.hicon as _))).flatten().or_else(|| icon_from_window(hwnd(owner_hwnd)));
-                if img.is_none() {
-                    continue;
-                }
-                out.push(Icon {
-                    hwnd: owner_hwnd,
-                    uid: td.uid,
-                    guid: 0,
-                    pin_key: pin_key_for(owner_hwnd, td.uid, 0, false),
-                    tip,
-                    image: img.map(Arc::new),
-                    hidden: (btn.fsState & windows::Win32::UI::Controls::TBSTATE_HIDDEN as u8) != 0,
-                    callback: td.callback,
-                    version: 0,
-                });
-            }
-            let _ = VirtualFreeEx(proc_h, remote, 0, MEM_RELEASE);
-        }
-        let _ = CloseHandle(proc_h);
-    }
-}
-
 fn hydrate_existing() -> Vec<Icon> {
     let mut out = Vec::new();
     let mut seen_tips = Vec::new();
     unsafe {
-        for bar in crate::taskbar::explorer_bars() {
-            if let Ok(notify) = FindWindowExW(Some(bar), None, w!("TrayNotifyWnd"), None) {
-                if let Ok(pager) = FindWindowExW(Some(notify), None, w!("SysPager"), None) {
-                    if let Ok(tb) = FindWindowExW(Some(pager), None, w!("ToolbarWindow32"), None) {
-                        read_toolbar_buttons(tb, &mut out, &mut seen_tips);
-                    }
-                }
-                if let Ok(tb) = FindWindowExW(Some(notify), None, w!("ToolbarWindow32"), None) {
-                    read_toolbar_buttons(tb, &mut out, &mut seen_tips);
-                }
-            }
-        }
-        if let Ok(overflow) = FindWindowW(w!("NotifyIconOverflowWindow"), None) {
-            if let Ok(tb) = FindWindowExW(Some(overflow), None, w!("ToolbarWindow32"), None) {
-                read_toolbar_buttons(tb, &mut out, &mut seen_tips);
-            }
-        }
-
-        // UIA + MSAA hydration fallback for Win11 XAML tray or icons without ToolbarWindow32 access.
+        // UIA + MSAA hydration for Windows 11 XAML notification area without cross-process memory injection.
         let mut roots = crate::taskbar::explorer_bars();
         if let Ok(overflow) = FindWindowW(w!("NotifyIconOverflowWindow"), None) {
             roots.push(overflow);

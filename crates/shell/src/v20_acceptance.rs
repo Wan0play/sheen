@@ -706,6 +706,14 @@ fn stage3_app_runtime_handlers_and_prior_invariants() {
             app.on_ram_trimmed(os::stats::TrimResult { trimmed_procs: 8, before_used: 12_000_000_000, after_used: 11_000_000_000, freed_bytes: 1_000_000_000 }, true);
             assert!(app.st.toast.is_none(), "auto-trim must not spam user-facing toast notifications");
             app.st.cfg.look.sound_fx = false;
+
+            // Issue #3: silent auto-update is opt-in by default, and opening release notes cancels any in-flight quiet fetch.
+            assert!(!Config::default().general.install_updates, "silent background updates must be opt-in by default");
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            app.auto_update_cancel = Some(cancel.clone());
+            app.open(What::Update, Some(mon), None);
+            assert!(cancel.load(std::sync::atomic::Ordering::SeqCst), "opening What::Update must cancel any in-flight quiet background update");
+            app.close(false);
         }
 
         app.look_around();
@@ -743,8 +751,9 @@ fn stage3_app_runtime_handlers_and_prior_invariants() {
 
 #[test]
 fn version_is_2_0_0_and_changelog_documents_release() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.5");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.6");
     let changelog = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../CHANGELOG.md")).expect("CHANGELOG.md");
+    assert!(changelog.contains("## 2.0.6"), "CHANGELOG.md must contain ## 2.0.6 section");
     assert!(changelog.contains("## 2.0.5"), "CHANGELOG.md must contain ## 2.0.5 section");
     assert!(changelog.contains("## 2.0.4"), "CHANGELOG.md must contain ## 2.0.4 section");
     assert!(changelog.contains("## 2.0.3"), "CHANGELOG.md must contain ## 2.0.3 section");

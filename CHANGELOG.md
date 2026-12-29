@@ -3,6 +3,16 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.0.6
+
+### Fixed
+
+- **Prevented Sheen from disappearing during or after updates (Issue #3):**
+  - Fixed rollback in `--handover` when antivirus quarantines or deletes the newly swapped `sheen.exe` (`restore_from_old` no longer aborts when `sheen.exe` is already missing, retries transient file locks, and falls back to copying `sheen.old.exe` back into place).
+  - Kept `sheen.old.exe` on disk as a live rollback backup instead of deleting it 40 seconds after startup, and taught the `--watch` watchdog to automatically restore `sheen.old.exe → sheen.exe`, mark the quarantined version as failed in `update.json`, and relaunch the previous working Sheen if `sheen.exe` ever vanishes while running.
+  - Cancelled in-flight quiet background updates immediately if you open the release notes or interact with Sheen, verified the staged binary still exists right before and after swapping, and made silent background installation (*Install them by itself*) opt-in by default so updates never interrupt reading release notes.
+  - Removed the legacy Windows 10 `VirtualAllocEx` / `ReadProcessMemory` Explorer-memory tray reader in favor of Windows 11 UIA/MSAA + `Shell_TrayWnd` notifications, eliminating the #1 cross-process injection import that triggered Windows Defender false-positive quarantines.
+
 ## 2.0.5
 
 ### Added

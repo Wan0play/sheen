@@ -780,3 +780,4 @@ Auto-trim threshold = Próg autooczyszczania
 Freed {} = Zwolniono {}
 Memory is already clean = Pamięć jest już czysta
 RAM trimmed = Oczyszczono RAM
+Update was blocked or removed — restored previous version = Aktualizacja została zablokowana lub usunięta — przywrócono poprzednią wersję

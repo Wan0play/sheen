@@ -12,6 +12,8 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS};
@@ -38,10 +40,94 @@ fn new(exe: &Path) -> PathBuf {
 fn old(exe: &Path) -> PathBuf {
     exe.with_extension("old.exe")
 }
-/// Once nobody needs them any more.
+/// Clean only temporary staged downloads (`sheen.new.exe`), keeping `sheen.old.exe` as a
+/// live rollback backup in case antivirus quarantines the updated binary later.
+pub fn clean_temp() {
+    let _ = std::fs::remove_file(new(&exe()));
+}
+/// Remove all updater artifacts (used during full uninstall).
 pub fn clean() {
     for f in [new(&exe()), old(&exe())] {
         let _ = std::fs::remove_file(f);
+    }
+}
+
+fn is_transient_fs_err(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn retry_rename(from: &Path, to: &Path, timeout: Duration) -> std::io::Result<()> {
+    let since = Instant::now();
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_fs_err(&e) && since.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Restore the previous working binary from `old_path` back to `exe_path`.
+/// Handles both a broken `exe_path` still on disk AND an `exe_path` that antivirus
+/// already deleted/quarantined, falling back to file copy if rename is transiently blocked.
+pub(crate) fn restore_from_old(old_path: &Path, exe_path: &Path) -> bool {
+    if !old_path.is_file() {
+        log_update_issue(&format!("restore skipped: backup missing ({})", old_path.display()));
+        return exe_path.is_file();
+    }
+    let staged = new(exe_path);
+    let _ = std::fs::remove_file(&staged);
+    if exe_path.exists() {
+        let moved = retry_rename(exe_path, &staged, Duration::from_secs(4));
+        if moved.is_err() && exe_path.exists() {
+            let _ = std::fs::remove_file(exe_path);
+        }
+    }
+    if retry_rename(old_path, exe_path, Duration::from_secs(5)).is_ok() && exe_path.is_file() {
+        let _ = std::fs::remove_file(&staged);
+        log_update_issue(&format!("restored {} from {}", exe_path.display(), old_path.display()));
+        return true;
+    }
+    // Fallback when AV or an open handle blocks renaming `old_path` directly.
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(4) {
+        if std::fs::copy(old_path, exe_path).is_ok() && exe_path.is_file() {
+            let _ = std::fs::remove_file(&staged);
+            log_update_issue(&format!("restored {} by copying {}", exe_path.display(), old_path.display()));
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    log_update_issue(&format!("failed to restore {} from {}", exe_path.display(), old_path.display()));
+    exe_path.is_file()
+}
+
+/// Watchdog recovery: if `exe_path` vanished while running (for example, quarantined by antivirus
+/// shortly after an update), restore `sheen.old.exe` -> `sheen.exe` and mark `failed_version`
+/// in `update.json` so Sheen does not auto-loop back into the quarantined version.
+pub fn recover_from_backup(exe_path: &Path, failed_version: &str) -> Option<PathBuf> {
+    recover_from_backup_at(exe_path, failed_version, &memory_file())
+}
+
+fn recover_from_backup_at(exe_path: &Path, failed_version: &str, mem_path: &Path) -> Option<PathBuf> {
+    if exe_path.is_file() {
+        return None;
+    }
+    let backup = old(exe_path);
+    if !backup.is_file() {
+        return None;
+    }
+    if restore_from_old(&backup, exe_path) {
+        let mut m: Memory = store::load(mem_path);
+        if !failed_version.is_empty() {
+            m.failed = failed_version.into();
+        }
+        let _ = store::save(mem_path, &m);
+        Some(exe_path.to_path_buf())
+    } else {
+        None
     }
 }
 
@@ -56,11 +142,22 @@ pub fn look(link: &Link) {
     });
 }
 
-/// Fetch it and put it in place. When that has worked, this program only has to end.
-pub fn fetch(link: &Link, r: Release, trial: bool) {
+/// Fetch it and put it in place. When `cancel` is set (quiet background updates),
+/// returns `Ok(false)` without touching the running binary if the user starts interacting.
+pub fn fetch(link: &Link, r: Release, trial: bool, cancel: Option<Arc<AtomicBool>>) {
     let link = link.clone();
     thread("update", move || {
-        let done = bytes(&link, &r).and_then(|b| replace(&exe(), &b, &r, trial));
+        let cancelled = || cancel.as_ref().is_some_and(|c| c.load(SeqCst));
+        if cancelled() {
+            link.send(Msg::Updated(Ok(false)));
+            return;
+        }
+        let done = bytes(&link, &r).and_then(|b| {
+            if cancelled() {
+                return Ok(false);
+            }
+            replace(&exe(), &b, &r, trial).map(|()| true)
+        });
         link.send(Msg::Updated(done));
     });
 }
@@ -177,10 +274,27 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
         let _ = std::fs::remove_file(&new);
         return Err(tr("The new version does not start on this computer").into());
     }
+    // Verify the staged binary was not quarantined by antivirus right after `--version` exited.
+    if new.metadata().map(|m| m.len()).ok() != Some(bytes.len() as u64) {
+        let _ = std::fs::remove_file(&new);
+        return Err(tr("Update was blocked or removed — restored previous version").into());
+    }
     make_room(&old, Duration::from_secs(30)).inspect_err(|_| drop(std::fs::remove_file(&new)))?;
     // Windows lets a program that is running be renamed, but not overwritten.
-    let swapped = std::fs::rename(exe, &old).and_then(|_| std::fs::rename(&new, exe).inspect_err(|_| drop(std::fs::rename(&old, exe))));
-    swapped.map_err(|e| format!("{} {e}", tr("Sheen cannot change its own file:")))?;
+    retry_rename(exe, &old, Duration::from_secs(5)).map_err(|e| {
+        let _ = std::fs::remove_file(&new);
+        format!("{} {e}", tr("Sheen cannot change its own file:"))
+    })?;
+    if let Err(e) = retry_rename(&new, exe, Duration::from_secs(5)) {
+        log_update_issue(&format!("swap new->exe failed: {e}"));
+        let _ = restore_from_old(&old, exe);
+        return Err(if !new.exists() { tr("Update was blocked or removed — restored previous version").into() } else { format!("{} {e}", tr("Sheen cannot change its own file:")) });
+    }
+    if !exe.is_file() {
+        log_update_issue("new exe disappeared immediately after swap; restoring old backup");
+        let _ = restore_from_old(&old, exe);
+        return Err(tr("Update was blocked or removed — restored previous version").into());
+    }
     let ready_name = format!("Local\\SheenReady_{}", std::process::id());
     let mut c = Command::new(&old);
     c.args(["--handover", &std::process::id().to_string(), &r.version.to_string()]);
@@ -189,8 +303,8 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
     }
     c.args(["--ready-event", &ready_name]);
     c.creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn().map(drop).map_err(|e| {
-        let _ = std::fs::rename(exe, &new);
-        let _ = std::fs::rename(&old, exe);
+        log_update_issue(&format!("handover spawn failed: {e}"));
+        let _ = restore_from_old(&old, exe);
         e.to_string()
     })
 }
@@ -293,40 +407,40 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
         child_args.push(ready_name);
     }
     let start = |a: &[String]| Command::new(&exe).args(a).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
-    let ok = start(&child_args).is_ok_and(|mut p| {
-        let child_pid = p.id();
-        let child_handle = HANDLE(p.as_raw_handle() as _);
-        if let Some(ref ev) = ready {
-            let handles = [ev.handle(), child_handle];
-            let r = unsafe { WaitForMultipleObjects(&handles, false, 20_000) };
-            if r == WAIT_OBJECT_0 || ev.wait(0) || win::host_pid() == Some(child_pid) {
-                return true;
+    let ok = exe.is_file()
+        && start(&child_args).is_ok_and(|mut p| {
+            let child_pid = p.id();
+            let child_handle = HANDLE(p.as_raw_handle() as _);
+            if let Some(ref ev) = ready {
+                let handles = [ev.handle(), child_handle];
+                let r = unsafe { WaitForMultipleObjects(&handles, false, 20_000) };
+                if r == WAIT_OBJECT_0 || ev.wait(0) || win::host_pid() == Some(child_pid) {
+                    return true;
+                }
+                if r.0 == WAIT_OBJECT_0.0 + 1 {
+                    return false;
+                }
+                let _ = p.kill();
+                let _ = p.wait();
+                false
+            } else {
+                let r = unsafe { WaitForSingleObject(child_handle, 20_000) };
+                if r == WAIT_OBJECT_0 {
+                    return false;
+                }
+                if win::host_pid() == Some(child_pid) {
+                    return true;
+                }
+                let _ = p.kill();
+                let _ = p.wait();
+                false
             }
-            if r.0 == WAIT_OBJECT_0.0 + 1 {
-                return false;
-            }
-            let _ = p.kill();
-            let _ = p.wait();
-            false
-        } else {
-            let r = unsafe { WaitForSingleObject(child_handle, 20_000) };
-            if r == WAIT_OBJECT_0 {
-                return false;
-            }
-            if win::host_pid() == Some(child_pid) {
-                return true;
-            }
-            let _ = p.kill();
-            let _ = p.wait();
-            false
-        }
-    });
+        });
     if ok {
         return;
     }
-    // Its guard may still be busy with the taskbar, so the file can be renamed but not deleted.
-    let _ = std::fs::remove_file(new(&exe));
-    if std::fs::rename(&exe, new(&exe)).and_then(|_| std::fs::rename(&me, &exe)).is_ok() {
+    // Always restore `sheen.old.exe -> sheen.exe`, even when antivirus already deleted `sheen.exe`.
+    if restore_from_old(&me, &exe) {
         let mut m: Memory = store::load(&memory_file());
         m.failed = version.into();
         let _ = store::save(&memory_file(), &m);
@@ -464,5 +578,55 @@ mod tests {
         // Permanent size mismatch surfaces concrete byte counts in diagnostic error.
         let err = fetch_verified_with_retries(&rel, |_, _, _| Ok(vec![0u8; 3]), |_| {}).unwrap_err();
         assert!(err.contains("3 / "), "expected byte counts in error: {err}");
+    }
+
+    #[test]
+    fn restore_from_old_recovers_when_exe_was_deleted_by_antivirus() {
+        let dir = std::env::temp_dir().join(format!("sheen-av-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("sheen.exe");
+        let backup = old(&exe);
+        std::fs::write(&backup, b"known-good-previous-sheen").unwrap();
+        // Simulate AV deleting `sheen.exe` during handover: `exe` no longer exists.
+        assert!(!exe.exists());
+        assert!(restore_from_old(&backup, &exe));
+        assert!(exe.is_file());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"known-good-previous-sheen");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_from_old_replaces_broken_exe_when_both_exist() {
+        let dir = std::env::temp_dir().join(format!("sheen-both-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("sheen.exe");
+        let backup = old(&exe);
+        std::fs::write(&exe, b"broken-new-sheen").unwrap();
+        std::fs::write(&backup, b"working-old-sheen").unwrap();
+        assert!(restore_from_old(&backup, &exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"working-old-sheen");
+        assert!(!new(&exe).exists(), "broken staged binary should be cleaned up");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_from_backup_restores_missing_exe_and_records_failed_version() {
+        let dir = std::env::temp_dir().join(format!("sheen-guard-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("sheen.exe");
+        let backup = old(&exe);
+        let mem = dir.join("update.json");
+        std::fs::write(&backup, b"previous-version-bytes").unwrap();
+        let restored = recover_from_backup_at(&exe, "2.0.4", &mem).expect("should restore missing exe");
+        assert_eq!(restored, exe);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"previous-version-bytes");
+        let saved: Memory = store::load(&mem);
+        assert_eq!(saved.failed, "2.0.4");
+        // Calling again when `exe` already exists is a no-op.
+        assert!(recover_from_backup_at(&exe, "2.0.4", &mem).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

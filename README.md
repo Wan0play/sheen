@@ -73,7 +73,7 @@ If the Windows taskbar ever fails to reappear after a forced termination, run `s
 
 ## Updates
 
-Sheen looks for a new version every two hours and installs it by itself, once you have been away from the PC for a minute and nothing runs full screen. It takes a few seconds, and if the new version doesn't start, the old one comes back. To decide yourself, turn off *Install them by itself* under *Settings → About*. The notes for each version are in the [changelog](CHANGELOG.md).
+Sheen looks for a new version every two hours and notifies you when one is ready, with release notes and a one-click **Update now** button. You can also opt into automatic idle updates (*Install them by itself*) under *Settings → About*. The previous copy (`sheen.old.exe`) is kept beside `sheen.exe` as an automatic rollback backup if a new version ever fails to start or gets blocked. The notes for each version are in the [changelog](CHANGELOG.md).
 
 `sheen.exe --quit` ends it and brings the taskbar back. If something ever leaves you without one, run `sheen.exe --restore`. If you also have no desktop, press Ctrl+Alt+Del, open Task Manager, choose *Run new task* and type `explorer.exe`.
 

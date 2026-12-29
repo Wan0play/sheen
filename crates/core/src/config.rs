@@ -700,7 +700,7 @@ impl Default for General {
             week_starts_monday: true,
             welcomed: false,
             updates: true,
-            install_updates: true,
+            install_updates: false,
             tips_enabled: true,
             mft_search: true,
             snippets: true,

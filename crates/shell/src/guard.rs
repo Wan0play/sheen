@@ -48,6 +48,18 @@ pub fn watch(pid: u32) {
     let second = Duration::from_secs(1);
     std::thread::sleep(second * 2);
     taskbar::settle();
+    // If the running binary vanished from disk (e.g. quarantined by antivirus shortly after an update),
+    // automatically restore `sheen.old.exe -> sheen.exe` and relaunch the previous working version.
+    if !taskbar_running() {
+        if let Ok(exe) = std::env::current_exe() {
+            if !exe.is_file() {
+                if let Some(restored) = crate::update::recover_from_backup(&exe, env!("CARGO_PKG_VERSION")) {
+                    let _ = Command::new(&restored).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
+                    return;
+                }
+            }
+        }
+    }
     // Come back after a crash, but not in circles, and not when somebody ended it on purpose.
     let (code, lived) = code;
     if (code == PANIC || code >= 0xC000_0000) && lived > 60 {
