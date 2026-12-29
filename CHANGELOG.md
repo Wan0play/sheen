@@ -3,6 +3,13 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.3.0
+
+### New
+
+- **Badges and progress on the bar.** Unread messages, a download, a copy or a render show on the icon of their app, as they do on the taskbar of Windows. The dot under the icon grows into a small bar: in your accent colour while it goes, yellow when it is paused, red when it failed. An app that is open while you update may need to be opened again once. *Settings → Bar → Badges and progress* turns it off.
+- **Recent files with a right-click.** On the bar and in Start, a right-click on an app lists the files you had open in it last, and for Explorer the folders you use most. It is the list Windows keeps anyway. *Settings → Start and search → Show recent files* turns it off everywhere.
+
 ## 2.2.0
 
 ### New
