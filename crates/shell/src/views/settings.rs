@@ -945,7 +945,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 ui.button(r.cut_right(ext_rel_w.min(r.w)), None, tr("Reload"), Kind::Normal, Act::ExtReload);
             });
             l.section(tr("Start"));
-            l.toggle(tr("Show recent files"), "", cfg.search.recent, |c| c.search.recent ^= true);
+            l.toggle(tr("Show recent files"), tr("In Start, and with a right-click on an app"), cfg.search.recent, |c| c.search.recent ^= true);
             l.toggle(tr("Show all apps"), tr("Without them only the pinned ones; search still finds everything"), cfg.search.all_apps, |c| c.search.all_apps ^= true);
             l.section(tr("Good to know"));
             l.note(tr("Type a sum to calculate it, “timer 10” to start a timer, “yt”, “gh”, “wiki” or “maps” and a few words to search there."));

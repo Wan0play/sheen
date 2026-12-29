@@ -337,6 +337,17 @@ pub struct App {
     quit: bool,
 }
 
+/// What an app had open last. A menu that grows under the pointer is worse than one without them, so they have to be there when it
+/// opens: usually that takes a few milliseconds, and if the disk is still asleep they come the next time.
+fn recents(id: &str) -> Vec<String> {
+    let id = if id == crate::apps::files::ID { sheen_core::tasks::EXPLORER.to_string() } else { id.to_string() };
+    let (tell, hear) = std::sync::mpsc::channel();
+    util::thread("recent", move || {
+        let _ = tell.send(sheen_platform::recent::of(&id, 6));
+    });
+    hear.recv_timeout(Duration::from_millis(60)).unwrap_or_default()
+}
+
 pub fn file(name: &str) -> PathBuf {
     util::data_dir().join(name)
 }
@@ -2905,6 +2916,10 @@ impl App {
         if matches!(what, What::Menu(Menu::Bar)) {
             self.st.maybe_show_tip("customize_bar", tr("Tip: choose Customize Bar to drag or add islands"));
         }
+        self.st.recents = match &what {
+            What::Menu(Menu::App(id) | Menu::StartApp(id)) if self.st.cfg.search.recent => recents(id),
+            _ => vec![],
+        };
         self.shown.menu = Some(Panel { what, monitor, from: rect(x, y, 0.0, 0.0) });
         self.dirty |= topic::VIEW;
         if !self.run.hands_off {

@@ -294,6 +294,8 @@ pub enum Act {
     // E2: Settings search & reset
     ResetSettingsPage(Page),
     ForgetHabits,
+    /// A file, in the app that had it open last.
+    OpenIn(String, String),
     JumpSetting(Page, String),
     // E3: Look presets
     ApplyLookPreset(usize),
@@ -679,6 +681,8 @@ pub struct State {
     // V2.0 Stage 2–3 state contracts
     pub snippets: sheen_core::snippets::SnippetStore,
     pub habits: sheen_core::habits::Habits,
+    /// What the app whose menu is open had open last.
+    pub recents: Vec<String>,
     pub ext_manifests: Vec<sheen_core::extensions::ExtensionManifest>,
     pub ext_widgets: Vec<sheen_core::extensions::ExtWidget>,
     pub ext_results: Vec<sheen_core::extensions::ExtItem>,
@@ -817,6 +821,7 @@ impl State {
             active_tip: None,
             snippets: Default::default(),
             habits: Default::default(),
+            recents: vec![],
             ext_manifests: vec![],
             ext_widgets: vec![],
             ext_results: vec![],

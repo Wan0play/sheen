@@ -800,3 +800,6 @@ Which apps you open, and the letters you type for them = Jakie aplikacje otwiera
 Forget it = Zapomnij
 See through Files and Task Manager = Prześwitujące Pliki i Menedżer zadań
 Windows behind them shimmer through. A still picture is calmer and asks less of the graphics card = Widać przez nie inne okna. Nieruchomy obraz jest spokojniejszy i mniej obciąża kartę graficzną
+In Start, and with a right-click on an app = W Starcie i po kliknięciu aplikacji prawym przyciskiem
+Often used = Często używane
+Recent files = Ostatnie pliki

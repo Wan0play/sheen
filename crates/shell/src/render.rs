@@ -106,6 +106,7 @@ const VIEWS: &[&str] = &[
     "power",
     "weather",
     "menu",
+    "menu-recent",
     "menu-start",
     "menu-uninstall",
     "tip",
@@ -290,6 +291,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "power" => What::Quick(Quick::Power),
         "weather" => What::Weather,
         "menu" => What::Menu(Menu::App("Notes".into())),
+        "menu-recent" => {
+            st.recents = [r"E:\Trips\Packing list.txt", r"E:\Home\Recipes.txt", r"E:\Home\Ideas for the garden.txt"].map(String::from).to_vec();
+            What::Menu(Menu::App("Notes".into()))
+        }
         "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
         "menu-uninstall" => What::Menu(Menu::Uninstall("Notes".into())),
         "tip" => What::Tip("Visual Studio Code".into()),

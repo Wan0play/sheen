@@ -24,6 +24,7 @@ pub mod pdf;
 pub mod pip;
 pub mod power;
 pub mod privacy;
+pub mod recent;
 pub mod sound_fx;
 pub mod sqlite;
 pub mod stats;
