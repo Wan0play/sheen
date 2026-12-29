@@ -148,6 +148,8 @@ pub enum Style {
     #[default]
     Springy,
     Calm,
+    Crisp,
+    Expressive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -163,56 +165,121 @@ pub enum Speed {
 pub struct Motion {
     pub style: Style,
     pub speed: Speed,
-    /// Windows' "Animation effects" is off: everything arrives at once.
+    /// Windows' "Animation effects" is off: spatial springs and decorative motion are disabled,
+    /// while pure opacity crossfades stay gentle unless `instant_reduced` is also set.
     pub reduced: bool,
+    /// When `reduced` is true, skip pure opacity crossfades as well (0 ms jump-cuts).
+    pub instant_reduced: bool,
+    /// Motion Lab QA mode: dilates all motion to 0.25x speed.
+    pub slow_mo: bool,
 }
 
 impl Motion {
     fn k(&self) -> f32 {
-        match self.speed {
+        let base = match self.speed {
             Speed::Relaxed => 0.72,
             Speed::Normal => 1.0,
             Speed::Snappy => 1.4,
+        };
+        if self.slow_mo {
+            base * 0.25
+        } else {
+            base
         }
     }
     fn spring(&self, omega: f32, zeta: f32) -> Option<Spring> {
         if self.reduced {
             return None;
         }
-        let zeta = if self.style == Style::Calm { 1.0 } else { zeta };
-        Some(Spring::new(omega * self.k(), zeta))
+        let (omega_scale, zeta) = match self.style {
+            Style::Springy => (1.0, zeta),
+            Style::Calm => (1.0, 1.0),
+            Style::Crisp => (1.35, zeta.max(0.95)),
+            Style::Expressive => (0.94, if zeta < 1.0 { (zeta * 0.78).clamp(0.42, 0.80) } else { 1.0 }),
+        };
+        Some(Spring::new(omega * omega_scale * self.k(), zeta))
     }
     fn time(&self, ms: f32) -> Duration {
         if self.reduced || !ms.is_finite() || ms <= 0.0 {
             Duration::ZERO
         } else {
-            Duration::from_secs_f32(ms / 1000.0 / self.k())
+            Duration::from_secs_f64(ms as f64 / 1000.0 / self.k() as f64)
+        }
+    }
+    fn fade_time(&self, ms: f32, reduced_ms: u64) -> Duration {
+        if self.reduced {
+            if self.instant_reduced {
+                Duration::ZERO
+            } else if self.slow_mo {
+                Duration::from_millis(reduced_ms.saturating_mul(4))
+            } else {
+                Duration::from_millis(reduced_ms)
+            }
+        } else {
+            self.time(ms)
+        }
+    }
+    /// Pure non-spatial effects (opacity, colour, glow): always critically damped (`zeta = 1.0`),
+    /// never overshoots regardless of motion style.
+    pub fn effects(&self) -> Option<Spring> {
+        if self.reduced {
+            return None;
+        }
+        Some(Spring::new(32.0 * self.k(), 1.0))
+    }
+    /// High-frequency reflex tier for 100x/day surfaces (Start, Switcher, Menu):
+    /// rapid arrival with minimal or zero overshoot across every motion style.
+    pub fn reflex(&self) -> Option<Spring> {
+        if self.reduced {
+            return None;
+        }
+        let (omega, zeta) = match self.style {
+            Style::Calm => (40.0, 1.0),
+            Style::Crisp => (44.0, 1.0),
+            Style::Springy => (40.0, 0.98),
+            Style::Expressive => (38.0, 0.96),
+        };
+        Some(Spring::new(omega * self.k(), zeta))
+    }
+    /// High-frequency reflex transition duration (~75 ms / k; 90 ms crossfade under WCAG reduced motion).
+    pub fn reflex_time(&self) -> Duration {
+        self.fade_time(75.0, 90)
+    }
+    /// Gentle opacity crossfade duration for WCAG 2.3.3 reduced motion
+    /// (120 ms when `!instant_reduced`, `Duration::ZERO` when `instant_reduced`).
+    pub fn reduced_fade(&self) -> Duration {
+        if self.instant_reduced {
+            Duration::ZERO
+        } else if self.slow_mo {
+            Duration::from_millis(480)
+        } else {
+            Duration::from_millis(120)
         }
     }
     /// The pill growing into a panel, an island opening.
     pub fn panel(&self) -> Option<Spring> {
-        self.spring(15.0, 0.78)
+        self.spring(18.0, 0.72)
     }
     /// Shrinking back never overshoots: a bounce on the way out reads as a glitch.
     pub fn retreat(&self) -> Option<Spring> {
-        self.spring(19.0, 1.0)
+        self.spring(21.0, 1.0)
     }
     /// The frame around what is chosen: there at once, without a swing, so fast keys are never ahead of it.
     pub fn ring(&self) -> Option<Spring> {
         self.spring(46.0, 1.0)
     }
-    /// Dragged things finding their place, icon magnification.
+    /// Dragged things finding their place, icon magnification, gliding pills & toggles.
     pub fn follow(&self) -> Option<Spring> {
-        self.spring(22.0, 0.82)
+        self.spring(25.0, 0.76)
     }
     pub fn content_in(&self) -> Duration {
-        self.time(150.0)
+        self.fade_time(150.0, 120)
     }
     pub fn content_out(&self) -> Duration {
-        self.time(80.0)
+        self.fade_time(80.0, 90)
     }
     pub fn popover(&self) -> Duration {
-        self.time(140.0)
+        self.fade_time(140.0, 120)
     }
     /// Light running over glass that opens.
     pub fn gleam(&self) -> Duration {
@@ -247,10 +314,10 @@ impl Motion {
     }
     /// One hop of an icon, from the ground to the ground.
     pub fn hop(&self) -> Duration {
-        if self.style == Style::Calm {
-            Duration::ZERO
-        } else {
-            self.time(520.0)
+        match self.style {
+            Style::Calm => Duration::ZERO,
+            Style::Crisp => self.time(360.0),
+            Style::Springy | Style::Expressive => self.time(520.0),
         }
     }
     /// Light spreading from a click.
@@ -259,10 +326,10 @@ impl Motion {
     }
     /// A picture on its way across the screen; not at all for those who like it calm.
     pub fn flight(&self) -> Duration {
-        if self.style == Style::Calm {
-            Duration::ZERO
-        } else {
-            self.time(560.0)
+        match self.style {
+            Style::Calm => Duration::ZERO,
+            Style::Crisp => self.time(380.0),
+            Style::Springy | Style::Expressive => self.time(560.0),
         }
     }
     /// Hover and press feedback drawn by the app itself.
@@ -324,12 +391,86 @@ mod tests {
     }
 
     #[test]
-    fn reduced_motion_is_instant() {
+    fn reduced_motion_crossfade_and_instant_modes() {
+        // Default WCAG 2.3.3 reduced motion: zero spatial motion, gentle opacity crossfades.
         let m = Motion { reduced: true, ..Default::default() };
-        assert!(m.panel().is_none() && m.content_in().is_zero());
+        assert!(!m.instant_reduced);
+        assert!(m.panel().is_none() && m.retreat().is_none() && m.ring().is_none());
+        assert!(m.follow().is_none() && m.emerge(0.5).is_none() && m.sink().is_none());
+        assert!(m.bounce().is_none() && m.swing().is_none() && m.feedback().is_none());
+        assert!(m.effects().is_none() && m.reflex().is_none());
+        assert!(m.wave(200.0).is_zero() && m.hop().is_zero() && m.bloom().is_zero());
+        assert!(m.flight().is_zero() && m.gleam().is_zero() && m.depart().is_zero());
+        assert_eq!(m.content_in(), Duration::from_millis(120));
+        assert_eq!(m.content_out(), Duration::from_millis(90));
+        assert_eq!(m.popover(), Duration::from_millis(120));
+        assert_eq!(m.reflex_time(), Duration::from_millis(90));
+        assert_eq!(m.reduced_fade(), Duration::from_millis(120));
+
         let mut a = Animated::new(0.0);
         a.go(Instant::now(), 5.0, m.panel());
         assert_eq!(a.value(Instant::now()), 5.0);
+
+        // Instant reduced motion: every spring is None and every duration is ZERO.
+        let inst = Motion { reduced: true, instant_reduced: true, ..Default::default() };
+        assert!(inst.panel().is_none() && inst.effects().is_none() && inst.reflex().is_none());
+        assert!(inst.content_in().is_zero() && inst.content_out().is_zero());
+        assert!(inst.popover().is_zero() && inst.reflex_time().is_zero() && inst.reduced_fade().is_zero());
+        assert!(inst.wave(200.0).is_zero() && inst.hop().is_zero() && inst.bloom().is_zero());
+        assert!(inst.flight().is_zero() && inst.gleam().is_zero() && inst.depart().is_zero());
+    }
+
+    #[test]
+    fn dual_track_effects_four_styles_reflex_and_slow_mo() {
+        assert_eq!(Style::default(), Style::Springy);
+        let springy = Motion { style: Style::Springy, ..Default::default() };
+        let calm = Motion { style: Style::Calm, ..Default::default() };
+        let crisp = Motion { style: Style::Crisp, ..Default::default() };
+        let expressive = Motion { style: Style::Expressive, ..Default::default() };
+
+        // Effects track is ALWAYS critically damped (zeta == 1.0, zero overshoot).
+        for m in [springy, calm, crisp, expressive] {
+            let eff = m.effects().unwrap();
+            assert_eq!(eff.zeta, 1.0);
+            assert_eq!(eff.overshoot(), 0.0);
+            assert!((eff.omega - 32.0).abs() < 1e-4);
+
+            // Reflex tier stays fast and tightly damped across every style.
+            let rx = m.reflex().unwrap();
+            assert!(rx.omega >= 35.0 && rx.omega > m.panel().unwrap().omega);
+            assert!((0.96..=1.0).contains(&rx.zeta), "{:?} reflex zeta {}", m.style, rx.zeta);
+            assert!(m.reflex_time().abs_diff(Duration::from_millis(75)) <= Duration::from_micros(10));
+
+            // Retreat, sink, ring, and feedback NEVER overshoot in any style.
+            for s in [m.retreat().unwrap(), m.sink().unwrap(), m.ring().unwrap(), m.feedback().unwrap()] {
+                assert_eq!(s.zeta, 1.0, "{:?} utility spring must stay critically damped", m.style);
+                assert_eq!(s.overshoot(), 0.0);
+            }
+        }
+
+        // Crisp: faster omega (* 1.35), magnetic damping (>= 0.95), shorter hop & flight.
+        assert!((crisp.panel().unwrap().omega - springy.panel().unwrap().omega * 1.35).abs() < 1e-3);
+        assert!(crisp.panel().unwrap().zeta >= 0.95);
+        assert!(crisp.bounce().unwrap().zeta >= 0.95);
+        assert!(!crisp.hop().is_zero() && crisp.hop() < springy.hop());
+        assert!(!crisp.flight().is_zero() && crisp.flight() < springy.flight());
+
+        // Expressive: lush elasticity (lower omega * 0.94, higher overshoot on panel/follow, clamped bounce).
+        assert!((expressive.panel().unwrap().omega - springy.panel().unwrap().omega * 0.94).abs() < 1e-3);
+        assert!(expressive.panel().unwrap().overshoot() > springy.panel().unwrap().overshoot());
+        assert!(expressive.follow().unwrap().overshoot() > springy.follow().unwrap().overshoot());
+        assert!((0.42..=0.80).contains(&expressive.bounce().unwrap().zeta));
+        assert!((0.42..=0.80).contains(&expressive.swing().unwrap().zeta));
+
+        // Slow-mo dilates speed to 0.25x (4x longer durations, 0.25x omega).
+        let slow = Motion { slow_mo: true, ..springy };
+        assert!((slow.panel().unwrap().omega - springy.panel().unwrap().omega * 0.25).abs() < 1e-4);
+        assert!((slow.effects().unwrap().omega - springy.effects().unwrap().omega * 0.25).abs() < 1e-4);
+        assert!((slow.reflex().unwrap().omega - springy.reflex().unwrap().omega * 0.25).abs() < 1e-4);
+        assert!(slow.content_in().abs_diff(Duration::from_millis(600)) <= Duration::from_micros(10));
+        assert!(slow.reflex_time().abs_diff(Duration::from_millis(300)) <= Duration::from_micros(10));
+        assert_eq!(slow.reduced_fade(), Duration::from_millis(480));
+        assert!(Motion { reduced: true, instant_reduced: true, slow_mo: true, ..Default::default() }.reduced_fade().is_zero());
     }
 
     #[test]

@@ -125,6 +125,41 @@ pub fn change(old: &Key, new: &Key) -> Change {
     }
 }
 
+fn home_tab_index(content: &str) -> Option<usize> {
+    match content {
+        "Stash" => Some(0),
+        "Todo" => Some(1),
+        "Notes" => Some(2),
+        _ => None,
+    }
+}
+
+/// Spatial transition direction between two views:
+/// `+1` when drilling deeper (`Quick::Main -> Quick::other`) or moving forward in tab order
+/// (`Page::ALL` for Settings, `Tab` order for Home), `-1` when backing out or moving backward,
+/// and `0` otherwise.
+pub fn transition_dir(old: &What, new: &What, old_key: &Key, new_key: &Key) -> i8 {
+    match (old, new) {
+        (What::Quick(Quick::Main), What::Quick(other)) if *other != Quick::Main => 1,
+        (What::Quick(other), What::Quick(Quick::Main)) if *other != Quick::Main => -1,
+        (What::Settings(a), What::Settings(b)) if a != b => {
+            let ia = Page::ALL.iter().position(|p| p == a);
+            let ib = Page::ALL.iter().position(|p| p == b);
+            match (ia, ib) {
+                (Some(a), Some(b)) if b > a => 1,
+                (Some(a), Some(b)) if b < a => -1,
+                _ => 0,
+            }
+        }
+        (What::Home, What::Home) if old_key.content != new_key.content => match (home_tab_index(&old_key.content), home_tab_index(&new_key.content)) {
+            (Some(a), Some(b)) if b > a => 1,
+            (Some(a), Some(b)) if b < a => -1,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
 pub fn key(st: &State, w: &What) -> Key {
     use sheen_core::config::Island as I;
     let (shell, content) = match w {
@@ -291,6 +326,46 @@ mod tests {
         assert_eq!(change(&key(&st, &What::Quick(Quick::Main)), &key(&st, &What::Quick(Quick::Wifi))), Change::Page);
         assert_eq!(change(&key(&st, &What::Welcome(0)), &key(&st, &What::Welcome(1))), Change::Page);
         assert_eq!(change(&home, &key(&st, &What::Settings(Page::General))), Change::Page);
+    }
+
+    #[test]
+    fn transition_dir_covers_quick_settings_home_and_neutral_pairs() {
+        let mut st = test_state();
+
+        // Quick settings hierarchy: drill in (+1), back out (-1), sibling/same (0).
+        let qm = What::Quick(Quick::Main);
+        let qw = What::Quick(Quick::Wifi);
+        let qb = What::Quick(Quick::Bluetooth);
+        assert_eq!(transition_dir(&qm, &qw, &key(&st, &qm), &key(&st, &qw)), 1);
+        assert_eq!(transition_dir(&qw, &qm, &key(&st, &qw), &key(&st, &qm)), -1);
+        assert_eq!(transition_dir(&qw, &qb, &key(&st, &qw), &key(&st, &qb)), 0);
+        assert_eq!(transition_dir(&qm, &qm, &key(&st, &qm), &key(&st, &qm)), 0);
+
+        // Settings lateral tab order along Page::ALL.
+        let sg = What::Settings(Page::General);
+        let sl = What::Settings(Page::Look);
+        let sa = What::Settings(Page::About);
+        assert_eq!(transition_dir(&sg, &sl, &key(&st, &sg), &key(&st, &sl)), 1);
+        assert_eq!(transition_dir(&sg, &sa, &key(&st, &sg), &key(&st, &sa)), 1);
+        assert_eq!(transition_dir(&sa, &sl, &key(&st, &sa), &key(&st, &sl)), -1);
+        assert_eq!(transition_dir(&sl, &sl, &key(&st, &sl), &key(&st, &sl)), 0);
+
+        // Home tab order: Stash (0) -> Todo (1) -> Notes (2).
+        st.tab = Tab::Stash;
+        let k_stash = key(&st, &What::Home);
+        st.tab = Tab::Todo;
+        let k_todo = key(&st, &What::Home);
+        st.tab = Tab::Notes;
+        let k_notes = key(&st, &What::Home);
+        assert_eq!(transition_dir(&What::Home, &What::Home, &k_stash, &k_todo), 1);
+        assert_eq!(transition_dir(&What::Home, &What::Home, &k_todo, &k_notes), 1);
+        assert_eq!(transition_dir(&What::Home, &What::Home, &k_notes, &k_stash), -1);
+        assert_eq!(transition_dir(&What::Home, &What::Home, &k_todo, &k_todo), 0);
+
+        // Unrelated transitions remain neutral (0).
+        let start = What::Start;
+        assert_eq!(transition_dir(&start, &What::Home, &key(&st, &start), &k_stash), 0);
+        assert_eq!(transition_dir(&What::Welcome(0), &What::Welcome(1), &key(&st, &What::Welcome(0)), &key(&st, &What::Welcome(1))), 0);
     }
 
     #[test]

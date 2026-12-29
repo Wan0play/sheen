@@ -238,9 +238,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_POWERBROADCAST => match w.0 as u32 {
                 PBT_APMRESUMEAUTOMATIC => push(Ev::Resumed),
                 PBT_POWERSETTINGCHANGE => {
-                    let s = &*(l.0 as *const POWERBROADCAST_SETTING);
-                    if s.PowerSetting == windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE {
-                        push(Ev::Visible(s.Data[0] != 0));
+                    if l.0 != 0 {
+                        let s = &*(l.0 as *const POWERBROADCAST_SETTING);
+                        if s.PowerSetting == windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE {
+                            push(Ev::Visible(s.Data[0] != 0));
+                        } else if s.PowerSetting == windows::Win32::System::SystemServices::GUID_POWER_SAVING_STATUS {
+                            push(Ev::Power);
+                        }
                     }
                 }
                 _ => push(Ev::Power),
@@ -304,6 +308,7 @@ pub fn host() -> Result<isize> {
         let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, HOST, &home(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None)?;
         let _ = RegisterShellHookWindow(h);
         let _ = RegisterPowerSettingNotification(h.into(), &windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+        let _ = RegisterPowerSettingNotification(h.into(), &windows::Win32::System::SystemServices::GUID_POWER_SAVING_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
         let _ = WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);
         // Another instance may run without our rights, or with more.
         let _ = ChangeWindowMessageFilterEx(h, call_message(), MSGFLT_ALLOW, None);
@@ -451,5 +456,17 @@ mod minimize_tests {
         IDS.set([0; 3]);
         assert_eq!(result.0, 0);
         assert_eq!(next(), None, "the buffer is valid only during the call");
+    }
+
+    #[test]
+    fn power_setting_change_emits_power_for_battery_saver_and_visible_for_display() {
+        while next().is_some() {}
+        let saver = POWERBROADCAST_SETTING { PowerSetting: windows::Win32::System::SystemServices::GUID_POWER_SAVING_STATUS, DataLength: 4, Data: [1] };
+        let _ = unsafe { proc(HWND::default(), WM_POWERBROADCAST, WPARAM(PBT_POWERSETTINGCHANGE as usize), LPARAM(&saver as *const _ as isize)) };
+        assert_eq!(next(), Some(Ev::Power));
+
+        let display_off = POWERBROADCAST_SETTING { PowerSetting: windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE, DataLength: 4, Data: [0] };
+        let _ = unsafe { proc(HWND::default(), WM_POWERBROADCAST, WPARAM(PBT_POWERSETTINGCHANGE as usize), LPARAM(&display_off as *const _ as isize)) };
+        assert_eq!(next(), Some(Ev::Visible(false)));
     }
 }

@@ -193,8 +193,13 @@ fn search_index() -> Vec<(Page, &'static str, &'static str, &'static str)> {
         (Page::Look, tr("UI density"), "", "density compact balanced spacious spacing"),
         (Page::Look, tr("Adaptive contrast guard"), "", "apca contrast scrim luminance readability"),
         (Page::Look, tr("Tactile sound effects"), "", "sound fx audio click tactile volume"),
-        (Page::Look, tr("Character"), "", "motion springy calm animation"),
+        (Page::Look, tr("Character"), "", "motion springy calm crisp expressive animation spokojny precyzyjny sprężysty ekspresyjny"),
         (Page::Look, tr("Speed"), "", "motion speed relaxed snappy"),
+        (Page::Look, tr("Rolling telemetry numbers"), "", "odometer digits clock stats hud telemetry rolling numbers"),
+        (Page::Look, tr("Adaptive battery & game motion"), "", "adaptive battery game motion saver gpu power"),
+        (Page::Look, tr("Liquid Glass edge refraction"), "", "liquid glass edge refraction lens gpu"),
+        (Page::Look, tr("Optical blur transitions"), "", "optical blur bridge transitions crossfade gpu"),
+        (Page::Look, tr("Instant reduced motion"), "", "instant reduced motion accessibility crossfade animations"),
         (Page::Look, tr("Colour from the album cover"), "", "album cover music tint"),
         (Page::Bar, tr("Customize Bar"), "", "customize drag add remove islands layout"),
         (Page::Bar, tr("Place on the screen"), "", "edge top bottom position"),
@@ -446,7 +451,13 @@ impl<'a, 'p: 'a> Sink<'a, 'p> for List<'_, 'a, 'p> {
         let items = items();
         let inner_w = (self.a.w - 2.0 * pad).max(0.0);
         let labels: Vec<&str> = items.iter().map(|i| i.0.as_str()).collect();
-        let w = self.ui.segments_fit_width(&labels, inner_w * 0.60);
+        let max_w = if sub.is_empty() {
+            let title_w = self.ui.p.measure(title, 13.5, 400);
+            (inner_w - title_w - 20.0).max(inner_w * 0.60).min(inner_w)
+        } else {
+            inner_w * 0.60
+        };
+        let w = self.ui.segments_fit_width(&labels, max_w);
         let r = self.card(title, sub, w);
         let q = r.inset(pad, 0.0);
         let box_h = (34.0f32).min((q.h - 4.0).max(26.0));
@@ -681,8 +692,22 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.pick(tr("UI density"), "", picks!(cfg.look.density, look.density; tr("Compact") => Density::Compact, tr("Balanced") => Density::Balanced, tr("Spacious") => Density::Spacious));
             l.toggle(tr("Adaptive contrast guard"), tr("Boosts glass contrast automatically over bright or dark backdrops"), cfg.look.adaptive_contrast, |c| c.look.adaptive_contrast ^= true);
             l.section(tr("Motion"));
-            l.pick(tr("Character"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm));
+            l.pick(
+                tr("Character"),
+                "",
+                picks!(cfg.look.style, look.style;
+                    tr("Calm") => MotionStyle::Calm,
+                    tr("Crisp") => MotionStyle::Crisp,
+                    tr("Springy") => MotionStyle::Springy,
+                    tr("Expressive") => MotionStyle::Expressive
+                ),
+            );
             l.pick(tr("Speed"), "", picks!(cfg.look.speed, look.speed; tr("Relaxed") => MotionSpeed::Relaxed, tr("Normal") => MotionSpeed::Normal, tr("Snappy") => MotionSpeed::Snappy));
+            l.toggle(tr("Rolling telemetry numbers"), tr("Animate changing digits in the clock, stats and HUD"), cfg.look.odometer, |c| c.look.odometer ^= true);
+            l.toggle(tr("Adaptive battery & game motion"), tr("Steps down heavy glass effects during games or Battery Saver"), cfg.look.adaptive_motion, |c| c.look.adaptive_motion ^= true);
+            l.toggle(tr("Liquid Glass edge refraction"), tr("Bends live backdrop along curved glass edges (uses extra GPU)"), cfg.look.liquid_refraction, |c| c.look.liquid_refraction ^= true);
+            l.toggle(tr("Optical blur transitions"), tr("Soft micro-blur when panels crossfade (uses extra GPU)"), cfg.look.blur_bridge, |c| c.look.blur_bridge ^= true);
+            l.toggle(tr("Instant reduced motion"), tr("Skip opacity crossfades when Windows animations are off"), cfg.look.instant_reduced, |c| c.look.instant_reduced ^= true);
             l.toggle(tr("Scroll long titles"), "", cfg.look.marquee, |c| c.look.marquee ^= true);
             l.toggle(tr("Colour from the album cover"), "", cfg.look.album_colour, |c| c.look.album_colour ^= true);
             if !l.st().look.animations {
@@ -1333,8 +1358,26 @@ fn short_url(u: &str) -> String {
 mod tests {
     use super::*;
 
+    static SETTINGS_I18N_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct PolishGuard(bool);
+    impl PolishGuard {
+        fn set(on: bool) -> Self {
+            let prev = sheen_core::i18n::polish();
+            sheen_core::i18n::set_polish(on);
+            Self(prev)
+        }
+    }
+    impl Drop for PolishGuard {
+        fn drop(&mut self) {
+            sheen_core::i18n::set_polish(self.0);
+        }
+    }
+
     #[test]
     fn v2_settings_pages_emit_all_expected_controls_and_fields() {
+        let _i18n_lock = SETTINGS_I18N_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pl = PolishGuard::set(false);
         std::thread::spawn(|| {
             use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
             let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
@@ -1438,6 +1481,8 @@ mod tests {
 
     #[test]
     fn all_settings_pages_have_no_overlapping_controls_or_text_bleed() {
+        let _i18n_lock = SETTINGS_I18N_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pl = PolishGuard::set(false);
         std::thread::spawn(|| {
             use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
             let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
@@ -1517,5 +1562,121 @@ mod tests {
         })
         .join()
         .expect("settings overlap regression test panicked");
+    }
+
+    #[test]
+    fn motion_settings_controls_search_and_zero_overlap() {
+        let _i18n_lock = SETTINGS_I18N_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pl = PolishGuard::set(false);
+        // Verify search_index finds all new Motion rows cleanly (both English and Polish scheme keywords).
+        for (query, expected_title) in [
+            ("refraction", "Liquid Glass edge refraction"),
+            ("blur", "Optical blur transitions"),
+            ("odometer", "Rolling telemetry numbers"),
+            ("crisp", "Character"),
+            ("expressive", "Character"),
+            ("spokojny", "Character"),
+            ("precyzyjny", "Character"),
+            ("sprężysty", "Character"),
+            ("ekspresyjny", "Character"),
+            ("battery", "Adaptive battery & game motion"),
+            ("reduced", "Instant reduced motion"),
+        ] {
+            let hits = search_settings(query);
+            assert!(
+                hits.iter().any(|(pg, title, _, _)| *pg == Page::Look && (*title == expected_title || *title == tr(expected_title))),
+                "settings search for `{query}` must find `{expected_title}` on Page::Look, got: {hits:?}"
+            );
+        }
+
+        std::thread::spawn(|| {
+            use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+            let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dispatcher queue");
+            let gfx = sheen_compose::Gfx::new().expect("gfx");
+            let ctx = Ctx { apps: 4, monitor: 1, w: 1280.0, h: 800.0 };
+
+            for polish in [false, true] {
+                let _lang = PolishGuard::set(polish);
+                let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish, accent: None };
+                let st = State::new(Default::default(), look);
+                let widths: &[f32] = if polish { &[W, 720.0] } else { &[W, 720.0, 620.0] };
+
+                for &panel_w in widths {
+                    let body_w = panel_w - NAV - 52.0;
+                    let inner_w = (body_w - 2.0 * row_pad(&st)).max(0.0);
+                    let mut out = Out::default();
+                    let mut char_widths: Vec<(String, f32)> = vec![];
+                    let mut gpu_sub_widths: Vec<(String, f32)> = vec![];
+                    gfx.offscreen(body_w.ceil() as u32, 3200, 1.0, |p| {
+                        for lbl in ["Calm", "Crisp", "Springy", "Expressive"] {
+                            let localized = tr(lbl);
+                            char_widths.push((localized.to_string(), p.measure(localized, 12.5, 600)));
+                        }
+                        for sub in ["Bends live backdrop along curved glass edges (uses extra GPU)", "Soft micro-blur when panels crossfade (uses extra GPU)"] {
+                            let localized = tr(sub);
+                            gpu_sub_widths.push((localized.to_string(), p.measure(localized, 12.0, 400)));
+                        }
+                        let mut ui = Ui::new(p, &st, ctx);
+                        body(&mut ui, Page::Look);
+                        out = ui.out;
+                    })
+                    .expect("offscreen");
+
+                    // All 4 Character schemes exist as non-overlapping radio segments inside body bounds,
+                    // AND every label fits inside its segment text box (`cell.w - 8.0`) without clipping!
+                    let chars: Vec<_> = ["Calm", "Crisp", "Springy", "Expressive"]
+                        .iter()
+                        .map(|lbl| {
+                            out.spots.iter().find(|s| s.detail == tr("Character") && s.label == tr(lbl)).unwrap_or_else(|| panic!("missing Character scheme `{lbl}` (polish={polish}) at w={panel_w}"))
+                        })
+                        .collect();
+                    assert_eq!(chars.len(), 4);
+                    for pair in chars.windows(2) {
+                        assert!(
+                            pair[0].r.right() <= pair[1].r.x + 0.5,
+                            "Character segments overlap (polish={polish}, w={panel_w}): `{}` ({:?}) vs `{}` ({:?})",
+                            pair[0].label,
+                            pair[0].r,
+                            pair[1].label,
+                            pair[1].r
+                        );
+                    }
+                    for (c, (lbl, text_w)) in chars.iter().zip(&char_widths) {
+                        assert!(c.r.x >= -0.5 && c.r.right() <= body_w + 0.5, "Character segment overflows (polish={polish}, w={panel_w}): {:?}", c.r);
+                        let avail_text_w = (c.r.w - 8.0).max(0.0);
+                        assert!(
+                            *text_w <= avail_text_w + 0.5,
+                            "Character label `{lbl}` clips (polish={polish}, w={panel_w}): measured {text_w:.1} DIP > cell text box {avail_text_w:.1} DIP (cell {:?})",
+                            c.r
+                        );
+                    }
+
+                    // At >= 720 px, both GPU subtitles fit cleanly in the toggle text column without truncating `(uses extra GPU)` / `(większe użycie GPU)`.
+                    if panel_w >= 720.0 {
+                        let toggle_text_w = (inner_w - 44.0 - 14.0).max(0.0);
+                        for (sub, sub_w) in &gpu_sub_widths {
+                            assert!(*sub_w <= toggle_text_w + 0.5, "GPU subtitle `{sub}` clips (polish={polish}, w={panel_w}): measured {sub_w:.1} DIP > available {toggle_text_w:.1} DIP");
+                        }
+                    }
+
+                    // All 5 new Motion toggles exist with safe opt-in/default states.
+                    let expected_toggles = [
+                        ("Rolling telemetry numbers", true),
+                        ("Adaptive battery & game motion", true),
+                        ("Liquid Glass edge refraction", false),
+                        ("Optical blur transitions", false),
+                        ("Instant reduced motion", false),
+                    ];
+                    for (lbl, default_on) in expected_toggles {
+                        let spot = out.spots.iter().find(|s| s.label == tr(lbl)).unwrap_or_else(|| panic!("missing toggle `{lbl}` (polish={polish}) at w={panel_w}"));
+                        assert_eq!(spot.role, Role::Toggle(default_on), "unexpected default toggle state for `{lbl}`");
+                        assert!(spot.r.x >= -0.5 && spot.r.right() <= body_w + 0.5, "toggle `{lbl}` overflows at w={panel_w}");
+                    }
+                }
+            }
+        })
+        .join()
+        .expect("motion settings test panicked");
     }
 }

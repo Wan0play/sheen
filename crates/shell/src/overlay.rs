@@ -66,6 +66,22 @@ pub fn in_the_middle(w: &What) -> bool {
     matches!(w, What::Settings(_) | What::Welcome(_) | What::Switcher | What::Shortcuts)
 }
 
+/// High-frequency 100x/day floating overlays that use the reflex spring/duration tier for crisp responsiveness.
+/// Docked panels like `Start` morph out of the pill on `motion.panel()` so glass expansion stays fluid.
+pub(crate) fn is_reflex(w: &What) -> bool {
+    matches!(w, What::Switcher | What::Menu(_))
+}
+
+/// Normalized horizontal gleam origin in `0.0..=1.0` computed from a panel's trigger rect `from`
+/// relative to its destination rect `r`.
+pub(crate) fn gleam_origin_frac(from: Rect, r: Rect) -> f32 {
+    if r.w.is_finite() && r.w > 1.0 && from.x.is_finite() && from.w.is_finite() {
+        ((from.cx() - r.x) / r.w).clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
 /// How much of the bar a screen shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -170,6 +186,11 @@ pub struct Overlay {
     shot_flight: Option<ContainerVisual>,
     /// What is being dragged out of the stash.
     held: Option<Held>,
+    /// Pointer release velocity `(vx, vy)` in physical px/sec for the next `let_go`.
+    release_vel: (f32, f32),
+    /// Opt-in GPU optical effects controlled by Settings and the Adaptive Motion Governor.
+    refraction: bool,
+    blur_bridge: bool,
     region: Vec<(i32, i32, i32, i32, i32)>,
     pub side: Side,
     /// The pill is out without the others, so it takes the middle of the screen.
@@ -234,6 +255,9 @@ impl Overlay {
             fading_drags: vec![],
             shot_flight: None,
             held: None,
+            release_vel: (0.0, 0.0),
+            refraction: false,
+            blur_bridge: false,
             region: vec![],
             side: Side::Here,
             alone: false,
@@ -301,6 +325,7 @@ impl Overlay {
             None => Backdrop::Live,
         };
         self.style = GlassStyle::new_styled(&self.gfx, backdrop, self.scale, Self::shadow(st), Self::shadow_tint(st), st.cfg.bar.edge == Edge::Top)?;
+        self.style.set_refraction(self.refraction);
         self.style.recover()?;
         for (s, c) in self.leaving.drain(..) {
             let _ = match c {
@@ -310,6 +335,7 @@ impl Overlay {
         }
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+            s.glass.set_blur_bridge(self.blur_bridge);
             s.redo(&cx, &self.style)?;
         }
         self.sync_scrim_boost(st);
@@ -347,6 +373,35 @@ impl Overlay {
         for s in self.bar.iter().map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu, &self.tip, &self.cargo].into_iter().flatten()) {
             let _ = s.glass.set_scrim_boost(boost);
         }
+    }
+
+    /// Enable or disable opt-in GPU optical effects (`liquid_refraction` and `blur_bridge`)
+    /// across this overlay's shared `GlassStyle` and every active or leaving surface.
+    pub fn set_optical_effects(&mut self, refraction: bool, blur_bridge: bool) {
+        self.refraction = refraction;
+        self.blur_bridge = blur_bridge;
+        self.style.set_refraction(refraction);
+        for s in self.bar.iter().map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu, &self.tip, &self.cargo].into_iter().flatten()).chain(self.leaving.iter().map(|(s, _)| s)) {
+            s.glass.set_blur_bridge(blur_bridge);
+        }
+    }
+
+    pub fn refraction_enabled(&self) -> bool {
+        self.refraction
+    }
+
+    #[allow(dead_code)]
+    pub fn blur_bridge_enabled(&self) -> bool {
+        self.blur_bridge
+    }
+
+    /// Re-apply the shared `GlassStyle` (e.g. after toggling edge refraction via the governor)
+    /// without tearing down layers or wallpaper brushes.
+    pub fn sync_glass_style(&mut self, st: &State) {
+        for s in self.bar.iter().map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu, &self.tip, &self.cargo].into_iter().flatten()) {
+            let _ = s.glass.style(&self.style, &st.pal);
+        }
+        self.sync_scrim_boost(st);
     }
 
     /// Returns `true` when `pt` lies inside the diagonal safe-hover corridor from `anchor` to the
@@ -450,10 +505,11 @@ impl Overlay {
                     let (_, mut s) = old.remove(k);
                     let held = shown.held.is_some_and(|h| h.0 == *i);
                     let opens = matches!(s.what, What::Island(_)) && !matches!(what, What::Island(_));
-                    // Growing swings a little, going back does not.
+                    // Growing swings a little, going back does not; high-frequency surfaces use the reflex tier.
                     let spring = match panel {
                         _ if held || unseen => None,
                         None if r.w <= s.rect.w && r.h <= s.rect.h => motion.retreat(),
+                        _ if is_reflex(&what) => motion.reflex(),
                         _ => motion.panel(),
                     };
                     s.update(&cx, &what, *r, dirty, spring)?;
@@ -472,13 +528,14 @@ impl Overlay {
                 }
                 None => {
                     let s = Surface::new(&cx, &self.style, size, &what, *r, edge)?;
+                    s.glass.set_blur_bridge(self.blur_bridge);
                     let c = Carrier::new(&self.gfx, &s.glass)?;
                     self.bars.Children()?.InsertAtTop(&c.visual)?;
                     if first || !self.side.shows(*i) {
                         c.stow()?;
                         s.glass.show()?;
                     } else {
-                        s.glass.pop_in(px(*r, self.scale).center_point(), motion.popover())?;
+                        s.glass.pop_in_opts(px(*r, self.scale).center_point(), motion.popover(), s.glass.blur_bridge())?;
                     }
                     self.carriers.push((*i, c));
                     self.bar.push((*i, s));
@@ -486,7 +543,7 @@ impl Overlay {
             }
         }
         for (i, s) in old {
-            s.glass.pop_out(motion.popover())?;
+            s.glass.pop_out_opts(motion.popover(), s.glass.blur_bridge())?;
             let c = self.carriers.iter().position(|c| c.0 == i).map(|k| self.carriers.remove(k).1);
             self.leaving.push((s, c));
         }
@@ -516,29 +573,41 @@ impl Overlay {
                 (Some(s), Some(p)) => {
                     let r = rect_of(&p);
                     let jump = matches!(p.what, What::Menu(_)) && s.what != p.what;
-                    // From one app to the next the pointer is waiting for the pictures.
-                    let quick = s.what == p.what || matches!((&s.what, &p.what), (What::Windows(_), What::Windows(_)));
-                    s.update(&cx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| quick).or(motion.panel()) })?;
+                    // From one app preview or warm tooltip to the next, glide smoothly along the ribbon.
+                    let quick = s.what == p.what || matches!((&s.what, &p.what), (What::Windows(_), What::Windows(_)) | (What::Tip(_), What::Tip(_)));
+                    let spring = if jump {
+                        None
+                    } else if is_reflex(&p.what) {
+                        motion.reflex()
+                    } else if quick {
+                        motion.follow()
+                    } else {
+                        motion.panel()
+                    };
+                    s.update(&cx, &p.what, r, dirty, spring)?;
                 }
                 (None, Some(p)) => {
                     let r = rect_of(&p);
                     let s = Surface::new(&cx, &self.style, size, &p.what, r, anchor)?;
+                    s.glass.set_blur_bridge(self.blur_bridge);
                     self.panels.Children()?.InsertAtTop(&s.glass.root)?;
                     let at = match &p.what {
                         What::Menu(_) => (p.from.x, p.from.y),
                         _ if anchor == (0.5, 0.5) => (r.cx(), r.cy()),
                         _ => (p.from.cx(), if bottom { r.bottom() } else { r.y }),
                     };
-                    let time = if p.what == What::Switcher { motion.popover().mul_f32(0.6) } else { motion.popover() };
-                    s.glass.pop_in((at.0 * self.scale, at.1 * self.scale), time)?;
+                    let time = if is_reflex(&p.what) { motion.reflex_time() } else { motion.popover() };
+                    s.glass.pop_in_opts((at.0 * self.scale, at.1 * self.scale), time, s.glass.blur_bridge())?;
                     if !matches!(p.what, What::Menu(_) | What::Tip(_) | What::Switcher) {
-                        s.glass.gleam(self.scale, motion.gleam(), time / 2)?;
+                        let origin_x_frac = gleam_origin_frac(p.from, r);
+                        s.glass.gleam_from(self.scale, origin_x_frac, motion.gleam(), time / 2)?;
                     }
                     *slot = Some(s);
                 }
                 (Some(_), None) => {
                     let s = slot.take().unwrap();
-                    s.glass.pop_out(motion.popover().mul_f32(0.8))?;
+                    let time = if is_reflex(&s.what) { motion.reflex_time() } else { motion.popover().mul_f32(0.8) };
+                    s.glass.pop_out_opts(time, s.glass.blur_bridge())?;
                     self.leaving.push((s, None));
                 }
                 (None, None) => {}
@@ -563,7 +632,8 @@ impl Overlay {
     /// and shrink the input window's `SetWindowRgn` immediately before activating another window.
     pub fn clear_sheet_mask(&mut self, st: &State, motion: Motion) {
         if let Some(s) = self.sheet.take() {
-            let _ = s.glass.pop_out(motion.popover().mul_f32(0.8));
+            let time = if is_reflex(&s.what) { motion.reflex_time() } else { motion.popover().mul_f32(0.8) };
+            let _ = s.glass.pop_out_opts(time, s.glass.blur_bridge());
             self.leaving.push((s, None));
             self.thumbs.clear();
             self.thumbs_at = None;
@@ -595,13 +665,14 @@ impl Overlay {
             (None, Some((what, r))) => {
                 // At once: it takes the place of what the pointer was on.
                 let s = Surface::new(&cx, &self.style, size, what, *r, (0.0, 0.0))?;
+                s.glass.set_blur_bridge(self.blur_bridge);
                 self.panels.Children()?.InsertAtTop(&s.glass.root)?;
                 s.glass.show()?;
                 self.cargo = Some(s);
             }
             (Some(_), None) => {
                 let s = self.cargo.take().unwrap();
-                s.glass.pop_out(motion.popover())?;
+                s.glass.pop_out_opts(motion.popover(), s.glass.blur_bridge())?;
                 self.leaving.push((s, None));
                 self.thumbs.clear();
             }
@@ -772,8 +843,18 @@ impl Overlay {
         self.bar.iter().find(|b| b.0 == i).map(|b| b.1.rect)
     }
 
+    /// Release any pressed compositor controls (`SliderVisual`/`ToggleVisual`/`PillIndicator`)
+    /// and hover press scale across all live interactive surfaces on this screen.
+    pub fn release_controls(&mut self, st: &State, motion: Motion) {
+        let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu].into_iter().flatten()) {
+            let _ = s.page.release_controls(&cx);
+        }
+    }
+
     /// The pointer is over the apps, at `x` in units of the interface, or no longer there.
     pub fn magnify(&self, x: Option<f32>, motion: Motion) {
+        let k = x.is_some() as u8 as f32;
         let _ = match x {
             Some(x) => {
                 let left = self.island(Island::Apps).map_or(0.0, |r| r.x);
@@ -781,7 +862,7 @@ impl Overlay {
             }
             None => Ok(()),
         }
-        .and_then(|_| self.lens.strength(x.is_some() as u8 as f32, motion.popover()));
+        .and_then(|_| self.lens.strength_spring(k, lens_strength_spring(k, motion)));
     }
     /// The light on the glass goes with the pointer. `at` in units of the interface.
     pub fn shine(&self, at: Option<(f32, f32)>, motion: Motion) {
@@ -884,11 +965,12 @@ impl Overlay {
         }
         let _ = self.touch.at(x * self.scale, if st.cfg.bar.edge == Edge::Bottom { self.m.h as f32 } else { 0.0 }, time);
     }
-    /// An island rises to meet the pointer.
+    /// An island rises crisply to meet the pointer.
     pub fn lift(&self, st: &State, i: Island, up: bool, motion: Motion) {
         let Some(s) = self.surface(Slot::Bar(i)).filter(|s| i != Island::Apps && (!up || matches!(s.what, What::Island(_)))) else { return };
-        let dy = if st.cfg.bar.edge == Edge::Bottom { -3.0 } else { 3.0 } * self.scale;
-        let _ = s.glass.lift(if up && !motion.reduced { dy.round() } else { 0.0 }, motion.follow());
+        let dy = if st.cfg.bar.edge == Edge::Bottom { -4.0 } else { 4.0 } * self.scale;
+        let spring = motion.follow().map(|f| sheen_motion::Spring::new(f.omega * 1.25, f.zeta));
+        let _ = s.glass.lift(if up && !motion.reduced { dy.round() } else { 0.0 }, spring);
     }
     /// Would something of this size show here, with the pointer there on the desktop?
     pub fn touches(&self, (w, h): (f32, f32), at: (i32, i32)) -> bool {
@@ -915,14 +997,26 @@ impl Overlay {
         v.at((at.0 - self.m.x) as f32, (at.1 - self.m.y) as f32)?;
         v.lean(lean, motion.swing())
     }
+    /// Store the pointer's live release velocity `(vx, vy)` in physical px/sec for the upcoming `let_go`.
+    pub fn set_release_vel(&mut self, vx: f32, vy: f32) {
+        self.release_vel = (if vx.is_finite() { vx } else { 0.0 }, if vy.is_finite() { vy } else { 0.0 });
+    }
     /// The button is up. What was held goes into the program below, or is gone at once.
     pub fn let_go(&mut self, motion: Motion, gently: bool) {
+        let (vx, vy) = std::mem::take(&mut self.release_vel);
+        self.let_go_vel(motion, gently, vx, vy);
+    }
+    /// Release a dragged stash item with explicit pointer velocity `(vx, vy)` in physical px/sec.
+    pub fn let_go_vel(&mut self, motion: Motion, gently: bool, vx: f32, vy: f32) {
         let Some(v) = self.held.take() else { return };
         let time = if gently { motion.popover() } else { Duration::ZERO };
         if !time.is_zero() {
-            let _ = v.leave(motion.retreat(), time);
+            let _ = v.leave_vel(vx, vy, motion.retreat(), time);
         }
         self.fading_drags.push((v.root, Instant::now() + time));
+    }
+    pub fn has_shot_flight(&self) -> bool {
+        self.shot_flight.is_some()
     }
     pub fn end_flight(&mut self) -> bool {
         let Some(v) = self.shot_flight.take() else { return false };
@@ -1084,6 +1178,23 @@ pub fn compute_scrim_boost(st: &State, luma: Option<f32>) -> f32 {
     (target_a - base_a).clamp(0.0, 0.90)
 }
 
+/// Computes the magnification strength spring for `Lens::strength_spring`:
+/// `None` under WCAG reduced motion (snaps cleanly), otherwise scaled by `motion.speed` & `slow_mo`
+/// via `motion.effects()`, using critically damped `zeta = 1.0` in Calm/Crisp and on exit (`k <= 0.5`).
+pub(crate) fn lens_strength_spring(k: f32, motion: Motion) -> Option<sheen_motion::Spring> {
+    let eff = motion.effects()?;
+    let scale = (eff.omega / 32.0).max(0.05);
+    Some(if k > 0.5 {
+        let zeta = match motion.style {
+            sheen_motion::Style::Calm | sheen_motion::Style::Crisp => 1.0,
+            sheen_motion::Style::Springy | sheen_motion::Style::Expressive => 0.82,
+        };
+        sheen_motion::Spring::new(42.0 * scale, zeta)
+    } else {
+        sheen_motion::Spring::new(30.0 * scale, 1.0)
+    })
+}
+
 /// Pure diagonal safe-triangle hover corridor check delegating to `sheen_shapes::geom::in_safe_triangle`.
 pub fn pointer_in_safe_corridor(pt: (f32, f32), anchor: (f32, f32), target: Rect) -> bool {
     sheen_core::geom::in_safe_triangle(pt, anchor, target)
@@ -1152,5 +1263,48 @@ mod tests {
         let anchor = (250.0, 420.0);
         assert!(pointer_in_safe_corridor((220.0, 395.0), anchor, panel));
         assert!(!pointer_in_safe_corridor((250.0, 440.0), anchor, panel));
+    }
+
+    #[test]
+    fn reflex_tier_classification_and_origin_gleam_fraction() {
+        assert!(!is_reflex(&What::Start));
+        assert!(is_reflex(&What::Switcher));
+        assert!(is_reflex(&What::Menu(Menu::Bar)));
+        assert!(!is_reflex(&What::Quick(Quick::Main)));
+        assert!(!is_reflex(&What::Home));
+        assert!(!is_reflex(&What::Welcome(0)));
+        assert!(!is_reflex(&What::Update));
+        assert!(!is_reflex(&What::Tip("Test".into())));
+
+        let panel = rect(100.0, 200.0, 400.0, 300.0);
+        assert!((gleam_origin_frac(rect(100.0, 520.0, 40.0, 30.0), panel) - 0.05).abs() < 1e-4);
+        assert!((gleam_origin_frac(rect(460.0, 520.0, 40.0, 30.0), panel) - 0.95).abs() < 1e-4);
+        assert!((gleam_origin_frac(rect(280.0, 520.0, 40.0, 30.0), panel) - 0.5).abs() < 1e-4);
+        assert_eq!(gleam_origin_frac(rect(0.0, 0.0, 10.0, 10.0), panel), 0.0);
+        assert_eq!(gleam_origin_frac(rect(900.0, 0.0, 10.0, 10.0), panel), 1.0);
+        assert_eq!(gleam_origin_frac(rect(f32::NAN, 0.0, 10.0, 10.0), panel), 0.5);
+        assert_eq!(gleam_origin_frac(rect(100.0, 0.0, 10.0, 10.0), rect(0.0, 0.0, 0.0, 0.0)), 0.5);
+    }
+
+    #[test]
+    fn lens_strength_spring_obeys_wcag_reduced_motion_style_and_slow_mo() {
+        let reduced = Motion { reduced: true, instant_reduced: false, ..Motion::default() };
+        assert_eq!(lens_strength_spring(1.0, reduced), None, "WCAG reduced motion must snap Lens strength");
+        assert_eq!(lens_strength_spring(0.0, reduced), None);
+
+        let normal = Motion::default();
+        let enter = lens_strength_spring(1.0, normal).expect("enter spring");
+        let exit = lens_strength_spring(0.0, normal).expect("exit spring");
+        assert!((enter.omega - 42.0).abs() < 1e-3 && (enter.zeta - 0.82).abs() < 1e-3);
+        assert!((exit.omega - 30.0).abs() < 1e-3 && (exit.zeta - 1.0).abs() < 1e-3);
+
+        let calm = Motion { style: sheen_motion::Style::Calm, ..Motion::default() };
+        let crisp = Motion { style: sheen_motion::Style::Crisp, ..Motion::default() };
+        assert!((lens_strength_spring(1.0, calm).unwrap().zeta - 1.0).abs() < 1e-3);
+        assert!((lens_strength_spring(1.0, crisp).unwrap().zeta - 1.0).abs() < 1e-3);
+
+        let slow = Motion { slow_mo: true, ..Motion::default() };
+        let slow_enter = lens_strength_spring(1.0, slow).expect("slow_mo enter spring");
+        assert!((slow_enter.omega - 42.0 * 0.25).abs() < 1e-3, "slow_mo must dilate Lens spring to 0.25x: {slow_enter:?}");
     }
 }

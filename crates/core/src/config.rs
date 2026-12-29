@@ -54,7 +54,7 @@ choice!(
     Glass { Live, Mixed, Wallpaper, Solid }
 );
 choice!(Theme { Dark, Light, Auto });
-choice!(MotionStyle { Springy, Calm });
+choice!(MotionStyle { Springy, Calm, Crisp, Expressive });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
 choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
@@ -554,6 +554,21 @@ pub struct Look {
     pub sound_fx: bool,
     #[serde(default = "default_sound_volume")]
     pub sound_volume: f32,
+    /// Bends live backdrop along curved glass edges (opt-in; uses extra GPU).
+    #[serde(default)]
+    pub liquid_refraction: bool,
+    /// Soft micro-blur when panels crossfade (opt-in; uses extra GPU).
+    #[serde(default)]
+    pub blur_bridge: bool,
+    /// Animate changing digits in the clock, stats and HUD (zero idle CPU).
+    #[serde(default = "yes")]
+    pub odometer: bool,
+    /// Step down heavy glass effects during games or Battery Saver.
+    #[serde(default = "yes")]
+    pub adaptive_motion: bool,
+    /// Skip opacity crossfades when Windows animations are off (default false = WCAG 2.3.3 crossfade).
+    #[serde(default)]
+    pub instant_reduced: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -738,6 +753,11 @@ impl Default for Look {
             adaptive_contrast: true,
             sound_fx: false,
             sound_volume: 0.25,
+            liquid_refraction: false,
+            blur_bridge: false,
+            odometer: true,
+            adaptive_motion: true,
+            instant_reduced: false,
         }
     }
 }
@@ -1252,6 +1272,11 @@ snap_down = "Win+Down"
         assert!(c.look.adaptive_contrast);
         assert!(!c.look.sound_fx);
         assert!((c.look.sound_volume - 0.25).abs() < 1e-6);
+        assert!(!c.look.liquid_refraction);
+        assert!(!c.look.blur_bridge);
+        assert!(c.look.odometer);
+        assert!(c.look.adaptive_motion);
+        assert!(!c.look.instant_reduced);
 
         // New Hotkeys defaults & 23 entries with zero conflicts
         assert_eq!(c.hotkeys.entries().len(), 23);
@@ -1303,5 +1328,42 @@ snap_down = "Win+Down"
         let (reloaded, w2) = Config::parse_with_warnings(&saved);
         assert!(w2.is_empty(), "v2.0 round-trip warnings: {w2:?}");
         assert_eq!(reloaded, v2);
+    }
+
+    #[test]
+    fn motion_styles_and_efficiency_look_flags_round_trip() {
+        assert_eq!(MotionStyle::default(), MotionStyle::Springy);
+        assert_eq!(MotionStyle::ALL, &[MotionStyle::Springy, MotionStyle::Calm, MotionStyle::Crisp, MotionStyle::Expressive]);
+
+        let def = Look::default();
+        assert!(!def.liquid_refraction);
+        assert!(!def.blur_bridge);
+        assert!(def.odometer);
+        assert!(def.adaptive_motion);
+        assert!(!def.instant_reduced);
+
+        for (raw, expected) in [("springy", MotionStyle::Springy), ("calm", MotionStyle::Calm), ("crisp", MotionStyle::Crisp), ("expressive", MotionStyle::Expressive)] {
+            let (cfg, warnings) = Config::parse_with_warnings(&format!("[look]\nstyle = \"{raw}\"\n"));
+            assert!(warnings.is_empty(), "{raw}: {warnings:?}");
+            assert_eq!(cfg.look.style, expected);
+            assert!(!cfg.look.liquid_refraction);
+            assert!(!cfg.look.blur_bridge);
+            assert!(cfg.look.odometer);
+            assert!(cfg.look.adaptive_motion);
+            assert!(!cfg.look.instant_reduced);
+        }
+
+        let mut c = Config::default();
+        c.look.style = MotionStyle::Expressive;
+        c.look.liquid_refraction = true;
+        c.look.blur_bridge = true;
+        c.look.odometer = false;
+        c.look.adaptive_motion = false;
+        c.look.instant_reduced = true;
+        let saved = toml::to_string_pretty(&c).unwrap();
+        assert!(saved.contains("style = \"expressive\""));
+        let (reloaded, warnings) = Config::parse_with_warnings(&saved);
+        assert!(warnings.is_empty(), "round-trip warnings: {warnings:?}");
+        assert_eq!(reloaded, c);
     }
 }

@@ -3,6 +3,7 @@ use super::topic;
 use crate::state::*;
 use crate::ui::*;
 use sheen_compose::painter::{Shared, TextOpts};
+use sheen_compose::parts::Odometer;
 use sheen_compose::Align;
 use sheen_core::agents::Phase;
 use sheen_core::color::{Color, Palette};
@@ -55,6 +56,14 @@ impl<'a, 'p> Flow<'_, 'a, 'p> {
     fn sized(&mut self, s: &str, like: &str, size: f32, weight: u16, col: Color) {
         let w = self.sh.measure_styled(s, size, weight, None, TextOpts::TABULAR).0.max(self.sh.measure_styled(like, size, weight, None, TextOpts::TABULAR).0).ceil() + 1.0;
         self.add(w, |ui, r| ui.p.text_styled(s, r, Ui::style(size, weight, col, Align::Left), TextOpts::TABULAR));
+    }
+    /// Ticking numeric readout using rolling tabular odometer digits when composited and enabled.
+    fn odometer_sized(&mut self, key: &str, s: &str, like: &str, size: f32, weight: u16, col: Color) {
+        let style = Ui::style(size, weight, col, Align::Left);
+        let static_w = self.sh.measure_styled(s, size, weight, None, TextOpts::TABULAR).0.max(self.sh.measure_styled(like, size, weight, None, TextOpts::TABULAR).0);
+        let odo_w = Odometer::measure_shared(self.sh, s, style).max(Odometer::measure_shared(self.sh, like, style));
+        let w = static_w.max(odo_w).ceil() + 2.0;
+        self.add(w, |ui, r| ui.odometer(key, s, r, style));
     }
     /// Single tabular numeric readout measured and painted with `TextOpts::TABULAR`.
     fn tabular(&mut self, s: &str, size: f32, weight: u16, col: Color) {
@@ -418,14 +427,14 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.gap(8.0);
                     f.icon(battery_glyph(b), 17.0, if b.percent <= 10 && !b.plugged { c.bad } else { c.text });
                     f.gap(3.0);
-                    f.sized(&format!("{}%", b.percent), "88%", 12.5, 400, c.dim);
+                    f.odometer_sized("bar:battery", &format!("{}%", b.percent), "88%", 12.5, 400, c.dim);
                 }
             });
             let now = sheen_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));
             chunk(f, tr("Home"), now, Act::Toggle(What::Home), &mut |f| {
                 f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
                 f.gap(7.0);
-                f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
+                f.odometer_sized("bar:clock", &st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
             });
             f.gap(6.0);
             return;
@@ -440,9 +449,9 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             let v = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 } else { 0.0 };
             gauge(f, v, g::MEMORY);
             f.gap(8.0);
-            f.sized(&percent(v), "88%", 13.0, 600, c.text);
+            f.odometer_sized("bar:mem_pct", &percent(v), "88%", 13.0, 600, c.text);
             f.gap(6.0);
-            f.sized(&bytes(s.mem_used), &bytes(s.mem_total), 12.5, 400, c.dim);
+            f.odometer_sized("bar:mem_used", &bytes(s.mem_used), &bytes(s.mem_total), 12.5, 400, c.dim);
         }
         Island::Cpu | Island::Gpu => {
             let gpu = i == Island::Gpu;
@@ -450,7 +459,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             let v = load.unwrap_or_default();
             f.icon(if gpu { g::SCREEN } else { g::CPU }, 15.0, c.dim);
             f.gap(7.0);
-            f.sized(&load.map_or_else(|| "—".into(), percent), "88%", 13.0, 600, c.text);
+            f.odometer_sized(if gpu { "bar:gpu_pct" } else { "bar:cpu_pct" }, &load.map_or_else(|| "—".into(), percent), "88%", 13.0, 600, c.text);
             f.gap(8.0);
             f.add(52.0, |ui, r| {
                 if load.is_none() {
@@ -470,22 +479,23 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     let v = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
                     gauge(f, v, g::DISK);
                     f.gap(8.0);
-                    f.tabular(&bytes(d.free), 13.0, 600, c.text);
+                    let free_str = bytes(d.free);
+                    f.odometer_sized("bar:disk_free", &free_str, &free_str, 13.0, 600, c.text);
                     f.gap(5.0);
                     f.text(tr("free"), 12.5, 400, c.dim);
                 }
                 DiskShows::Activity => {
                     gauge(f, d.busy, g::DISK);
                     f.gap(8.0);
-                    f.sized(&percent(d.busy), "88%", 13.0, 600, c.text);
+                    f.odometer_sized("bar:disk_busy", &percent(d.busy), "88%", 13.0, 600, c.text);
                 }
             }
         }
         Island::Network => {
-            for (glyph, v) in [('↓', st.stats.down), ('↑', st.stats.up)] {
+            for (key, glyph, v) in [("bar:net_down", '↓', st.stats.down), ("bar:net_up", '↑', st.stats.up)] {
                 f.text(&glyph.to_string(), 13.0, 600, c.accent);
                 f.gap(4.0);
-                f.sized(&speed(v), "88.8 MB/s", 12.5, 400, c.text);
+                f.odometer_sized(key, &speed(v), "88.8 MB/s", 12.5, 400, c.text);
                 f.gap(if glyph == '↓' { 8.0 } else { 0.0 });
             }
         }
@@ -815,7 +825,7 @@ fn pill(f: &mut Flow, st: &State) {
                 ui.p.icon(if t.focus { g::FOCUS } else { g::TIMER }, r, 11.0, c.dim);
             });
             f.gap(10.0);
-            f.sized(&countdown(left.ceil() as i64), &countdown(t.total), 15.0, 600, c.text);
+            f.odometer_sized("pill:timer", &countdown(left.ceil() as i64), &countdown(t.total), 15.0, 600, c.text);
             f.gap(8.0);
             f.text(
                 if t.paused.is_some() {
@@ -912,7 +922,7 @@ fn pill(f: &mut Flow, st: &State) {
                 ui.p.fill(rect(b.x, b.y, (b.w * v).max(if v > 0.0 { 6.0 } else { 0.0 }), b.h), 3.0, c.accent);
             });
             f.gap(12.0);
-            f.sized(&percent(v), "100%", 13.0, 600, c.text);
+            f.odometer_sized("pill:volume", &percent(v), "100%", 13.0, 600, c.text);
             f.gap(16.0);
         }
         Pill::LiveOp => {
@@ -1250,5 +1260,95 @@ mod tests {
             },
         );
         assert!(ext_w > base_w);
+    }
+
+    #[test]
+    fn bar_odometers_declare_when_composited_and_stay_static_otherwise() {
+        std::thread::spawn(|| {
+            use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+            let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dq");
+            let gfx = sheen_compose::Gfx::new().expect("gfx");
+            let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+            let mut st = State::new(Default::default(), look);
+            st.stats.cpu = 0.42;
+            st.stats.mem_used = 8 << 30;
+            st.stats.mem_total = 16 << 30;
+            st.stats.disks.push(sheen_platform::stats::Disk { letter: 'C', label: String::new(), free: 100 << 30, total: 500 << 30, busy: 0.15 });
+            st.timer = Some(Timer { total: 600, ends: std::time::Instant::now() + std::time::Duration::from_secs(300), paused: None, focus: false });
+            let ctx = Ctx { apps: 4, monitor: 1, w: 1280.0, h: 900.0 };
+
+            gfx.offscreen(640, 120, 1.0, |p| {
+                for (island, expect_key) in [
+                    (Island::Status, "bar:clock"),
+                    (Island::Pill, "pill:timer"),
+                    (Island::Cpu, "bar:cpu_pct"),
+                    (Island::Memory, "bar:mem_pct"),
+                    (Island::Disk, "bar:disk_free"),
+                    (Island::Network, "bar:net_down"),
+                ] {
+                    let sz = size(&st, p.shared(), ctx, island);
+                    p.inner(rect(0.0, 0.0, sz.0.max(1.0), sz.1.max(1.0)), |ip| {
+                        let mut static_ui = Ui::new(ip, &st, ctx);
+                        draw(&mut static_ui, island);
+                        assert!(static_ui.out.odometers.is_empty(), "{island:?} must not emit odometers when !composited");
+
+                        let mut comp_ui = Ui::new(ip, &st, ctx);
+                        comp_ui.composited = true;
+                        draw(&mut comp_ui, island);
+                        assert!(comp_ui.out.odometers.iter().any(|o| o.key == expect_key), "{island:?} missing odometer {expect_key}");
+                    });
+                }
+            })
+            .expect("offscreen");
+        })
+        .join()
+        .expect("bar odometer test panicked");
+    }
+
+    #[test]
+    fn bar_odometers_fit_exact_measure_shared_width_across_dpi_scales() {
+        std::thread::spawn(|| {
+            use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+            let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dq");
+            let gfx = sheen_compose::Gfx::new().expect("gfx");
+            let look = SystemLook { dark: true, transparency: true, animations: true, h24: false, polish: false, accent: None };
+            let mut st = State::new(Default::default(), look);
+            st.stats.cpu = 0.98;
+            st.stats.mem_used = 128 << 30;
+            st.stats.mem_total = 128 << 30;
+            st.stats.down = 125.4 * 1024.0 * 1024.0;
+            st.stats.up = 98.7 * 1024.0 * 1024.0;
+            st.stats.disks.push(sheen_platform::stats::Disk { letter: 'C', label: String::new(), free: (128.4 * 1073741824.0) as u64, total: 500 << 30, busy: 0.95 });
+            st.battery = Some(sheen_platform::power::Battery { percent: 100, plugged: false, charging: false, saver: false, minutes: Some(120) });
+            st.timer = Some(Timer { total: 5100, ends: std::time::Instant::now() + std::time::Duration::from_secs(5100), paused: None, focus: true });
+            let ctx = Ctx { apps: 4, monitor: 1, w: 1280.0, h: 900.0 };
+
+            gfx.offscreen(640, 120, 1.0, |p| {
+                for island in [Island::Status, Island::Pill, Island::Cpu, Island::Memory, Island::Disk, Island::Network] {
+                    let sz = size(&st, p.shared(), ctx, island);
+                    p.inner(rect(0.0, 0.0, sz.0.max(1.0), sz.1.max(1.0)), |ip| {
+                        let mut ui = Ui::new(ip, &st, ctx);
+                        ui.composited = true;
+                        draw(&mut ui, island);
+                        assert!(!ui.out.odometers.is_empty(), "{island:?} should emit odometer decls");
+                        for d in &ui.out.odometers {
+                            let need_dip = Odometer::measure_shared(ui.p.shared(), &d.text, d.style);
+                            assert!(d.r.w >= need_dip, "{island:?} {} rect width {} < Odometer::measure_shared {} for {:?}", d.key, d.r.w, need_dip, d.text);
+                            assert!(d.r.right() <= sz.0 + 0.5, "{island:?} {} right {} overflows island width {}", d.key, d.r.right(), sz.0);
+                            for scale in [1.0f32, 1.25, 1.5, 2.0, 2.5] {
+                                let pr = crate::surface::px(d.r, scale);
+                                let total_px = (need_dip * scale).round();
+                                assert!(total_px <= pr.w, "{island:?} {} rendered {total_px}px > allocated {}px at scale {scale} ({:?})", d.key, pr.w, d.text);
+                            }
+                        }
+                    });
+                }
+            })
+            .expect("offscreen");
+        })
+        .join()
+        .expect("bar odometer width fit test panicked");
     }
 }

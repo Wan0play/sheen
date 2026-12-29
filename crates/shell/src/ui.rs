@@ -170,6 +170,50 @@ impl PartialEq for Drawn {
     }
 }
 
+/// A compositor-driven toggle switch declaration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToggleDecl {
+    pub key: String,
+    pub r: Rect,
+    pub on: bool,
+}
+
+/// One cell inside a compositor-driven segmented control (rendered in `controls.over` above `PillIndicator`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SegmentCell {
+    pub r: Rect,
+    pub label: String,
+    pub on: bool,
+}
+
+/// A compositor-driven segmented-control active pill + label overlay declaration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SegmentDecl {
+    pub key: String,
+    pub r: Rect,
+    pub active: Rect,
+    pub radius: f32,
+    pub cells: Vec<SegmentCell>,
+}
+
+/// A compositor-driven slider bar declaration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SliderDecl {
+    pub key: String,
+    pub r: Rect,
+    pub value: f32,
+    pub glyph: Option<char>,
+}
+
+/// A compositor-driven rolling tabular odometer declaration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OdometerDecl {
+    pub key: String,
+    pub r: Rect,
+    pub text: String,
+    pub style: TextStyle,
+}
+
 /// Everything a view declares besides what it paints.
 #[derive(Default, Clone)]
 pub struct Out {
@@ -186,6 +230,14 @@ pub struct Out {
     pub marquee: Option<(Rect, String, TextStyle)>,
     /// Text fields: where the text starts, how wide it is, its size.
     pub edits: Vec<(Field, Rect, f32)>,
+    /// Compositor-animated toggle switches (populated only when `Ui::composited` is true).
+    pub toggles: Vec<ToggleDecl>,
+    /// Compositor-animated segmented-control pills (populated only when `Ui::composited` is true).
+    pub segments: Vec<SegmentDecl>,
+    /// Compositor-animated sliders (populated only when `Ui::composited` is true).
+    pub sliders: Vec<SliderDecl>,
+    /// Compositor-animated rolling tabular odometers (populated only when `Ui::composited` is true).
+    pub odometers: Vec<OdometerDecl>,
 }
 
 pub struct Ui<'a, 'p> {
@@ -194,6 +246,8 @@ pub struct Ui<'a, 'p> {
     pub c: Palette,
     pub out: Out,
     pub ctx: Ctx,
+    /// `false` for static offscreen `--render` and tests; set `true` only by compositor `Page`/`Body`.
+    pub composited: bool,
 }
 
 /// What depends on the screen the view is on.
@@ -216,7 +270,20 @@ pub enum Kind {
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
         p.set_dark_glass(st.pal.dark);
-        Ui { p, st, c: st.pal, out: Out::default(), ctx }
+        Ui { p, st, c: st.pal, out: Out::default(), ctx, composited: false }
+    }
+    #[inline]
+    fn composited_controls(&self) -> bool {
+        self.composited && !(self.st.cfg.look.instant_reduced && !self.st.look.animations)
+    }
+    /// Renders ticking numeric text with compositor rolling tabular digits when composited and enabled;
+    /// falls back to static `TextOpts::TABULAR` painting for `--render` or when odometer is disabled.
+    pub fn odometer(&mut self, key: &str, text: &str, r: Rect, style: TextStyle) {
+        if self.composited && self.st.cfg.look.odometer {
+            self.out.odometers.push(OdometerDecl { key: key.to_string(), r, text: text.to_string(), style });
+        } else {
+            self.p.text_styled(text, r, style, TextOpts::TABULAR);
+        }
     }
     #[inline]
     pub fn read(&self, topic_mask: u64) {
@@ -324,11 +391,23 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// The whole row is interactive. Padding positions only the switch itself.
     pub fn toggle(&mut self, r: Rect, pad: f32, radius: f32, on: bool, label: &str, act: Act) {
-        self.draw_toggle(r, pad, on);
+        self.toggle_keyed(label, r, pad, radius, on, label, act);
+    }
+    /// Like [`Ui::toggle`], with an explicit stable `key` so dynamic display/screen-reader labels
+    /// (e.g. `"Mute mic"` ↔ `"Mic muted"`) keep the same `ToggleVisual` identity across clicks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn toggle_keyed(&mut self, key: &str, r: Rect, pad: f32, radius: f32, on: bool, label: &str, act: Act) {
+        let t = rect(r.right() - pad - 42.0, r.cy() - 12.0, 42.0, 24.0);
+        if self.composited_controls() {
+            let prefix = format!("t:{key}#");
+            let dup = self.out.toggles.iter().filter(|d| d.key.starts_with(&prefix)).count();
+            self.out.toggles.push(ToggleDecl { key: format!("{prefix}{dup}"), r: t, on });
+        } else {
+            self.draw_toggle_at(t, on);
+        }
         self.spot(r, label, radius, act).role = Role::Toggle(on);
     }
-    fn draw_toggle(&self, r: Rect, pad: f32, on: bool) {
-        let t = rect(r.right() - pad - 42.0, r.cy() - 12.0, 42.0, 24.0);
+    fn draw_toggle_at(&self, t: Rect, on: bool) {
         self.p.fill(t, 12.0, if on { self.c.accent } else { self.c.track });
         let x = if on { t.right() - 12.0 } else { t.x + 12.0 };
         self.p.circle(x, t.cy(), 8.5, if on { self.c.on_accent } else { self.c.dim });
@@ -337,11 +416,17 @@ impl<'a, 'p> Ui<'a, 'p> {
     pub fn slider(&mut self, r: Rect, value: f32, glyph: Option<char>, label: &str, slide: Slide) {
         let v = value.clamp(0.0, 1.0);
         let q = r.h / 2.0;
-        self.p.fill(r, q, self.c.track);
-        let fill = rect(r.x, r.y, (r.h + (r.w - r.h) * v).max(r.h), r.h);
-        self.p.fill(fill, q, self.c.accent);
-        if let Some(gl) = glyph {
-            self.p.icon(gl, rect(r.x, r.y, r.h, r.h), (r.h * 0.44).min(17.0), self.c.on_accent);
+        if self.composited_controls() {
+            let prefix = format!("sl:{slide:?}#");
+            let dup = self.out.sliders.iter().filter(|d| d.key.starts_with(&prefix)).count();
+            self.out.sliders.push(SliderDecl { key: format!("{prefix}{dup}"), r, value: v, glyph });
+        } else {
+            self.p.fill(r, q, self.c.track);
+            let fill = rect(r.x, r.y, (r.h + (r.w - r.h) * v).max(r.h), r.h);
+            self.p.fill(fill, q, self.c.accent);
+            if let Some(gl) = glyph {
+                self.p.icon(gl, rect(r.x, r.y, r.h, r.h), (r.h * 0.44).min(17.0), self.c.on_accent);
+            }
         }
         let s = self.spot(r, label, q, Act::Slide(slide));
         s.role = Role::Slider;
@@ -408,15 +493,40 @@ impl<'a, 'p> Ui<'a, 'p> {
                 })
                 .collect()
         };
+        let use_pill = self.composited_controls() && items.iter().any(|(_, on, _)| *on);
+        let mut active_decl: Option<(Rect, f32)> = None;
+        let mut seg_cells: Vec<SegmentCell> = if use_pill { Vec::with_capacity(n) } else { Vec::new() };
         for ((label, on, act), cell) in items.iter().zip(cells) {
             let inner_rad = cell.concentric(outer, 3.0);
-            if *on {
-                self.p.fill(cell, inner_rad, self.c.raised);
-                self.top_sheen(cell, inner_rad);
+            if use_pill {
+                if *on {
+                    active_decl = Some((cell, inner_rad));
+                }
+                seg_cells.push(SegmentCell { r: cell, label: label.clone(), on: *on });
+            } else {
+                if *on {
+                    self.p.fill(cell, inner_rad, self.c.raised);
+                    self.top_sheen(cell, inner_rad);
+                }
+                self.center(label, cell.inset(4.0, 0.0), 12.5, if *on { 600 } else { 400 }, if *on { self.c.text } else { self.c.dim });
             }
-            self.center(label, cell.inset(4.0, 0.0), 12.5, if *on { 600 } else { 400 }, if *on { self.c.text } else { self.c.dim });
             let s = self.spot(cell, label, inner_rad, act.clone());
             s.role = Role::Radio(*on);
+        }
+        if let Some((active, radius)) = active_decl {
+            let mut base = String::from("seg:");
+            for (i, (label, _, _)) in items.iter().enumerate() {
+                if i > 0 {
+                    base.push('|');
+                }
+                let stripped: String = label.chars().filter(|c| !c.is_ascii_digit()).collect();
+                for ch in stripped.trim_end().chars().take(12) {
+                    base.push(ch);
+                }
+            }
+            let prefix = format!("{base}#");
+            let dup = self.out.segments.iter().filter(|d| d.key.starts_with(&prefix)).count();
+            self.out.segments.push(SegmentDecl { key: format!("{prefix}{dup}"), r, active, radius, cells: seg_cells });
         }
     }
     pub fn field(&mut self, r: Rect, f: Field, placeholder: &str, glyph: Option<char>, size: f32) {
@@ -631,5 +741,116 @@ mod tests {
         })
         .join()
         .expect("ui segments test panicked");
+    }
+
+    #[test]
+    fn non_composited_static_rendering_safety_and_composited_decls() {
+        std::thread::spawn(|| {
+            use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+            let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dq");
+            let gfx = sheen_compose::Gfx::new().expect("gfx");
+            let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+            let mut st = State::new(Default::default(), look);
+            let ctx = Ctx { apps: 4, monitor: 1, w: 1280.0, h: 800.0 };
+            let seg_items = vec![("Calm".into(), true, Act::None), ("Crisp".into(), false, Act::None)];
+
+            // 1. Default Ui::new has composited == false (matches --render static path):
+            //    must paint static pixels and emit ZERO compositor control/odometer decls.
+            let static_px = gfx
+                .offscreen(360, 220, 1.0, |p| {
+                    let mut ui = Ui::new(p, &st, ctx);
+                    assert!(!ui.composited);
+                    ui.toggle(rect(10.0, 10.0, 300.0, 36.0), 8.0, 12.0, true, "Sample toggle", Act::None);
+                    ui.segments(rect(10.0, 56.0, 200.0, 34.0), &seg_items);
+                    ui.slider(rect(10.0, 102.0, 260.0, 36.0), 0.6, Some(g::SUN), "Brightness", Slide::Volume);
+                    ui.odometer("bar:clock", "14:32", rect(10.0, 152.0, 80.0, 24.0), Ui::style(14.0, 600, ui.c.text, Align::Left));
+                    assert!(ui.out.toggles.is_empty());
+                    assert!(ui.out.segments.is_empty());
+                    assert!(ui.out.sliders.is_empty());
+                    assert!(ui.out.odometers.is_empty());
+                })
+                .expect("static offscreen");
+            assert!(static_px.as_chunks::<4>().0.iter().any(|c| c[3] > 0), "static render must paint pixels");
+
+            // 2. When composited == true (Page/Body path), decls are emitted with unique stable keys.
+            gfx.offscreen(360, 220, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                ui.composited = true;
+                ui.toggle(rect(10.0, 10.0, 300.0, 36.0), 8.0, 12.0, true, "Dup", Act::None);
+                ui.toggle(rect(10.0, 50.0, 300.0, 36.0), 8.0, 12.0, false, "Dup", Act::None);
+                ui.segments(rect(10.0, 96.0, 200.0, 34.0), &seg_items);
+                ui.slider(rect(10.0, 138.0, 260.0, 36.0), 0.6, Some(g::SUN), "Brightness", Slide::Volume);
+                ui.odometer("bar:clock", "14:32", rect(10.0, 182.0, 80.0, 24.0), Ui::style(14.0, 600, ui.c.text, Align::Left));
+                assert_eq!(ui.out.toggles.len(), 2);
+                assert_ne!(ui.out.toggles[0].key, ui.out.toggles[1].key);
+                assert_eq!(ui.out.segments.len(), 1);
+                assert_eq!(ui.out.segments[0].r, rect(10.0, 96.0, 200.0, 34.0));
+                assert_eq!(ui.out.segments[0].cells.len(), 2);
+                assert_eq!(ui.out.segments[0].cells[0].label, "Calm");
+                assert!(ui.out.segments[0].cells[0].on);
+                assert!(!ui.out.segments[0].cells[1].on);
+                assert_eq!(ui.out.sliders.len(), 1);
+                assert_eq!(ui.out.sliders[0].glyph, Some(g::SUN));
+                assert_eq!(ui.out.odometers.len(), 1);
+                assert_eq!(ui.out.odometers[0].text, "14:32");
+
+                // Badge-stripped segment keys stay identical across badge count 0 <-> >0, and
+                // toggle_keyed keeps identity stable across dynamic labels.
+                let tabs_zero = vec![("Stash".into(), true, Act::None), ("To do".into(), false, Act::None), ("Notifications".into(), false, Act::None)];
+                let tabs_badge = vec![("Stash".into(), false, Act::None), ("To do  3".into(), true, Act::None), ("Notifications  12".into(), false, Act::None)];
+                let mut ui_a = Ui::new(ui.p, &st, ctx);
+                ui_a.composited = true;
+                ui_a.segments(rect(10.0, 96.0, 280.0, 34.0), &tabs_zero);
+                ui_a.toggle_keyed("mic", rect(10.0, 10.0, 300.0, 36.0), 8.0, 12.0, false, "Mute mic", Act::None);
+                let key_a = ui_a.out.segments[0].key.clone();
+                let tkey_a = ui_a.out.toggles[0].key.clone();
+
+                let mut ui_b = Ui::new(ui_a.p, &st, ctx);
+                ui_b.composited = true;
+                ui_b.segments(rect(10.0, 96.0, 280.0, 34.0), &tabs_badge);
+                ui_b.toggle_keyed("mic", rect(10.0, 10.0, 300.0, 36.0), 8.0, 12.0, true, "Mic muted", Act::None);
+                assert_eq!(key_a, ui_b.out.segments[0].key, "badge count 0 <-> >0 must not change SegmentDecl key");
+                assert_eq!(tkey_a, ui_b.out.toggles[0].key, "toggle_keyed must keep stable key across label change");
+            })
+            .expect("composited offscreen");
+
+            // 3. instant_reduced == true with Windows animations ON still keeps composited controls active;
+            //    odometer == false still disables odometer decls.
+            st.cfg.look.instant_reduced = true;
+            st.cfg.look.odometer = false;
+            st.look.animations = true;
+            gfx.offscreen(360, 220, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                ui.composited = true;
+                ui.toggle(rect(10.0, 10.0, 300.0, 36.0), 8.0, 12.0, true, "Sample toggle", Act::None);
+                ui.segments(rect(10.0, 56.0, 200.0, 34.0), &seg_items);
+                ui.slider(rect(10.0, 102.0, 260.0, 36.0), 0.6, Some(g::SUN), "Brightness", Slide::Volume);
+                ui.odometer("bar:clock", "14:32", rect(10.0, 152.0, 80.0, 24.0), Ui::style(14.0, 600, ui.c.text, Align::Left));
+                assert_eq!(ui.out.toggles.len(), 1, "instant_reduced must not disable composited toggles when animations=true");
+                assert_eq!(ui.out.segments.len(), 1, "instant_reduced must not disable composited segments when animations=true");
+                assert_eq!(ui.out.sliders.len(), 1, "instant_reduced must not disable composited sliders when animations=true");
+                assert!(ui.out.odometers.is_empty());
+            })
+            .expect("instant reduced with animations=true offscreen");
+
+            // 4. instant_reduced == true with Windows animations OFF disables composited control decls.
+            st.look.animations = false;
+            gfx.offscreen(360, 220, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                ui.composited = true;
+                ui.toggle(rect(10.0, 10.0, 300.0, 36.0), 8.0, 12.0, true, "Sample toggle", Act::None);
+                ui.segments(rect(10.0, 56.0, 200.0, 34.0), &seg_items);
+                ui.slider(rect(10.0, 102.0, 260.0, 36.0), 0.6, Some(g::SUN), "Brightness", Slide::Volume);
+                ui.odometer("bar:clock", "14:32", rect(10.0, 152.0, 80.0, 24.0), Ui::style(14.0, 600, ui.c.text, Align::Left));
+                assert!(ui.out.toggles.is_empty(), "instant_reduced with animations=false must disable composited toggles");
+                assert!(ui.out.segments.is_empty(), "instant_reduced with animations=false must disable composited segments");
+                assert!(ui.out.sliders.is_empty(), "instant_reduced with animations=false must disable composited sliders");
+                assert!(ui.out.odometers.is_empty());
+            })
+            .expect("instant reduced with animations=false offscreen");
+        })
+        .join()
+        .expect("composited ui test panicked");
     }
 }

@@ -4,21 +4,25 @@
 //! WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP` and
 //! DirectComposition live glass (`sheen-compose`). Never injects DLLs or hooks any process.
 use sheen_compose::painter::{Align, Painter, Shared, TextOpts, TextStyle};
-use sheen_compose::parts::Lens;
+use sheen_compose::parts::{Lens, Odometer};
 use sheen_compose::{Backdrop, Gfx, Glass, GlassStyle, Layer, Shape};
 use sheen_core::color::{Color, Palette};
 use sheen_core::config::{HudCfg, HudCorner};
 use sheen_core::{rect, Rect};
+use sheen_motion::{Motion, Spring, Style};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::OnceLock;
+use std::time::Instant;
 use windows::core::{w, Error, Interface, Result, BOOL, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::UI::Composition::ContainerVisual;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
-use windows_numerics::Vector3;
+use windows_numerics::Vector2;
 
 const HUD_CLASS: PCWSTR = w!("SheenPerfHud");
 const HUD_MARGIN: f32 = 16.0;
@@ -192,16 +196,25 @@ fn measure_segments(sh: &Shared, segs: &[Segment]) -> f32 {
     w.ceil()
 }
 
+fn hud_text_width(sh: &Shared, text: &str, template: Option<&str>, size: f32, weight: u16) -> f32 {
+    let style = TextStyle { size, weight, align: Align::Left, color: Color::WHITE, wrap: false };
+    let mut w = sh.measure_styled(text, size, weight, None, TextOpts::TABULAR).0.max(Odometer::measure_shared(sh, text, style));
+    if let Some(tpl) = template {
+        w = w.max(sh.measure_styled(tpl, size, weight, None, TextOpts::TABULAR).0).max(Odometer::measure_shared(sh, tpl, style));
+    }
+    w.ceil() + 1.0
+}
+
 fn segment_width(sh: &Shared, seg: &Segment) -> f32 {
     match seg {
         Segment::Metric { label, value, template, .. } => {
             let lw = sh.measure_styled(label, 10.5, 600, None, TextOpts::TABULAR).0.ceil();
-            let vw = sh.measure_styled(value, 12.0, 600, None, TextOpts::TABULAR).0.max(sh.measure_styled(template, 12.0, 600, None, TextOpts::TABULAR).0).ceil();
-            lw + 4.0 + vw + 1.0
+            let vw = hud_text_width(sh, value, Some(template), 12.0, 600);
+            lw + 4.0 + vw
         }
-        Segment::Net { text, template } => sh.measure_styled(text, 11.5, 500, None, TextOpts::TABULAR).0.max(sh.measure_styled(template, 11.5, 500, None, TextOpts::TABULAR).0).ceil() + 1.0,
+        Segment::Net { text, template } => hud_text_width(sh, text, Some(template), 11.5, 500),
         Segment::MicMuted => 20.0,
-        Segment::Clock(s) => sh.measure_styled(s, 12.0, 600, None, TextOpts::TABULAR).0.ceil() + 1.0,
+        Segment::Clock(s) => hud_text_width(sh, s, None, 12.0, 600),
     }
 }
 
@@ -225,7 +238,12 @@ fn smoked_palette(pal: Palette) -> Palette {
     p
 }
 
+#[cfg(test)]
 fn paint_hud(p: &mut Painter, pal: &Palette, segs: &[Segment]) {
+    paint_hud_inner(p, pal, segs, false);
+}
+
+fn paint_hud_inner(p: &mut Painter, pal: &Palette, segs: &[Segment], skip_values: bool) {
     p.set_dark_glass(pal.dark);
     let h = p.size.1;
     let mut x = HUD_PAD_X;
@@ -239,15 +257,19 @@ fn paint_hud(p: &mut Painter, pal: &Palette, segs: &[Segment]) {
         match seg {
             Segment::Metric { label, value, template, load } => {
                 let lw = sh.measure_styled(label, 10.5, 600, None, TextOpts::TABULAR).0.ceil();
-                let vw = sh.measure_styled(value, 12.0, 600, None, TextOpts::TABULAR).0.max(sh.measure_styled(template, 12.0, 600, None, TextOpts::TABULAR).0).ceil() + 1.0;
+                let vw = hud_text_width(sh, value, Some(template), 12.0, 600);
                 p.text_styled(label, rect(x, 0.0, lw + 1.0, h), TextStyle { size: 10.5, weight: 600, align: Align::Left, color: pal.dim, wrap: false }, TextOpts::TABULAR);
                 x += lw + 4.0;
-                p.text_styled(value, rect(x, 0.0, vw, h), TextStyle { size: 12.0, weight: 600, align: Align::Right, color: load_color(pal, *load), wrap: false }, TextOpts::TABULAR);
+                if !skip_values {
+                    p.text_styled(value, rect(x, 0.0, vw, h), TextStyle { size: 12.0, weight: 600, align: Align::Right, color: load_color(pal, *load), wrap: false }, TextOpts::TABULAR);
+                }
                 x += vw;
             }
             Segment::Net { text, template } => {
-                let w = sh.measure_styled(text, 11.5, 500, None, TextOpts::TABULAR).0.max(sh.measure_styled(template, 11.5, 500, None, TextOpts::TABULAR).0).ceil() + 1.0;
-                p.text_styled(text, rect(x, 0.0, w, h), TextStyle { size: 11.5, weight: 500, align: Align::Left, color: pal.text, wrap: false }, TextOpts::TABULAR);
+                let w = hud_text_width(sh, text, Some(template), 11.5, 500);
+                if !skip_values {
+                    p.text_styled(text, rect(x, 0.0, w, h), TextStyle { size: 11.5, weight: 500, align: Align::Left, color: pal.text, wrap: false }, TextOpts::TABULAR);
+                }
                 x += w;
             }
             Segment::MicMuted => {
@@ -258,12 +280,59 @@ fn paint_hud(p: &mut Painter, pal: &Palette, segs: &[Segment]) {
                 x += 20.0;
             }
             Segment::Clock(s) => {
-                let w = sh.measure_styled(s, 12.0, 600, None, TextOpts::TABULAR).0.ceil() + 1.0;
-                p.text_styled(s, rect(x, 0.0, w, h), TextStyle { size: 12.0, weight: 600, align: Align::Left, color: pal.text, wrap: false }, TextOpts::TABULAR);
+                let w = hud_text_width(sh, s, None, 12.0, 600);
+                if !skip_values {
+                    p.text_styled(s, rect(x, 0.0, w, h), TextStyle { size: 12.0, weight: 600, align: Align::Left, color: pal.text, wrap: false }, TextOpts::TABULAR);
+                }
                 x += w;
             }
         }
     }
+}
+
+struct HudOdoSlot {
+    key: &'static str,
+    r: Rect,
+    text: String,
+    style: TextStyle,
+}
+
+fn hud_odometer_slots(sh: &Shared, pal: &Palette, segs: &[Segment], h: f32) -> Vec<HudOdoSlot> {
+    let mut out = Vec::with_capacity(segs.len());
+    let mut x = HUD_PAD_X;
+    for (idx, seg) in segs.iter().enumerate() {
+        if idx > 0 {
+            x += HUD_DIV_GAP * 2.0 + 1.0;
+        }
+        match seg {
+            Segment::Metric { label, value, template, load } => {
+                let lw = sh.measure_styled(label, 10.5, 600, None, TextOpts::TABULAR).0.ceil();
+                let vw = hud_text_width(sh, value, Some(template), 12.0, 600);
+                x += lw + 4.0;
+                out.push(HudOdoSlot {
+                    key: label,
+                    r: rect(x, 0.0, vw, h),
+                    text: value.clone(),
+                    style: TextStyle { size: 12.0, weight: 600, align: Align::Right, color: load_color(pal, *load), wrap: false },
+                });
+                x += vw;
+            }
+            Segment::Net { text, template } => {
+                let w = hud_text_width(sh, text, Some(template), 11.5, 500);
+                out.push(HudOdoSlot { key: "NET", r: rect(x, 0.0, w, h), text: text.clone(), style: TextStyle { size: 11.5, weight: 500, align: Align::Left, color: pal.text, wrap: false } });
+                x += w;
+            }
+            Segment::MicMuted => {
+                x += 20.0;
+            }
+            Segment::Clock(s) => {
+                let w = hud_text_width(sh, s, None, 12.0, 600);
+                out.push(HudOdoSlot { key: "CLK", r: rect(x, 0.0, w, h), text: s.clone(), style: TextStyle { size: 12.0, weight: 600, align: Align::Left, color: pal.text, wrap: false } });
+                x += w;
+            }
+        }
+    }
+    out
 }
 
 unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -306,8 +375,54 @@ impl Drop for OwnedHwnd {
     }
 }
 
+const HUD_SHAPE_SPRING: Spring = Spring::new(26.0, 0.92);
+
+fn hud_odometer_spring(motion: Motion) -> Option<Spring> {
+    let eff = motion.effects()?;
+    let k = (eff.omega / 32.0).clamp(0.1, 4.0);
+    let zeta = match motion.style {
+        Style::Calm => 1.0,
+        Style::Crisp => 0.96,
+        Style::Springy => Odometer::SPRING.zeta,
+        Style::Expressive => 0.84,
+    };
+    Some(Spring::new(Odometer::SPRING.omega * k, zeta))
+}
+
+fn hud_shape_spring(motion: Motion) -> Option<Spring> {
+    let eff = motion.effects()?;
+    let k = (eff.omega / 32.0).clamp(0.1, 4.0);
+    let (omega_scale, zeta) = match motion.style {
+        Style::Calm => (1.0, 1.0),
+        Style::Crisp => (1.25, 0.98),
+        Style::Springy => (1.0, HUD_SHAPE_SPRING.zeta),
+        Style::Expressive => (0.94, 0.82),
+    };
+    Some(Spring::new(HUD_SHAPE_SPRING.omega * omega_scale * k, zeta))
+}
+
+/// Shift the previous local HUD pill right by `dx = old_win_x - new_win_x` so its screen-space
+/// position stays locked across a right-edge widening `SetWindowPos` before springing width.
+fn shifted_right_edge_shape(prev: Shape, dx: f32) -> Shape {
+    Shape { rect: prev.rect.offset(dx, 0.0), radius: prev.radius }
+}
+
+#[derive(PartialEq)]
+struct HudPaintKey {
+    cfg: HudCfg,
+    snap: Option<HudSnapshot>,
+    pal: Palette,
+    scale_q: u32,
+    use_odo: bool,
+    width_px: u32,
+    mic_muted: bool,
+}
+
 struct HudLive {
     // Drop order matters: DirectComposition visuals, layers, and target must drop before `hwnd`.
+    odometers: HashMap<&'static str, (Rect, Odometer)>,
+    odo_host: ContainerVisual,
+    content_root: ContainerVisual,
     layer: Layer,
     glass: Glass,
     style: GlassStyle,
@@ -317,8 +432,10 @@ struct HudLive {
     hwnd: OwnedHwnd,
     win_rect: (i32, i32, i32, i32),
     pill_size_px: (f32, f32),
+    local_pill: Option<Shape>,
+    last_corner: Option<(HudCorner, Rect)>,
     style_key: (Palette, u32, bool),
-    last_paint: Option<(HudCfg, HudSnapshot, Palette, u32)>,
+    last_paint: Option<HudPaintKey>,
 }
 
 impl HudLive {
@@ -342,11 +459,43 @@ impl HudLive {
         let style = make_style(&gfx, scale, &smoked, top_edge)?;
         let glass = Glass::new(&gfx, (win_rect.2.max(1) as f32, win_rect.3.max(1) as f32), &lens, (1.0 * scale).max(1.0))?;
         glass.style(&style, &smoked)?;
+        let content_root = gfx.compositor.CreateContainerVisual()?;
         let layer = gfx.layer()?;
-        glass.content.Children()?.InsertAtTop(&layer.visual)?;
+        let odo_host = gfx.compositor.CreateContainerVisual()?;
+        let ck = content_root.Children()?;
+        ck.InsertAtTop(&layer.visual)?;
+        ck.InsertAtTop(&odo_host)?;
+        glass.content.Children()?.InsertAtTop(&content_root)?;
         root.Children()?.InsertAtTop(&glass.root)?;
         glass.show()?;
-        Ok(Self { layer, glass, style, _lens: lens, _target: target, gfx, hwnd, win_rect, pill_size_px: (0.0, 0.0), style_key: (smoked, (scale * 100.0).round() as u32, top_edge), last_paint: None })
+        Ok(Self {
+            odometers: HashMap::new(),
+            odo_host,
+            content_root,
+            layer,
+            glass,
+            style,
+            _lens: lens,
+            _target: target,
+            gfx,
+            hwnd,
+            win_rect,
+            pill_size_px: (0.0, 0.0),
+            local_pill: None,
+            last_corner: None,
+            style_key: (smoked, (scale * 100.0).round() as u32, top_edge),
+            last_paint: None,
+        })
+    }
+
+    fn clear_odometers(&mut self) {
+        if let Ok(kids) = self.odo_host.Children() {
+            for (_, (_, odo)) in self.odometers.drain() {
+                let _ = kids.Remove(&odo.visual);
+            }
+        } else {
+            self.odometers.clear();
+        }
     }
 }
 
@@ -363,6 +512,8 @@ fn make_style(gfx: &Rc<Gfx>, scale: f32, pal: &Palette, top_edge: bool) -> Resul
 #[allow(dead_code)]
 pub struct PerfHud {
     visible: bool,
+    odometer: bool,
+    motion: Motion,
     live: Option<HudLive>,
 }
 
@@ -376,7 +527,20 @@ impl Default for PerfHud {
 impl PerfHud {
     /// Creates a hidden HUD instance with zero Win32 or graphics allocations.
     pub fn new() -> Self {
-        Self { visible: false, live: None }
+        Self { visible: false, odometer: true, motion: Motion::default(), live: None }
+    }
+
+    /// Configure rolling tabular odometer digits (`cfg.look.odometer`) and reduced-motion mode.
+    pub fn set_motion(&mut self, odometer: bool, reduced: bool) {
+        self.odometer = odometer;
+        self.motion.reduced = reduced;
+    }
+
+    /// Configure rolling tabular odometer digits and full shell [`Motion`] tokens
+    /// (respecting `Calm` damping, `speed`, `slow_mo`, and `reduced` for odometer rolls and width glides).
+    pub fn set_motion_full(&mut self, odometer: bool, motion: Motion) {
+        self.odometer = odometer;
+        self.motion = motion;
     }
 
     /// Shows or hides the HUD. Hiding immediately destroys the Win32 window and DComp resources.
@@ -407,6 +571,7 @@ impl PerfHud {
             return;
         }
         let top_edge = matches!(cfg.corner, HudCorner::TopLeft | HudCorner::TopRight);
+        let right_edge = matches!(cfg.corner, HudCorner::TopRight | HudCorner::BottomRight);
         let smoked = smoked_palette(pal);
 
         let initial_shadow_pad = (34.0 * scale).round();
@@ -432,6 +597,7 @@ impl PerfHud {
                 live.style = new_style;
                 let _ = live.glass.recover(&live.style, &smoked);
                 live.style_key = (smoked, scale_q, top_edge);
+                live.clear_odometers();
                 live.last_paint = None;
             }
         }
@@ -452,8 +618,21 @@ impl PerfHud {
         let content_h_px = (content_h_dip * scale).ceil().max(1.0);
         let pill_px = hud_rect(monitor_work, cfg, content_w_px, content_h_px);
         let pad = live.style.shadow_reach.ceil();
-        let win_rect = ((pill_px.x - pad).round() as i32, (pill_px.y - pad).round() as i32, (pill_px.w + pad * 2.0).ceil().max(1.0) as i32, (pill_px.h + pad * 2.0).ceil().max(1.0) as i32);
 
+        let corner_changed = live.last_corner != Some((cfg.corner, monitor_work));
+        let min_win_w = (pill_px.w + pad * 2.0).ceil().max(1.0);
+        let win_w = if corner_changed || live.pill_size_px.0 <= 0.0 {
+            min_win_w
+        } else {
+            // Keep high-water width headroom on width changes so the glass spring can shrink without clipping.
+            min_win_w.max(live.win_rect.2 as f32).min((monitor_work.w + pad * 2.0).ceil().max(min_win_w))
+        };
+        let win_h = (pill_px.h + pad * 2.0).ceil().max(1.0);
+        let win_x = if right_edge { (pill_px.right() + pad - win_w).round() as i32 } else { (pill_px.x - pad).round() as i32 };
+        let win_y = (pill_px.y - pad).round() as i32;
+        let win_rect = (win_x, win_y, win_w as i32, win_h as i32);
+
+        let old_win_x = live.win_rect.0;
         let moved_or_resized = live.win_rect != win_rect;
         if moved_or_resized {
             let _ = live.glass.resize_overlay(win_rect.2 as f32, win_rect.3 as f32);
@@ -463,22 +642,75 @@ impl PerfHud {
             live.win_rect = win_rect;
         }
 
+        let (ax, ay) = (if right_edge { 1.0 } else { 0.0 }, if top_edge { 0.0 } else { 1.0 });
+        let _ = live.glass.set_anchor(ax, ay);
+
         let pill_size_px = (pill_px.w, pill_px.h);
-        if moved_or_resized || live.pill_size_px != pill_size_px {
-            let local_pill = rect(pad, pad, pill_px.w, pill_px.h);
+        let can_glide = !self.motion.reduced && !corner_changed && live.pill_size_px.0 > 0.0 && (live.pill_size_px.0 - pill_px.w).abs() > 0.5;
+        if moved_or_resized || corner_changed || live.pill_size_px != pill_size_px {
+            let local_x = if right_edge { win_w - pad - pill_px.w } else { pad };
+            let local_pill = rect(local_x, pad, pill_px.w, pill_px.h);
             let radius = (pill_px.h * 0.5).min(18.0 * scale);
-            let _ = live.glass.move_to(Shape { rect: local_pill, radius }, None);
-            let _ = live.layer.visual.SetOffset(Vector3 { X: pad, Y: pad, Z: 0.0 });
+            let target = Shape { rect: local_pill, radius };
+            let shape_spring = if can_glide { hud_shape_spring(self.motion) } else { None };
+            if moved_or_resized && right_edge && shape_spring.is_some() {
+                if let Some(prev) = live.local_pill {
+                    let dx = (old_win_x - win_rect.0) as f32;
+                    if dx.abs() > 0.5 {
+                        let _ = live.glass.move_to(shifted_right_edge_shape(prev, dx), None);
+                    }
+                }
+            }
+            let _ = live.glass.move_to(target, shape_spring);
+            let _ = live.glass.pin(&live.content_root, pill_px.w, pill_px.h);
+            let _ = live.odo_host.SetSize(Vector2 { X: pill_px.w, Y: pill_px.h });
+            live.local_pill = Some(target);
             live.pill_size_px = pill_size_px;
+            live.last_corner = Some((cfg.corner, monitor_work));
         }
 
-        let paint_key = (cfg.clone(), snap.clone(), smoked, scale_q);
-        if live.layer.stale() || live.last_paint.as_ref() != Some(&paint_key) {
-            let draw_w_dip = (pill_px.w / scale).max(1.0);
-            let draw_h_dip = (pill_px.h / scale).max(1.0);
-            if live.layer.paint(draw_w_dip, draw_h_dip, scale, |p| paint_hud(p, &smoked, &segs)).is_ok() {
-                live.last_paint = Some(paint_key);
+        let use_odo = self.odometer;
+        let draw_w_dip = (pill_px.w / scale).max(1.0);
+        let draw_h_dip = (pill_px.h / scale).max(1.0);
+        let paint_key = HudPaintKey { cfg: cfg.clone(), snap: (!use_odo).then(|| snap.clone()), pal: smoked, scale_q, use_odo, width_px: pill_px.w.round() as u32, mic_muted: snap.mic_muted };
+        if (live.layer.stale() || live.last_paint.as_ref() != Some(&paint_key)) && live.layer.paint(draw_w_dip, draw_h_dip, scale, |p| paint_hud_inner(p, &smoked, &segs, use_odo)).is_ok() {
+            live.last_paint = Some(paint_key);
+        }
+
+        if use_odo {
+            let slots = hud_odometer_slots(&live.gfx.shared, &smoked, &segs, draw_h_dip);
+            let now = Instant::now();
+            let odo_spring = hud_odometer_spring(self.motion);
+            let mut old = std::mem::take(&mut live.odometers);
+            if let Ok(kids) = live.odo_host.Children() {
+                for s in slots {
+                    let pr = rect((s.r.x * scale).round(), (s.r.y * scale).round(), (s.r.w * scale).ceil().max(1.0), (s.r.h * scale).ceil().max(1.0));
+                    let mut entry = match old.remove(s.key) {
+                        Some((prev_r, mut odo)) => {
+                            if prev_r != pr {
+                                let _ = odo.set_rect(pr, scale);
+                            }
+                            let _ = odo.gc(now);
+                            (pr, odo)
+                        }
+                        None => match Odometer::new(&live.gfx, pr, scale) {
+                            Ok(odo) => {
+                                let _ = kids.InsertAtTop(&odo.visual);
+                                (pr, odo)
+                            }
+                            Err(_) => continue,
+                        },
+                    };
+                    entry.1.set_dark_glass(smoked.dark);
+                    let _ = entry.1.set_text(&live.gfx, &s.text, s.style, self.motion.reduced, odo_spring);
+                    live.odometers.insert(s.key, entry);
+                }
+                for (_, (_, odo)) in old {
+                    let _ = kids.Remove(&odo.visual);
+                }
             }
+        } else if !live.odometers.is_empty() {
+            live.clear_odometers();
         }
 
         unsafe {
@@ -648,5 +880,160 @@ mod tests {
         })
         .join()
         .expect("hud paint test panicked");
+    }
+
+    #[test]
+    fn hud_odometer_toggle_and_width_glide_lifecycle() {
+        std::thread::spawn(|| {
+            use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+            let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dispatcher queue");
+
+            let mut hud = PerfHud::new();
+            hud.set_visible(true);
+            let pal = Palette::new(true, sheen_core::color::rgb(0x3b82f6), 0.25);
+            let mut cfg = HudCfg::default();
+            let mut snap = HudSnapshot {
+                cpu: 0.24,
+                gpu: Some(0.55),
+                gpu_heat: Some(62),
+                mem_used: 12 << 30,
+                mem_total: 32 << 30,
+                net_down: 1.2 * 1024.0 * 1024.0,
+                net_up: 64.0 * 1024.0,
+                mic_muted: false,
+                clock: "14:30".into(),
+            };
+            // Odometer enabled (default): creates rolling odometer slots for CPU, GPU, RAM, NET, CLK.
+            hud.update(rect(0.0, 0.0, 1920.0, 1080.0), 1.0, pal, &cfg, &snap);
+            assert_eq!(hud.live.as_ref().unwrap().odometers.len(), 5);
+
+            // Digit update rolls cleanly; width change (toggling mic_muted + removing GPU) glides glass Shape.
+            snap.cpu = 0.78;
+            snap.clock = "14:31".into();
+            snap.mic_muted = true;
+            cfg.show_gpu = false;
+            hud.update(rect(0.0, 0.0, 1920.0, 1080.0), 1.0, pal, &cfg, &snap);
+            assert_eq!(hud.live.as_ref().unwrap().odometers.len(), 4);
+
+            // Disabling odometer clears all Odometer visuals cleanly and falls back to static layer paint.
+            hud.set_motion(false, false);
+            hud.update(rect(0.0, 0.0, 1920.0, 1080.0), 1.0, pal, &cfg, &snap);
+            assert!(hud.live.as_ref().unwrap().odometers.is_empty());
+
+            // Reduced motion with odometer enabled updates in place without panicking.
+            hud.set_motion(true, true);
+            snap.cpu = 0.91;
+            hud.update(rect(0.0, 0.0, 1920.0, 1080.0), 1.0, pal, &cfg, &snap);
+            assert_eq!(hud.live.as_ref().unwrap().odometers.len(), 4);
+
+            hud.set_visible(false);
+        })
+        .join()
+        .expect("hud odometer test panicked");
+    }
+
+    #[test]
+    fn hud_odometer_slots_fit_measure_shared_across_dpi_and_motion_full_respects_tokens() {
+        use sheen_motion::Speed;
+
+        // Motion tokens: Calm => zeta=1.0, speed & slow_mo scale omega, reduced => None.
+        let calm = Motion { style: Style::Calm, ..Default::default() };
+        assert_eq!(hud_odometer_spring(calm).unwrap().zeta, 1.0);
+        assert_eq!(hud_shape_spring(calm).unwrap().zeta, 1.0);
+
+        let normal = Motion::default();
+        let slow = Motion { slow_mo: true, ..normal };
+        assert!((hud_odometer_spring(slow).unwrap().omega - hud_odometer_spring(normal).unwrap().omega * 0.25).abs() < 1e-3);
+        assert!((hud_shape_spring(slow).unwrap().omega - hud_shape_spring(normal).unwrap().omega * 0.25).abs() < 1e-3);
+
+        let relaxed = Motion { speed: Speed::Relaxed, ..normal };
+        let snappy = Motion { speed: Speed::Snappy, ..normal };
+        assert!(hud_odometer_spring(relaxed).unwrap().omega < hud_odometer_spring(normal).unwrap().omega);
+        assert!(hud_odometer_spring(normal).unwrap().omega < hud_odometer_spring(snappy).unwrap().omega);
+
+        let reduced = Motion { reduced: true, ..normal };
+        assert!(hud_odometer_spring(reduced).is_none());
+        assert!(hud_shape_spring(reduced).is_none());
+
+        // Right-edge shift locks screen-space anchor across SetWindowPos widening.
+        let old_win_x = 1500.0;
+        let new_win_x = 1460.0;
+        let dx = old_win_x - new_win_x;
+        let prev = Shape { rect: rect(34.0, 34.0, 320.0, 30.0), radius: 15.0 };
+        let shifted = shifted_right_edge_shape(prev, dx);
+        assert_eq!(old_win_x + prev.rect.x, new_win_x + shifted.rect.x);
+        assert_eq!(old_win_x + prev.rect.right(), new_win_x + shifted.rect.right());
+        assert_eq!(shifted.rect.w, prev.rect.w);
+
+        std::thread::spawn(|| {
+            use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+            let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dispatcher queue");
+            let gfx = Gfx::new().expect("gfx");
+            const GIB: u64 = 1024 * 1024 * 1024;
+            let cfg = HudCfg::default();
+            let snap = HudSnapshot {
+                cpu: 1.0,
+                gpu: Some(1.0),
+                gpu_heat: Some(99),
+                mem_used: 99 * GIB + (GIB * 9) / 10,
+                mem_total: 99 * GIB,
+                net_down: 125.0 * 1024.0 * 1024.0,
+                net_up: 256.0 * 1024.0,
+                mic_muted: true,
+                clock: "12:59 PM".into(),
+            };
+            let segs = build_segments(&cfg, &snap);
+            let total_w = measure_segments(&gfx.shared, &segs);
+            let pal = smoked_palette(Palette::new(false, sheen_core::color::rgb(0x3b82f6), 0.25));
+            let slots = hud_odometer_slots(&gfx.shared, &pal, &segs, HUD_HEIGHT_DIP);
+            assert_eq!(slots.len(), 5);
+            for (idx, slot) in slots.iter().enumerate() {
+                let need_dip = Odometer::measure_shared(&gfx.shared, &slot.text, slot.style);
+                assert!(slot.r.w >= need_dip, "HUD slot {} width {} < measure_shared {} ({:?})", slot.key, slot.r.w, need_dip, slot.text);
+                assert!(slot.r.right() <= total_w - HUD_PAD_X + 0.5, "HUD slot {} right {} overflows total_w {}", slot.key, slot.r.right(), total_w);
+                if let Some(next) = slots.get(idx + 1) {
+                    assert!(slot.r.right() + HUD_DIV_GAP <= next.r.x + 0.5, "HUD slot {} ({:?}) encroaches on divider before {} ({:?})", slot.key, slot.r, next.key, next.r);
+                }
+                for scale in [1.0f32, 1.25, 1.5, 2.0, 2.5] {
+                    let pr_w = (slot.r.w * scale).ceil().max(1.0);
+                    let need_px = (need_dip * scale).round();
+                    assert!(need_px <= pr_w, "HUD slot {} rendered {need_px}px > {pr_w}px at scale {scale} ({:?})", slot.key, slot.text);
+                }
+            }
+
+            // Live PerfHud widening at TopRight and BottomRight preserves screen-space right edge cleanly.
+            for corner in [HudCorner::TopRight, HudCorner::BottomRight] {
+                let mut hud = PerfHud::new();
+                hud.set_motion_full(true, Motion { style: Style::Calm, ..Default::default() });
+                hud.set_visible(true);
+                let mut c = HudCfg { corner, show_gpu: false, ..Default::default() };
+                let mut s = HudSnapshot { cpu: 0.20, mem_used: 8 * GIB, mem_total: 32 * GIB, net_down: 1024.0, net_up: 1024.0, mic_muted: false, clock: "9:59".into(), ..Default::default() };
+                let work = rect(0.0, 0.0, 1920.0, 1080.0);
+                let light_pal = Palette::new(false, sheen_core::color::rgb(0x3b82f6), 0.25);
+                hud.update(work, 1.25, light_pal, &c, &s);
+                let before_right = {
+                    let l = hud.live.as_ref().unwrap();
+                    l.win_rect.0 as f32 + l.local_pill.unwrap().rect.right()
+                };
+                // Widen significantly (enable GPU + mic_muted + longer net + 12h clock) -> triggers SetWindowPos shift.
+                c.show_gpu = true;
+                s.gpu = Some(0.95);
+                s.gpu_heat = Some(82);
+                s.mic_muted = true;
+                s.net_down = 125.0 * 1024.0 * 1024.0;
+                s.clock = "12:59 PM".into();
+                hud.update(work, 1.25, light_pal, &c, &s);
+                let after_right = {
+                    let l = hud.live.as_ref().unwrap();
+                    l.win_rect.0 as f32 + l.local_pill.unwrap().rect.right()
+                };
+                assert!((before_right - after_right).abs() <= 1.5, "{corner:?} right edge jumped: before={before_right}, after={after_right}");
+                hud.set_visible(false);
+            }
+        })
+        .join()
+        .expect("hud dpi/right-edge test panicked");
     }
 }

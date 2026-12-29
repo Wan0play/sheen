@@ -131,5 +131,25 @@ mod tests {
         set_polish(false);
         assert_eq!(tr("Light"), "Light");
         assert_eq!(tr_ctx("Light|glass", "Light"), "Light");
+
+        set_polish(true);
+        for key in [
+            "Crisp",
+            "Expressive",
+            "Liquid Glass edge refraction",
+            "Optical blur transitions",
+            "Rolling telemetry numbers",
+            "Adaptive battery & game motion",
+            "Instant reduced motion",
+            "Bends live backdrop along curved glass edges (uses extra GPU)",
+            "Soft micro-blur when panels crossfade (uses extra GPU)",
+            "Animate changing digits in the clock, stats and HUD",
+            "Steps down heavy glass effects during games or Battery Saver",
+            "Skip opacity crossfades when Windows animations are off",
+        ] {
+            assert!(known(key), "missing Polish translation for: {key}");
+            assert_ne!(tr(key), key, "Polish translation unchanged for: {key}");
+        }
+        set_polish(false);
     }
 }

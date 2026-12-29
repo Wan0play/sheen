@@ -12,6 +12,7 @@ use sheen_platform::util::{self, hwnd, id};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -19,7 +20,7 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -76,8 +77,87 @@ pub static FRAMES: std::sync::Mutex<Vec<f32>> = std::sync::Mutex::new(vec![]);
 pub const WAKE: u32 = WM_APP + 1;
 const TIMER: usize = 1;
 const DRAG_TIMER: usize = 2;
+/// Maximum wait for a single DWM compositor clock tick (~40 Hz floor while keeping
+/// `WM_CLOSE` / `SendMessage` responsive on stalled or headless displays).
+const COMPOSITOR_CLOCK_TIMEOUT_MS: u32 = 25;
+/// Minimum elapsed time since last present before an idle wake may skip waiting on the compositor clock.
+const IDLE_WAKE_PACING_WINDOW: Duration = Duration::from_millis(16);
+/// If a paced `Present(1)` fallback completes faster than this, the display is occluded/headless.
+const OCCLUDED_SPIN_THRESHOLD: Duration = Duration::from_millis(4);
+/// Sleep duration used to cap occluded fallback pacing (~60 Hz instead of a 333 Hz spin).
+const OCCLUDED_SLEEP: Duration = Duration::from_millis(16);
 /// How much body the glass has. It lies behind long lists, so it has more than the bar.
 const BODY: f32 = 0.55;
+
+type WaitCompositorClockFn = unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32;
+
+fn resolve_wait_compositor_clock() -> Option<WaitCompositorClockFn> {
+    static FN: OnceLock<Option<WaitCompositorClockFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let module = GetModuleHandleW(w!("dcomp.dll")).or_else(|_| LoadLibraryW(w!("dcomp.dll"))).ok()?;
+        let proc = GetProcAddress(module, s!("DCompositionWaitForCompositorClock"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, WaitCompositorClockFn>(proc))
+    })
+}
+
+/// Outcome of a `DCompositionWaitForCompositorClock` wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClockWait {
+    /// Compositor clock ticked (`WAIT_OBJECT_0`).
+    Synced,
+    /// Display/session is occluded or off (`STATUS_GRAPHICS_PRESENT_OCCLUDED`); returned immediately.
+    Occluded,
+    /// Timed out waiting for a compositor tick (`WAIT_TIMEOUT`).
+    Timeout,
+    /// `DCompositionWaitForCompositorClock` is unavailable or failed.
+    Unavailable,
+}
+
+fn classify_clock_wait(ret: u32) -> ClockWait {
+    if ret == WAIT_OBJECT_0.0 {
+        ClockWait::Synced
+    } else if ret == STATUS_GRAPHICS_PRESENT_OCCLUDED.0 as u32 || ret == ERROR_GRAPHICS_PRESENT_OCCLUDED.0 as u32 {
+        ClockWait::Occluded
+    } else if ret == WAIT_TIMEOUT.0 {
+        ClockWait::Timeout
+    } else {
+        ClockWait::Unavailable
+    }
+}
+
+/// Synchronize with the next DWM compositor clock VBlank when `DCompositionWaitForCompositorClock`
+/// is exported by `dcomp.dll`. Distinguishes occluded sessions and timeouts cleanly so callers
+/// never crash, block indefinitely, or spin at 333 Hz.
+pub(crate) fn wait_compositor_clock(timeout_ms: u32) -> ClockWait {
+    let Some(f) = resolve_wait_compositor_clock() else {
+        return ClockWait::Unavailable;
+    };
+    let ret = unsafe { f(0, std::ptr::null(), timeout_ms) };
+    classify_clock_wait(ret)
+}
+
+/// Only skip waiting on the compositor clock when waking from idle at least one 60 Hz frame after
+/// the previous present; interleaved high-poll mouse packets stay VBlank-paced instead of storming `Present(0)`.
+fn should_skip_clock_wait(was_in_burst: bool, last_present: Option<Instant>, now: Instant) -> bool {
+    !was_in_burst && last_present.is_none_or(|t| now.saturating_duration_since(t) >= IDLE_WAKE_PACING_WINDOW)
+}
+
+/// Returns `(hurry, need_occluded_guard)` for a frame given whether the clock wait was skipped,
+/// whether the compositor clock exists, and the wait outcome.
+fn present_cadence(skip_wait: bool, has_clock: bool, clock_wait: ClockWait) -> (bool, bool) {
+    let synced = clock_wait == ClockWait::Synced;
+    let hurry = synced || (skip_wait && has_clock);
+    let need_occluded_guard = !skip_wait && !synced;
+    (hurry, need_occluded_guard)
+}
+
+/// Converts a `WM_MOUSEWHEEL` raw delta (`120` = one standard notch) and `SPI_GETWHEELSCROLLLINES`
+/// directly into wheel units for `sheen_apps::ui::Scroll::run` (which performs single-stage smooth
+/// scrolling). Passing every discrete and Precision Touchpad sub-notch delta directly conserves
+/// 100% of travel with zero double-smoothing lag.
+fn wheel_delta(raw: i16, lines: u32) -> f32 {
+    raw as f32 / 120.0 * (lines.clamp(1, 20) as f32 / 3.0)
+}
 
 struct Haze {
     monitor: util::Monitor,
@@ -109,6 +189,7 @@ struct Host {
     start: Instant,
     last: f64,
     moving: bool,
+    closing: bool,
     at: Option<f64>,
     title: String,
 }
@@ -137,6 +218,8 @@ thread_local! {
     static HITS: RefCell<Hits> = RefCell::new(Hits::default());
     static KEYS: RefCell<Keyboard> = RefCell::new(Keyboard::default());
     static DIRTY: Cell<bool> = const { Cell::new(true) };
+    static CLOSING: Cell<bool> = const { Cell::new(false) };
+    static LAST_PRESENT: Cell<Option<Instant>> = const { Cell::new(None) };
     static LAST_DRAG: Cell<Option<Instant>> = const { Cell::new(None) };
     static LEAST: Cell<(f32, f32)> = const { Cell::new((400.0, 300.0)) };
     /// The menu of Windows that is open just now and wants to hear about its own drawing.
@@ -163,6 +246,9 @@ pub fn shut(h: isize) {
     }
 }
 fn input(f: impl FnOnce(&mut Input)) {
+    if CLOSING.get() {
+        return;
+    }
     INPUT.with_borrow_mut(f);
     dirty();
 }
@@ -235,6 +321,7 @@ impl Host {
             start: Instant::now(),
             last: 0.0,
             moving: true,
+            closing: false,
             at: None,
             title: String::new(),
         };
@@ -374,13 +461,19 @@ impl Host {
 
     fn frame(&mut self, hurry: bool) -> Vec<Errand> {
         DIRTY.set(false);
+        if self.closing {
+            return vec![];
+        }
         let _ = self.resize();
         let _ = self.hear_walls();
         let now = seconds(self);
         let win = hwnd(self.win);
         self.app.hear(now);
+        let raw_dt = ((now - self.last) as f32).clamp(0.0, 0.1);
+        // Avoid a large first-frame jump in `Scroll::run` when waking out of idle.
+        let dt = if !self.moving && raw_dt > 0.04 { 1.0 / 60.0 } else { raw_dt };
         let i = INPUT.with_borrow_mut(|i| {
-            (i.now, i.dt) = (now, ((now - self.last) as f32).clamp(0.0, 0.1));
+            (i.now, i.dt) = (now, dt);
             unsafe {
                 i.maximized = IsZoomed(win).as_bool();
                 (i.ctrl, i.shift, i.alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));
@@ -488,9 +581,27 @@ fn show_cursor(c: Cursor) {
 
 /// Draw, and then do what came of it.
 fn frame(hurry: bool) {
-    let made = HOST.with(|h| h.try_borrow_mut().ok().and_then(|mut h| h.as_mut().map(|h| (h.frame(hurry), h.win))));
+    if CLOSING.get() {
+        DIRTY.set(false);
+        return;
+    }
+    let made = HOST.with(|h| {
+        h.try_borrow_mut().ok().and_then(|mut h| {
+            let h = h.as_mut()?;
+            if h.closing {
+                DIRTY.set(false);
+                return None;
+            }
+            let errands = h.frame(hurry);
+            LAST_PRESENT.set(Some(Instant::now()));
+            Some((errands, h.win))
+        })
+    });
     if let Some((errands, win)) = made {
         for e in errands {
+            if CLOSING.get() {
+                break;
+            }
             e(win);
             dirty();
         }
@@ -510,7 +621,13 @@ fn place_ime(h: HWND) {
 }
 /// Something is dragged over the window by the hand of Windows, which keeps our own loop from running.
 pub fn dragged(screen: Option<(i32, i32)>) -> Option<String> {
+    if CLOSING.get() {
+        return None;
+    }
     let (to, win) = with(|h| {
+        if h.closing {
+            return None;
+        }
         let at = screen.map(|(x, y)| {
             let mut p = POINT { x, y };
             unsafe {
@@ -525,8 +642,9 @@ pub fn dragged(screen: Option<(i32, i32)>) -> Option<String> {
                 (i.mouse, i.inside) = (at, true);
             }
         });
-        (h.app.dragged(at, size), h.win)
-    })?;
+        Some((h.app.dragged(at, size), h.win))
+    })
+    .flatten()?;
     if screen.is_none() {
         LAST_DRAG.set(None);
         unsafe {
@@ -675,7 +793,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         x.ink.rest();
                     }
                 });
-                if !gone {
+                if !gone && !CLOSING.get() {
                     frame(true);
                 }
             }
@@ -684,20 +802,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 return default();
             }
             WM_ENTERSIZEMOVE => {
-                SetTimer(Some(h), TIMER, 10, None);
+                if !CLOSING.get() {
+                    SetTimer(Some(h), TIMER, 10, None);
+                }
             }
             WM_EXITSIZEMOVE => {
                 let _ = KillTimer(Some(h), TIMER);
-                dirty();
+                if !CLOSING.get() {
+                    dirty();
+                }
             }
             WM_TIMER if w.0 == TIMER => {
-                if DIRTY.get() || with(|x| x.moving).unwrap_or(false) {
+                if !CLOSING.get() && (DIRTY.get() || with(|x| x.moving).unwrap_or(false)) {
                     frame(true);
                 }
             }
             WM_TIMER if w.0 == DRAG_TIMER => {
                 let _ = KillTimer(Some(h), DRAG_TIMER);
-                if DIRTY.get() {
+                if !CLOSING.get() && DIRTY.get() {
                     LAST_DRAG.set(Some(Instant::now()));
                     frame(true);
                 }
@@ -730,87 +852,120 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         i.down = [false; 3];
                     }
                 });
-                if on {
+                if on && !CLOSING.get() {
                     with(|x| x.look_again());
                 }
                 return default();
             }
             WM_CLIPBOARDUPDATE => {
                 CLIPBOARD.set(true);
-                dirty();
+                if !CLOSING.get() {
+                    dirty();
+                }
             }
             WM_COPYDATA => {
+                if CLOSING.get() {
+                    return LRESULT(0);
+                }
                 let cds = &*(l.0 as *const COPYDATASTRUCT);
                 let bytes = if !cds.lpData.is_null() && cds.cbData > 0 { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) } else { &[] };
                 with(|x| x.app.copy_data(cds.dwData, bytes));
                 dirty();
                 return LRESULT(1);
             }
-            WAKE => dirty(),
+            WAKE => {
+                if !CLOSING.get() {
+                    dirty();
+                }
+            }
             WM_SETCURSOR if l.0 & 0xffff == HTCLIENT as isize => {
                 HITS.with_borrow(|s| show_cursor(s.cursor));
                 return LRESULT(1);
             }
             WM_MOUSEMOVE => {
-                let p = at(h, l, false);
-                input(|i| {
-                    if !i.inside {
-                        follow(h, false);
-                    }
-                    (i.mouse, i.inside) = (p, true);
-                });
+                if !CLOSING.get() {
+                    let p = at(h, l, false);
+                    input(|i| {
+                        if !i.inside {
+                            follow(h, false);
+                        }
+                        (i.mouse, i.inside) = (p, true);
+                    });
+                }
             }
             WM_NCMOUSEMOVE => {
-                let p = at(h, l, true);
-                follow(h, true);
-                input(|i| (i.mouse, i.inside) = (p, true));
+                if !CLOSING.get() {
+                    let p = at(h, l, true);
+                    follow(h, true);
+                    input(|i| (i.mouse, i.inside) = (p, true));
+                }
                 if w.0 as u32 != HTMAXBUTTON {
                     return default();
                 }
             }
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
-                // Out of one part and into another is not out.
-                let mut p = POINT::default();
-                let _ = GetCursorPos(&mut p);
-                if WindowFromPoint(p) != h {
-                    input(|i| i.inside = i.down[0]);
+                if !CLOSING.get() {
+                    // Out of one part and into another is not out.
+                    let mut p = POINT::default();
+                    let _ = GetCursorPos(&mut p);
+                    if WindowFromPoint(p) != h {
+                        input(|i| i.inside = i.down[0]);
+                    }
                 }
             }
             WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if w.0 as u32 == HTMAXBUTTON => {
-                let p = at(h, l, true);
-                input(|i| (i.mouse, i.press[0], i.down[0]) = (p, true, true));
+                if !CLOSING.get() {
+                    let p = at(h, l, true);
+                    input(|i| (i.mouse, i.press[0], i.down[0]) = (p, true, true));
+                }
             }
             WM_NCLBUTTONUP if w.0 as u32 == HTMAXBUTTON => {
-                let p = at(h, l, true);
-                input(|i| (i.mouse, i.release[0], i.down[0]) = (p, true, false));
+                if !CLOSING.get() {
+                    let p = at(h, l, true);
+                    input(|i| (i.mouse, i.release[0], i.down[0]) = (p, true, false));
+                }
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN => {
-                SetCapture(h);
-                let (p, b) = (at(h, l, false), button(m));
-                input(|i| {
-                    (i.mouse, i.press[b], i.down[b], i.inside) = (p, true, true, true);
-                    i.double |= m == WM_LBUTTONDBLCLK;
-                });
+                if !CLOSING.get() {
+                    SetCapture(h);
+                    let (p, b) = (at(h, l, false), button(m));
+                    input(|i| {
+                        (i.mouse, i.press[b], i.down[b], i.inside) = (p, true, true, true);
+                        i.double |= m == WM_LBUTTONDBLCLK;
+                    });
+                }
             }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
-                let (p, b) = (at(h, l, false), button(m));
-                input(|i| (i.mouse, i.release[b], i.down[b]) = (p, i.down[b], false));
+                if !CLOSING.get() {
+                    let (p, b) = (at(h, l, false), button(m));
+                    input(|i| (i.mouse, i.release[b], i.down[b]) = (p, i.down[b], false));
+                }
                 if w.0 as u32 & (MK_BUTTONS) == 0 {
                     let _ = ReleaseCapture();
                 }
             }
             WM_CAPTURECHANGED => input(|i| i.down = [false; 3]),
             WM_XBUTTONUP => {
-                input(|i| i.side = if (w.0 >> 16) & 0xffff == 1 { -1 } else { 1 });
+                if !CLOSING.get() {
+                    input(|i| i.side = if (w.0 >> 16) & 0xffff == 1 { -1 } else { 1 });
+                }
                 return LRESULT(1);
             }
             WM_MOUSEWHEEL => {
-                let mut lines = 3u32;
-                let _ = SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut lines as *mut _ as _), Default::default());
-                let by = (w.0 >> 16) as i16 as f32 / 120.0 * (lines.clamp(1, 20) as f32 / 3.0);
-                input(|i| i.wheel += by);
+                if !CLOSING.get() {
+                    let raw = (w.0 >> 16) as i16;
+                    let mut lines = 3u32;
+                    let _ = SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut lines as *mut _ as _), Default::default());
+                    let by = wheel_delta(raw, lines);
+                    if by != 0.0 {
+                        input(|i| i.wheel += by);
+                    }
+                }
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                if CLOSING.get() {
+                    return default();
+                }
                 if let Some(k) = key(w.0 as u16) {
                     // Alt+Space and Alt+F4 are for Windows.
                     if m == WM_SYSKEYDOWN && matches!(k, Key::Space | Key::F(4) | Key::Tab) {
@@ -837,10 +992,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_SYSKEYUP if matches!(VIRTUAL_KEY(w.0 as u16), VK_MENU | VK_F10) => {}
             WM_SYSCHAR if w.0 != 0x20 => {}
             WM_IME_STARTCOMPOSITION => {
-                place_ime(h);
+                if !CLOSING.get() {
+                    place_ime(h);
+                }
                 return default();
             }
             WM_IME_COMPOSITION => {
+                if CLOSING.get() {
+                    return default();
+                }
                 let ev = util::ime_composition(id(h), l.0);
                 input(|i| {
                     if let Some(c) = ev.commit {
@@ -873,20 +1033,22 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 return default();
             }
             WM_CHAR => {
-                let u = w.0 as u16;
-                KEYS.with_borrow_mut(|k| {
-                    if (0xD800..0xDC00).contains(&u) {
-                        k.high = u;
-                        return;
-                    }
-                    let pair = [std::mem::take(&mut k.high), u];
-                    let s = if (0xDC00..0xE000).contains(&u) { &pair[..] } else { &pair[1..] };
-                    if let Some(Ok(c)) = char::decode_utf16(s.iter().copied()).next() {
-                        if !c.is_control() {
-                            input(|i| i.text.push(c));
+                if !CLOSING.get() {
+                    let u = w.0 as u16;
+                    KEYS.with_borrow_mut(|k| {
+                        if (0xD800..0xDC00).contains(&u) {
+                            k.high = u;
+                            return;
                         }
-                    }
-                });
+                        let pair = [std::mem::take(&mut k.high), u];
+                        let s = if (0xDC00..0xE000).contains(&u) { &pair[..] } else { &pair[1..] };
+                        if let Some(Ok(c)) = char::decode_utf16(s.iter().copied()).next() {
+                            if !c.is_control() {
+                                input(|i| i.text.push(c));
+                            }
+                        }
+                    });
+                }
             }
             WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM => {
                 // Taken out for the call: a menu may well send another message meanwhile.
@@ -897,13 +1059,31 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 return default();
             }
             WM_CLOSE => {
-                with(remember);
+                if !CLOSING.replace(true) {
+                    let _ = KillTimer(Some(h), TIMER);
+                    let _ = KillTimer(Some(h), DRAG_TIMER);
+                    let _ = ReleaseCapture();
+                    with(|x| {
+                        remember(x);
+                        x.closing = true;
+                        x.moving = false;
+                        x.at = None;
+                    });
+                    INPUT.with_borrow_mut(|i| i.settle());
+                }
+                // Let native Windows DWM animate closing the window and its drop shadow together cleanly,
+                // avoiding both a lingering hollow shadow box and any zombie-input race window.
                 let _ = DestroyWindow(h);
             }
             WM_ENDSESSION if w.0 != 0 => {
                 with(remember);
             }
-            WM_DESTROY => PostQuitMessage(0),
+            WM_DESTROY => {
+                CLOSING.set(true);
+                let _ = KillTimer(Some(h), TIMER);
+                let _ = KillTimer(Some(h), DRAG_TIMER);
+                PostQuitMessage(0);
+            }
             _ => return default(),
         }
         LRESULT(0)
@@ -968,7 +1148,6 @@ fn place_for(k: &Kind) -> (i32, i32, i32, i32, bool) {
 /// Dark menus and dialogs of Windows where the theme is dark. There is no official way; every Explorer replacement and
 /// Notepad++ do it like this. Where it does not work nothing happens.
 fn dark_menus(dark: bool) {
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     unsafe {
         let Ok(m) = LoadLibraryW(w!("uxtheme.dll")) else { return };
         if let Some(f) = GetProcAddress(m, PCSTR(135 as *const u8)) {
@@ -1019,6 +1198,10 @@ pub fn run(kind: Kind, app: impl FnOnce(isize) -> Box<dyn App>) -> Result<()> {
         if RegisterClassExW(&wc) == 0 {
             return Err(Error::from_thread());
         }
+        CLOSING.set(false);
+        LAST_PRESENT.set(None);
+        LAST_DRAG.set(None);
+        DIRTY.set(true);
         LEAST.set(kind.least);
         let (x, y, w, h, max) = place_for(&kind);
         let win = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, kind.class, &HSTRING::from(kind.name), WS_OVERLAPPEDWINDOW, x, y, w, h, None, None, Some(module.into()), None)?;
@@ -1036,15 +1219,19 @@ pub fn run(kind: Kind, app: impl FnOnce(isize) -> Box<dyn App>) -> Result<()> {
         let host = Host::new(kind, made, id(win))?;
         dark_menus(host.pal.dark);
         HOST.set(Some(host));
-        // The first picture is there before the window is.
+        // Paint the first frame before showing so native Windows DWM animates the complete window and shadow cleanly.
         frame(true);
         let _ = ShowWindow(win, if max { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
         let _ = SetForegroundWindow(win);
         let mut m = MSG::default();
+        let mut in_burst = false;
+        let has_clock = resolve_wait_compositor_clock().is_some();
         loop {
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                 if m.message == WM_QUIT {
                     // Its app goes while the thread still has everything it needs.
+                    CLOSING.set(false);
+                    LAST_PRESENT.set(None);
                     HOST.with(|h| h.replace(None));
                     return Ok(());
                 }
@@ -1054,8 +1241,8 @@ pub fn run(kind: Kind, app: impl FnOnce(isize) -> Box<dyn App>) -> Result<()> {
             let hidden = IsIconic(win).as_bool();
             let wait = with(|h| {
                 let now = seconds(h);
-                if hidden {
-                    // Out of sight nothing moves, but the workers are still heard now and then.
+                if hidden || h.closing {
+                    // Out of sight (or closing) nothing ticks CPU-side.
                     INFINITE
                 } else if h.moving || DIRTY.get() {
                     0
@@ -1063,23 +1250,180 @@ pub fn run(kind: Kind, app: impl FnOnce(isize) -> Box<dyn App>) -> Result<()> {
                     h.at.map_or(INFINITE, |t| ((t - now) * 1000.0).ceil().clamp(0.0, 6e5) as u32)
                 }
             })
-            .unwrap_or(0);
+            .unwrap_or(INFINITE);
             if hidden && DIRTY.replace(false) {
                 with(|h| {
-                    let now = seconds(h);
-                    h.app.hear(now);
+                    if !h.closing {
+                        let now = seconds(h);
+                        h.app.hear(now);
+                    }
                 });
             }
             if wait == 0 {
+                let was_in_burst = in_burst;
+                let skip_wait = should_skip_clock_wait(was_in_burst, LAST_PRESENT.get(), Instant::now());
+                let clock_wait = if !skip_wait && has_clock {
+                    let status = wait_compositor_clock(COMPOSITOR_CLOCK_TIMEOUT_MS);
+                    // Drain any input that arrived while waiting for VBlank so this frame samples freshest state.
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                        if m.message == WM_QUIT {
+                            CLOSING.set(false);
+                            LAST_PRESENT.set(None);
+                            HOST.with(|h| h.replace(None));
+                            return Ok(());
+                        }
+                        let _ = TranslateMessage(&m);
+                        DispatchMessageW(&m);
+                    }
+                    if IsIconic(win).as_bool() || CLOSING.get() || with(|h| h.closing).unwrap_or(false) {
+                        in_burst = false;
+                        continue;
+                    }
+                    status
+                } else {
+                    ClockWait::Unavailable
+                };
+                let (hurry, need_occluded_guard) = present_cadence(skip_wait, has_clock, clock_wait);
                 let began = Instant::now();
-                frame(false);
-                // Normally the screen sets the pace. Where it does not, nobody is to burn a whole core.
-                if began.elapsed() < Duration::from_millis(2) {
-                    std::thread::sleep(Duration::from_millis(3));
+                frame(hurry);
+                in_burst = true;
+                // Cap occluded/headless fallback pacing to ~60 Hz instead of a 333 Hz spin when neither
+                // the compositor clock nor DXGI Present(1) blocked on VBlank.
+                if need_occluded_guard && began.elapsed() < OCCLUDED_SPIN_THRESHOLD {
+                    std::thread::sleep(OCCLUDED_SLEEP);
                 }
             } else {
-                MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                in_burst = false;
+                if wait == INFINITE {
+                    // Pure zero-CPU Win32 idle: no timers, no compositor clock waits, VRR drops cleanly.
+                    let gm = GetMessageW(&mut m, None, 0, 0);
+                    if gm.0 <= 0 {
+                        CLOSING.set(false);
+                        LAST_PRESENT.set(None);
+                        HOST.with(|h| h.replace(None));
+                        return Ok(());
+                    }
+                    let _ = TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                } else {
+                    MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compositor_clock_wrapper_is_safe_and_distinguishes_occluded_status() {
+        // Must never panic or crash regardless of whether dcomp.dll exports DCompositionWaitForCompositorClock
+        // or whether DWM is active in this environment.
+        let _ = wait_compositor_clock(1);
+
+        assert_eq!(classify_clock_wait(WAIT_OBJECT_0.0), ClockWait::Synced);
+        assert_eq!(classify_clock_wait(STATUS_GRAPHICS_PRESENT_OCCLUDED.0 as u32), ClockWait::Occluded);
+        assert_eq!(classify_clock_wait(ERROR_GRAPHICS_PRESENT_OCCLUDED.0 as u32), ClockWait::Occluded);
+        assert_eq!(classify_clock_wait(WAIT_TIMEOUT.0), ClockWait::Timeout);
+        assert_eq!(classify_clock_wait(u32::MAX), ClockWait::Unavailable);
+        const { assert!(COMPOSITOR_CLOCK_TIMEOUT_MS <= 30) };
+    }
+
+    #[test]
+    fn present_pacing_blocks_unpaced_mouse_storm_and_guards_occluded_spin() {
+        let t0 = Instant::now();
+
+        // First wake from idle (no previous present, or >= 16 ms since last present) skips clock wait for zero latency.
+        assert!(should_skip_clock_wait(false, None, t0));
+        assert!(should_skip_clock_wait(false, Some(t0), t0 + Duration::from_millis(16)));
+        assert!(should_skip_clock_wait(false, Some(t0), t0 + Duration::from_millis(50)));
+
+        // Interleaved high-poll mouse packet (< 16 ms after settled frame) MUST NOT skip clock wait.
+        assert!(!should_skip_clock_wait(false, Some(t0), t0 + Duration::from_millis(1)));
+        assert!(!should_skip_clock_wait(false, Some(t0), t0 + Duration::from_millis(8)));
+        assert!(!should_skip_clock_wait(false, Some(t0), t0 + Duration::from_millis(15)));
+
+        // Continuous bursts always wait on compositor clock even if elapsed >= 16 ms.
+        assert!(!should_skip_clock_wait(true, None, t0));
+        assert!(!should_skip_clock_wait(true, Some(t0), t0 + Duration::from_millis(32)));
+
+        // Present cadence matrix:
+        // Idle wake with clock -> immediate Present(0), no occluded guard.
+        assert_eq!(present_cadence(true, true, ClockWait::Unavailable), (true, false));
+        // Idle wake without clock -> Present(1) fallback, no occluded guard.
+        assert_eq!(present_cadence(true, false, ClockWait::Unavailable), (false, false));
+        // Synced on compositor clock -> Present(0), no occluded guard.
+        assert_eq!(present_cadence(false, true, ClockWait::Synced), (true, false));
+        // Occluded / timeout / unavailable while paced -> Present(1) fallback + 16 ms spin guard.
+        assert_eq!(present_cadence(false, true, ClockWait::Occluded), (false, true));
+        assert_eq!(present_cadence(false, true, ClockWait::Timeout), (false, true));
+        assert_eq!(present_cadence(false, false, ClockWait::Unavailable), (false, true));
+        assert_eq!(OCCLUDED_SPIN_THRESHOLD, Duration::from_millis(4));
+        assert_eq!(OCCLUDED_SLEEP, Duration::from_millis(16));
+    }
+
+    #[test]
+    fn wheel_delta_conserves_exact_travel_across_mixed_notches_and_touchpad_deltas() {
+        // Precision Touchpad fast flick accelerating past 120 and decelerating through sub-120 deltas,
+        // followed by a direction reversal across mixed magnitudes: zero travel may ever be discarded.
+        let deltas: &[i16] = &[180, 140, 120, 95, 60, 35, 10, -120, -85, -35];
+        let lines = 3u32;
+        let total_raw: i32 = deltas.iter().map(|&d| d as i32).sum();
+        let expected_units = total_raw as f32 / 120.0;
+
+        let mut accumulated = 0.0f32;
+        for &raw in deltas {
+            accumulated += wheel_delta(raw, lines);
+        }
+        assert!((accumulated - expected_units).abs() < 1e-5, "mixed >=120 and <120 wheel stream must conserve exact total travel: got {accumulated}, expected {expected_units}");
+
+        // Verify SPI_GETWHEELSCROLLLINES scaling and clamping [1..=20].
+        assert!((wheel_delta(120, 6) - 2.0).abs() < 1e-5);
+        assert!((wheel_delta(-120, 0) - -(1.0 / 3.0)).abs() < 1e-5);
+        assert!((wheel_delta(120, 99) - (20.0 / 3.0)).abs() < 1e-5);
+
+        // Verify single-stage Scroll target accumulation receives exact pixel travel without double-filtering loss.
+        let flick_down: &[i16] = &[-150, -120, -90, -45, -15];
+        let mut scroll_to = 0.0f32;
+        for &raw in flick_down {
+            scroll_to -= wheel_delta(raw, 3) * 108.0;
+        }
+        let expected_px = (420.0 / 120.0) * 108.0;
+        assert!((scroll_to - expected_px).abs() < 1e-3, "exact pixel travel preserved: {scroll_to} vs {expected_px}");
+    }
+
+    #[test]
+    fn closing_state_blocks_input_and_dragged_callbacks() {
+        CLOSING.set(false);
+        DIRTY.set(false);
+        INPUT.with_borrow_mut(|i| *i = Input::default());
+
+        input(|i| i.wheel += 1.0);
+        assert!(DIRTY.get());
+        assert_eq!(INPUT.with_borrow(|i| i.wheel), 1.0);
+
+        // Once closing is set, no mouse/key/wheel/drag input may mutate INPUT or re-dirty the window.
+        CLOSING.set(true);
+        DIRTY.set(false);
+        input(|i| {
+            i.wheel += 5.0;
+            i.press[0] = true;
+            i.keys.push(Key::Enter);
+            i.text.push('x');
+        });
+        assert!(!DIRTY.get(), "closing window must ignore input dirtying");
+        INPUT.with_borrow(|i| {
+            assert_eq!(i.wheel, 1.0);
+            assert!(!i.press[0]);
+            assert!(i.keys.is_empty());
+            assert!(i.text.is_empty());
+        });
+        assert_eq!(dragged(Some((100, 100))), None);
+
+        // Restore thread-local state cleanly.
+        CLOSING.set(false);
+        INPUT.with_borrow_mut(|i| *i = Input::default());
     }
 }

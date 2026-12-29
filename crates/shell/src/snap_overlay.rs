@@ -3,7 +3,7 @@
 
 use crate::ui::g;
 use sheen_compose::glass::fade;
-use sheen_compose::parts::Lens;
+use sheen_compose::parts::{Frame, Lens};
 use sheen_compose::thumbs::{SrcCrop, ThumbRequest};
 use sheen_compose::{Align, Backdrop, Gfx, Glass, GlassStyle, Layer, Shape, TextStyle, Thumbs};
 use sheen_core::color::{Color, Palette};
@@ -11,11 +11,13 @@ use sheen_core::geom::concentric_radius;
 use sheen_core::i18n::tr;
 use sheen_core::tiling::{drag_zones_for_monitor, hit_drag_zones, DragZone};
 use sheen_core::{rect, Rect};
+use sheen_motion::{Motion, Speed, Spring};
+use sheen_platform::util;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -26,6 +28,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Composition::ContainerVisual;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows_numerics::{Vector2, Vector3};
 
 const SNAP_CLASS: PCWSTR = w!("SheenSnapZoneOverlay");
 const DIM_CLASS: PCWSTR = w!("SheenFocusDimmer");
@@ -34,6 +37,85 @@ const PIP_CLASS: PCWSTR = w!("SheenLivePipCard");
 const SNAP_GAP_DIP: f32 = 10.0;
 const SNAP_SPAN_MARGIN_DIP: f32 = 22.0;
 const SNAP_RADIUS_DIP: f32 = 16.0;
+const SNAP_MORPH_SPRING: Spring = Spring::new(24.0, 0.86);
+const SNAP_ROOT_FADE_MS: u64 = 110;
+const SNAP_ROOT_FADE_REDUCED_MS: u64 = 110;
+const SNAP_ENTER_MS: u64 = 140;
+const SNAP_ENTER_REDUCED_MS: u64 = 120;
+const SNAP_EXIT_MS: u64 = 120;
+const SNAP_EXIT_REDUCED_MS: u64 = 100;
+
+fn system_reduced_motion() -> bool {
+    let mut anim = BOOL(1);
+    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut anim as *mut _ as _), Default::default()) }.is_ok();
+    ok && !anim.as_bool()
+}
+
+fn motion_speed_scale(motion: Motion) -> f64 {
+    let base = match motion.speed {
+        Speed::Relaxed => 0.72,
+        Speed::Normal => 1.0,
+        Speed::Snappy => 1.4,
+    };
+    if motion.slow_mo {
+        base * 0.25
+    } else {
+        base
+    }
+}
+
+/// Fade duration for snap overlay transitions respecting `Motion::reduced`, `instant_reduced`,
+/// `speed`, and `slow_mo` (0 ms when `reduced && instant_reduced`, 4× under `slow_mo`).
+pub fn snap_fade_duration(motion: Motion, normal_ms: u64, reduced_ms: u64) -> Duration {
+    if motion.reduced {
+        if motion.instant_reduced {
+            Duration::ZERO
+        } else if motion.slow_mo {
+            Duration::from_millis(reduced_ms.saturating_mul(4))
+        } else {
+            Duration::from_millis(reduced_ms)
+        }
+    } else {
+        Duration::from_secs_f64((normal_ms as f64 / 1000.0) / motion_speed_scale(motion))
+    }
+}
+
+/// Spring used to morph the smoked-glass snap zone preview card between zones (`None` under reduced motion).
+pub fn snap_morph_spring(reduced_motion: bool) -> Option<Spring> {
+    (!reduced_motion).then_some(SNAP_MORPH_SPRING)
+}
+
+/// Spring calibrated to full `Motion` (`style`, `speed`, `slow_mo`, and `None` when `reduced`).
+pub fn snap_morph_spring_for(motion: Motion) -> Option<Spring> {
+    motion.follow()
+}
+
+/// Converts a screen-space snap target rect into overlay-local physical pixels and corner radius for `Glass::move_to`.
+pub fn snap_preview_shape(work: Rect, target: Rect, scale: f32) -> Shape {
+    let s = safe_scale(scale);
+    Shape { rect: rect(target.x - work.x, target.y - work.y, target.w.max(0.0), target.h.max(0.0)), radius: SNAP_RADIUS_DIP * s }
+}
+
+fn snap_preview_palette(pal: Palette) -> Palette {
+    let mix_top = if pal.dark { 0.30 } else { 0.24 };
+    let mix_bot = if pal.dark { 0.22 } else { 0.18 };
+    let a_top = if pal.dark { 0.36 } else { 0.34 };
+    let a_bot = if pal.dark { 0.28 } else { 0.26 };
+    Palette { tint: (pal.tint.0.mix(pal.accent, mix_top).alpha(a_top), pal.tint.1.mix(pal.accent, mix_bot).alpha(a_bot)), ..pal }
+}
+
+/// Transition action for the persistent smoked-glass snap zone preview card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SnapMorphTransition {
+    /// Hover target rect did not change.
+    Unchanged,
+    /// Cursor entered a snap zone (`None -> Some(rect)`): snap shape immediately and pop in / fade in.
+    Enter(Rect),
+    /// Cursor moved between snap zones (`Some(from) -> Some(to)`): spring-morph smoothly from `from` to `to`.
+    Morph { from: Rect, to: Rect },
+    /// Cursor exited all snap zones (`Some(from) -> None`): gently pop out / fade out.
+    Exit(Rect),
+}
 
 const DIM_ALPHA_MIN: f32 = 0.10;
 const DIM_ALPHA_MAX: f32 = 0.55;
@@ -133,11 +215,22 @@ impl SnapZoneState {
         self.visible = work.w > 0.0 && work.h > 0.0 && !self.zones.is_empty();
     }
 
-    /// Updates cursor position (in screen pixels). Returns `(state_changed, hovered_target_rect)`.
-    pub fn update_cursor(&mut self, pt: (f32, f32)) -> (bool, Option<Rect>) {
-        if !self.visible {
-            return (false, None);
+    /// Configures monitor work area/scale and evaluates an optional initial cursor before the first
+    /// paint so the full-screen zone grid is painted once instead of twice.
+    pub fn show_for_monitor_at(&mut self, work: Rect, scale: f32, cursor: Option<(f32, f32)>) -> SnapMorphTransition {
+        self.show_for_monitor(work, scale);
+        match cursor {
+            Some(pt) if self.visible => self.update_cursor_transition(pt).1,
+            _ => SnapMorphTransition::Unchanged,
         }
+    }
+
+    /// Updates cursor position (in screen pixels). Returns `(state_changed, morph_transition)`.
+    pub fn update_cursor_transition(&mut self, pt: (f32, f32)) -> (bool, SnapMorphTransition) {
+        if !self.visible {
+            return (false, SnapMorphTransition::Unchanged);
+        }
+        let prev_rect = self.active_rect;
         let hit = hit_drag_zones(&self.zones, pt, self.span_margin);
         let (next_indices, next_rect) = match hit {
             Some((ids, r)) => (ids, Some(r)),
@@ -148,6 +241,18 @@ impl SnapZoneState {
             self.active_indices = next_indices;
             self.active_rect = next_rect;
         }
+        let transition = match (prev_rect, next_rect) {
+            (None, Some(to)) => SnapMorphTransition::Enter(to),
+            (Some(from), Some(to)) if from != to => SnapMorphTransition::Morph { from, to },
+            (Some(from), None) => SnapMorphTransition::Exit(from),
+            _ => SnapMorphTransition::Unchanged,
+        };
+        (changed, transition)
+    }
+
+    /// Updates cursor position (in screen pixels). Returns `(state_changed, hovered_target_rect)`.
+    pub fn update_cursor(&mut self, pt: (f32, f32)) -> (bool, Option<Rect>) {
+        let (changed, _) = self.update_cursor_transition(pt);
         (changed, self.active_rect)
     }
 
@@ -199,11 +304,180 @@ fn ensure_snap_class() -> bool {
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SnapConfig {
+    gfx_gen: u64,
+    size: (f32, f32),
+    scale: f32,
+    glass_line: f32,
+    pal: Palette,
+    live_backdrop: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SnapConfigDiff {
+    gen_changed: bool,
+    size_changed: bool,
+    scale_changed: bool,
+    line_changed: bool,
+    look_changed: bool,
+}
+
+impl SnapConfigDiff {
+    fn any(&self) -> bool {
+        self.gen_changed || self.size_changed || self.scale_changed || self.line_changed || self.look_changed
+    }
+}
+
+impl SnapConfig {
+    fn diff(self, next: Self) -> SnapConfigDiff {
+        SnapConfigDiff {
+            gen_changed: self.gfx_gen != next.gfx_gen,
+            size_changed: (self.size.0 - next.size.0).abs() > 0.5 || (self.size.1 - next.size.1).abs() > 0.5,
+            scale_changed: (self.scale - next.scale).abs() > 1e-3,
+            line_changed: (self.glass_line - next.glass_line).abs() > 1e-3,
+            look_changed: self.pal != next.pal || self.live_backdrop != next.live_backdrop,
+        }
+    }
+}
+
 struct SnapWin {
     _target: DesktopWindowTarget,
     root: ContainerVisual,
     layer: Layer,
+    lens: Lens,
+    preview: Glass,
+    accent_frame: Frame,
+    label_host: ContainerVisual,
+    label_layer: Layer,
+    overlay_size: (f32, f32),
+    scale: f32,
+    glass_line: f32,
+    pal: Palette,
+    live_backdrop: bool,
+    gfx_gen: u64,
+    last_label: Option<(String, u32)>,
+    reduced_fade_until: Option<Instant>,
     hwnd: HWND,
+}
+
+impl SnapWin {
+    fn tick_preview(&mut self, now: Instant) -> Option<Instant> {
+        let was_leaving = self.preview.leaving();
+        let preview_next = self.preview.tick(now).ok().flatten();
+        if was_leaving && !self.preview.leaving() && !self.preview.visible() {
+            let _ = self.accent_frame.hide(Duration::ZERO);
+            let _ = self.label_host.SetIsVisible(false);
+            self.last_label = None;
+        }
+        if self.reduced_fade_until.is_some_and(|t| now >= t) {
+            self.reduced_fade_until = None;
+            self.hide_preview();
+        }
+        match (preview_next, self.reduced_fade_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn hide_preview(&mut self) {
+        self.reduced_fade_until = None;
+        self.last_label = None;
+        let _ = self.preview.hide();
+        let _ = self.accent_frame.hide(Duration::ZERO);
+        let _ = self.label_host.SetIsVisible(false);
+    }
+
+    fn configure(&mut self, gfx: &Rc<Gfx>, overlay_size: (f32, f32), scale: f32, pal: Palette, live_backdrop: bool) -> Result<bool> {
+        let cur_gen = gfx.generation();
+        let next_line = scale.round().max(1.0);
+        let cur_cfg = SnapConfig { gfx_gen: self.gfx_gen, size: self.overlay_size, scale: self.scale, glass_line: self.glass_line, pal: self.pal, live_backdrop: self.live_backdrop };
+        let next_cfg = SnapConfig { gfx_gen: cur_gen, size: overlay_size, scale, glass_line: next_line, pal, live_backdrop };
+        let diff = cur_cfg.diff(next_cfg);
+        if !diff.any() {
+            return Ok(false);
+        }
+        if diff.size_changed {
+            let sz = Vector2 { X: overlay_size.0, Y: overlay_size.1 };
+            self.root.SetSize(sz)?;
+        }
+        if diff.line_changed {
+            // `Glass::new` bakes `line` into its geometry expressions; rebuild `Glass` + `Frame` when DPI stroke changes.
+            let next_preview = Glass::new(gfx, overlay_size, &self.lens, next_line)?;
+            next_preview.set_anchor(0.5, 0.5)?;
+            let stroke = (2.0 * scale).round().max(1.5);
+            let next_frame = Frame::new(gfx, overlay_size, stroke, pal.accent.alpha(0.92))?;
+            next_preview.above.Children()?.InsertAtTop(&next_frame.visual)?;
+
+            let old_root = self.preview.root.clone();
+            let _ = self.preview.content.Children().and_then(|kids| kids.Remove(&self.label_host));
+            let _ = self.root.Children()?.Remove(&old_root);
+            self.label_host.SetIsVisible(false)?;
+            next_preview.content.Children()?.InsertAtTop(&self.label_host)?;
+            self.root.Children()?.InsertAtTop(&next_preview.root)?;
+
+            self.preview = next_preview;
+            self.accent_frame = next_frame;
+            self.glass_line = next_line;
+            self.reduced_fade_until = None;
+        } else {
+            if diff.size_changed {
+                let sz = Vector2 { X: overlay_size.0, Y: overlay_size.1 };
+                self.preview.resize_overlay(overlay_size.0, overlay_size.1)?;
+                self.accent_frame.visual.SetSize(sz)?;
+            }
+            if diff.scale_changed {
+                let old = self.accent_frame.visual.clone();
+                let _ = self.preview.above.Children()?.Remove(&old);
+                let stroke = (2.0 * scale).round().max(1.5);
+                let next_frame = Frame::new(gfx, overlay_size, stroke, pal.accent.alpha(0.92))?;
+                self.preview.above.Children()?.InsertAtTop(&next_frame.visual)?;
+                self.accent_frame = next_frame;
+            } else if diff.look_changed {
+                self.accent_frame.color(gfx, pal.accent.alpha(0.92))?;
+            }
+        }
+        let backdrop = if live_backdrop { Backdrop::Live } else { Backdrop::Clear(None) };
+        let style = GlassStyle::new_styled(gfx, backdrop, scale, 0.72, Color::BLACK, false)?;
+        let preview_pal = snap_preview_palette(pal);
+        self.preview.style(&style, &preview_pal)?;
+        self.overlay_size = overlay_size;
+        self.scale = scale;
+        self.pal = pal;
+        self.live_backdrop = live_backdrop;
+        self.gfx_gen = cur_gen;
+        self.last_label = None;
+        Ok(true)
+    }
+
+    fn paint_label(&mut self, gfx: &Rc<Gfx>, label: Option<&str>, target_w_dip: f32) {
+        let Some(lbl) = label.filter(|s| !s.is_empty()) else {
+            self.last_label = None;
+            let _ = self.label_host.SetIsVisible(false);
+            return;
+        };
+        let scale = self.scale;
+        let text_w = gfx.shared.measure(lbl, 13.5, 600, None).0;
+        let pill_w_dip = (text_w + 28.0).clamp(96.0, (target_w_dip - 24.0).max(96.0));
+        let pill_h_dip = 34.0;
+        let pill_w_px = (pill_w_dip * scale).ceil().max(1.0);
+        let pill_h_px = (pill_h_dip * scale).ceil().max(1.0);
+        let key = (lbl.to_string(), pill_w_px as u32);
+        if self.last_label.as_ref() != Some(&key) {
+            let pal = self.pal;
+            let hi_stroke = pal.accent.alpha(0.75);
+            let _ = self.label_layer.paint(pill_w_dip, pill_h_dip, scale, |p| {
+                p.set_dark_glass(pal.dark);
+                let pill = rect(0.5, 0.5, (pill_w_dip - 1.0).max(1.0), (pill_h_dip - 1.0).max(1.0));
+                p.fill(pill, 16.5, if pal.dark { pal.solid.alpha(0.86) } else { Color::WHITE.alpha(0.90) });
+                p.stroke(pill, 16.5, 1.0, hi_stroke);
+                p.text(lbl, pill.inset(10.0, 0.0), TextStyle { size: 13.5, weight: 600, align: Align::Center, color: pal.text, wrap: false });
+            });
+            let _ = self.preview.pin(&self.label_host, pill_w_px, pill_h_px);
+            self.last_label = Some(key);
+        }
+        let _ = self.label_host.SetIsVisible(true);
+    }
 }
 
 impl Drop for SnapWin {
@@ -223,16 +497,35 @@ pub struct SnapZoneOverlay {
     gfx: Rc<Gfx>,
     state: SnapZoneState,
     pal: Palette,
+    motion: Motion,
+    motion_set: bool,
     win: Option<SnapWin>,
 }
 
 impl SnapZoneOverlay {
     pub fn new(gfx: &Rc<Gfx>) -> Self {
-        Self { gfx: gfx.clone(), state: SnapZoneState::default(), pal: Palette::new(true, sheen_core::color::rgb(0x7aa2f7), 0.25), win: None }
+        Self { gfx: gfx.clone(), state: SnapZoneState::default(), pal: Palette::new(true, sheen_core::color::rgb(0x7aa2f7), 0.25), motion: Motion::default(), motion_set: false, win: None }
     }
 
     pub fn is_visible(&self) -> bool {
         self.state.visible
+    }
+
+    pub fn work(&self) -> Rect {
+        self.state.work
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.state.scale
+    }
+
+    pub fn set_motion(&mut self, motion: Motion) {
+        self.motion = motion;
+        self.motion_set = true;
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Option<Instant> {
+        self.win.as_mut().and_then(|sw| sw.tick_preview(now))
     }
 
     pub fn active_rect(&self) -> Option<Rect> {
@@ -243,8 +536,19 @@ impl SnapZoneOverlay {
         &self.state.zones
     }
 
-    fn ensure_window(&mut self, work: Rect) -> Result<()> {
-        if self.win.is_some() {
+    fn effective_motion(&self) -> Motion {
+        if self.motion_set {
+            self.motion
+        } else {
+            Motion { reduced: system_reduced_motion(), ..self.motion }
+        }
+    }
+
+    fn ensure_window(&mut self, work: Rect, scale: f32, pal: Palette) -> Result<()> {
+        let overlay_size = (work.w.round().max(1.0), work.h.round().max(1.0));
+        let live_backdrop = util::win11() && util::system_look().transparency;
+        if let Some(sw) = self.win.as_mut() {
+            let _ = sw.configure(&self.gfx, overlay_size, scale, pal, live_backdrop)?;
             return Ok(());
         }
         if !ensure_snap_class() {
@@ -253,24 +557,12 @@ impl SnapZoneOverlay {
         let hi = unsafe { GetModuleHandleW(None)? };
         let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED;
         let hwnd = unsafe {
-            CreateWindowExW(
-                ex,
-                SNAP_CLASS,
-                w!(""),
-                WS_POPUP,
-                work.x.round() as i32,
-                work.y.round() as i32,
-                work.w.round().max(1.0) as i32,
-                work.h.round().max(1.0) as i32,
-                None,
-                None,
-                Some(hi.into()),
-                None,
-            )?
+            CreateWindowExW(ex, SNAP_CLASS, w!(""), WS_POPUP, work.x.round() as i32, work.y.round() as i32, overlay_size.0 as i32, overlay_size.1 as i32, None, None, Some(hi.into()), None)?
         };
         unsafe {
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
             let on = BOOL(1);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, size_of::<BOOL>() as u32);
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, size_of::<BOOL>() as u32);
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, size_of::<BOOL>() as u32);
         }
@@ -278,10 +570,49 @@ impl SnapZoneOverlay {
             let c = &self.gfx.compositor;
             let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)? };
             let root = c.CreateContainerVisual()?;
+            root.SetSize(Vector2 { X: overlay_size.0, Y: overlay_size.1 })?;
             target.SetRoot(&root)?;
             let layer = self.gfx.layer()?;
             root.Children()?.InsertAtTop(&layer.visual)?;
-            Ok(SnapWin { _target: target, root, layer, hwnd })
+
+            let lens = Lens::new(&self.gfx)?;
+            let glass_line = scale.round().max(1.0);
+            let preview = Glass::new(&self.gfx, overlay_size, &lens, glass_line)?;
+            preview.set_anchor(0.5, 0.5)?;
+            let backdrop = if live_backdrop { Backdrop::Live } else { Backdrop::Clear(None) };
+            let style = GlassStyle::new_styled(&self.gfx, backdrop, scale, 0.72, Color::BLACK, false)?;
+            let preview_pal = snap_preview_palette(pal);
+            preview.style(&style, &preview_pal)?;
+
+            let accent_frame = Frame::new(&self.gfx, overlay_size, (2.0 * scale).round().max(1.5), pal.accent.alpha(0.92))?;
+            preview.above.Children()?.InsertAtTop(&accent_frame.visual)?;
+
+            let label_host = c.CreateContainerVisual()?;
+            label_host.SetIsVisible(false)?;
+            let label_layer = self.gfx.layer()?;
+            label_host.Children()?.InsertAtTop(&label_layer.visual)?;
+            preview.content.Children()?.InsertAtTop(&label_host)?;
+
+            root.Children()?.InsertAtTop(&preview.root)?;
+            Ok(SnapWin {
+                _target: target,
+                root,
+                layer,
+                lens,
+                preview,
+                accent_frame,
+                label_host,
+                label_layer,
+                overlay_size,
+                scale,
+                glass_line,
+                pal,
+                live_backdrop,
+                gfx_gen: self.gfx.generation(),
+                last_label: None,
+                reduced_fade_until: None,
+                hwnd,
+            })
         })();
         match built {
             Ok(sw) => {
@@ -297,7 +628,7 @@ impl SnapZoneOverlay {
         }
     }
 
-    fn paint(&mut self) {
+    fn paint_grid(&mut self) {
         let Some(sw) = &self.win else {
             return;
         };
@@ -311,15 +642,11 @@ impl SnapZoneOverlay {
         let zones = &self.state.zones;
         let active_indices = &self.state.active_indices;
         let active_rect = self.state.active_rect;
-        let active_label = self.state.active_label();
         let pal = self.pal;
 
         let to_local_dip = |r: Rect| rect((r.x - work.x) / scale, (r.y - work.y) / scale, r.w / scale, r.h / scale);
         let base_fill = if pal.dark { pal.tint.0.alpha(0.30) } else { pal.tint.0.alpha(0.36) };
         let base_stroke = pal.rim.alpha(if pal.dark { 0.28 } else { 0.55 });
-        let hi_fill = pal.accent.alpha(if pal.dark { 0.26 } else { 0.22 });
-        let hi_stroke = pal.accent.alpha(0.92);
-        let sheen = Color::WHITE.alpha(if pal.dark { 0.14 } else { 0.55 });
 
         let _ = sw.layer.paint(w_dip, h_dip, scale, |p| {
             p.set_dark_glass(pal.dark);
@@ -329,41 +656,88 @@ impl SnapZoneOverlay {
                 }
                 let lr = to_local_dip(z.rect);
                 let hovered = active_indices.contains(&idx);
-                p.fill(lr, SNAP_RADIUS_DIP, if hovered { base_fill.alpha(0.18) } else { base_fill });
+                p.fill(lr, SNAP_RADIUS_DIP, if hovered { base_fill.alpha(0.16) } else { base_fill });
                 p.stroke(lr, SNAP_RADIUS_DIP, 1.0, base_stroke);
                 if active_rect.is_none() {
                     p.text(tr(z.label), lr.inset(12.0, 8.0), TextStyle { size: 13.0, weight: 500, align: Align::Center, color: pal.dim, wrap: false });
                 }
             }
-            if let Some(ar) = active_rect {
-                let lr = to_local_dip(ar);
-                p.fill(lr, SNAP_RADIUS_DIP, hi_fill);
-                p.stroke(lr, SNAP_RADIUS_DIP, 2.0, hi_stroke);
-                let inner = lr.inset(3.0, 3.0);
-                p.stroke(inner, concentric_radius(SNAP_RADIUS_DIP, 3.0), 1.0, sheen);
-                if let Some(lbl) = active_label.as_deref() {
-                    let pill_w = (p.measure(lbl, 13.5, 600) + 28.0).clamp(96.0, (lr.w - 24.0).max(96.0));
-                    let pill = lr.center(pill_w, 34.0);
-                    p.fill(pill, 17.0, if pal.dark { pal.solid.alpha(0.84) } else { Color::WHITE.alpha(0.88) });
-                    p.stroke(pill, 17.0, 1.0, hi_stroke.alpha(0.75));
-                    p.text(lbl, pill.inset(10.0, 0.0), TextStyle { size: 13.5, weight: 600, align: Align::Center, color: pal.text, wrap: false });
-                }
-            }
         });
     }
 
-    pub fn show_for_monitor(&mut self, work: Rect, scale: f32, pal: Palette) {
+    fn apply_preview_transition(&mut self, transition: SnapMorphTransition) {
+        let active_label = self.state.active_label();
+        let work = self.state.work;
+        let scale = self.state.scale;
+        let motion = self.effective_motion();
+        let gfx = self.gfx.clone();
+        let Some(sw) = self.win.as_mut() else {
+            return;
+        };
+        match transition {
+            SnapMorphTransition::Unchanged => {
+                if let Some(ar) = self.state.active_rect {
+                    sw.paint_label(&gfx, active_label.as_deref(), ar.w / scale);
+                }
+            }
+            SnapMorphTransition::Enter(target) => {
+                let shape = snap_preview_shape(work, target, scale);
+                let dur = snap_fade_duration(motion, SNAP_ENTER_MS, SNAP_ENTER_REDUCED_MS);
+                sw.reduced_fade_until = None;
+                let _ = sw.preview.move_to(shape, None);
+                let _ = sw.accent_frame.go(shape.rect, shape.radius, None, Duration::ZERO);
+                sw.paint_label(&gfx, active_label.as_deref(), target.w / scale);
+                if motion.reduced {
+                    let _ = sw.preview.show();
+                    if !dur.is_zero() {
+                        let _ = fade(&sw.preview.root, Some(0.0), 1.0, dur, Duration::ZERO);
+                    }
+                } else {
+                    let _ = sw.preview.pop_in((shape.rect.cx(), shape.rect.cy()), dur);
+                }
+            }
+            SnapMorphTransition::Morph { to, .. } => {
+                let shape = snap_preview_shape(work, to, scale);
+                let spring = snap_morph_spring_for(motion);
+                sw.reduced_fade_until = None;
+                if !sw.preview.visible() {
+                    let _ = sw.preview.show();
+                }
+                let _ = sw.preview.move_to(shape, spring);
+                let _ = sw.accent_frame.go(shape.rect, shape.radius, spring, Duration::ZERO);
+                sw.paint_label(&gfx, active_label.as_deref(), to.w / scale);
+            }
+            SnapMorphTransition::Exit(from) => {
+                let dur = snap_fade_duration(motion, SNAP_EXIT_MS, SNAP_EXIT_REDUCED_MS);
+                if dur.is_zero() {
+                    sw.hide_preview();
+                    return;
+                }
+                let shape = snap_preview_shape(work, from, scale);
+                let _ = sw.preview.root.SetCenterPoint(Vector3 { X: shape.rect.cx(), Y: shape.rect.cy(), Z: 0.0 });
+                if motion.reduced {
+                    let _ = fade(&sw.preview.root, None, 0.0, dur, Duration::ZERO);
+                    sw.reduced_fade_until = Some(Instant::now() + dur);
+                } else {
+                    let _ = sw.preview.pop_out(dur);
+                }
+            }
+        }
+    }
+
+    fn show_inner(&mut self, work: Rect, scale: f32, pal: Palette, motion: Motion, cursor: Option<(f32, f32)>) {
         self.pal = pal;
-        self.state.show_for_monitor(work, scale);
+        let transition = self.state.show_for_monitor_at(work, scale, cursor);
         if !self.state.visible {
             let _ = self.hide();
             return;
         }
-        if self.ensure_window(work).is_err() {
+        if self.ensure_window(work, self.state.scale, pal).is_err() {
             self.state.visible = false;
             return;
         }
-        if let Some(sw) = &self.win {
+        if let Some(sw) = self.win.as_mut() {
+            sw.hide_preview();
             unsafe {
                 let _ = SetWindowPos(
                     sw.hwnd,
@@ -376,23 +750,70 @@ impl SnapZoneOverlay {
                 );
             }
         }
-        self.paint();
+        self.paint_grid();
+        if transition != SnapMorphTransition::Unchanged {
+            self.apply_preview_transition(transition);
+        }
+        let root_dur = snap_fade_duration(motion, SNAP_ROOT_FADE_MS, SNAP_ROOT_FADE_REDUCED_MS);
         if let Some(sw) = &self.win {
-            let _ = fade(&sw.root, Some(0.0), 1.0, Duration::from_millis(110), Duration::ZERO);
+            if root_dur.is_zero() {
+                let _ = fade(&sw.root, None, 1.0, Duration::ZERO, Duration::ZERO);
+            } else {
+                let _ = fade(&sw.root, Some(0.0), 1.0, root_dur, Duration::ZERO);
+            }
         }
     }
 
+    pub fn show_for_monitor_at(&mut self, work: Rect, scale: f32, pal: Palette, motion: Motion, cursor: Option<(f32, f32)>) {
+        self.motion = motion;
+        self.motion_set = true;
+        self.show_inner(work, scale, pal, motion, cursor);
+    }
+
+    pub fn show_for_monitor(&mut self, work: Rect, scale: f32, pal: Palette) {
+        let motion = self.effective_motion();
+        self.show_inner(work, scale, pal, motion, None);
+    }
+
     pub fn update_cursor(&mut self, pt: (f32, f32)) -> Option<Rect> {
-        let (changed, target) = self.state.update_cursor(pt);
-        if changed {
-            self.paint();
+        let mut recovered = false;
+        if self.state.visible {
+            let live_backdrop = util::win11() && util::system_look().transparency;
+            let overlay_size = (self.state.work.w.round().max(1.0), self.state.work.h.round().max(1.0));
+            if let Some(sw) = self.win.as_mut() {
+                if (sw.gfx_gen != self.gfx.generation() || sw.layer.stale()) && sw.configure(&self.gfx, overlay_size, self.state.scale, self.pal, live_backdrop).unwrap_or(false) {
+                    recovered = true;
+                }
+            }
         }
-        target
+        let (changed, transition) = self.state.update_cursor_transition(pt);
+        if recovered || changed {
+            self.paint_grid();
+            if changed {
+                self.apply_preview_transition(transition);
+            } else if let Some(ar) = self.state.active_rect {
+                let active_label = self.state.active_label();
+                let work = self.state.work;
+                let scale = self.state.scale;
+                let gfx = self.gfx.clone();
+                if let Some(sw) = self.win.as_mut() {
+                    let shape = snap_preview_shape(work, ar, scale);
+                    let _ = sw.preview.move_to(shape, None);
+                    let _ = sw.accent_frame.go(shape.rect, shape.radius, None, Duration::ZERO);
+                    let _ = sw.preview.show();
+                    sw.paint_label(&gfx, active_label.as_deref(), ar.w / scale);
+                }
+            }
+        } else if let Some(sw) = self.win.as_mut() {
+            let _ = sw.tick_preview(Instant::now());
+        }
+        self.state.active_rect
     }
 
     pub fn hide(&mut self) -> Option<Rect> {
         let target = self.state.hide();
-        if let Some(sw) = &self.win {
+        if let Some(sw) = self.win.as_mut() {
+            sw.hide_preview();
             unsafe {
                 let _ = ShowWindow(sw.hwnd, SW_HIDE);
             }
@@ -1248,5 +1669,179 @@ mod tests {
         assert_eq!(clamp_dim_alpha(0.32), 0.32);
         assert_eq!(clamp_dim_alpha(0.95), 0.55);
         assert_eq!(clamp_dim_alpha(f32::NAN), DIM_ALPHA_DEFAULT);
+    }
+
+    #[test]
+    fn snap_zone_morph_transitions_track_enter_morph_exit_and_reduced_spring() {
+        let work = rect(-1920.0, 0.0, 1920.0, 1080.0);
+        let mut st = SnapZoneState::default();
+        assert_eq!(st.update_cursor_transition((-1500.0, 300.0)), (false, SnapMorphTransition::Unchanged));
+
+        st.show_for_monitor(work, 1.25);
+        assert!(st.visible);
+        let left_half = st.zones[0].rect;
+        let top_right = st.zones[3].rect;
+        let bottom_right = st.zones[5].rect;
+
+        // First zone enter: None -> Some(Left Half via vertical divider between TL and BL)
+        let mid_left_y = (st.zones[2].rect.bottom() + st.zones[4].rect.y) * 0.5;
+        let (c1, t1) = st.update_cursor_transition((left_half.cx(), mid_left_y));
+        assert!(c1);
+        assert_eq!(t1, SnapMorphTransition::Enter(left_half));
+
+        // Staying inside Left Half emits Unchanged (no restart/jitter)
+        let (c_same, t_same) = st.update_cursor_transition((left_half.cx() + 10.0, mid_left_y));
+        assert!(!c_same);
+        assert_eq!(t_same, SnapMorphTransition::Unchanged);
+
+        // Zone-to-zone morph: Left Half -> Top-Right Quarter
+        let (c2, t2) = st.update_cursor_transition((top_right.cx(), top_right.cy()));
+        assert!(c2);
+        assert_eq!(t2, SnapMorphTransition::Morph { from: left_half, to: top_right });
+
+        // Zone-to-zone morph: Top-Right Quarter -> Fullscreen (4-quarter center span)
+        let (c3, t3) = st.update_cursor_transition((work.cx(), work.cy()));
+        assert!(c3);
+        let full = match t3 {
+            SnapMorphTransition::Morph { from, to } => {
+                assert_eq!(from, top_right);
+                assert!(to.w > top_right.w && to.h > top_right.h);
+                to
+            }
+            other => panic!("expected Morph to fullscreen span, got {other:?}"),
+        };
+
+        // Zone-to-zone morph: Fullscreen -> Bottom-Right Quarter
+        let (c3b, t3b) = st.update_cursor_transition((bottom_right.cx(), bottom_right.cy()));
+        assert!(c3b);
+        assert_eq!(t3b, SnapMorphTransition::Morph { from: full, to: bottom_right });
+
+        // Zone exit: Some(Bottom-Right Quarter) -> None
+        let (c4, t4) = st.update_cursor_transition((500.0, 500.0));
+        assert!(c4);
+        assert_eq!(t4, SnapMorphTransition::Exit(bottom_right));
+
+        // Re-enter after exit triggers Enter (snap + pop_in), not Morph
+        let (c5, t5) = st.update_cursor_transition((top_right.cx(), top_right.cy()));
+        assert!(c5);
+        assert_eq!(t5, SnapMorphTransition::Enter(top_right));
+
+        // Morph spring respects reduced motion cleanly
+        assert_eq!(snap_morph_spring(false), Some(Spring::new(24.0, 0.86)));
+        assert_eq!(snap_morph_spring(true), None);
+
+        // Preview shape converts negative secondary-monitor screen coordinates to overlay-local pixels
+        let shape = snap_preview_shape(work, top_right, 1.25);
+        assert!((shape.rect.x - (top_right.x - work.x)).abs() < 1e-3);
+        assert!((shape.rect.y - (top_right.y - work.y)).abs() < 1e-3);
+        assert_eq!(shape.rect.w, top_right.w);
+        assert_eq!(shape.rect.h, top_right.h);
+        assert!((shape.radius - SNAP_RADIUS_DIP * 1.25).abs() < 1e-3);
+    }
+
+    #[test]
+    fn snap_motion_respects_reduced_instant_slow_mo_style_and_speed() {
+        use sheen_motion::Style;
+
+        // Instant reduced motion: ALL root and preview fades are 0 ms and morph spring is None.
+        let instant = Motion { reduced: true, instant_reduced: true, slow_mo: false, ..Default::default() };
+        assert_eq!(snap_fade_duration(instant, SNAP_ROOT_FADE_MS, SNAP_ROOT_FADE_REDUCED_MS), Duration::ZERO);
+        assert_eq!(snap_fade_duration(instant, SNAP_ENTER_MS, SNAP_ENTER_REDUCED_MS), Duration::ZERO);
+        assert_eq!(snap_fade_duration(instant, SNAP_EXIT_MS, SNAP_EXIT_REDUCED_MS), Duration::ZERO);
+        assert_eq!(snap_morph_spring_for(instant), None);
+
+        // Instant reduced even with slow_mo stays 0 ms.
+        let instant_slow = Motion { slow_mo: true, ..instant };
+        assert_eq!(snap_fade_duration(instant_slow, SNAP_ROOT_FADE_MS, SNAP_ROOT_FADE_REDUCED_MS), Duration::ZERO);
+        assert_eq!(snap_fade_duration(instant_slow, SNAP_ENTER_MS, SNAP_ENTER_REDUCED_MS), Duration::ZERO);
+        assert_eq!(snap_fade_duration(instant_slow, SNAP_EXIT_MS, SNAP_EXIT_REDUCED_MS), Duration::ZERO);
+
+        // Gentle WCAG reduced motion: non-zero crossfade, 4x in slow_mo, no spatial spring.
+        let reduced = Motion { reduced: true, instant_reduced: false, slow_mo: false, ..Default::default() };
+        assert_eq!(snap_fade_duration(reduced, SNAP_ROOT_FADE_MS, SNAP_ROOT_FADE_REDUCED_MS), Duration::from_millis(110));
+        assert_eq!(snap_fade_duration(reduced, SNAP_ENTER_MS, SNAP_ENTER_REDUCED_MS), Duration::from_millis(120));
+        assert_eq!(snap_fade_duration(reduced, SNAP_EXIT_MS, SNAP_EXIT_REDUCED_MS), Duration::from_millis(100));
+        assert_eq!(snap_morph_spring_for(reduced), None);
+
+        let reduced_slow = Motion { slow_mo: true, ..reduced };
+        assert_eq!(snap_fade_duration(reduced_slow, SNAP_ROOT_FADE_MS, SNAP_ROOT_FADE_REDUCED_MS), Duration::from_millis(440));
+        assert_eq!(snap_fade_duration(reduced_slow, SNAP_ENTER_MS, SNAP_ENTER_REDUCED_MS), Duration::from_millis(480));
+        assert_eq!(snap_fade_duration(reduced_slow, SNAP_EXIT_MS, SNAP_EXIT_REDUCED_MS), Duration::from_millis(400));
+
+        // Full motion: slow_mo scales durations 4x and spring omega 0.25x.
+        let normal = Motion::default();
+        let slow = Motion { slow_mo: true, ..normal };
+        assert_eq!(snap_fade_duration(normal, SNAP_ROOT_FADE_MS, SNAP_ROOT_FADE_REDUCED_MS), Duration::from_millis(110));
+        assert_eq!(snap_fade_duration(slow, SNAP_ROOT_FADE_MS, SNAP_ROOT_FADE_REDUCED_MS), Duration::from_millis(440));
+        assert_eq!(snap_fade_duration(slow, SNAP_ENTER_MS, SNAP_ENTER_REDUCED_MS), Duration::from_millis(560));
+        assert_eq!(snap_fade_duration(slow, SNAP_EXIT_MS, SNAP_EXIT_REDUCED_MS), Duration::from_millis(480));
+        let s_norm = snap_morph_spring_for(normal).expect("normal morph spring");
+        let s_slow = snap_morph_spring_for(slow).expect("slow morph spring");
+        assert!((s_slow.omega - s_norm.omega * 0.25).abs() < 1e-3);
+
+        // Style and speed calibration.
+        let calm = snap_morph_spring_for(Motion { style: Style::Calm, ..normal }).expect("calm spring");
+        assert_eq!(calm.zeta, 1.0);
+        let crisp = snap_morph_spring_for(Motion { style: Style::Crisp, ..normal }).expect("crisp spring");
+        assert!(crisp.omega > s_norm.omega);
+        let snappy_dur = snap_fade_duration(Motion { speed: Speed::Snappy, ..normal }, SNAP_ENTER_MS, SNAP_ENTER_REDUCED_MS);
+        let relaxed_dur = snap_fade_duration(Motion { speed: Speed::Relaxed, ..normal }, SNAP_ENTER_MS, SNAP_ENTER_REDUCED_MS);
+        assert!(snappy_dur < Duration::from_millis(SNAP_ENTER_MS));
+        assert!(relaxed_dur > Duration::from_millis(SNAP_ENTER_MS));
+    }
+
+    #[test]
+    fn snap_zone_state_show_for_monitor_at_avoids_double_paint_and_switches_monitors() {
+        let mon_a = rect(0.0, 0.0, 1920.0, 1080.0);
+        let mon_b = rect(1920.0, 0.0, 2560.0, 1440.0);
+        let mut st = SnapZoneState::default();
+
+        // Showing with an initial cursor inside top-left quarter hits immediately in one pass.
+        let t_init = st.show_for_monitor_at(mon_a, 1.0, Some((300.0, 200.0)));
+        assert!(st.visible);
+        assert_eq!(st.work, mon_a);
+        assert_eq!(st.scale, 1.0);
+        let tl_a = st.zones[2].rect;
+        assert_eq!(t_init, SnapMorphTransition::Enter(tl_a));
+        assert_eq!(st.active_rect, Some(tl_a));
+
+        // Follow-up update_cursor at the same position is a no-op (no double grid paint).
+        assert_eq!(st.update_cursor_transition((300.0, 200.0)), (false, SnapMorphTransition::Unchanged));
+
+        // Switching to Monitor B at 150% DPI updates work/scale and hits Monitor B's zone in one pass.
+        let t_b = st.show_for_monitor_at(mon_b, 1.5, Some((1920.0 + 2200.0, 1100.0)));
+        assert_eq!(st.work, mon_b);
+        assert_eq!(st.scale, 1.5);
+        let br_b = st.zones[5].rect;
+        assert_eq!(t_b, SnapMorphTransition::Enter(br_b));
+        assert_eq!(st.active_rect, Some(br_b));
+        assert_eq!(st.update_cursor_transition((1920.0 + 2200.0, 1100.0)), (false, SnapMorphTransition::Unchanged));
+    }
+
+    #[test]
+    fn snap_config_diff_detects_gfx_recovery_and_dpi_line_changes() {
+        let pal = Palette::new(true, sheen_core::color::rgb(0x7aa2f7), 0.25);
+        let base = SnapConfig { gfx_gen: 1, size: (1920.0, 1080.0), scale: 1.0, glass_line: 1.0, pal, live_backdrop: true };
+
+        // Identical config: no rebuild needed.
+        assert!(!base.diff(base).any());
+
+        // Gfx::recover() bumped generation with identical size/scale/palette: MUST force rebuild.
+        let recovered = base.diff(SnapConfig { gfx_gen: 2, ..base });
+        assert!(recovered.any());
+        assert!(recovered.gen_changed);
+        assert!(!recovered.line_changed);
+
+        // 100% -> 200% DPI switch changes baked Glass `line` (1.0 -> 2.0): MUST rebuild Glass + Frame.
+        let dpi_200 = base.diff(SnapConfig { size: (3840.0, 2160.0), scale: 2.0, glass_line: 2.0, ..base });
+        assert!(dpi_200.any());
+        assert!(dpi_200.line_changed);
+        assert!(dpi_200.scale_changed);
+
+        // 100% -> 125% DPI switch keeps `line = 1.0` while updating `scale`.
+        let dpi_125 = base.diff(SnapConfig { scale: 1.25, ..base });
+        assert!(dpi_125.any());
+        assert!(dpi_125.scale_changed);
+        assert!(!dpi_125.line_changed);
     }
 }

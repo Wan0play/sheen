@@ -140,6 +140,152 @@ const TAKE_DRAG: f32 = 6.0;
 const WINDOW_DRAG: f32 = 14.0;
 /// How far one notch of the wheel scrolls.
 const NOTCH: f32 = 92.0;
+/// How long the tooltip warm-up group stays warm for 0 ms instant handoff.
+const TIP_WARM: Duration = Duration::from_millis(380);
+/// Grace window keeping an open tooltip alive across 2–4 DIP inter-icon gaps so ribbon glide never flickers.
+const TIP_GAP_GRACE_MS: u64 = 100;
+/// Minimum spacing between rubber-band scroll boundary tactile clicks.
+const BOUND_CLICK_DEBOUNCE: Duration = Duration::from_millis(220);
+
+/// Lightweight 40 ms exponentially weighted pointer velocity tracker in physical px/sec.
+/// Zero heap allocations; decays smoothly to zero when the pointer stops before release.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PointerVelocity {
+    last_pos: Option<(i32, i32)>,
+    last_at: Option<Instant>,
+    vx: f32,
+    vy: f32,
+}
+
+impl PointerVelocity {
+    const TAU_SECS: f32 = 0.040;
+    const IDLE_CUTOFF_SECS: f32 = 0.14;
+    const MAX_SPEED: f32 = 8000.0;
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn sample(&mut self, pos: (i32, i32), now: Instant) {
+        let (Some(prev), Some(prev_at)) = (self.last_pos, self.last_at) else {
+            self.last_pos = Some(pos);
+            self.last_at = Some(now);
+            self.vx = 0.0;
+            self.vy = 0.0;
+            return;
+        };
+        let dt = now.saturating_duration_since(prev_at).as_secs_f32();
+        if dt > Self::IDLE_CUTOFF_SECS {
+            self.last_pos = Some(pos);
+            self.last_at = Some(now);
+            self.vx = 0.0;
+            self.vy = 0.0;
+            return;
+        }
+        if pos == prev && dt < 0.025 {
+            return;
+        }
+        let dt_eff = dt.max(0.001);
+        let ivx = ((pos.0 - prev.0) as f32 / dt_eff).clamp(-Self::MAX_SPEED, Self::MAX_SPEED);
+        let ivy = ((pos.1 - prev.1) as f32 / dt_eff).clamp(-Self::MAX_SPEED, Self::MAX_SPEED);
+        let alpha = (1.0 - (-dt_eff / Self::TAU_SECS).exp()).clamp(0.0, 1.0);
+        let next_vx = self.vx + (ivx - self.vx) * alpha;
+        let next_vy = self.vy + (ivy - self.vy) * alpha;
+        self.vx = if next_vx.is_finite() { next_vx.clamp(-Self::MAX_SPEED, Self::MAX_SPEED) } else { 0.0 };
+        self.vy = if next_vy.is_finite() { next_vy.clamp(-Self::MAX_SPEED, Self::MAX_SPEED) } else { 0.0 };
+        self.last_pos = Some(pos);
+        self.last_at = Some(now);
+    }
+
+    pub fn velocity(&self, now: Instant) -> (f32, f32) {
+        let Some(at) = self.last_at else { return (0.0, 0.0) };
+        let idle = now.saturating_duration_since(at).as_secs_f32();
+        if !idle.is_finite() || idle > Self::IDLE_CUTOFF_SECS {
+            return (0.0, 0.0);
+        }
+        let decay = (-idle / Self::TAU_SECS).exp();
+        let vx = self.vx * decay;
+        let vy = self.vy * decay;
+        (if vx.is_finite() { vx } else { 0.0 }, if vy.is_finite() { vy } else { 0.0 })
+    }
+}
+
+pub(crate) fn is_tip_warm(tip_source: Option<(isize, Slot)>, warm_until: Option<(isize, Slot, Instant)>, target: Option<(isize, Slot)>, now: Instant) -> bool {
+    let Some((mon, slot)) = target else { return false };
+    tip_source.is_some_and(|(m, s)| m == mon && s == slot) || warm_until.is_some_and(|(m, s, u)| m == mon && s == slot && u > now)
+}
+
+/// 0 ms warm instant tooltips are only allowed when warm, not freshly calling an auto-hidden bar,
+/// no soft preview (`What::Windows` / `What::Shot`) is open, and not gliding through a safe corridor.
+pub(crate) fn allow_instant_tip(warm: bool, calling: bool, soft: bool, gliding: bool) -> bool {
+    warm && !calling && !soft && !gliding
+}
+
+/// Returns `true` when moving off a tooltipped spot onto empty/non-tooltipped space on the same
+/// monitor & surface should defer dismissal by `TIP_GAP_GRACE_MS` so inter-icon gaps morph-glide.
+pub(crate) fn should_defer_tip_dismiss(
+    shown_tip_mon: Option<isize>,
+    tip_source: Option<(isize, Slot)>,
+    pointer_mon: Option<isize>,
+    target: Option<(isize, Slot)>,
+    soft: bool,
+    has_menu: bool,
+    has_windows: bool,
+) -> bool {
+    let Some(tip_mon) = shown_tip_mon else { return false };
+    !soft
+        && !has_menu
+        && !has_windows
+        && pointer_mon == Some(tip_mon)
+        && match target {
+            Some(t) => tip_source == Some(t),
+            None => true,
+        }
+}
+
+pub(crate) fn is_settings_nav_wheel(slot: Slot, what: &What, x: f32, surface_rect: Rect) -> bool {
+    slot == Slot::Sheet && matches!(what, What::Settings(_)) && x - surface_rect.x < crate::views::settings::NAV
+}
+
+pub(crate) fn suppress_slider_bound_click(s: &Slide, was_sound_fx: bool, now_sound_fx: bool) -> bool {
+    matches!(s, Slide::SoundVolume) && !was_sound_fx && now_sound_fx
+}
+
+/// Kinetic wheel accumulation for the Settings navigation sidebar (zero timers, zero idle CPU).
+pub(crate) fn nav_scroll_step(burst: &mut Option<(Instant, f32, i32)>, delta: i32, now: Instant) -> f32 {
+    let dir = delta.signum();
+    if dir == 0 {
+        return 0.0;
+    }
+    let mult = match *burst {
+        Some((prev_at, prev_mult, prev_dir)) if prev_dir == dir && now.saturating_duration_since(prev_at) <= Duration::from_millis(180) => (prev_mult + 0.30).min(2.2),
+        _ => 1.0,
+    };
+    *burst = Some((now, mult, dir));
+    -(delta as f32 / 120.0) * NOTCH * mult
+}
+
+pub(crate) fn slider_boundary_hit(prev: &mut Option<i8>, v: f32, dragging: bool) -> bool {
+    let bound = if v <= 0.001 {
+        Some(-1)
+    } else if v >= 0.999 {
+        Some(1)
+    } else {
+        None
+    };
+    let hit = dragging && bound.is_some() && bound != *prev;
+    *prev = bound;
+    hit
+}
+
+pub(crate) fn should_fire_bound_click(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_none_or(|t| now.saturating_duration_since(t) >= BOUND_CLICK_DEBOUNCE) {
+        *last = Some(now);
+        true
+    } else {
+        false
+    }
+}
 
 impl App {
     fn index(&self, win: isize) -> Option<usize> {
@@ -153,7 +299,22 @@ impl App {
                 // Automatic checks only pretend to have a pointer, so Windows says it is not here.
                 if matches!(self.grab, Grab::None) && !self.run.hands_off {
                     if let Some(n) = self.index(h) {
-                        self.point(n, None);
+                        let mon = self.screens[n].m.id;
+                        if self.pointer.is_none_or(|(w, ..)| w == h) {
+                            self.hide_tip();
+                            self.tip_warm_until = None;
+                            self.point(n, None);
+                        } else {
+                            // Out-of-order WM_MOUSELEAVE after pointer already entered another monitor:
+                            // clear stale light/warmth on the old monitor without clobbering the new one.
+                            self.screens[n].shine(None, self.motion);
+                            if self.tip_warm_until.is_some_and(|(m, _, _)| m == mon) {
+                                self.tip_warm_until = None;
+                            }
+                            if self.shown.tip.as_ref().is_some_and(|p| p.monitor == mon) {
+                                self.hide_tip();
+                            }
+                        }
                     }
                 }
             }
@@ -189,6 +350,7 @@ impl App {
         let Some(n) = self.index(h) else { return };
         let pos = (self.screens[n].m.x + x, self.screens[n].m.y + y);
         self.last = pos;
+        self.pointer_vel.sample(pos, Instant::now());
         if self.switch_cursor.is_some() && pointer_moved(&mut self.switch_cursor, pos) && matches!(self.hover, Some((_, Slot::Sheet, _))) {
             // Re-evaluate hover if a synthetic move already cached the spot under the still cursor.
             self.hover = None;
@@ -228,6 +390,8 @@ impl App {
                     (Slot::Bar(Island::Apps), Some(key)) if far > APP_DRAG => {
                         let place = *place;
                         self.hide_tip();
+                        self.tip_warm_until = None;
+                        self.last_drag_slot = None;
                         self.feel(n, Slot::Bar(Island::Apps), place, None);
                         self.grab = Grab::App(key, h, false);
                         self.drag_app(n, x);
@@ -236,6 +400,8 @@ impl App {
                         let place = *place;
                         let from_start = matches!(self.panel(), Some(What::Start));
                         self.hide_tip();
+                        self.tip_warm_until = None;
+                        self.last_drag_slot = None;
                         self.feel(n, Slot::Pop, place, None);
                         self.close(false);
                         self.point(n, None);
@@ -247,6 +413,8 @@ impl App {
                         let i = *i;
                         let place = *place;
                         self.hide_tip();
+                        self.tip_warm_until = None;
+                        self.last_drag_slot = None;
                         self.squeeze(n, Slot::Bar(i), false);
                         self.feel(n, Slot::Bar(i), place, None);
                         self.grab = Grab::Island(i);
@@ -365,6 +533,9 @@ impl App {
                 if let Slot::Bar(i) = slot {
                     self.screens[k].lift(&self.st, i, false, self.motion);
                 }
+                if slot == Slot::Bar(Island::Pill) {
+                    let _ = self.screens[k].with(&self.st, self.motion, slot, |_, s| s.page.set_marquee_paused(false));
+                }
                 if slot == Slot::Bar(Island::Apps) {
                     self.screens[k].magnify(None, self.motion);
                 }
@@ -374,6 +545,9 @@ impl App {
             let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, place));
             if let (Slot::Bar(i), true) = (slot, was.is_none_or(|w| (w.0, w.1) != (win, slot))) {
                 self.screens[n].lift(&self.st, i, true, self.motion);
+                if i == Island::Pill {
+                    let _ = self.screens[n].with(&self.st, self.motion, slot, |_, s| s.page.set_marquee_paused(true));
+                }
             }
             if over_apps && !matches!(was, Some((w, Slot::Bar(Island::Apps), _)) if w == win) {
                 self.screens[n].magnify(at.map(|a| a.0), self.motion);
@@ -395,14 +569,20 @@ impl App {
 
     /// Tooltips, and pictures of an app's windows when pointing at it.
     fn previews(&mut self, hit: Option<(isize, Slot, Option<Place>)>, spot: Option<(Act, Option<String>)>) {
-        self.hide_tip();
+        let now = Instant::now();
+        let target = hit.and_then(|(w, slot, _)| Some((self.screens[self.index(w)?].m.id, slot)));
+        let pointer_mon = self.pointer.and_then(|(w, _, _)| Some(self.screens[self.index(w)?].m.id));
+        let warm = is_tip_warm(self.tip_source, self.tip_warm_until, target, now);
+        self.cancel(Tick::Tip);
         // Whoever has just called the bar is still looking for something, not pointing at it.
         let calling = self.revealed.is_some() && self.screens.iter().any(|s| self.at_edge(s));
         let rest = if calling { 1000 } else { 450 };
+        let has_tip = spot.as_ref().and_then(|s| s.1.as_deref()).is_some_and(|t| !t.is_empty());
         let windows = match &spot {
             Some((Act::App(id), _)) if matches!(hit, Some((_, Slot::Bar(_), _))) => self.st.tasks.iter().find(|t| t.id == *id).filter(|t| !t.windows.is_empty()).map(|t| t.id.clone()),
             _ => None,
         };
+        let mut instant_tip = false;
         if self.soft {
             let over_it = matches!(hit, Some((_, s, _)) if s == Slot::Pop || matches!(s, Slot::Bar(i) if self.panel().and_then(crate::overlay::panel_owner) == Some(i)));
             let gliding = !over_it
@@ -428,8 +608,12 @@ impl App {
                 _ if over_it || gliding => self.cancel(Tick::Unhover),
                 _ => self.after(Tick::Unhover, 260),
             }
-            if windows.is_none() && spot.as_ref().is_some_and(|s| s.1.is_some()) {
-                self.after(Tick::Tip, rest);
+            if windows.is_none() && has_tip {
+                if allow_instant_tip(warm, calling, self.soft, gliding) {
+                    instant_tip = true;
+                } else if !gliding {
+                    self.after(Tick::Tip, rest);
+                }
             }
         } else {
             if matches!(hit, Some((_, Slot::Bar(_), _))) {
@@ -441,19 +625,44 @@ impl App {
             } else if windows.is_some() && self.shown.panel.is_none() {
                 // Pictures of windows are what was asked for by pointing there; a name can wait.
                 self.after(Tick::Tip, if calling { rest } else { 160 });
-            } else if windows.is_none() && spot.is_some_and(|s| s.1.is_some()) {
-                self.after(Tick::Tip, rest);
+            } else if windows.is_none() && has_tip {
+                if allow_instant_tip(warm, calling, self.soft, false) {
+                    instant_tip = true;
+                } else {
+                    self.after(Tick::Tip, rest);
+                }
             }
+        }
+        if instant_tip {
+            // 0 ms warm handoff: keep `shown.tip` alive so `Overlay` morph-glides the ribbon cleanly.
+            self.cancel(Tick::TipHide);
+            self.show_tip();
+        } else if should_defer_tip_dismiss(self.shown.tip.as_ref().map(|p| p.monitor), self.tip_source, pointer_mon, target, self.soft, self.shown.menu.is_some(), windows.is_some()) {
+            // Keep `shown.tip` alive briefly across 2–4 DIP inter-icon gaps so moving to an
+            // adjacent icon morph-glides cleanly instead of dual pop-out/pop-in flickering.
+            self.after(Tick::TipHide, TIP_GAP_GRACE_MS);
+        } else {
+            self.dismiss_tip();
+        }
+    }
+    pub(crate) fn dismiss_tip(&mut self) {
+        self.cancel(Tick::TipHide);
+        let source = self.tip_source.take();
+        if self.shown.tip.take().is_some() {
+            if let Some((mon, slot)) = source {
+                self.tip_warm_until = Some((mon, slot, Instant::now() + TIP_WARM));
+            }
+            self.dirty |= topic::VIEW;
         }
     }
     fn hide_tip(&mut self) {
         self.cancel(Tick::Tip);
-        if self.shown.tip.take().is_some() {
-            self.dirty |= topic::VIEW;
-        }
+        self.cancel(Tick::TipHide);
+        self.dismiss_tip();
     }
-    /// The pointer has rested on something long enough.
+    /// The pointer has rested on something long enough (or moved within a warm tooltip group).
     pub fn show_tip(&mut self) {
+        self.cancel(Tick::TipHide);
         let Some((win, slot, Some(place))) = self.hover else { return };
         let Some(n) = self.index(win) else { return };
         if !matches!(self.grab, Grab::None) || self.shown.menu.is_some() {
@@ -477,6 +686,8 @@ impl App {
                 self.close(false);
             }
             self.shown.tip = Some(Panel { what: What::Tip(t), monitor: mon, from: r });
+            self.tip_source = Some((mon, slot));
+            self.tip_warm_until = Some((mon, slot, Instant::now() + TIP_WARM));
             self.dirty |= topic::VIEW;
         }
     }
@@ -488,9 +699,31 @@ impl App {
             win::capture(None);
             return self.let_go();
         }
+        // Release any earlier active press/slider grab (e.g. overlapping Left+Right buttons)
+        // before overwriting `self.grab` or returning early so controls & hover scale never stick.
+        if matches!(self.grab, Grab::Press { .. }) {
+            if let Grab::Press { win, slot, place, .. } = std::mem::replace(&mut self.grab, Grab::None) {
+                if let Some(prev_n) = self.index(win) {
+                    self.squeeze(prev_n, slot, false);
+                    self.feel(prev_n, slot, place, None);
+                    let _ = self.screens[prev_n].with(&self.st, self.motion, slot, |cx, s| s.page.release_controls(cx));
+                }
+            }
+        } else if let Grab::Slide(s, ..) = &self.grab {
+            let s = s.clone();
+            self.grab = Grab::None;
+            self.slide_end(&s);
+            self.release_all_controls();
+        }
+        let pos = (self.screens[n].m.x + x, self.screens[n].m.y + y);
+        self.pointer_vel.reset();
+        self.pointer_vel.sample(pos, Instant::now());
+        self.slider_bound = None;
+        self.last_drag_slot = None;
         let (x, y) = self.screens[n].point(x, y);
         self.point(n, Some((x, y)));
         self.hide_tip();
+        self.tip_warm_until = None;
         self.show_focus(None);
         let hit = self.screens[n].hit(&self.st, x, y);
         if self.shown.menu.is_some() && !matches!(hit, Some((Slot::Menu, _))) {
@@ -584,48 +817,53 @@ impl App {
         let (x, y) = self.screens[n].point(x, y);
         let monitor = self.screens[n].m.id;
         let grab = std::mem::replace(&mut self.grab, Grab::None);
+        self.slider_bound = None;
+        self.last_drag_slot = None;
         win::capture(None);
         match grab {
             Grab::Press { win, slot, place, label, button: b, .. } if win == h && b == button => {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
-                let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
-                // The page may have changed in the meantime; then this is a different button.
-                if hit != Some((slot, Some(place))) || spot.label != label {
-                    return;
-                }
-                let at = At { monitor, slot, from, x, y };
-                match button {
-                    Button::Left => self.click_act(spot.role, spot.act, at),
-                    Button::Right => {
-                        // The menu is about this one, so the card next to the results should be too.
-                        if let Act::Result(i) = spot.act {
-                            self.st.selected = i;
-                            self.dirty |= topic::SEARCH;
-                        }
-                        let act = match (&spot.alt, slot) {
-                            (Act::None, _) if self.is_island(n, slot) => Act::Open(What::Menu(Menu::Bar)),
-                            (Act::TrayMenu(i), _) if win::held(VK_SHIFT) => {
-                                let Some(icon) = self.st.tray.get(*i) else { return };
-                                let pid = sheen_platform::tray::owner_pid(icon);
-                                let end = (pid != 0 && !wins::is_shell(pid)).then_some(pid);
-                                Act::Open(What::Menu(Menu::Tray(end, icon.pin_key.clone())))
+                // Avoid early return before trailing `self.point(n, Some((x, y)))` so press-drag-off
+                // cleanly reconciles hover, island lift, and Pill `Marquee` pause state.
+                if let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) {
+                    // The page may have changed in the meantime; then this is a different button.
+                    if hit == Some((slot, Some(place))) && spot.label == label {
+                        let at = At { monitor, slot, from, x, y };
+                        match button {
+                            Button::Left => self.click_act(spot.role, spot.act, at),
+                            Button::Right => {
+                                // The menu is about this one, so the card next to the results should be too.
+                                if let Act::Result(i) = spot.act {
+                                    self.st.selected = i;
+                                    self.dirty |= topic::SEARCH;
+                                }
+                                let act = match (&spot.alt, slot) {
+                                    (Act::None, _) if self.is_island(n, slot) => Some(Act::Open(What::Menu(Menu::Bar))),
+                                    (Act::TrayMenu(i), _) if win::held(VK_SHIFT) => self.st.tray.get(*i).map(|icon| {
+                                        let pid = sheen_platform::tray::owner_pid(icon);
+                                        let end = (pid != 0 && !wins::is_shell(pid)).then_some(pid);
+                                        Act::Open(What::Menu(Menu::Tray(end, icon.pin_key.clone())))
+                                    }),
+                                    _ => Some(spot.alt),
+                                };
+                                if let Some(act) = act {
+                                    self.click_act(Role::Button, act, at);
+                                }
                             }
-                            _ => spot.alt,
-                        };
-                        self.click_act(Role::Button, act, at);
-                    }
-                    Button::Middle => match spot.act {
-                        Act::App(id) if slot == Slot::Bar(Island::Apps) && self.st.cfg.bar.middle_click_closes => self.click_act(Role::Button, Act::CloseApp(id), at),
-                        Act::App(id) => self.click_act(Role::Button, Act::NewWindow(id), at),
-                        Act::Window(w) => self.click_act(Role::Button, Act::CloseWindow(w), at),
-                        _ if self.st.cfg.bar.bar_gestures && slot == Slot::Bar(Island::Status) => self.click_act(Role::Button, Act::ToggleDnd, at),
-                        _ if self.st.cfg.bar.bar_gestures && slot == Slot::Bar(Island::Pill) && self.st.pill() == Pill::Media => {
-                            self.click_act(Role::Button, Act::Media(media::Cmd::Toggle), at);
+                            Button::Middle => match spot.act {
+                                Act::App(id) if slot == Slot::Bar(Island::Apps) && self.st.cfg.bar.middle_click_closes => self.click_act(Role::Button, Act::CloseApp(id), at),
+                                Act::App(id) => self.click_act(Role::Button, Act::NewWindow(id), at),
+                                Act::Window(w) => self.click_act(Role::Button, Act::CloseWindow(w), at),
+                                _ if self.st.cfg.bar.bar_gestures && slot == Slot::Bar(Island::Status) => self.click_act(Role::Button, Act::ToggleDnd, at),
+                                _ if self.st.cfg.bar.bar_gestures && slot == Slot::Bar(Island::Pill) && self.st.pill() == Pill::Media => {
+                                    self.click_act(Role::Button, Act::Media(media::Cmd::Toggle), at);
+                                }
+                                _ => {}
+                            },
                         }
-                        _ => {}
-                    },
+                    }
                 }
             }
             Grab::Press { slot, place, .. } => {
@@ -646,6 +884,12 @@ impl App {
             self.point(n, Some((x, y)));
         }
     }
+    fn release_all_controls(&mut self) {
+        for s in &mut self.screens {
+            s.release_controls(&self.st, self.motion);
+        }
+    }
+
     /// Release any held mouse capture and clear in-flight pointer grabs without firing drops.
     /// Must be called when closing panels or ending the Alt+Tab switcher so `SetCapture` can
     /// never remain glued to Sheen's overlay window after switching away.
@@ -653,6 +897,8 @@ impl App {
         if win::captured() {
             win::capture(None);
         }
+        self.slider_bound = None;
+        self.last_drag_slot = None;
         match std::mem::replace(&mut self.grab, Grab::None) {
             Grab::None => {}
             Grab::Press { win, slot, place, .. } => {
@@ -671,9 +917,12 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
         }
+        self.release_all_controls();
     }
     /// The button was released where we could not see it.
     pub fn let_go(&mut self) {
+        self.slider_bound = None;
+        self.last_drag_slot = None;
         match std::mem::replace(&mut self.grab, Grab::None) {
             Grab::None => {}
             Grab::Press { win, slot, place, .. } => {
@@ -698,11 +947,18 @@ impl App {
             }
             Grab::Text(..) => {}
         }
+        self.release_all_controls();
     }
 
     fn slide(&mut self, s: &Slide, r: Rect, thick: bool, x: f32) {
-        let v = if thick { (x - r.x - r.h / 2.0) / (r.w - r.h) } else { (x - r.x) / r.w };
-        self.slide_to(s, v.clamp(0.0, 1.0));
+        let raw = if thick { (x - r.x - r.h / 2.0) / (r.w - r.h) } else { (x - r.x) / r.w };
+        let v = raw.clamp(0.0, 1.0);
+        let hit_bound = slider_boundary_hit(&mut self.slider_bound, v, matches!(self.grab, Grab::Slide(..)));
+        let was_sound_fx = self.st.cfg.look.sound_fx;
+        self.slide_to(s, v);
+        if hit_bound && !suppress_slider_bound_click(s, was_sound_fx, self.st.cfg.look.sound_fx) {
+            self.play_cue(sheen_platform::sound_fx::Cue::Click);
+        }
     }
     pub fn slide_to(&mut self, s: &Slide, v: f32) {
         match s {
@@ -785,8 +1041,12 @@ impl App {
             if to != from {
                 let place = |st: &State, k: &str| st.order.iter().position(|o| o == k);
                 if let (Some(a), Some(b)) = (place(&self.st, &id), place(&self.st, &centres[to].0)) {
-                    move_item(&mut self.st.order, a, b);
-                    self.windows();
+                    if a != b && self.last_drag_slot != Some(to) {
+                        move_item(&mut self.st.order, a, b);
+                        self.last_drag_slot = Some(to);
+                        self.windows();
+                        self.play_cue(sheen_platform::sound_fx::Cue::Click);
+                    }
                 }
             }
             return;
@@ -805,20 +1065,36 @@ impl App {
                 let ordered: Vec<String> = self.st.order.iter().filter(|o| pins.contains(o)).cloned().collect();
                 self.st.cfg.bar.pins = Some(ordered);
             }
+            self.last_drag_slot = None;
             self.windows();
+            self.play_cue(sheen_platform::sound_fx::Cue::Click);
         }
     }
     fn drop_app(&mut self, n: usize, id: &str, pin_on_drop: bool) {
-        let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Apps), |_, s| s.page.held = None);
+        let (vx, _) = self.pointer_vel.velocity(Instant::now());
+        let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Apps), |_, s| {
+            s.page.held = None;
+            if !self.motion.reduced && vx.abs() > 10.0 {
+                s.page.set_drop_velocity(id.to_string(), vx);
+            }
+        });
         self.dirty |= topic::APPS;
+        let already_pinned_in_cfg = self.st.pins().iter().any(|p| p == id);
         let mut pin_set = self.st.pins().to_vec();
-        if pin_on_drop && !pin_set.iter().any(|p| p == id) {
+        if pin_on_drop && !already_pinned_in_cfg {
             pin_set.push(id.to_string());
         }
         let pins: Vec<String> = self.st.order.iter().filter(|o| pin_set.contains(o)).cloned().collect();
         if pins != self.st.pins() || pin_on_drop {
             self.set(|c| c.bar.pins = Some(pins));
             crate::search::pins_changed(&mut self.st);
+        }
+        // When `drag_app` already inserted a Start-dragged pin into `st.cfg.bar.pins`, `apply_config_diff`
+        // won't see a count increase, so fire the Apps island receiving squash directly here.
+        if pin_on_drop && already_pinned_in_cfg {
+            for s in &self.screens {
+                s.land(Island::Apps, self.motion);
+            }
         }
         self.play_cue(sheen_platform::sound_fx::Cue::Snap);
     }
@@ -832,7 +1108,12 @@ impl App {
         let at = next.and_then(|k| order.iter().position(|o| *o == k)).unwrap_or(order.len());
         order.insert(at, i);
         if order != self.st.cfg.bar.order {
+            let slot_idx = order.iter().position(|o| *o == i);
             self.set(|c| c.bar.order = order);
+            if slot_idx != self.last_drag_slot {
+                self.last_drag_slot = slot_idx;
+                self.play_cue(sheen_platform::sound_fx::Cue::Click);
+            }
         }
     }
 
@@ -881,23 +1162,35 @@ impl App {
             }
             return;
         }
-        if matches!(self.panel(), Some(What::Settings(_))) {
+        if slot == Slot::Sheet && matches!(self.panel(), Some(What::Settings(_))) {
             if let Some(s) = self.screens[n].surface(slot) {
-                if x - s.rect.x < crate::views::settings::NAV {
+                if is_settings_nav_wheel(slot, &s.what, x, s.rect) {
                     let max_scroll = crate::views::settings::nav_max_scroll(s.rect.h);
                     if max_scroll > 0.0 {
-                        let next = (self.st.nav_scroll.get() - delta as f32 / 120.0 * NOTCH).clamp(0.0, max_scroll);
+                        let now = Instant::now();
+                        let step = nav_scroll_step(&mut self.nav_scroll_burst, delta, now);
+                        let raw_next = self.st.nav_scroll.get() + step;
+                        let next = raw_next.clamp(0.0, max_scroll);
                         self.st.nav_scroll.set(next);
+                        if (raw_next <= 0.0 || raw_next >= max_scroll) && should_fire_bound_click(&mut self.last_bound_click, now) {
+                            self.play_cue(sheen_platform::sound_fx::Cue::Click);
+                        }
                         self.dirty |= topic::VIEW;
                         return;
                     }
                 }
             }
         }
-        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
-            let what = s.what.clone();
-            s.page.scroll(cx, &what, -delta as f32 / 120.0 * NOTCH)
-        });
+        let hit_bound = self.screens[n]
+            .with(&self.st, self.motion, slot, |cx, s| {
+                let what = s.what.clone();
+                let scrolled = s.page.scroll(cx, &what, -delta as f32 / 120.0 * NOTCH).unwrap_or(false);
+                scrolled && s.page.at_scroll_bound()
+            })
+            .unwrap_or(false);
+        if hit_bound && should_fire_bound_click(&mut self.last_bound_click, Instant::now()) {
+            self.play_cue(sheen_platform::sound_fx::Cue::Click);
+        }
         self.screens[n].sync_thumbs();
         self.hover = None;
         self.point(n, Some((x, y)));
@@ -1364,6 +1657,9 @@ impl App {
                 if hit == over {
                     if let Some((_, slot, place)) = over {
                         let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, place));
+                        if slot == Slot::Bar(Island::Pill) {
+                            let _ = self.screens[n].with(&self.st, self.motion, slot, |_, s| s.page.set_marquee_paused(true));
+                        }
                     }
                 } else {
                     self.point(n, Some((x, y)));
@@ -1727,6 +2023,7 @@ impl App {
                 self.dirty |= topic::EDIT;
                 self.edited(*f);
             }
+            _ if self.is_motion_slow_act(&s.act) => self.toggle_slow_mo(),
             _ => self.act(s.act, At { monitor: self.screens[n].m.id, slot, from: r, x: r.x, y: r.bottom() }),
         }
     }
@@ -1913,5 +2210,106 @@ mod tests {
 
         // Already-visible app returns false (handled by normal live reorder).
         assert!(!promote_app_into_order(&mut order, &visible, "B", 110.0, false));
+    }
+
+    #[test]
+    fn pointer_velocity_tracks_ema_and_decays_to_zero_when_idle() {
+        let mut pv = PointerVelocity::default();
+        let t0 = Instant::now();
+        assert_eq!(pv.velocity(t0), (0.0, 0.0));
+
+        // Constant 1000 px/s rightward, -500 px/s upward in 10 ms increments.
+        for i in 0..=12 {
+            let t = t0 + Duration::from_millis(i * 10);
+            pv.sample((i as i32 * 10, -(i as i32 * 5)), t);
+        }
+        let t_end = t0 + Duration::from_millis(120);
+        let (vx, vy) = pv.velocity(t_end);
+        assert!((vx - 1000.0).abs() < 80.0, "expected vx ~1000 px/s, got {vx}");
+        assert!((vy + 500.0).abs() < 40.0, "expected vy ~-500 px/s, got {vy}");
+
+        // Idle past 140 ms cutoff returns exact zero so gently releasing after stopping never flings.
+        assert_eq!(pv.velocity(t_end + Duration::from_millis(160)), (0.0, 0.0));
+    }
+
+    #[test]
+    fn tooltip_warmup_kinetic_nav_and_boundary_click_debounces() {
+        let t0 = Instant::now();
+        let apps_1 = (101, Slot::Bar(Island::Apps));
+        let apps_2 = (202, Slot::Bar(Island::Apps));
+        let sheet_1 = (101, Slot::Sheet);
+
+        // Tooltip warm-up window is strictly scoped to (monitor, Slot): no cross-monitor or cross-surface leak.
+        assert!(!is_tip_warm(None, None, Some(apps_1), t0));
+        assert!(is_tip_warm(Some(apps_1), None, Some(apps_1), t0));
+        assert!(!is_tip_warm(Some(apps_1), None, Some(apps_2), t0), "open tip on mon 1 must not warm mon 2");
+        assert!(!is_tip_warm(Some(apps_1), None, Some(sheet_1), t0), "open tip on bar must not warm Settings sheet");
+        let warm_until = Some((101, Slot::Bar(Island::Apps), t0 + TIP_WARM));
+        assert!(is_tip_warm(None, warm_until, Some(apps_1), t0 + Duration::from_millis(200)));
+        assert!(!is_tip_warm(None, warm_until, Some(apps_2), t0 + Duration::from_millis(200)), "warm timer must not leak across monitors");
+        assert!(!is_tip_warm(None, warm_until, Some(sheet_1), t0 + Duration::from_millis(200)), "warm timer must not leak across slots");
+        assert!(!is_tip_warm(None, warm_until, Some(apps_1), t0 + Duration::from_millis(400)));
+
+        // Safe-corridor & soft-preview protection: never allow 0 ms instant tips while `soft` or `gliding`.
+        assert!(allow_instant_tip(true, false, false, false));
+        assert!(!allow_instant_tip(false, false, false, false));
+        assert!(!allow_instant_tip(true, true, false, false));
+        assert!(!allow_instant_tip(true, false, true, false), "must suppress 0 ms warm tip while soft preview is open");
+        assert!(!allow_instant_tip(true, false, false, true), "must suppress 0 ms warm tip while gliding through safe corridor");
+        assert!(!allow_instant_tip(true, false, true, true));
+
+        // Inter-icon gap grace deferral: keeps tip alive in same-monitor/same-slot gaps, dismisses immediately on leave/monitor/slot/menu/windows.
+        assert!(should_defer_tip_dismiss(Some(101), Some(apps_1), Some(101), Some(apps_1), false, false, false));
+        assert!(should_defer_tip_dismiss(Some(101), Some(apps_1), Some(101), None, false, false, false));
+        assert!(!should_defer_tip_dismiss(Some(101), Some(apps_1), None, None, false, false, false), "Ev::Leave must dismiss immediately");
+        assert!(!should_defer_tip_dismiss(Some(101), Some(apps_1), Some(202), Some(apps_2), false, false, false), "monitor switch must dismiss immediately");
+        assert!(!should_defer_tip_dismiss(Some(101), Some(apps_1), Some(101), Some(sheet_1), false, false, false), "slot switch must dismiss immediately");
+        assert!(!should_defer_tip_dismiss(Some(101), Some(apps_1), Some(101), Some(apps_1), true, false, false), "soft preview must dismiss immediately");
+        assert!(!should_defer_tip_dismiss(Some(101), Some(apps_1), Some(101), Some(apps_1), false, true, false), "open menu must dismiss immediately");
+        assert!(!should_defer_tip_dismiss(Some(101), Some(apps_1), Some(101), Some(apps_1), false, false, true), "running app preview target must dismiss immediately");
+
+        // Settings nav_scroll wheel handler must ONLY match Slot::Sheet with What::Settings inside NAV column.
+        let settings_r = rect(200.0, 100.0, 880.0, 620.0);
+        let bar_r = rect(100.0, 1030.0, 160.0, 40.0);
+        assert!(is_settings_nav_wheel(Slot::Sheet, &What::Settings(Page::Look), 250.0, settings_r));
+        assert!(!is_settings_nav_wheel(Slot::Sheet, &What::Settings(Page::Look), 500.0, settings_r), "body column must scroll body, not nav");
+        assert!(!is_settings_nav_wheel(Slot::Bar(Island::Apps), &What::Island(Island::Apps), 120.0, bar_r), "bar island must never mutate Settings nav_scroll");
+        assert!(!is_settings_nav_wheel(Slot::Menu, &What::Menu(Menu::Bar), 120.0, bar_r), "menu must never mutate Settings nav_scroll");
+        assert!(!is_settings_nav_wheel(Slot::Sheet, &What::Switcher, 250.0, settings_r));
+
+        // Slide::SoundVolume 0->1 while sound_fx transitions false->true suppresses duplicate boundary Click.
+        assert!(suppress_slider_bound_click(&Slide::SoundVolume, false, true));
+        assert!(!suppress_slider_bound_click(&Slide::SoundVolume, true, true));
+        assert!(!suppress_slider_bound_click(&Slide::SoundVolume, false, false));
+        assert!(!suppress_slider_bound_click(&Slide::Volume, false, true));
+
+        // Kinetic nav scroll accumulation: builds smoothly in same direction, resets on direction flip or gap.
+        let mut burst = None;
+        let s1 = nav_scroll_step(&mut burst, -120, t0);
+        let s2 = nav_scroll_step(&mut burst, -120, t0 + Duration::from_millis(40));
+        let s3 = nav_scroll_step(&mut burst, -120, t0 + Duration::from_millis(80));
+        assert!((s1 - NOTCH).abs() < 1e-3);
+        assert!(s2 > s1 && s3 > s2, "consecutive notches should accelerate: {s1}, {s2}, {s3}");
+        let rev = nav_scroll_step(&mut burst, 120, t0 + Duration::from_millis(110));
+        assert!((rev + NOTCH).abs() < 1e-3, "direction flip must reset momentum: {rev}");
+        let stale = nav_scroll_step(&mut burst, -120, t0 + Duration::from_millis(400));
+        assert!((stale - NOTCH).abs() < 1e-3, "gap > 180 ms must reset momentum: {stale}");
+
+        // Slider boundary hit: debounced per edge entry while dragging.
+        let mut b = None;
+        assert!(!slider_boundary_hit(&mut b, 0.5, true));
+        assert!(slider_boundary_hit(&mut b, 0.0, true));
+        assert!(!slider_boundary_hit(&mut b, 0.0, true), "holding at 0.0 must not spam");
+        assert!(!slider_boundary_hit(&mut b, 0.3, true));
+        assert!(slider_boundary_hit(&mut b, 1.0, true));
+        assert!(!slider_boundary_hit(&mut b, 1.0, true), "holding at 1.0 must not spam");
+        assert!(!slider_boundary_hit(&mut b, 0.0, false), "non-drag must not fire drag boundary click");
+
+        // Scroll boundary click debounce: allows once, suppresses inside 220 ms, allows after.
+        let mut last = None;
+        assert!(should_fire_bound_click(&mut last, t0));
+        assert!(!should_fire_bound_click(&mut last, t0 + Duration::from_millis(50)));
+        assert!(!should_fire_bound_click(&mut last, t0 + Duration::from_millis(200)));
+        assert!(should_fire_bound_click(&mut last, t0 + Duration::from_millis(250)));
     }
 }

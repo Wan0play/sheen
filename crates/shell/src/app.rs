@@ -59,6 +59,8 @@ pub enum Tick {
     Look,
     Cover,
     Tip,
+    /// Short grace window before dismissing an open tooltip across inter-icon gaps.
+    TipHide,
     /// The pointer left a preview.
     Unhover,
     /// Nothing has come of what was started.
@@ -309,6 +311,24 @@ pub struct App {
     live_dl_progress: HashMap<String, (u64, Instant)>,
     pub(crate) last_ram_trim: Option<Instant>,
     pub hover_anchor: Option<(isize, f32, f32)>,
+    /// Motion Lab QA mode: 0.25x time dilation toggled via `> motion slow`.
+    pub slow_mo: bool,
+    /// True while the Adaptive Motion Governor is stepping down GPU glass effects (games / Battery Saver).
+    pub governor_throttled: bool,
+    /// Tooltip warm-up group deadline scoped to `(monitor, Slot)` for 0 ms instant handoff.
+    pub tip_warm_until: Option<(isize, Slot, Instant)>,
+    /// Monitor and surface slot that own the currently visible tooltip (if any).
+    pub tip_source: Option<(isize, Slot)>,
+    /// 40 ms exponentially weighted pointer velocity tracker in physical px/sec.
+    pub pointer_vel: crate::input::PointerVelocity,
+    /// Kinetic momentum burst state for the Settings navigation sidebar wheel.
+    pub(crate) nav_scroll_burst: Option<(Instant, f32, i32)>,
+    /// Last reorder slot index crossed during bar app/island drag (prevents duplicate clicks).
+    pub(crate) last_drag_slot: Option<usize>,
+    /// Current slider drag boundary state (`Some(-1)` at 0.0, `Some(1)` at 1.0, `None` interior).
+    pub(crate) slider_bound: Option<i8>,
+    /// Last scroll rubber-band boundary click timestamp (debounces rapid wheel spins).
+    pub(crate) last_bound_click: Option<Instant>,
     pub(crate) cue_played: std::cell::Cell<bool>,
     pub(crate) click_role: std::cell::Cell<Option<crate::ui::Role>>,
     #[cfg(test)]
@@ -443,6 +463,15 @@ impl App {
             live_dl_progress: HashMap::new(),
             last_ram_trim: None,
             hover_anchor: None,
+            slow_mo: false,
+            governor_throttled: false,
+            tip_warm_until: None,
+            tip_source: None,
+            pointer_vel: crate::input::PointerVelocity::default(),
+            nav_scroll_burst: None,
+            last_drag_slot: None,
+            slider_bound: None,
+            last_bound_click: None,
             cue_played: std::cell::Cell::new(false),
             click_role: std::cell::Cell::new(None),
             #[cfg(test)]
@@ -597,6 +626,9 @@ impl App {
             if let Some(t) = s.tick(now) {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
+        }
+        if let Some(t) = self.snap_overlay.tick(now) {
+            next = Some(next.map_or(t, |n| n.min(t)));
         }
         self.timers.iter().map(|t| t.1).chain(next).min()
     }
@@ -801,7 +833,13 @@ impl App {
                 self.dirty |= topic::PILL | topic::NOTES;
             }
             Tick::Paste => self.go_on_pasting(),
-            Tick::Land => self.land(),
+            Tick::Land => {
+                let had_flight = self.screens.iter().any(|s| s.has_shot_flight());
+                self.land();
+                if had_flight && !self.screens.iter().any(|s| s.has_shot_flight()) {
+                    self.play_cue(Cue::Click);
+                }
+            }
             Tick::Level => self.level(),
             Tick::Windows => {
                 self.windows();
@@ -819,15 +857,22 @@ impl App {
             Tick::Instead => self.instead_of_start(),
             Tick::Icons => self.dirty |= topic::ARRIVED,
             Tick::Look => {
-                if self.suspended() {
-                    return;
+                let outcome = run_tick_look(
+                    self.visible,
+                    self,
+                    |app| {
+                        app.look_around();
+                        app.game
+                    },
+                    |app| app.look_for_room(),
+                );
+                if let Some(ms) = outcome.reschedule_ms {
+                    self.after(Tick::Look, ms);
                 }
-                self.look_around();
-                self.look_for_room();
-                self.after(Tick::Look, 2000);
             }
             Tick::Cover => taskbar::cover(),
             Tick::Tip => self.show_tip(),
+            Tick::TipHide => self.dismiss_tip(),
             Tick::Unhover => {
                 if self.soft {
                     self.close(false);
@@ -959,13 +1004,15 @@ impl App {
                     let shift = win::held(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT);
                     if self.st.cfg.general.drag_snap_zones && shift && !self.game {
                         let (cx, cy) = util::cursor();
+                        let pt = (cx as f32, cy as f32);
                         let mon = util::monitor_at(cx, cy);
                         let work = self.monitor_work_rect(mon);
                         let scale = self.monitor_scale(mon);
-                        if !self.snap_overlay.is_visible() {
-                            self.snap_overlay.show_for_monitor(work, scale, self.st.pal);
+                        if snap_overlay_needs_show(self.snap_overlay.is_visible(), self.snap_overlay.work(), self.snap_overlay.scale(), work, scale) {
+                            self.snap_overlay.show_for_monitor_at(work, scale, self.st.pal, self.motion, Some(pt));
+                        } else {
+                            self.snap_overlay.update_cursor(pt);
                         }
-                        self.snap_overlay.update_cursor((cx as f32, cy as f32));
                     } else if self.snap_overlay.is_visible() {
                         let _ = self.snap_overlay.hide();
                     }
@@ -1111,8 +1158,12 @@ impl App {
                 self.dirty |= topic::CLOCK;
                 if on && !was {
                     self.behind_dirty = true;
-                    if !self.game {
+                    // Always run `Tick::Look` on display/session resume — even while `self.game` is true —
+                    // so unlocking after a fullscreen game closed cleanly clears `self.game` and un-throttles the governor.
+                    if should_schedule_look_on_visible(on, was) {
                         self.after(Tick::Look, 0);
+                    }
+                    if !self.game {
                         if self.st.cfg.alerts.agents != Agents::Off {
                             self.after(Tick::Agents, 0);
                             if !self.run.hands_off {
@@ -1415,8 +1466,18 @@ impl App {
                 }
             }
             Msg::Copied(c) => self.copied(c),
-            Msg::Dragged => self.drag_on(),
-            Msg::Taken(yes) => self.taken(yes),
+            Msg::Dragged => {
+                let pos = self.pointer();
+                self.pointer_vel.sample(pos, Instant::now());
+                self.drag_on();
+            }
+            Msg::Taken(yes) => {
+                let (vx, vy) = self.pointer_vel.velocity(Instant::now());
+                for s in &mut self.screens {
+                    s.set_release_vel(vx, vy);
+                }
+                self.taken(yes);
+            }
             Msg::Icon(k, p) => {
                 // Whatever is still in use will be asked for again.
                 if st.icons.borrow().len() > 500 {
@@ -1847,16 +1908,38 @@ impl App {
             c => Color::parse(c),
         };
         let accent = accent.unwrap_or(self.st.accent);
+        self.st.pal = Palette::new(dark, accent, cfg.look.tint).lit(cfg.look.light);
+        self.apply_motion();
+    }
+    /// Recomputes `self.motion` and applies the Adaptive GPU/Battery Motion Governor to every overlay.
+    /// Zero polling: evaluated only on look/config/restyle/power/game-mode/slow-mo transitions.
+    pub fn apply_motion(&mut self) {
+        self.apply_motion_inner(true);
+    }
+    fn apply_motion_inner(&mut self, sync_style: bool) {
+        let cfg = &self.st.cfg;
+        let dec = evaluate_governor(&cfg.look, self.game, battery_saving());
+        self.governor_throttled = dec.throttled;
         self.motion = Motion {
-            style: if cfg.look.style == MotionStyle::Calm { Style::Calm } else { Style::Springy },
+            style: dec.style,
             speed: match cfg.look.speed {
                 MotionSpeed::Relaxed => Speed::Relaxed,
                 MotionSpeed::Normal => Speed::Normal,
                 MotionSpeed::Snappy => Speed::Snappy,
             },
-            reduced: !sys.animations,
+            reduced: !self.st.look.animations,
+            instant_reduced: cfg.look.instant_reduced,
+            slow_mo: self.slow_mo,
         };
-        self.st.pal = Palette::new(dark, accent, cfg.look.tint).lit(cfg.look.light);
+        for s in &mut self.screens {
+            let refract_changed = s.refraction_enabled() != dec.refraction;
+            s.set_optical_effects(dec.refraction, dec.blur_bridge);
+            if sync_style && refract_changed {
+                s.sync_glass_style(&self.st);
+            }
+        }
+        self.perf_hud.set_motion_full(cfg.look.odometer, self.motion);
+        self.snap_overlay.set_motion(self.motion);
     }
     /// Without transparency in Windows there is nothing to blur.
     fn solid(&self) -> bool {
@@ -1873,6 +1956,7 @@ impl App {
         self.st.cfg.look.glass == Glass::Mixed && !self.wallpaper_glass() && !self.solid() && !self.clear_glass()
     }
     pub fn restyle(&mut self) {
+        self.apply_motion_inner(false);
         let solid = self.solid();
         let mixed = self.mixed_glass();
         let clear = self.clear_glass();
@@ -1978,6 +2062,9 @@ impl App {
     }
     pub fn start_over(&mut self) {
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
+        self.tip_warm_until = None;
+        self.tip_source = None;
+        self.cancel(Tick::TipHide);
         self.grab = crate::input::Grab::None;
         self.clear_tray_menu();
         self.taking = None;
@@ -2268,6 +2355,7 @@ impl App {
         };
         if game != self.game {
             self.game = game;
+            self.apply_motion();
             if game {
                 self.close(false);
                 self.take_keys();
@@ -2336,6 +2424,7 @@ impl App {
     /// The Windows key was pressed in a game: be there again, before anything opens.
     pub fn step_in(&mut self) {
         if std::mem::take(&mut self.game) {
+            self.apply_motion();
             self.leave_game();
         }
     }
@@ -2506,6 +2595,7 @@ impl App {
             self.st.battery = b;
             self.dirty |= topic::POWER;
         }
+        self.apply_motion();
         self.evaluate_profile_triggers();
     }
     fn fire_due_reminders(&mut self) {
@@ -2623,7 +2713,10 @@ impl App {
         let was = std::mem::take(&mut self.soft);
         self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
         self.passing = None;
+        self.cancel(Tick::TipHide);
         self.shown.tip = None;
+        self.tip_source = None;
+        self.tip_warm_until = None;
         self.st.monitor = monitor;
         self.focus = None;
         self.set_field(None);
@@ -2655,7 +2748,10 @@ impl App {
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
         self.shown.panel = Some(Panel { what, monitor, from });
+        self.cancel(Tick::TipHide);
         self.shown.tip = None;
+        self.tip_source = None;
+        self.tip_warm_until = None;
         self.soft = true;
         self.dirty |= topic::VIEW;
     }
@@ -2739,7 +2835,10 @@ impl App {
         self.close_menu();
         self.cancel(Tick::Instead);
         self.instead = None;
+        self.cancel(Tick::TipHide);
         self.shown.tip = None;
+        self.tip_source = None;
+        self.tip_warm_until = None;
         let Some(p) = self.shown.panel.take() else { return };
         if matches!(p.what, What::Switcher) {
             crate::input::clear_switcher_state(&mut self.timers, &mut self.st, &mut self.switch_all);
@@ -2790,7 +2889,10 @@ impl App {
     }
     pub fn open_menu(&mut self, what: What, monitor: isize, x: f32, y: f32) {
         self.clear_tray_menu();
+        self.cancel(Tick::TipHide);
         self.shown.tip = None;
+        self.tip_source = None;
+        self.tip_warm_until = None;
         self.cancel(Tick::Tip);
         self.focus = None;
         if matches!(what, What::Menu(Menu::Bar)) {
@@ -3200,7 +3302,16 @@ impl App {
                 self.reserve();
                 self.after(Tick::Look, 60);
             }
-            self.after(Tick::Restyle, 25);
+            // Only rebuild surfaces (`Surface::redo`) when backdrop, palette, font, density, or
+            // language actually changed. Pure motion/sound/odometer/refraction/blur/contrast toggles
+            // apply live in `self.look()` / `sync_scrim_boost()` so animated toggles, sliding pills,
+            // and sliders play to finish instead of being destroyed 25 ms mid-flight!
+            if look_needs_restyle(was, now) {
+                self.after(Tick::Restyle, 25);
+            }
+            if was.look.odometer != now.look.odometer && self.perf_hud.is_visible() {
+                self.paint_hud();
+            }
         }
         if was.general.size != now.general.size || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens {
             let open = self.shown.panel.clone();
@@ -3252,6 +3363,15 @@ impl App {
         }
         if was.bar.pins != now.bar.pins || was.bar.hidden_apps != now.bar.hidden_apps {
             self.windows();
+        }
+        if was.bar.pins != now.bar.pins {
+            let was_pins = was.bar.pins.as_deref().unwrap_or(&self.st.taskbar_pins);
+            let now_pins = now.bar.pins.as_deref().unwrap_or(&self.st.taskbar_pins);
+            if now_pins.len() > was_pins.len() && now_pins.iter().any(|p| !was_pins.contains(p)) {
+                for s in &self.screens {
+                    s.land(Island::Apps, self.motion);
+                }
+            }
         }
         if was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins {
             crate::search::pins_changed(&mut self.st);
@@ -3475,7 +3595,21 @@ impl App {
         }
     }
     pub fn monitor_scale(&self, mon: isize) -> f32 {
-        self.screen(mon).or_else(|| self.screens.first()).map_or(1.0, |s| s.m.scale)
+        if let Some(s) = self.screen(mon) {
+            return s.m.scale;
+        }
+        if mon != 0 {
+            use windows::Win32::Graphics::Gdi::HMONITOR;
+            use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+            let (mut dx, mut dy) = (0u32, 0u32);
+            if unsafe { GetDpiForMonitor(HMONITOR(mon as _), MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_ok() && dx > 0 {
+                return dx as f32 / 96.0;
+            }
+            if let Some(m) = util::monitors().into_iter().find(|m| m.id == mon) {
+                return m.scale;
+            }
+        }
+        self.screens.first().map_or(1.0, |s| s.m.scale)
     }
     /// Tactile sound for direct user interactions (clicks, toggles, buttons, snaps, menus).
     /// Only suppressed when tactile sound is disabled in Settings (never muted by playing media,
@@ -3505,10 +3639,31 @@ impl App {
     pub fn play_cue_preview(&self, cue: Cue) {
         self.play_cue(cue);
     }
+    /// Returns `true` when `act` invokes the built-in `> motion slow` Motion Lab QA command.
+    pub fn is_motion_slow_act(&self, act: &Act) -> bool {
+        match act {
+            Act::ExtRun(sheen_core::extensions::ExtAction::Run(cmd)) => cmd == crate::search::CMD_MOTION_SLOW,
+            Act::Result(i) => self.st.results.get(*i).is_some_and(|h| matches!(&h.act, Act::ExtRun(sheen_core::extensions::ExtAction::Run(cmd)) if cmd == crate::search::CMD_MOTION_SLOW)),
+            _ => false,
+        }
+    }
+    /// Toggles Motion Lab 0.25x slow-motion QA mode (`> motion slow`).
+    pub fn toggle_slow_mo(&mut self) {
+        self.slow_mo = !self.slow_mo;
+        self.apply_motion();
+        self.close(true);
+        self.say("Motion Lab Slow-Mo", if self.slow_mo { "0.25x ON" } else { "OFF" });
+        self.play_cue(if self.slow_mo { Cue::ToggleOn } else { Cue::ToggleOff });
+        self.dirty |= topic::VIEW;
+    }
     /// Dispatch a user-initiated Spot click/activation and ensure it emits an appropriate
     /// tactile cue (`ToggleOn`/`ToggleOff` for toggles, `Click` for buttons/tabs/menus) if
     /// the action did not already play a specialized cue (`Snap`/`Done`/`Alert`).
     pub fn click_act(&mut self, role: crate::ui::Role, act: Act, at: crate::acts::At) {
+        if self.is_motion_slow_act(&act) {
+            self.toggle_slow_mo();
+            return;
+        }
         if matches!(act, Act::Slide(_)) || (matches!(act, Act::None) && at.slot != Slot::Menu) {
             return;
         }
@@ -3653,6 +3808,7 @@ impl App {
             mic_muted: self.st.sound.mic_muted,
             clock: self.st.clock(sheen_core::date::minutes(self.st.now)),
         };
+        self.perf_hud.set_motion_full(self.st.cfg.look.odometer, self.motion);
         self.perf_hud.update(work, scale, self.st.pal, &self.st.cfg.hud, &snap);
     }
     fn tilable_windows_on(&self, mon: isize) -> Vec<isize> {
@@ -3750,6 +3906,90 @@ pub fn start(run: Run) -> Result<()> {
     Ok(())
 }
 
+/// Pure check for Windows Battery Saver (`SystemStatusFlag == 1`) or low battery on DC power (`<= 20%`).
+pub(crate) fn battery_saving_from(status: &windows::Win32::System::Power::SYSTEM_POWER_STATUS) -> bool {
+    if status.SystemStatusFlag == 1 {
+        return true;
+    }
+    // ACLineStatus == 0: on battery; BatteryFlag & 128 == 0: battery present; BatteryLifePercent <= 20 excludes 255 (unknown).
+    status.ACLineStatus == 0 && (status.BatteryFlag & 128) == 0 && status.BatteryLifePercent <= 20
+}
+
+/// Zero-polling power state query evaluated only on power/game/look/restyle transitions.
+pub(crate) fn battery_saving() -> bool {
+    let mut status = windows::Win32::System::Power::SYSTEM_POWER_STATUS::default();
+    unsafe {
+        if windows::Win32::System::Power::GetSystemPowerStatus(&mut status).is_err() {
+            return false;
+        }
+    }
+    battery_saving_from(&status)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LookTickOutcome {
+    pub ran_look_around: bool,
+    pub ran_look_for_room: bool,
+    pub reschedule_ms: Option<u64>,
+}
+
+/// Runs the `Tick::Look` gate: skips only when the session/display is hidden (`!visible`),
+/// ALWAYS runs `look_around` when `visible` (even while `game` is true so fullscreen game
+/// exit can never deadlock), and only runs `look_for_room` + periodic 2 s polling when `!game`.
+pub(crate) fn run_tick_look<C>(visible: bool, ctx: &mut C, look_around: impl FnOnce(&mut C) -> bool, look_for_room: impl FnOnce(&mut C)) -> LookTickOutcome {
+    if !visible {
+        return LookTickOutcome { ran_look_around: false, ran_look_for_room: false, reschedule_ms: None };
+    }
+    let game_now = look_around(ctx);
+    if !game_now {
+        look_for_room(ctx);
+        LookTickOutcome { ran_look_around: true, ran_look_for_room: true, reschedule_ms: Some(2000) }
+    } else {
+        LookTickOutcome { ran_look_around: true, ran_look_for_room: false, reschedule_ms: None }
+    }
+}
+
+pub(crate) fn should_schedule_look_on_visible(on: bool, was: bool) -> bool {
+    on && !was
+}
+
+pub(crate) fn snap_overlay_needs_show(visible: bool, cur_work: Rect, cur_scale: f32, want_work: Rect, want_scale: f32) -> bool {
+    !visible || cur_work != want_work || (cur_scale - want_scale).abs() > 1e-3
+}
+
+pub(crate) fn look_needs_restyle(was: &Config, now: &Config) -> bool {
+    was.general.language != now.general.language
+        || was.look.theme != now.look.theme
+        || was.look.glass != now.look.glass
+        || (was.look.tint - now.look.tint).abs() > 1e-4
+        || (was.look.light - now.look.light).abs() > 1e-4
+        || was.look.accent != now.look.accent
+        || was.look.font != now.look.font
+        || was.look.density != now.look.density
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GovernorDecision {
+    pub throttled: bool,
+    pub style: Style,
+    pub refraction: bool,
+    pub blur_bridge: bool,
+}
+
+/// Computes the effective motion style and GPU optical flags under the Adaptive Motion Governor.
+pub(crate) fn evaluate_governor(look: &sheen_core::config::Look, game: bool, battery_saver: bool) -> GovernorDecision {
+    let base_style = match look.style {
+        MotionStyle::Springy => Style::Springy,
+        MotionStyle::Calm => Style::Calm,
+        MotionStyle::Crisp => Style::Crisp,
+        MotionStyle::Expressive => Style::Expressive,
+    };
+    let throttled = look.adaptive_motion && (game || battery_saver);
+    let style = if throttled && game && matches!(base_style, Style::Springy | Style::Expressive) { Style::Calm } else { base_style };
+    let (refraction, blur_bridge) = if throttled { (false, false) } else { (look.liquid_refraction, look.blur_bridge) };
+    GovernorDecision { throttled, style, refraction, blur_bridge }
+}
+
 fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BANDS]) -> Option<[f32; os::audio::BANDS]> {
     (listening && playing).then_some(incoming)
 }
@@ -3831,5 +4071,148 @@ mod tests {
         assert!(should_replace_windows_start(false, false, false, true, false, false));
         assert!(should_replace_windows_start(false, false, false, false, true, false));
         assert!(should_replace_windows_start(false, false, false, false, false, true));
+    }
+
+    #[test]
+    fn battery_saving_detects_saver_flag_and_low_battery_only() {
+        use windows::Win32::System::Power::SYSTEM_POWER_STATUS;
+        let ac_full = SYSTEM_POWER_STATUS { ACLineStatus: 1, BatteryFlag: 1, BatteryLifePercent: 100, SystemStatusFlag: 0, ..Default::default() };
+        assert!(!battery_saving_from(&ac_full));
+
+        let ac_low = SYSTEM_POWER_STATUS { ACLineStatus: 1, BatteryFlag: 2, BatteryLifePercent: 12, SystemStatusFlag: 0, ..Default::default() };
+        assert!(!battery_saving_from(&ac_low), "plugged in at 12% is not battery saving");
+
+        let saver_on = SYSTEM_POWER_STATUS { ACLineStatus: 0, BatteryFlag: 1, BatteryLifePercent: 80, SystemStatusFlag: 1, ..Default::default() };
+        assert!(battery_saving_from(&saver_on));
+
+        let dc_low = SYSTEM_POWER_STATUS { ACLineStatus: 0, BatteryFlag: 2, BatteryLifePercent: 20, SystemStatusFlag: 0, ..Default::default() };
+        assert!(battery_saving_from(&dc_low));
+
+        let dc_ok = SYSTEM_POWER_STATUS { ACLineStatus: 0, BatteryFlag: 1, BatteryLifePercent: 21, SystemStatusFlag: 0, ..Default::default() };
+        assert!(!battery_saving_from(&dc_ok));
+
+        let desktop_no_battery = SYSTEM_POWER_STATUS { ACLineStatus: 0, BatteryFlag: 128, BatteryLifePercent: 0, SystemStatusFlag: 0, ..Default::default() };
+        assert!(!battery_saving_from(&desktop_no_battery));
+
+        let unknown_pct = SYSTEM_POWER_STATUS { ACLineStatus: 0, BatteryFlag: 1, BatteryLifePercent: 255, SystemStatusFlag: 0, ..Default::default() };
+        assert!(!battery_saving_from(&unknown_pct));
+    }
+
+    #[test]
+    fn adaptive_motion_governor_respects_opt_in_and_throttles_in_games_and_battery_saver() {
+        let mut look = sheen_core::config::Look::default();
+        // Defaults stay opt-in false.
+        let def = evaluate_governor(&look, false, false);
+        assert!(!def.throttled && !def.refraction && !def.blur_bridge && def.style == Style::Springy);
+
+        // User opts in to both GPU effects on Expressive.
+        look.liquid_refraction = true;
+        look.blur_bridge = true;
+        look.style = MotionStyle::Expressive;
+        let normal = evaluate_governor(&look, false, false);
+        assert!(!normal.throttled && normal.refraction && normal.blur_bridge && normal.style == Style::Expressive);
+
+        // Battery Saver forces optical GPU effects off while preserving motion style.
+        let saver = evaluate_governor(&look, false, true);
+        assert!(saver.throttled && !saver.refraction && !saver.blur_bridge && saver.style == Style::Expressive);
+
+        // Fullscreen game forces optical GPU effects off AND steps Expressive/Springy down to Calm.
+        let game_exp = evaluate_governor(&look, true, false);
+        assert!(game_exp.throttled && !game_exp.refraction && !game_exp.blur_bridge && game_exp.style == Style::Calm);
+
+        look.style = MotionStyle::Springy;
+        let game_spr = evaluate_governor(&look, true, false);
+        assert!(game_spr.throttled && !game_spr.refraction && !game_spr.blur_bridge && game_spr.style == Style::Calm);
+
+        look.style = MotionStyle::Crisp;
+        let game_crisp = evaluate_governor(&look, true, false);
+        assert!(game_crisp.throttled && !game_crisp.refraction && !game_crisp.blur_bridge && game_crisp.style == Style::Crisp);
+
+        // Disabling adaptive_motion honors opt-in flags even during games/Battery Saver.
+        look.adaptive_motion = false;
+        look.style = MotionStyle::Expressive;
+        let unthrottled = evaluate_governor(&look, true, true);
+        assert!(!unthrottled.throttled && unthrottled.refraction && unthrottled.blur_bridge && unthrottled.style == Style::Expressive);
+    }
+
+    #[test]
+    fn tick_look_runs_look_around_when_game_is_active_and_unthrottles_governor_on_exit() {
+        let look = sheen_core::config::Look { liquid_refraction: true, blur_bridge: true, style: MotionStyle::Expressive, ..Default::default() };
+
+        // 1. Session hidden/locked: Tick::Look must stay idle.
+        struct Sim {
+            game: bool,
+            governor: GovernorDecision,
+            looked: u32,
+            roomed: u32,
+        }
+        let mut sim = Sim { game: true, governor: evaluate_governor(&look, true, false), looked: 0, roomed: 0 };
+        assert!(sim.governor.throttled && !sim.governor.refraction && sim.governor.style == Style::Calm);
+        let hidden = run_tick_look(
+            false,
+            &mut sim,
+            |s| {
+                s.looked += 1;
+                s.game
+            },
+            |s| s.roomed += 1,
+        );
+        assert_eq!(hidden, LookTickOutcome { ran_look_around: false, ran_look_for_room: false, reschedule_ms: None });
+        assert_eq!((sim.looked, sim.roomed), (0, 0));
+
+        // 2. Visible + fullscreen game still running: look_around MUST run, but no room check or 2 s poll.
+        let still_in_game = run_tick_look(
+            true,
+            &mut sim,
+            |s| {
+                s.looked += 1;
+                s.game
+            },
+            |s| s.roomed += 1,
+        );
+        assert_eq!(still_in_game, LookTickOutcome { ran_look_around: true, ran_look_for_room: false, reschedule_ms: None });
+        assert_eq!((sim.looked, sim.roomed), (1, 0));
+
+        // 3. Fullscreen game exits (borderless/windowed or focus shift): Tick::Look MUST run look_around,
+        // clear `game`, un-throttle the governor, check room, and resume 2 s Tick::Look.
+        let exited = run_tick_look(
+            true,
+            &mut sim,
+            |s| {
+                s.looked += 1;
+                s.game = false;
+                s.governor = evaluate_governor(&look, s.game, false);
+                s.game
+            },
+            |s| s.roomed += 1,
+        );
+        assert_eq!(exited, LookTickOutcome { ran_look_around: true, ran_look_for_room: true, reschedule_ms: Some(2000) });
+        assert!(!sim.game);
+        assert!(!sim.governor.throttled && sim.governor.refraction && sim.governor.blur_bridge && sim.governor.style == Style::Expressive);
+        assert_eq!((sim.looked, sim.roomed), (2, 1));
+
+        // 4. Unlocking / display wake schedules Tick::Look regardless of whether `game` was true.
+        assert!(should_schedule_look_on_visible(true, false));
+        assert!(!should_schedule_look_on_visible(true, true));
+        assert!(!should_schedule_look_on_visible(false, true));
+    }
+
+    #[test]
+    fn restyle_skips_adaptive_contrast_and_snap_overlay_relocates_across_monitors() {
+        let was = Config::default();
+        let mut now = was.clone();
+        now.look.adaptive_contrast = !was.look.adaptive_contrast;
+        assert!(!look_needs_restyle(&was, &now), "adaptive_contrast applies live via sync_scrim_boost without tearing down ToggleVisual");
+        now.look.odometer = !was.look.odometer;
+        assert!(!look_needs_restyle(&was, &now));
+        now.look.theme = Theme::Light;
+        assert!(look_needs_restyle(&was, &now));
+
+        let mon_a = rect(0.0, 0.0, 1920.0, 1040.0);
+        let mon_b = rect(1920.0, 0.0, 2560.0, 1400.0);
+        assert!(snap_overlay_needs_show(false, mon_a, 1.0, mon_a, 1.0), "initial show");
+        assert!(!snap_overlay_needs_show(true, mon_a, 1.0, mon_a, 1.0), "same monitor & DPI skips re-show");
+        assert!(snap_overlay_needs_show(true, mon_a, 1.0, mon_b, 1.0), "moving to monitor B relocates overlay");
+        assert!(snap_overlay_needs_show(true, mon_a, 1.0, mon_a, 1.5), "DPI scale change rebuilds overlay");
     }
 }

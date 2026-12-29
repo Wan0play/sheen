@@ -1301,6 +1301,10 @@ impl App {
                 ExtAction::Open(target) => self.act(Act::Url(target), at),
                 ExtAction::Run(cmd) => {
                     let cmd = cmd.trim().to_string();
+                    if cmd == crate::search::CMD_MOTION_SLOW {
+                        self.toggle_slow_mo();
+                        return;
+                    }
                     if !cmd.is_empty() && !self.run.hands_off {
                         self.close(false);
                         util::thread("ext-run", move || {

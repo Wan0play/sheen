@@ -8,6 +8,9 @@ use sheen_core::removal::Remove;
 use sheen_core::stash::{is_picture, StashKind};
 use sheen_core::{calc, quickadd, search, tz};
 
+/// Internal built-in command sentinel handled directly in `App` for Motion Lab 0.25x slow-mo QA mode.
+pub const CMD_MOTION_SLOW: &str = "sheen:motion-slow";
+
 /// Pages of Windows settings people look for, with words they might type.
 const PAGES: &[(&str, &str, char)] = &[
     ("Display", "ms-settings:display", g::SCREEN),
@@ -218,7 +221,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
                 }
             }
         }
-        let sys_cmds: [(&str, &str, char, Act); 10] = [
+        let sys_cmds: [(&str, &str, char, Act); 11] = [
             ("restart explorer", tr("Restart Explorer"), g::RESTART, Act::RestartExplorer),
             ("trim ram", tr("Trim RAM"), g::BOLT, Act::TrimRam),
             ("empty recycle bin", "Empty Recycle Bin", g::DELETE, Act::EmptyRecycleBin),
@@ -229,12 +232,14 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             ("keep awake", tr("Keep awake"), g::SUN, Act::KeepAwake(KeepAwakeMode::Indefinite)),
             ("restore taskbar", tr("Restore taskbar"), g::APPS, Act::RestoreTaskbar),
             ("sleep in 30m", "Sleep in 30m", g::MOON, Act::SleepIn(1800)),
+            ("motion slow", "Motion Lab Slow-Mo (0.25x)", g::SPEED, Act::ExtRun(ExtAction::Run(CMD_MOTION_SLOW.into()))),
         ];
         for (alias, label, glyph, act) in sys_cmds {
             if has_sleep_in && alias == "sleep in 30m" {
                 continue;
             }
-            let score = if cmd.is_empty() { Some(900) } else { search::score(cmd, alias).into_iter().chain(search::score(cmd, label)).max() };
+            let extra = (alias == "motion slow").then(|| search::score(cmd, "slow motion")).flatten();
+            let score = if cmd.is_empty() { Some(900) } else { search::score(cmd, alias).into_iter().chain(search::score(cmd, label)).chain(extra).max() };
             if let Some(s) = score {
                 v.push(hit(label, &format!("> {alias}"), IconRef::Glyph(glyph), tr("Command"), act, s + 40));
             }
@@ -527,5 +532,15 @@ mod tests {
 
         let web_hit = hit("query", "Search with", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url("https://example.com".into()), 40);
         assert_eq!(action_target_of(&web_hit), None);
+    }
+
+    #[test]
+    fn motion_slow_command_and_alias_match() {
+        let st = state();
+        for query in ["> motion slow", "> slow motion"] {
+            let hits = results(&st, query);
+            assert!(!hits.is_empty(), "query `{query}` should return hits");
+            assert!(matches!(&hits[0].act, Act::ExtRun(ExtAction::Run(cmd)) if cmd == CMD_MOTION_SLOW), "query `{query}` should rank Motion Lab Slow-Mo first, got `{}`", hits[0].title);
+        }
     }
 }

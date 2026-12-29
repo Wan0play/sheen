@@ -1,6 +1,6 @@
 //! What makes the bar feel alive: coming out from under the pointer, icons that give way and hop,
 //! light spreading from a click. All of it runs in the compositor. Sizes are physical pixels.
-use crate::glass::{fade, go, scale, single, span, ui_color, Glass};
+use crate::glass::{fade, go, go_vel, scale, single, span, ui_color, Glass};
 use crate::{Bitmap, Gfx, Painter};
 use sheen_motion::Spring;
 use sheen_shapes::color::Color;
@@ -105,7 +105,7 @@ pub(crate) fn light(c: &Compositor, col: Color) -> Result<CompositionRadialGradi
 }
 
 /// Something in the air above everything else, with its shadow. `w` and `h` as they are on the screen.
-fn afloat(gfx: &Rc<Gfx>, w: f32, h: f32, k: f32, draw: impl Fn(&mut Painter)) -> Result<ContainerVisual> {
+fn afloat_layer(gfx: &Rc<Gfx>, w: f32, h: f32, k: f32, draw: impl Fn(&mut Painter)) -> Result<(ContainerVisual, crate::gfx::Layer)> {
     let c = &gfx.compositor;
     let l = gfx.layer()?;
     l.paint(w / k, h / k, k, draw)?;
@@ -117,29 +117,69 @@ fn afloat(gfx: &Rc<Gfx>, w: f32, h: f32, k: f32, draw: impl Fn(&mut Painter)) ->
     l.visual.SetShadow(&shadow)?;
     let v = c.CreateContainerVisual()?;
     v.Children()?.InsertAtTop(&l.visual)?;
-    Ok(v)
+    Ok((v, l))
 }
 
-/// What hangs on the pointer while it is dragged. It leans back from the way it goes.
+fn afloat(gfx: &Rc<Gfx>, w: f32, h: f32, k: f32, draw: impl Fn(&mut Painter)) -> Result<ContainerVisual> {
+    afloat_layer(gfx, w, h, k, draw).map(|(v, _)| v)
+}
+
+/// What hangs on the pointer while it is dragged. It leans back from the way it goes,
+/// with a subtle tilt-reactive specular sheen gliding across its alpha-masked face.
 pub struct Held {
     /// Its origin is the pointer.
     pub root: ContainerVisual,
     body: ContainerVisual,
+    grip: (f32, f32),
 }
 impl Held {
     /// `grip` is the place in the picture the pointer has it by.
     pub fn new(gfx: &Rc<Gfx>, b: &Bitmap, (w, h): (f32, f32), grip: (f32, f32), k: f32, spring: Option<Spring>) -> Result<Held> {
-        let body = afloat(gfx, w, h, k, |p| p.image(b, p.area(), 0.0, 1.0))?;
+        let c = &gfx.compositor;
+        let (body, layer) = afloat_layer(gfx, w, h, k, |p| p.image(b, p.area(), 0.0, 1.0))?;
         body.SetCenterPoint(Vector3 { X: grip.0, Y: grip.1, Z: 0.0 })?;
         body.SetOffset(Vector3 { X: -grip.0, Y: -grip.1, Z: 0.0 })?;
         // The place below it can still be made out.
         body.SetOpacity(0.92)?;
+
+        // Alpha-masked tilt-reactive specular sheen driven purely on the GPU thread via ExpressionAnimation.
+        // Masking with `layer.brush()` ensures specular light never shines across transparent PNG/icon corners.
+        if w.is_finite() && h.is_finite() && w >= 2.0 && h >= 2.0 {
+            let sheen = c.CreateSpriteVisual()?;
+            let vis_size = layer.visual.Size()?;
+            sheen.SetSize(vis_size)?;
+            let sheen_w = (w * 0.65).max(24.0);
+            let band = c.CreateLinearGradientBrush()?;
+            band.SetMappingMode(CompositionMappingMode::Absolute)?;
+            band.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+            band.SetEndPoint(Vector2 { X: sheen_w, Y: sheen_w * 0.25 })?;
+            for (at, a) in [(0.0, 0.0), (0.32, 0.04), (0.50, 0.18), (0.68, 0.04), (1.0, 0.0)] {
+                band.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(Color::WHITE.alpha(a)))?)?;
+            }
+            let center_x = (w - sheen_w) * 0.5;
+            band.SetOffset(Vector2 { X: center_x, Y: 0.0 })?;
+            let travel = w * 0.045;
+            let slide = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Vector2({center_x} + b.RotationAngleInDegrees * {travel}, 0)")))?;
+            slide.SetReferenceParameter(h!("b"), &body)?;
+            band.StartAnimation(h!("Offset"), &slide)?;
+
+            let mask_brush = c.CreateMaskBrush()?;
+            mask_brush.SetSource(&band)?;
+            mask_brush.SetMask(layer.brush())?;
+            sheen.SetBrush(&mask_brush)?;
+
+            let glow = c.CreateExpressionAnimationWithExpression(h!("Clamp(Abs(b.RotationAngleInDegrees) / 8.0, 0.0, 1.0)"))?;
+            glow.SetReferenceParameter(h!("b"), &body)?;
+            sheen.StartAnimation(h!("Opacity"), &glow)?;
+            body.Children()?.InsertAtTop(&sheen)?;
+        }
+
         if spring.is_some() {
             scale(&body, Some(1.18), 1.0, spring, Duration::ZERO)?;
         }
-        let root = gfx.compositor.CreateContainerVisual()?;
+        let root = c.CreateContainerVisual()?;
         root.Children()?.InsertAtTop(&body)?;
-        Ok(Held { root, body })
+        Ok(Held { root, body, grip })
     }
     pub fn at(&self, x: f32, y: f32) -> Result<()> {
         self.root.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })
@@ -151,6 +191,21 @@ impl Held {
     pub fn leave(&self, spring: Option<Spring>, time: Duration) -> Result<()> {
         scale(&self.body, None, 0.35, spring, Duration::ZERO)?;
         fade(&self.body, None, 0.0, time, Duration::ZERO)
+    }
+    /// Release with pointer velocity handoff `(vx, vy)` px/s: smoothly coasts a clamped projection
+    /// (`(v * 0.08).clamp(-110.0, 110.0)`) while scaling down and fading out.
+    pub fn leave_vel(&self, vx: f32, vy: f32, spring: Option<Spring>, time: Duration) -> Result<()> {
+        let vx = if vx.is_finite() { vx } else { 0.0 };
+        let vy = if vy.is_finite() { vy } else { 0.0 };
+        let dx = (vx * 0.08).clamp(-110.0, 110.0);
+        let dy = (vy * 0.08).clamp(-110.0, 110.0);
+        if spring.is_some() && (dx.abs() > 0.5 || dy.abs() > 0.5) {
+            let cvx = vx.clamp(-1375.0, 1375.0);
+            let cvy = vy.clamp(-1375.0, 1375.0);
+            go_vel(&self.body, h!("Offset.X"), None, -self.grip.0 + dx, cvx, spring, Duration::ZERO)?;
+            go_vel(&self.body, h!("Offset.Y"), None, -self.grip.1 + dy, cvy, spring, Duration::ZERO)?;
+        }
+        self.leave(spring, time)
     }
 }
 
@@ -255,5 +310,44 @@ impl Touch {
         self.visual.SetOffset(Vector3 { X: x - self.size.0 / 2.0, Y: y - self.size.1 / 2.0, Z: 0.0 })?;
         shine(&self.visual, &[(0.0, 0.0), (0.16, 1.0), (1.0, 0.0)], time)?;
         crate::glass::zoom(&self.visual, Some(0.35), 1.0, time)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+
+    #[test]
+    fn held_specular_sheen_and_velocity_coast_release() {
+        std::thread::spawn(|| {
+            let opts = DispatcherQueueOptions { dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dispatcher queue");
+
+            let gfx = Gfx::new().expect("gfx");
+            let bmp = Bitmap::new(16, 16, vec![255; 16 * 16 * 4]);
+            let spring = Some(Spring::new(22.0, 0.85));
+            let held = Held::new(&gfx, &bmp, (64.0, 64.0), (32.0, 50.0), 1.0, spring).expect("held");
+            // Verify sheen is alpha-masked via CompositionMaskBrush using the bitmap's SurfaceBrush.
+            let children = held.body.Children().expect("body children");
+            assert_eq!(children.Count().expect("count"), 2);
+            let it = children.First().expect("first");
+            let img_vis: SpriteVisual = it.Current().expect("img").cast().expect("img sprite");
+            assert!(it.MoveNext().expect("next"));
+            let sheen_vis: SpriteVisual = it.Current().expect("sheen").cast().expect("sheen sprite");
+            let mask_brush: CompositionMaskBrush = sheen_vis.Brush().expect("sheen brush").cast().expect("mask brush");
+            assert_eq!(mask_brush.Mask().expect("mask"), img_vis.Brush().expect("img brush"), "sheen mask must match bitmap alpha brush");
+            assert!(mask_brush.Source().expect("source").cast::<CompositionLinearGradientBrush>().is_ok(), "sheen source must be linear gradient");
+
+            held.at(120.0, 200.0).expect("at");
+            held.lean(10.0, spring).expect("lean right");
+            held.lean(-8.0, spring).expect("lean left");
+            held.leave_vel(950.0, -400.0, spring, Duration::from_millis(140)).expect("leave_vel");
+            // NaN velocity and reduced-motion (None spring) must never fail.
+            let held2 = Held::new(&gfx, &bmp, (64.0, 64.0), (32.0, 32.0), 1.0, None).expect("held2");
+            held2.leave_vel(f32::NAN, f32::INFINITY, None, Duration::from_millis(90)).expect("leave_vel nan");
+        })
+        .join()
+        .expect("play test thread");
     }
 }

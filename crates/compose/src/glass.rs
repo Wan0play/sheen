@@ -2,7 +2,7 @@
 //!
 //! The shape is five numbers in one property set. Springs run on those numbers inside the
 //! compositor, and everything else is an expression of them, so no part can lag behind another.
-use crate::effect::Effect;
+use crate::effect::{blur_factory, Effect};
 use crate::gfx::{Gfx, Layer};
 use crate::parts::Lens;
 use crate::play::light;
@@ -13,7 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::*;
-use windows::Foundation::{IReference, PropertyValue, TimeSpan};
+use windows::Foundation::{IReference, PropertyValue, TimeSpan, TypedEventHandler};
 use windows::Graphics::Effects::IGraphicsEffectSource;
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
@@ -48,10 +48,13 @@ pub struct GlassStyle {
     pub shadow: CompositionNineGridBrush,
     pub shadow_reach: f32,
     _shadow_layer: Layer,
+    gfx: Rc<Gfx>,
     scale: f32,
     strength: f32,
     shadow_tint: Cell<Color>,
     top_edge: Cell<bool>,
+    refraction: Cell<bool>,
+    bevel_cache: RefCell<Option<(Layer, CompositionNineGridBrush)>>,
 }
 
 impl GlassStyle {
@@ -72,7 +75,19 @@ impl GlassStyle {
         let nine = gfx.compositor.CreateNineGridBrush()?;
         nine.SetInsets(inset)?;
         nine.SetSource(layer.brush())?;
-        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach, _shadow_layer: layer, scale, strength, shadow_tint: Cell::new(shadow_tint), top_edge: Cell::new(top_edge) })
+        Ok(GlassStyle {
+            backdrop,
+            shadow: nine,
+            shadow_reach: reach,
+            _shadow_layer: layer,
+            gfx: gfx.clone(),
+            scale,
+            strength,
+            shadow_tint: Cell::new(shadow_tint),
+            top_edge: Cell::new(top_edge),
+            refraction: Cell::new(false),
+            bevel_cache: RefCell::new(None),
+        })
     }
 
     pub fn with_tint(self, shadow_tint: Color) -> Self {
@@ -85,6 +100,29 @@ impl GlassStyle {
         self.top_edge.set(top_edge);
         let _ = self.repaint();
         self
+    }
+
+    /// Opt in to Liquid Glass curved-bezel edge refraction (defaults to `false`; normal map is baked lazily).
+    pub fn with_refraction(self, on: bool) -> Self {
+        self.set_refraction(on);
+        self
+    }
+
+    /// Enable or disable Liquid Glass edge refraction. Disabling drops any cached bevel normal map immediately.
+    pub fn set_refraction(&self, on: bool) {
+        self.refraction.set(on);
+        if !on {
+            *self.bevel_cache.borrow_mut() = None;
+        }
+    }
+
+    pub fn refraction(&self) -> bool {
+        self.refraction.get()
+    }
+
+    /// Whether the lazy bevel normal map has been allocated in GPU/CPU memory.
+    pub fn has_bevel_cache(&self) -> bool {
+        self.bevel_cache.borrow().is_some()
     }
 
     pub fn shadow_tint(&self) -> Color {
@@ -103,8 +141,41 @@ impl GlassStyle {
         self._shadow_layer.stale()
     }
 
+    /// Lazily bake and cache the 9-grid rounded-bevel normal map ONLY when refraction is enabled
+    /// AND the compositor actually supports `CLSID_D2D1DisplacementMap`.
+    pub(crate) fn bevel_brush(&self) -> Result<Option<CompositionBrush>> {
+        if !self.refraction.get() || !displace_supported(&self.gfx.compositor) {
+            return Ok(None);
+        }
+        {
+            let cache = self.bevel_cache.borrow();
+            if let Some((layer, nine)) = cache.as_ref() {
+                if !layer.stale() {
+                    return Ok(Some(nine.cast()?));
+                }
+            }
+        }
+        let corner = (16.0 * self.scale).round().max(4.0);
+        let bevel = (12.0 * self.scale).round().clamp(3.0, corner);
+        let inset = corner.max(bevel) + 2.0;
+        let n = (inset * 2.0) as u32 + 4;
+        let px = bevel_normal_pixels(n, corner, bevel);
+        let layer = self.gfx.layer()?;
+        layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
+        layer.stretch()?;
+        let nine = self.gfx.compositor.CreateNineGridBrush()?;
+        nine.SetInsets(inset)?;
+        nine.SetSource(layer.brush())?;
+        let out: CompositionBrush = nine.cast()?;
+        *self.bevel_cache.borrow_mut() = Some((layer, nine));
+        Ok(Some(out))
+    }
+
     /// Repaint the retained shadow texture if the graphics device was recovered.
     pub fn recover(&self) -> Result<()> {
+        if self.bevel_cache.borrow().as_ref().is_some_and(|(l, _)| l.stale()) {
+            *self.bevel_cache.borrow_mut() = None;
+        }
         if !self._shadow_layer.stale() {
             return Ok(());
         }
@@ -201,6 +272,61 @@ pub(crate) fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32, tint
     out
 }
 
+/// Pre-baked 9-grid rounded-bevel normal map in premultiplied BGRA (`A = 255`):
+/// Red encodes horizontal (X) displacement and Green encodes vertical (Y) displacement.
+/// The entire flat interior is exact neutral `(R=128, G=128)` so text stays razor sharp,
+/// while the curved outer `bevel` ring encodes smooth outward surface normals.
+pub fn bevel_normal_pixels(n: u32, corner: f32, bevel: f32) -> Vec<u8> {
+    if n == 0 || n > 4096 {
+        return Vec::new();
+    }
+    let Some(cap) = (n as usize).checked_mul(n as usize).and_then(|v| v.checked_mul(4)) else {
+        return Vec::new();
+    };
+    let half = n as f32 * 0.5;
+    let corner = if corner.is_finite() { corner.clamp(0.0, half) } else { 0.0 };
+    let bevel = if bevel.is_finite() { bevel.clamp(0.0, half) } else { 0.0 };
+    let mut out = Vec::with_capacity(cap);
+    if bevel <= 1e-4 {
+        for _ in 0..(n as usize * n as usize) {
+            out.extend_from_slice(&[128, 128, 128, 255]);
+        }
+        return out;
+    }
+    let inner = (half - corner).max(0.0);
+    for y in 0..n {
+        let py = y as f32 + 0.5 - half;
+        for x in 0..n {
+            let px = x as f32 + 0.5 - half;
+            let (qx, qy) = (px.abs() - inner, py.abs() - inner);
+            let sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
+            let depth = -sdf;
+            if depth >= bevel {
+                out.extend_from_slice(&[128, 128, 128, 255]);
+                continue;
+            }
+            let t = (1.0 - depth.max(0.0) / bevel).clamp(0.0, 1.0);
+            let slope = t * t * (3.0 - 2.0 * t);
+            let sx = if px >= 0.0 { 1.0 } else { -1.0 };
+            let sy = if py >= 0.0 { 1.0 } else { -1.0 };
+            let (nx, ny) = if qx > 0.0 && qy > 0.0 {
+                let len = qx.hypot(qy).max(1e-6);
+                (sx * qx / len, sy * qy / len)
+            } else if qx > qy {
+                (sx, 0.0)
+            } else if qy > qx {
+                (0.0, sy)
+            } else {
+                (sx * std::f32::consts::FRAC_1_SQRT_2, sy * std::f32::consts::FRAC_1_SQRT_2)
+            };
+            let r = (128.0 + nx * slope * 127.0).round().clamp(0.0, 255.0) as u8;
+            let g = (128.0 + ny * slope * 127.0).round().clamp(0.0, 255.0) as u8;
+            out.extend_from_slice(&[128, g, r, 255]);
+        }
+    }
+    out
+}
+
 /// Where a piece of glass is, in physical pixels of its overlay. `ax`/`ay` say which point of it
 /// stays put while it grows: `(0.5, 1.0)` is the middle of the bottom edge.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -231,6 +357,10 @@ pub struct Glass {
     lens: CompositionPropertySet,
     /// Only for glass one can really see through, which has nothing to hide the rest of `edge`.
     rim: ShapeVisual,
+    body: ContainerVisual,
+    /// Glass-rect-sized `LayerVisual` hosting transient pop-in/pop-out optical blur so DWM never
+    /// flattens or blurs a full-monitor layer.
+    pop_layer: ContainerVisual,
     /// Clipped to the shape; its origin is the overlay's origin.
     pub content: ContainerVisual,
     /// Not clipped; its origin is the overlay's origin too.
@@ -242,6 +372,12 @@ pub struct Glass {
     lifted: Cell<f32>,
     fade_until: Cell<Option<Instant>>,
     pop_in_until: Cell<Option<Instant>>,
+    blur_until: Cell<Option<Instant>>,
+    blur_anim: Cell<Option<(Instant, Duration, f32, f32)>>,
+    blur_bridge: Cell<bool>,
+    liquid_bezel: Cell<bool>,
+    /// Optional custom aura colour set via `aura_color()` (preserved across `style()` calls).
+    aura_col: Cell<Option<Color>>,
     /// Blurs what other glass of the same window shows underneath.
     frost: RefCell<Option<SpriteVisual>>,
     /// The wallpaper over the live backdrop, and what to blur live once it is gone.
@@ -315,8 +451,17 @@ impl Glass {
         for v in [&aura, &gleam] {
             v.SetOpacity(0.0)?;
         }
+        let pop_layer: ContainerVisual = match c.CreateLayerVisual() {
+            Ok(lv) => lv.cast()?,
+            Err(_) => c.CreateContainerVisual()?,
+        };
+        pop_layer.StartAnimation(h!("Offset"), &pos3)?;
+        pop_layer.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w, 0), Max(g.h, 0))"))?)?;
         let content = c.CreateContainerVisual()?;
-        body.Children()?.InsertAtTop(&content)?;
+        content.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
+        content.StartAnimation(h!("Offset"), &expr(h!("Vector3(-(g.px - g.w * g.ax), -(g.py - g.h * g.ay), 0)"))?)?;
+        pop_layer.Children()?.InsertAtTop(&content)?;
+        body.Children()?.InsertAtTop(&pop_layer)?;
         let above = c.CreateContainerVisual()?;
 
         let rim = c.CreateShapeVisual()?;
@@ -352,6 +497,8 @@ impl Glass {
             loud: Cell::new(0.0),
             lens: lens.props.clone(),
             rim,
+            body,
+            pop_layer,
             content,
             above,
             anchor: Cell::new((0.0, 0.0)),
@@ -361,6 +508,11 @@ impl Glass {
             lifted: Cell::new(0.0),
             fade_until: Cell::new(None),
             pop_in_until: Cell::new(None),
+            blur_until: Cell::new(None),
+            blur_anim: Cell::new(None),
+            blur_bridge: Cell::new(false),
+            liquid_bezel: Cell::new(false),
+            aura_col: Cell::new(None),
             frost: RefCell::new(None),
             cover: RefCell::new(None),
             static_backdrop: Cell::new(false),
@@ -394,6 +546,22 @@ impl Glass {
     pub fn frost_active(&self) -> bool {
         self.frost.borrow().as_ref().is_some_and(|f| f.IsVisible().unwrap_or(false) && f.Brush().is_ok())
     }
+    /// Opt in to transient GPU optical blur dissolve on panel transitions (default `false`).
+    /// Disabling immediately detaches any in-flight layer blur effect.
+    pub fn set_blur_bridge(&self, on: bool) {
+        self.blur_bridge.set(on);
+        if !on {
+            self.clear_blur();
+        }
+    }
+    /// Whether transient optical blur transitions are enabled on this glass surface.
+    pub fn blur_bridge(&self) -> bool {
+        self.blur_bridge.get()
+    }
+    /// Whether the native Liquid Glass optical bezel enhancement is currently active.
+    pub fn liquid_bezel_active(&self) -> bool {
+        self.liquid_bezel.get()
+    }
     /// Restore shadow and glass visuals after `Gfx::recover()`.
     pub fn recover(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
         s.recover()?;
@@ -402,15 +570,28 @@ impl Glass {
     pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
         s.recover()?;
         let c = &self.gfx.compositor;
+        // Opt-in curved-bezel refraction: only active when enabled AND on Live/Mixed/Wallpaper (never Solid/Clear).
+        let liquid_bezel = s.refraction() && matches!(s.backdrop, Backdrop::Live | Backdrop::Mixed(_) | Backdrop::Wallpaper(_));
+        self.liquid_bezel.set(liquid_bezel);
+        let refract_map = if liquid_bezel { s.bevel_brush().ok().flatten() } else { None };
+        let s_scale = s.scale.clamp(0.25, 8.0);
+        let refract_scale = (7.5 * s_scale).clamp(6.0 * s_scale, 9.0 * s_scale);
+        let refract = refract_map.as_ref().map(|b| (b, refract_scale));
+
         // How much body the glass needs at least to be read on, where the brightest is not held back.
         let mut body = 0.0f32;
         match &s.backdrop {
             Backdrop::Live | Backdrop::Mixed(_) => {
-                let (brush, tamed) = self.live(p)?;
+                let (brush, tamed) = self.live_styled(p, refract)?;
                 self.backdrop.SetBrush(&brush)?;
                 body = if tamed { 0.0 } else { 0.55 };
             }
-            Backdrop::Wallpaper(b) | Backdrop::Clear(Some(b)) => {
+            Backdrop::Wallpaper(b) => {
+                let (brush, tamed) = lively_styled(c, b, p, refract)?;
+                self.backdrop.SetBrush(&brush)?;
+                body = if tamed { 0.0 } else { 0.55 };
+            }
+            Backdrop::Clear(Some(b)) => {
                 let (brush, tamed) = lively(c, b, p)?;
                 self.backdrop.SetBrush(&brush)?;
                 body = if tamed { 0.0 } else { 0.55 };
@@ -445,7 +626,7 @@ impl Glass {
             self.backdrop.StartAnimation(h!("Offset"), &expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
             self.backdrop.StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
         }
-        self.cover(if let Backdrop::Mixed(b) = &s.backdrop { Some(lively(c, b, p)?.0) } else { None })?;
+        self.cover(if let Backdrop::Mixed(b) = &s.backdrop { Some(lively_styled(c, b, p, refract)?.0) } else { None })?;
         let clear = match &s.backdrop {
             Backdrop::Clear(haze) => {
                 body = if haze.is_some() { 0.28 } else { 0.52 };
@@ -459,21 +640,30 @@ impl Glass {
         self.apply_tint()?;
 
         let top_edge = s.top_edge.get();
-        let mut edge_stops = p.edge();
-        if top_edge {
-            edge_stops = edge_stops.map(|(at, col)| (1.0 - at, col));
-            edge_stops.reverse();
-        }
+        let edge_stops: Vec<(f32, Color)> = if liquid_bezel {
+            let mut stops = liquid_prismatic_edge(&p.edge(), p.dark);
+            if top_edge {
+                stops = stops.into_iter().rev().map(|(at, col)| (1.0 - at, col)).collect();
+            }
+            stops
+        } else {
+            let mut stops = p.edge();
+            if top_edge {
+                stops = stops.map(|(at, col)| (1.0 - at, col));
+                stops.reverse();
+            }
+            stops.to_vec()
+        };
         let rim = c.CreateLinearGradientBrush()?;
         rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
         rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        for (at, col) in edge_stops {
+        for &(at, col) in &edge_stops {
             rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(col))?)?;
         }
         self.rim.SetIsVisible(clear)?;
         self.edge.SetIsVisible(!clear)?;
         self.edge.SetBrush(&down(c, &edge_stops)?)?;
-        self.catch_light(s.scale, clear, top_edge, p)?;
+        self.catch_light(s.scale, clear, top_edge, liquid_bezel, p)?;
         self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
 
         self.shadow.SetBrush(&s.shadow)?;
@@ -522,25 +712,49 @@ impl Glass {
         self.scrim_boost.get()
     }
 
-    /// What is behind the window, blurred.
-    fn live(&self, p: &Palette) -> Result<(CompositionBrush, bool)> {
+    /// What is behind the window, blurred (with optional curved-bezel refraction).
+    fn live_styled(&self, p: &Palette, refract: Option<(&CompositionBrush, f32)>) -> Result<(CompositionBrush, bool)> {
         let c = &self.gfx.compositor;
         match c.CreateHostBackdropBrush() {
-            Ok(behind) => lively(c, &behind.cast()?, p),
+            Ok(behind) => lively_styled(c, &behind.cast()?, p, refract),
             Err(_) => Ok((c.CreateColorBrushWithColor(ui_color(p.solid))?.cast()?, true)),
         }
     }
     /// What makes it look like glass and not like a dark plate: light in the borders, and light that follows the pointer.
-    fn catch_light(&self, k: f32, clear: bool, top_edge: bool, p: &Palette) -> Result<()> {
+    /// When `liquid_bezel` is `true` (opt-in on Live/Mixed/Wallpaper), elevates the curved top/bottom caustics with
+    /// cool-ice upper Fresnel dispersion, warm-ivory lower lens bounce, and subtle inner specular lift at 0% idle CPU.
+    fn catch_light(&self, k: f32, clear: bool, top_edge: bool, liquid_bezel: bool, p: &Palette) -> Result<()> {
         let c = &self.gfx.compositor;
         let white = |a: f32| Color::WHITE.alpha(a);
-        let (strong, weak) = if p.dark { (0.105, 0.040) } else { (0.42, 0.16) };
-        let ((up, up_h), (low, low_h)) = if top_edge { ((weak, 12.0 * k), (strong, 20.0 * k)) } else { ((strong, 20.0 * k), (weak, 12.0 * k)) };
+        let cool_ice = |a: f32| Color { r: 0.88, g: 0.96, b: 1.0, a };
+        let warm_ivory = |a: f32| Color { r: 1.0, g: 0.95, b: 0.87, a };
+        let (strong, weak) = if liquid_bezel {
+            if p.dark {
+                (0.26, 0.13)
+            } else {
+                (0.76, 0.36)
+            }
+        } else if p.dark {
+            (0.105, 0.040)
+        } else {
+            (0.42, 0.16)
+        };
+        let (tall, short) = if liquid_bezel { (28.0 * k, 18.0 * k) } else { (20.0 * k, 12.0 * k) };
+        let ((up, up_h), (low, low_h)) = if top_edge { ((weak, short), (strong, tall)) } else { ((strong, tall), (weak, short)) };
+        let up_stops: Vec<(f32, Color)> = if liquid_bezel {
+            let tint = if top_edge { warm_ivory } else { cool_ice };
+            vec![(0.0, tint(up)), (0.16, tint(up * 0.58)), (0.45, white(up * 0.20)), (1.0, white(0.0))]
+        } else {
+            vec![(0.0, white(up)), (0.35, white(up * 0.38)), (1.0, white(0.0))]
+        };
+        let low_stops: Vec<(f32, Color)> = if liquid_bezel {
+            let tint = if top_edge { cool_ice } else { warm_ivory };
+            vec![(0.0, white(0.0)), (0.55, white(low * 0.20)), (0.84, tint(low * 0.58)), (1.0, tint(low))]
+        } else {
+            vec![(0.0, white(0.0)), (0.65, white(low * 0.38)), (1.0, white(low))]
+        };
         // As thick on a large panel as on the bar; bevel dominance mirrors when docked at top edge.
-        for (v, h, y, stops) in [
-            (&self.bevel[0], up_h, "", [(0.0, white(up)), (0.35, white(up * 0.38)), (1.0, white(0.0))]),
-            (&self.bevel[1], low_h, "+ Max(g.h - b, 0)", [(0.0, white(0.0)), (0.65, white(low * 0.38)), (1.0, white(low))]),
-        ] {
+        for (v, h, y, stops) in [(&self.bevel[0], up_h, "", &up_stops), (&self.bevel[1], low_h, "+ Max(g.h - b, 0)", &low_stops)] {
             let place = |e: String| -> Result<ExpressionAnimation> {
                 let e = self.expr(&HSTRING::from(e))?;
                 e.SetScalarParameter(h!("b"), h)?;
@@ -548,9 +762,10 @@ impl Glass {
             };
             v.StartAnimation(h!("Offset"), &place(format!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay {y}, 0)"))?)?;
             v.StartAnimation(h!("Size"), &place("Vector2(g.w, Min(b, g.h))".into())?)?;
-            v.SetBrush(&down(c, &stops)?)?;
+            v.SetBrush(&down(c, stops)?)?;
         }
-        for (v, reach, strength) in [(&self.spark, 190.0 * k, if clear { 0.30 } else { 0.95 }), (&self.sheen, 300.0 * k, if p.dark { 0.13 } else { 0.30 })] {
+        let sheen_boost = if liquid_bezel { 1.25 } else { 1.0 };
+        for (v, reach, strength) in [(&self.spark, 190.0 * k, if clear { 0.30 } else { 0.95 }), (&self.sheen, 300.0 * k, (if p.dark { 0.13 } else { 0.30 }) * sheen_boost)] {
             v.SetSize(Vector2 { X: reach * 2.0, Y: reach * 2.0 })?;
             v.SetBrush(&light(c, p.spark())?)?;
             for (name, e) in [(h!("Offset"), format!("Vector3(l.lx - {reach}, l.ly - {reach}, 0)")), (h!("Opacity"), format!("l.lk * {}", strength * p.lit))] {
@@ -569,7 +784,8 @@ impl Glass {
         }
         self.gleam.SetBrush(&band)?;
         self.gleam.SetRotationAngleInDegrees(18.0)?;
-        self.aura_color(p.accent)?;
+        let aura_c = self.aura_col.get().unwrap_or(p.accent);
+        self.aura.SetBrush(&light(c, aura_c.alpha(1.0))?)?;
         let aura_h = 130.0 * k;
         let off = self.expr(h!("Vector3(g.px - g.w * g.ax - g.w * 0.1, g.py - g.h * g.ay + g.h - Min(g.h, m) * 0.75, 0)"))?;
         off.SetScalarParameter(h!("m"), aura_h)?;
@@ -578,38 +794,65 @@ impl Glass {
         sz.SetScalarParameter(h!("m"), aura_h)?;
         self.aura.StartAnimation(h!("Size"), &sz)
     }
-    /// The colour of what plays.
+    /// The colour of what plays. Preserved across subsequent `style()` calls until updated or cleared.
     pub fn aura_color(&self, col: Color) -> Result<()> {
+        self.aura_col.set(Some(col));
         self.aura.SetBrush(&light(&self.gfx.compositor, col.alpha(1.0))?)
     }
-    /// Light from below in time with the music, `0` for none. It is reached in `time`.
+    /// Clear any custom aura override so future `style()` calls follow the palette accent again.
+    pub fn reset_aura_color(&self) {
+        self.aura_col.set(None);
+    }
+    /// Light from below in time with the music, `0` for none.
+    /// Uses asymmetric studio audio physics: punchy fast attack on rise, smooth gravitational release on fall.
     pub fn pulse(&self, loud: f32, time: Duration) -> Result<()> {
-        if self.loud.replace(loud) == loud {
+        let loud = if loud.is_finite() { loud.clamp(0.0, 1.0) } else { 0.0 };
+        let prev = self.loud.replace(loud);
+        if (prev - loud).abs() < 1e-4 {
             return Ok(());
         }
         let c = &self.gfx.compositor;
         let a = c.CreateScalarKeyFrameAnimation()?;
-        a.InsertKeyFrameWithEasingFunction(1.0, loud.clamp(0.0, 1.0) * 0.30, &c.CreateLinearEasingFunction()?)?;
-        a.SetDuration(span(time.max(Duration::from_millis(1))))?;
+        let (dur, rising) = audio_envelope(prev, loud, time);
+        if time.is_zero() {
+            a.InsertKeyFrameWithEasingFunction(1.0, loud * 0.30, &c.CreateLinearEasingFunction()?)?;
+        } else {
+            let ease = if rising {
+                c.CreateCubicBezierEasingFunction(Vector2 { X: 0.12, Y: 0.92 }, Vector2 { X: 0.22, Y: 1.0 })?
+            } else {
+                c.CreateCubicBezierEasingFunction(Vector2 { X: 0.25, Y: 0.1 }, Vector2 { X: 0.25, Y: 1.0 })?
+            };
+            a.InsertKeyFrameWithEasingFunction(1.0, loud * 0.30, &ease)?;
+        }
+        a.SetDuration(span(dur))?;
         self.aura.StartAnimation(h!("Opacity"), &a)
     }
     /// Light runs once over the glass, from the left to the right of where it is heading.
     pub fn gleam(&self, k: f32, time: Duration, after: Duration) -> Result<()> {
+        self.gleam_from(k, 0.0, time, after)
+    }
+    /// Origin-aware opening gleam sweeping dynamically from the trigger's horizontal side (`origin_x_frac` in `0.0..=1.0`).
+    /// Values `<= 0.5` sweep left-to-right; values `> 0.5` sweep right-to-left with mirrored lean angle.
+    pub fn gleam_from(&self, k: f32, origin_x_frac: f32, time: Duration, after: Duration) -> Result<()> {
         let r = self.target().rect;
         if time.is_zero() || r.w < 1.0 {
             return Ok(());
         }
         let k = if k.is_finite() && k > 0.0 { k } else { 1.0 };
+        let origin = if origin_x_frac.is_finite() { origin_x_frac.clamp(0.0, 1.0) } else { 0.0 };
         let c = &self.gfx.compositor;
         // Leaning, it has to be longer than the glass is high.
         let (w, h) = ((r.w * 0.34).clamp(90.0 * k, 260.0 * k), r.h * 1.2 + 240.0 * k);
         let lean = h * 0.5 * 18f32.to_radians().sin();
+        let (start_x, end_x, angle) =
+            if origin <= 0.5 { ((r.x - w - lean) + origin * (r.w * 0.45), r.right() + lean, 18.0) } else { ((r.right() + lean) - (1.0 - origin) * (r.w * 0.45), r.x - w - lean, -18.0) };
+        self.gleam.SetRotationAngleInDegrees(angle)?;
         self.gleam.SetSize(Vector2 { X: w, Y: h })?;
         self.gleam.SetCenterPoint(Vector3 { X: w / 2.0, Y: h / 2.0, Z: 0.0 })?;
-        self.gleam.SetOffset(Vector3 { X: r.x - w - lean, Y: r.cy() - h / 2.0, Z: 0.0 })?;
+        self.gleam.SetOffset(Vector3 { X: start_x, Y: r.cy() - h / 2.0, Z: 0.0 })?;
         let run = c.CreateScalarKeyFrameAnimation()?;
-        run.InsertKeyFrame(0.0, r.x - w - lean)?;
-        run.InsertKeyFrameWithEasingFunction(1.0, r.right() + lean, &c.CreateCubicBezierEasingFunction(Vector2 { X: 0.35, Y: 0.0 }, Vector2 { X: 0.25, Y: 1.0 })?)?;
+        run.InsertKeyFrame(0.0, start_x)?;
+        run.InsertKeyFrameWithEasingFunction(1.0, end_x, &c.CreateCubicBezierEasingFunction(Vector2 { X: 0.35, Y: 0.0 }, Vector2 { X: 0.25, Y: 1.0 })?)?;
         let show = c.CreateScalarKeyFrameAnimation()?;
         [(0.0, 0.0), (0.12, 1.0), (0.75, 1.0), (1.0, 0.0)].iter().try_for_each(|(t, o)| show.InsertKeyFrame(*t, *o))?;
         for (name, a) in [(h!("Offset.X"), &run), (h!("Opacity"), &show)] {
@@ -682,7 +925,8 @@ impl Glass {
         let s = Vector2 { X: w, Y: h };
         self.rim.SetSize(s)?;
         self.edge.Parent()?.cast::<Visual>()?.SetSize(s)?;
-        self.content.Parent()?.cast::<Visual>()?.SetSize(s)?;
+        self.body.SetSize(s)?;
+        self.content.SetSize(s)?;
         if let Some((v, _)) = &*self.cover.borrow() {
             v.SetSize(s)?;
         }
@@ -758,10 +1002,37 @@ impl Glass {
     pub fn visible(&self) -> bool {
         self.visible.get()
     }
+    /// Whether a transient GPU optical blur effect is currently attached to this glass's pop layer.
+    pub fn blur_active(&self) -> bool {
+        self.pop_layer.cast::<LayerVisual>().ok().and_then(|lv| lv.Effect().ok()).is_some()
+    }
+    fn current_blur_sigma(&self, now: Instant) -> f32 {
+        if !self.blur_active() {
+            return 0.0;
+        }
+        let Some((started, dur, from, to)) = self.blur_anim.get() else {
+            return 0.0;
+        };
+        if dur.is_zero() {
+            return to;
+        }
+        let t = (now.saturating_duration_since(started).as_secs_f32() / dur.as_secs_f32()).clamp(0.0, 1.0);
+        // Smooth fast-out estimate matching `ease()` cubic-bezier(0.16, 1.0, 0.3, 1.0).
+        let u = 1.0 - (1.0 - t).powi(3);
+        (from + (to - from) * u).clamp(0.0, 5.0)
+    }
+    fn clear_blur(&self) {
+        self.blur_until.set(None);
+        self.blur_anim.set(None);
+        if let Ok(lv) = self.pop_layer.cast::<LayerVisual>() {
+            let _ = lv.SetEffect(None);
+        }
+    }
     pub fn show(&self) -> Result<()> {
         self.visible.set(true);
         self.fade_until.set(None);
         self.pop_in_until.set(None);
+        self.clear_blur();
         self.root.SetIsVisible(true)?;
         fade(&self.root, None, 1.0, Duration::ZERO, Duration::ZERO)?;
         scale(&self.root, None, 1.0, None, Duration::ZERO)
@@ -770,6 +1041,7 @@ impl Glass {
         self.visible.set(false);
         self.fade_until.set(None);
         self.pop_in_until.set(None);
+        self.clear_blur();
         self.root.SetIsVisible(false)
     }
     /// Give way a little under the finger.
@@ -809,42 +1081,77 @@ impl Glass {
     }
     /// Fade and scale in from the point nearest its owner.
     pub fn pop_in(&self, from: (f32, f32), time: Duration) -> Result<()> {
+        self.pop_in_opts(from, time, false)
+    }
+    /// Fade and scale in, with optional transient GPU optical blur dissolve (`blur_bridge: false` by default).
+    pub fn pop_in_opts(&self, from: (f32, f32), time: Duration, blur_bridge: bool) -> Result<()> {
         self.show()?;
         if time.is_zero() {
             return Ok(());
         }
-        self.pop_in_until.set(Some(Instant::now() + time));
+        let now = Instant::now();
+        self.pop_in_until.set(Some(now + time));
         self.root.SetCenterPoint(Vector3 { X: from.0, Y: from.1, Z: 0.0 })?;
         fade(&self.root, Some(0.0), 1.0, time, Duration::ZERO)?;
-        zoom(&self.root, Some(0.93), 1.0, time)
+        zoom(&self.root, Some(0.93), 1.0, time)?;
+        if blur_bridge {
+            let vis: Visual = self.pop_layer.cast()?;
+            if blur_dissolve(&vis, 4.2, 0.0, time, Duration::ZERO).unwrap_or(false) {
+                self.blur_anim.set(Some((now, time, 4.2, 0.0)));
+                // Watchdog slack (+120 ms) lets `ScopedBatch::Completed` detach cleanly on exact GPU finish.
+                self.blur_until.set(Some(now + time + Duration::from_millis(120)));
+            }
+        }
+        Ok(())
     }
     pub fn pop_out(&self, time: Duration) -> Result<()> {
+        self.pop_out_opts(time, false)
+    }
+    /// Fade and scale out, with optional transient GPU optical blur dissolve (`blur_bridge: false` by default).
+    pub fn pop_out_opts(&self, time: Duration, blur_bridge: bool) -> Result<()> {
         if time.is_zero() {
             return self.hide();
         }
         if !self.visible() {
             return if self.fade_until.get().is_some() { Ok(()) } else { self.hide() };
         }
+        let now = Instant::now();
+        let start_sigma = self.current_blur_sigma(now);
         self.visible.set(false);
         self.pop_in_until.set(None);
-        self.fade_until.set(Some(Instant::now() + time));
+        self.blur_until.set(None);
+        self.fade_until.set(Some(now + time));
         fade(&self.root, None, 0.0, time, Duration::ZERO)?;
-        zoom(&self.root, None, 0.96, time)
+        zoom(&self.root, None, 0.96, time)?;
+        if blur_bridge {
+            let vis: Visual = self.pop_layer.cast()?;
+            if blur_dissolve(&vis, start_sigma, 3.8, time, Duration::ZERO).unwrap_or(false) {
+                self.blur_anim.set(Some((now, time, start_sigma, 3.8)));
+            } else {
+                self.clear_blur();
+            }
+        } else {
+            self.clear_blur();
+        }
+        Ok(())
     }
     /// On its way out, but still to be seen.
     pub fn leaving(&self) -> bool {
         self.fade_until.get().is_some()
     }
-    /// Finish a `pop_out` and a `calm`. Returns when to call again.
+    /// Finish a `pop_out`, `calm`, and any transient optical blur bridge. Returns when to call again.
     pub fn tick(&self, now: Instant) -> Result<Option<Instant>> {
         if self.turned_at.get().is_some_and(|t| now >= t) {
             self.turned_at.set(None);
             self.rest_one()?;
         }
+        if self.blur_until.get().is_some_and(|t| now >= t) {
+            self.clear_blur();
+        }
         if self.fade_until.get().is_some_and(|t| now >= t) {
             self.hide()?;
         }
-        Ok(self.fade_until.get().into_iter().chain(self.turned_at.get()).min())
+        Ok(self.fade_until.get().into_iter().chain(self.turned_at.get()).chain(self.blur_until.get()).min())
     }
 }
 
@@ -859,22 +1166,95 @@ fn down(c: &Compositor, stops: &[(f32, Color)]) -> Result<CompositionLinearGradi
     Ok(b)
 }
 
+/// Dual-tone subtle prismatic edge gradient for the native Liquid Glass optical bezel:
+/// cool-cyan specular lip on top, crisp translucent body through the middle, warm-ivory internal lens bounce below.
+fn liquid_prismatic_edge(base: &[(f32, Color)], dark: bool) -> Vec<(f32, Color)> {
+    let top_base = base.first().map(|s| s.1).unwrap_or(Color::WHITE.alpha(0.25));
+    let mid_base = base.get(base.len() / 2).map(|s| s.1).unwrap_or(Color::WHITE.alpha(0.10));
+    let bot_base = base.last().map(|s| s.1).unwrap_or(Color::WHITE.alpha(0.12));
+    let mix = |a: Color, b: Color, t: f32, da: f32, max_a: f32| Color {
+        r: (a.r * (1.0 - t) + b.r * t).clamp(0.0, 1.0),
+        g: (a.g * (1.0 - t) + b.g * t).clamp(0.0, 1.0),
+        b: (a.b * (1.0 - t) + b.b * t).clamp(0.0, 1.0),
+        a: (a.a + da).clamp(0.0, max_a),
+    };
+    let cool = Color { r: 0.56, g: 0.90, b: 1.0, a: 1.0 };
+    let warm = Color { r: 1.0, g: 0.89, b: 0.72, a: 1.0 };
+    let (top_da, top_max, bot_da, bot_max) = if dark { (0.28, 0.88, 0.18, 0.62) } else { (0.20, 0.98, 0.16, 0.85) };
+    vec![
+        (0.0, mix(top_base, cool, 0.55, top_da, top_max)),
+        (0.18, mix(top_base, Color::WHITE, 0.32, top_da * 0.42, top_max)),
+        (0.52, mid_base),
+        (0.84, mix(bot_base, warm, 0.38, bot_da * 0.48, bot_max)),
+        (1.0, mix(bot_base, warm, 0.60, bot_da, bot_max)),
+    ]
+}
+
 /// Whether glass was last made with the curve that holds back what is bright: 0 not yet, 1 with, 2 without.
 pub static TAMED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// One-time probe cache for `CLSID_D2D1DisplacementMap` support in `Windows.UI.Composition`
+/// (`0` = unprobed, `1` = supported, `2` = unsupported).
+static DISPLACE_SUPPORT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Probe `Effect::displace` support at most once per process so unsupported platforms (Win10/11
+/// `[NoComposition]` `E_INVALIDARG`) skip allocating `bevel_cache` and failing `CreateEffectFactory`
+/// on every `Glass::style` call while still activating the native prismatic `liquid_bezel`.
+pub(crate) fn displace_supported(c: &Compositor) -> bool {
+    match DISPLACE_SUPPORT.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    let ok = (|| -> Result<bool> {
+        let s0: IGraphicsEffectSource = CompositionEffectSourceParameter::Create(h!("blurred"))?.cast()?;
+        let s1: IGraphicsEffectSource = CompositionEffectSourceParameter::Create(h!("bevel"))?.cast()?;
+        let factory = c.CreateEffectFactory(&Effect::displace(s0, s1, 1.0))?;
+        Ok(!matches!(factory.LoadStatus()?, CompositionEffectFactoryLoadStatus::EffectTooComplex | CompositionEffectFactoryLoadStatus::Other))
+    })()
+    .unwrap_or(false);
+    DISPLACE_SUPPORT.store(if ok { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    ok
+}
+
+/// Asymmetric studio audio envelope: fast punchy attack (`<= 38ms`, scaling up to `152ms` when
+/// `time > 150ms` under `slow_mo`) on rise, smooth gravitational release (`>= 170ms`) on fall.
+/// Instant (`1ms`) when `time` is zero.
+pub(crate) fn audio_envelope(prev: f32, next: f32, time: Duration) -> (Duration, bool) {
+    let rising = next > prev;
+    if time.is_zero() {
+        return (Duration::from_millis(1), rising);
+    }
+    if rising {
+        let cap = if time > Duration::from_millis(150) { Duration::from_millis(152) } else { Duration::from_millis(38) };
+        (time.min(cap).max(Duration::from_millis(1)), true)
+    } else {
+        (time.max(Duration::from_millis(170)), false)
+    }
+}
 
 /// Let what is dark behind the glass through as it is, hold back what is bright, so that there is no need for much tint to read
 /// what is on it. Raw blur also washes colours out; put some life back. The answer says whether the curve worked.
 fn lively(c: &Compositor, blurred: &CompositionBrush, p: &Palette) -> Result<(CompositionBrush, bool)> {
-    toned(c, blurred, p, if p.dark { (2.0, 1.55) } else { (1.45, 1.35) })
+    lively_styled(c, blurred, p, None)
+}
+fn lively_styled(c: &Compositor, blurred: &CompositionBrush, p: &Palette, refract: Option<(&CompositionBrush, f32)>) -> Result<(CompositionBrush, bool)> {
+    toned_styled(c, blurred, p, if p.dark { (2.0, 1.55) } else { (1.45, 1.35) }, refract)
 }
 /// The glass of a whole window: the same tone, with only a breath of the colours behind it.
 pub fn quiet(c: &Compositor, blurred: &CompositionBrush, p: &Palette) -> Result<(CompositionBrush, bool)> {
-    toned(c, blurred, p, (0.50, 0.45))
+    toned_styled(c, blurred, p, (0.50, 0.45), None)
 }
 /// `strong`: how much colour with the tone curve, and without it.
-fn toned(c: &Compositor, blurred: &CompositionBrush, p: &Palette, strong: (f32, f32)) -> Result<(CompositionBrush, bool)> {
-    let make = |tame: bool| -> Result<CompositionBrush> {
+/// When `refract` is `Some`, composes `Effect::displace` over the blurred backdrop and falls back
+/// silently to the non-refractive brush if `CreateEffectFactory` fails or reports `EffectTooComplex`.
+fn toned_styled(c: &Compositor, blurred: &CompositionBrush, p: &Palette, strong: (f32, f32), refract: Option<(&CompositionBrush, f32)>) -> Result<(CompositionBrush, bool)> {
+    let make = |tame: bool, disp: Option<(&CompositionBrush, f32)>| -> Result<CompositionBrush> {
         let mut src: IGraphicsEffectSource = CompositionEffectSourceParameter::Create(h!("blurred"))?.cast()?;
+        if let Some((_, disp_scale)) = disp {
+            let map_src: IGraphicsEffectSource = CompositionEffectSourceParameter::Create(h!("bevel"))?.cast()?;
+            src = Effect::displace(src, map_src, disp_scale).cast()?;
+        }
         if tame {
             let (most, bend, least) = p.curve();
             src = Effect::curve(src, most, bend, least).cast()?;
@@ -885,14 +1265,85 @@ fn toned(c: &Compositor, blurred: &CompositionBrush, p: &Palette, strong: (f32, 
         }
         let brush = factory.CreateBrush()?;
         brush.SetSourceParameter(h!("blurred"), blurred)?;
+        if let Some((map_brush, _)) = disp {
+            brush.SetSourceParameter(h!("bevel"), map_brush)?;
+        }
         brush.cast()
     };
-    let tamed = make(true);
+    if let Some(disp) = refract {
+        if let Ok(b) = make(true, Some(disp)) {
+            TAMED.store(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok((b, true));
+        }
+    }
+    let tamed = make(true, None);
     TAMED.store(if tamed.is_ok() { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
     match tamed {
         Ok(b) => Ok((b, true)),
-        Err(_) => Ok((make(false)?, false)),
+        Err(_) => Ok((make(false, None)?, false)),
     }
+}
+
+/// Safe, opt-in GPU-thread transient optical blur dissolve for a `LayerVisual` (e.g. `Glass`'s pop layer).
+/// Clamps blur sigma to `<= 5.0 px`, animates `"Blur.BlurAmount"` smoothly on the compositor thread,
+/// detaches the layer effect automatically when dissolving to `0.0` so text is never left blurry at rest,
+/// and returns `Ok(false)` gracefully if `v` is not a `LayerVisual` or the GPU/driver rejects the effect.
+pub fn blur_dissolve(v: &Visual, from_sigma: f32, to_sigma: f32, time: Duration, delay: Duration) -> Result<bool> {
+    let Ok(layer) = v.cast::<LayerVisual>() else {
+        return Ok(false);
+    };
+    if !from_sigma.is_finite() || !to_sigma.is_finite() {
+        let _ = layer.SetEffect(None);
+        return Ok(false);
+    }
+    let from = from_sigma.clamp(0.0, 5.0);
+    let to = to_sigma.clamp(0.0, 5.0);
+    if time.is_zero() || (from <= 1e-3 && to <= 1e-3) {
+        let _ = layer.SetEffect(None);
+        return Ok(false);
+    }
+    let Ok(c) = v.Compositor() else {
+        return Ok(false);
+    };
+    let Ok(factory) = blur_factory(&c, from) else {
+        return Ok(false);
+    };
+    let Ok(brush) = factory.CreateBrush() else {
+        return Ok(false);
+    };
+    let _ = brush.Properties().and_then(|p| p.InsertScalar(h!("Blur.BlurAmount"), from));
+    let Ok(anim) = c.CreateScalarKeyFrameAnimation() else {
+        return Ok(false);
+    };
+    if anim.InsertKeyFrame(0.0, from).is_err() || ease(&c).and_then(|e| anim.InsertKeyFrameWithEasingFunction(1.0, to, &e)).is_err() || anim.SetDuration(span(time)).is_err() {
+        return Ok(false);
+    }
+    if !delay.is_zero() && (anim.SetDelayTime(span(delay)).is_err() || anim.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay).is_err()) {
+        return Ok(false);
+    }
+    if layer.SetEffect(&brush).is_err() {
+        return Ok(false);
+    }
+    let batch = if to <= 1e-3 { c.CreateScopedBatch(CompositionBatchTypes::Animation).ok() } else { None };
+    if brush.StartAnimation(h!("Blur.BlurAmount"), &anim).is_err() {
+        if let Some(b) = batch {
+            let _ = b.End();
+        }
+        let _ = layer.SetEffect(None);
+        return Ok(false);
+    }
+    if let Some(batch) = batch {
+        let layer_done = layer.clone();
+        let brush_done = brush.clone();
+        let _ = batch.Completed(&TypedEventHandler::new(move |_, _| {
+            if layer_done.Effect().ok().as_ref() == Some(&brush_done) {
+                let _ = layer_done.SetEffect(None);
+            }
+            Ok(())
+        }));
+        let _ = batch.End();
+    }
+    Ok(true)
 }
 
 /// Run one number on a spring in the compositor, starting from where it is and how fast it moves.
@@ -966,10 +1417,21 @@ pub fn put(o: &impl Interface, name: &HSTRING, v: f32) -> Result<()> {
 /// Send one number of something to a value: on a spring that starts from where it is, as fast as it
 /// moves, or from `from`; without a spring at once. It sets out `after` a while.
 pub fn go(o: &impl Interface, name: &HSTRING, from: Option<f32>, to: f32, on: Option<Spring>, after: Duration) -> Result<()> {
+    go_vel(o, name, from, to, 0.0, on, after)
+}
+
+/// Send one number of something to a value on a spring with an explicit initial `velocity` (units/sec)
+/// for seamless drag/gesture momentum handoff.
+pub fn go_vel(o: &impl Interface, name: &HSTRING, from: Option<f32>, to: f32, velocity: f32, on: Option<Spring>, after: Duration) -> Result<()> {
+    if !to.is_finite() {
+        return Ok(());
+    }
     let o: CompositionObject = o.cast()?;
     let c = o.Compositor()?;
-    // A spring without a way to go would not even start, and leave everything as it is.
-    let Some(s) = on.filter(|_| from != Some(to)) else {
+    let has_vel = velocity.is_finite() && velocity.abs() > 1e-3;
+    let from = from.filter(|v| v.is_finite());
+    // A spring without a way to go (and without velocity) would not even start, and leave everything as it is.
+    let Some(s) = on.filter(|_| from != Some(to) || has_vel) else {
         return put(&o, name, to);
     };
     let a = c.CreateSpringScalarAnimation()?;
@@ -978,6 +1440,9 @@ pub fn go(o: &impl Interface, name: &HSTRING, from: Option<f32>, to: f32, on: Op
     a.SetFinalValue(&single(to)?)?;
     if let Some(f) = from {
         a.SetInitialValue(&single(f)?)?;
+    }
+    if has_vel {
+        a.SetInitialVelocity(velocity)?;
     }
     if !after.is_zero() {
         a.SetDelayTime(span(after))?;
@@ -1045,5 +1510,189 @@ mod tests {
         })
         .join()
         .expect("scrim boost test thread");
+    }
+
+    #[test]
+    fn bevel_normal_pixels_neutral_center_curved_edges_and_zero_panic() {
+        // Edge-case guards: zero panic on zero, negative, NaN, and oversized parameters.
+        assert!(bevel_normal_pixels(0, 12.0, 8.0).is_empty());
+        assert!(bevel_normal_pixels(5000, 12.0, 8.0).is_empty());
+        let flat = bevel_normal_pixels(16, f32::NAN, -3.0);
+        assert_eq!(flat.len(), 16 * 16 * 4);
+        assert!(flat.as_chunks::<4>().0.iter().all(|p| *p == [128, 128, 128, 255]));
+
+        let n = 40u32;
+        let px = bevel_normal_pixels(n, 14.0, 10.0);
+        assert_eq!(px.len(), (n * n * 4) as usize);
+        let at = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * n + x) * 4) as usize;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        };
+
+        // Premultiplied alpha invariant: full alpha everywhere.
+        assert!(px.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+
+        // Flat central interior (where text renders) is exact neutral (R=128, G=128).
+        for y in 14..26 {
+            for x in 14..26 {
+                let [_, g, r, a] = at(x, y);
+                assert_eq!((r, g, a), (128, 128, 255), "interior pixel ({x},{y}) must be neutral");
+            }
+        }
+
+        // Outer edges bend symmetrically along outward normals (BGRA -> idx 2 = R = X, idx 1 = G = Y).
+        let right = at(n - 1, n / 2);
+        let left = at(0, n / 2);
+        let bottom = at(n / 2, n - 1);
+        let top = at(n / 2, 0);
+        assert!(right[2] > 180 && right[1] == 128, "right edge R>128 G==128: {right:?}");
+        assert!(left[2] < 76 && left[1] == 128, "left edge R<128 G==128: {left:?}");
+        assert!(bottom[1] > 180 && bottom[2] == 128, "bottom edge G>128 R==128: {bottom:?}");
+        assert!(top[1] < 76 && top[2] == 128, "top edge G<128 R==128: {top:?}");
+
+        // Curved corners bend along both X and Y simultaneously.
+        let br_corner = at(n - 4, n - 4);
+        let tl_corner = at(3, 3);
+        assert!(br_corner[2] > 128 && br_corner[1] > 128, "bottom-right corner: {br_corner:?}");
+        assert!(tl_corner[2] < 128 && tl_corner[1] < 128, "top-left corner: {tl_corner:?}");
+    }
+
+    #[test]
+    fn opt_in_refraction_lazy_cache_blur_bridge_gleam_and_audio_physics() {
+        // Asymmetric studio audio envelope: fast attack <= 38ms (<= 152ms in slow_mo), gravitational release >= 170ms.
+        let (atk_dur, atk) = audio_envelope(0.1, 0.8, Duration::from_millis(90));
+        let (rel_dur, rel) = audio_envelope(0.8, 0.1, Duration::from_millis(90));
+        assert!(atk && atk_dur <= Duration::from_millis(38));
+        assert!(!rel && rel_dur >= Duration::from_millis(170));
+        let (slow_atk_dur, slow_atk) = audio_envelope(0.1, 0.8, Duration::from_millis(360));
+        assert!(slow_atk && slow_atk_dur == Duration::from_millis(152), "slow_mo rising attack must scale to 152ms, got {slow_atk_dur:?}");
+        let (zero_dur, _) = audio_envelope(0.0, 1.0, Duration::ZERO);
+        assert_eq!(zero_dur, Duration::from_millis(1));
+
+        std::thread::spawn(|| {
+            let opts = DispatcherQueueOptions { dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dispatcher queue");
+
+            let gfx = Gfx::new().expect("gfx");
+            let lens = Lens::new(&gfx).expect("lens");
+            let pal = Palette::new(true, rgb(0x3b82f6), 0.7);
+            let glass = Glass::new(&gfx, (360.0, 180.0), &lens, 1.0).expect("glass");
+
+            // Refraction defaults to false and allocates ZERO bevel cache until opted in on a live/wallpaper backdrop.
+            let style = GlassStyle::new(&gfx, Backdrop::Live, 1.25, 1.0).expect("style");
+            assert!(!style.refraction());
+            assert!(!style.has_bevel_cache());
+            assert!(!glass.blur_bridge());
+            assert!(!glass.liquid_bezel_active());
+            glass.style(&style, &pal).expect("non-refractive style");
+            assert!(!style.has_bevel_cache(), "disabled refraction must never allocate bevel cache");
+            assert!(!glass.liquid_bezel_active());
+            let base_edge_stops = glass.edge.Brush().expect("base edge").cast::<CompositionLinearGradientBrush>().expect("grad").ColorStops().expect("stops").Size().expect("size");
+
+            // Solid and Clear backdrops never bake refraction or activate liquid bezel even when flag is set.
+            let solid = GlassStyle::new(&gfx, Backdrop::Solid, 1.0, 1.0).expect("solid").with_refraction(true);
+            assert!(solid.refraction());
+            glass.style(&solid, &pal).expect("solid ignores refraction");
+            assert!(!solid.has_bevel_cache(), "solid backdrop must never bake refraction normal map");
+            assert!(!glass.liquid_bezel_active());
+
+            let clear = GlassStyle::new(&gfx, Backdrop::Clear(None), 1.0, 1.0).expect("clear").with_refraction(true);
+            glass.style(&clear, &pal).expect("clear ignores refraction");
+            assert!(!clear.has_bevel_cache(), "clear backdrop must never bake refraction normal map");
+            assert!(!glass.liquid_bezel_active());
+
+            // Live backdrop with opt-in refraction activates native prismatic Liquid Glass bezel;
+            // bevel_cache is ONLY allocated when DComp supports DisplacementMap (skipped on Win11!).
+            style.set_refraction(true);
+            glass.style(&style, &pal).expect("refractive live style");
+            assert_eq!(style.has_bevel_cache(), displace_supported(&gfx.compositor));
+            assert!(glass.liquid_bezel_active());
+            let liq_edge_stops = glass.edge.Brush().expect("liq edge").cast::<CompositionLinearGradientBrush>().expect("grad").ColorStops().expect("stops").Size().expect("size");
+            assert_eq!(liq_edge_stops, 5, "prismatic liquid bezel rim has 5 dual-tone stops");
+            let small_scale = GlassStyle::new(&gfx, Backdrop::Live, 0.5, 1.0).expect("small scale").with_refraction(true);
+            glass.style(&small_scale, &pal).expect("small scale refractive style");
+            style.set_refraction(false);
+            assert!(!style.has_bevel_cache(), "disabling refraction must release bevel cache");
+            glass.style(&style, &pal).expect("revert non-refractive");
+            assert!(!glass.liquid_bezel_active());
+            let reverted_stops = glass.edge.Brush().expect("rev edge").cast::<CompositionLinearGradientBrush>().expect("grad").ColorStops().expect("stops").Size().expect("size");
+            assert_eq!(reverted_stops, base_edge_stops, "disabling refraction restores exact original edge stops");
+
+            // Glass::aura_color preserves custom album-art aura across Glass::style() calls.
+            let custom_aura = rgb(0xff4488);
+            glass.aura_color(custom_aura).expect("custom aura");
+            glass.style(&style, &pal).expect("restyle preserves custom aura");
+            let aura_brush: CompositionRadialGradientBrush = glass.aura.Brush().expect("aura brush").cast().expect("radial");
+            let aura_c0 = aura_brush.ColorStops().expect("stops").GetAt(0).expect("stop 0").Color().expect("col 0");
+            assert_eq!((aura_c0.R, aura_c0.G, aura_c0.B), (0xff, 0x44, 0x88), "style() must preserve custom aura_color");
+            glass.reset_aura_color();
+            glass.style(&style, &pal).expect("restyle after reset follows accent");
+            let reset_brush: CompositionRadialGradientBrush = glass.aura.Brush().expect("aura brush").cast().expect("radial");
+            let reset_c0 = reset_brush.ColorStops().expect("stops").GetAt(0).expect("stop 0").Color().expect("col 0");
+            let acc_ui = ui_color(pal.accent);
+            assert_eq!((reset_c0.R, reset_c0.G, reset_c0.B), (acc_ui.R, acc_ui.G, acc_ui.B));
+
+            // pop_layer is glass-rect-sized (NOT full 4K overlay-sized) and survives resize_overlay().
+            glass.move_to(Shape { rect: rect(10.0, 10.0, 200.0, 80.0), radius: 14.0 }, None).expect("shape");
+            glass.resize_overlay(3840.0, 2160.0).expect("resize overlay 4K");
+            assert_eq!(glass.body.Size().expect("body size"), Vector2 { X: 3840.0, Y: 2160.0 });
+            assert_eq!(glass.content.Size().expect("content size"), Vector2 { X: 3840.0, Y: 2160.0 });
+            assert_ne!(glass.pop_layer.Size().expect("pop_layer size"), Vector2 { X: 3840.0, Y: 2160.0 }, "pop_layer must never be forced to 4K overlay size");
+            assert!(glass.pop_layer.cast::<LayerVisual>().is_ok(), "pop_layer must be a LayerVisual");
+            assert!(glass.content.Parent().expect("content parent") == glass.pop_layer);
+            assert!(glass.pop_layer.Parent().expect("pop parent") == glass.body);
+
+            // Glass::set_blur_bridge flag coordination (default false; disabling clears any active layer blur).
+            glass.set_blur_bridge(true);
+            assert!(glass.blur_bridge());
+            glass.pop_in_opts((110.0, 90.0), Duration::from_millis(100), glass.blur_bridge()).expect("pop_in with blur_bridge");
+            assert!(glass.blur_active());
+            glass.set_blur_bridge(false);
+            assert!(!glass.blur_bridge());
+            assert!(!glass.blur_active(), "disabling blur_bridge must immediately detach layer blur");
+
+            // Opt-in blur_dissolve: works on LayerVisual (pop_layer), returns false safely on SpriteVisual.
+            let sprite = gfx.compositor.CreateSpriteVisual().expect("sprite");
+            let sprite_vis: Visual = sprite.cast().expect("vis");
+            assert!(!blur_dissolve(&sprite_vis, 2.5, 0.0, Duration::from_millis(120), Duration::ZERO).expect("sprite ok"));
+            let pop_vis: Visual = glass.pop_layer.cast().expect("pop vis");
+            assert!(blur_dissolve(&pop_vis, 2.5, 0.0, Duration::from_millis(120), Duration::ZERO).expect("layer blur ok"));
+            assert!(!blur_dissolve(&pop_vis, f32::NAN, 0.0, Duration::from_millis(120), Duration::ZERO).expect("nan blur ok"));
+
+            // pop_in_opts sets +120ms watchdog slack; interrupting with pop_out_opts clears blur_until
+            // and starts from estimated active sigma (never snapping off mid-exit).
+            let t0 = Instant::now();
+            glass.pop_in_opts((110.0, 90.0), Duration::from_millis(100), true).expect("pop_in blur");
+            let watchdog = glass.blur_until.get().expect("blur watchdog set");
+            assert!(watchdog >= t0 + Duration::from_millis(200), "blur_until must include +120ms watchdog slack");
+            // Interrupting with pop_out_opts clears pop_in's blur_until and preserves non-zero start sigma.
+            let est_before = glass.current_blur_sigma(Instant::now());
+            assert!(est_before > 0.5, "active pop_in blur sigma should be > 0.5, got {est_before}");
+            glass.pop_out_opts(Duration::from_millis(140), true).expect("interrupt pop_out blur");
+            assert!(glass.blur_until.get().is_none(), "pop_out_opts must clear stale pop_in blur_until");
+            assert!(glass.blur_active(), "outgoing blur must remain attached during exit");
+            let (_, _, out_from, out_to) = glass.blur_anim.get().expect("out blur_anim");
+            assert!(out_from > 0.5 && (out_to - 3.8).abs() < 1e-4, "pop_out_opts must start from active sigma, got {out_from} -> {out_to}");
+            // Ticking at t0 + 110ms (past old pop_in time, before fade_until) must NOT clear outgoing blur.
+            glass.tick(t0 + Duration::from_millis(110)).expect("mid-exit tick");
+            assert!(glass.blur_active(), "mid-exit tick must not strip outgoing blur");
+            glass.hide().expect("hide clears blur");
+            assert!(!glass.blur_active());
+
+            // Normal pop_in_opts settles cleanly via watchdog tick.
+            glass.pop_in_opts((110.0, 90.0), Duration::from_millis(80), true).expect("pop_in settle");
+            glass.tick(Instant::now() + Duration::from_secs(1)).expect("tick clears blur");
+            assert!(!glass.blur_active(), "blur effect must be detached after settling");
+
+            // Origin-aware gleam from left and right trigger sides + go_vel + asymmetric pulse.
+            glass.gleam_from(1.0, 0.1, Duration::from_millis(400), Duration::ZERO).expect("gleam left");
+            glass.gleam_from(1.0, 0.9, Duration::from_millis(400), Duration::ZERO).expect("gleam right");
+            glass.pulse(0.85, Duration::from_millis(80)).expect("pulse rise");
+            glass.pulse(0.10, Duration::from_millis(80)).expect("pulse fall");
+            go_vel(&glass.root, h!("Offset.X"), Some(0.0), 40.0, 320.0, Some(Spring::new(22.0, 0.85)), Duration::ZERO).expect("go_vel");
+            go_vel(&glass.root, h!("Offset.X"), Some(40.0), 40.0, 200.0, Some(Spring::new(22.0, 0.85)), Duration::ZERO).expect("go_vel impulse");
+        })
+        .join()
+        .expect("opt-in optics test thread");
     }
 }

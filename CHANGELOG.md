@@ -3,6 +3,26 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.1.0
+
+### Added & Improved
+
+- **Next-generation 2026 Motion & Fluidity Engine (zero idle CPU):**
+  - **Four curated Motion Schemes** under *Settings → Look → Motion*: **Calm** (zero overshoot), **Crisp** (tight magnetic snap), **Springy** (balanced default), and **Expressive** (lush tactile bounce), powered by dual-track physics that keep opacity and color transitions critically damped while letting spatial movement breathe.
+  - **Frequency-aware Reflex tier:** High-frequency overlays (`Alt+Tab` switcher and context menus) open with crisp ~75 ms reflex timing while docked panels and Start expand smoothly out of the pill.
+  - **Compositor-animated interactive controls:** Toggles now glide with elastic stretch-on-travel, segmented controls slide a raised glass pill seamlessly above the well, and volume/brightness sliders breathe on press with zero-dead-zone tracking and rubber-band edge stretch—all fading cleanly into scrolled soft edges.
+  - **Rolling tabular telemetry numbers:** Changing digits in the bar clock, countdown timer, system stat islands, and Performance Micro-HUD roll vertically on GPU springs while remaining completely dormant between updates (*Rolling telemetry numbers*, toggleable in *Settings → Look → Motion*).
+  - **Kinetic scroll & rubber-band overscroll:** Fast mouse-wheel scrolling builds smooth momentum and cushions elastically against list boundaries without unnecessary repaints, while precision touchpads stay crisp and predictable.
+  - **Fluid everyday micro-interactions:** Zero-latency 1:1 taskbar icon magnification and glass light tracking, magnetic morphing hover highlights across adjacent buttons, 0 ms warm-up tooltip ribbon gliding (with safe-corridor protection for window previews), smooth spring-gliding breathing text caret, directional drill-down and tab page slides, pointer release velocity handoff for dragged icons and stash items, tilt-reactive sheen on dragged cards, studio-style asymmetric audio wave physics, hover-to-pause scrolling titles, and physics-synced tactile sound cues.
+  - **Continuous morphing Snap Zones & VBlank-paced native apps:** Dragging a window across snap zones now spring-morphs a single smoked-glass preview smoothly across monitors and mixed DPIs, while Files and Task Manager pace active frames to Windows' compositor clock (`DCompositionWaitForCompositorClock`) and drop cleanly to 0% idle CPU when still.
+  - **Vestibular-safe reduced motion & Motion Lab QA:** When Windows animations are off, Sheen now uses gentle opacity crossfades instead of jarring 0 ms jump-cuts (with an opt-in *Instant reduced motion* toggle in Settings). Type `> motion slow` in Start search anytime to preview every transition at 0.25× slow motion.
+  - **Opt-in GPU optics & Adaptive Battery/Game Governor:** Added opt-in **Liquid Glass edge refraction** (prismatic Fresnel rim) and **Optical blur transitions** (off by default to keep GPU usage minimal), backed by an **Adaptive battery & game motion** governor (on by default) that automatically steps down heavy effects during Windows Battery Saver or fullscreen games.
+
+### Fixed
+
+- Fixed a fullscreen game-exit deadlock in `Tick::Look` that could leave the taskbar hidden and the motion governor throttled after leaving a game via windowed/borderless mode or a second monitor.
+- Fixed Settings motion/sound/optics clicks triggering unnecessary surface rebuilds 25 ms later and fixed narrow-width Polish Settings picker clipping.
+
 ## 2.0.7
 
 ### Fixed

@@ -134,5 +134,17 @@ mod tests {
         assert!(find_preset("clear-liquid").is_some());
         assert!(find_preset("vibrant-wallpaper").is_some());
         assert!(find_preset("classic-solid").is_some());
+
+        // Efficiency-first invariant: applying any curated preset keeps heavy GPU flags opt-in (false)
+        // and preserves default odometer, adaptive_motion, and WCAG crossfade reduced mode.
+        for preset in PRESETS {
+            let mut l = Look::default();
+            apply_preset(&mut l, &preset);
+            assert!(!l.liquid_refraction, "{} must not enable liquid_refraction by default", preset.id);
+            assert!(!l.blur_bridge, "{} must not enable blur_bridge by default", preset.id);
+            assert!(l.odometer, "{} keeps odometer enabled by default", preset.id);
+            assert!(l.adaptive_motion, "{} keeps adaptive_motion enabled by default", preset.id);
+            assert!(!l.instant_reduced, "{} keeps WCAG crossfade reduced mode by default", preset.id);
+        }
     }
 }

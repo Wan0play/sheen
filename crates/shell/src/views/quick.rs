@@ -638,7 +638,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
         Quick::Sound => {
             let mic_r = a.cut_top(44.0).inset(0.0, 2.0);
             ui.p.fill(mic_r, 12.0, if st.sound.mic_muted { c.bad.alpha(0.2) } else { c.card });
-            ui.toggle(mic_r, 12.0, 12.0, st.sound.mic_muted, if st.sound.mic_muted { tr("Mic muted") } else { tr("Mute mic") }, Act::ToggleMicMute);
+            ui.toggle_keyed("quick:mic_mute", mic_r, 12.0, 12.0, st.sound.mic_muted, if st.sound.mic_muted { tr("Mic muted") } else { tr("Mute mic") }, Act::ToggleMicMute);
             let mut mq = mic_r.inset(12.0, 0.0);
             ui.p.icon(g::MIC, mq.cut_left(20.0), 15.0, if st.sound.mic_muted { c.bad } else { c.text });
             mq.cut_left(8.0);
@@ -851,6 +851,33 @@ mod tests {
                 })
                 .expect("offscreen subpage");
             }
+
+            // Quick::Sound mic mute toggle preserves a stable ToggleDecl key when flipping Mute mic <-> Mic muted.
+            let mut key_unmuted = String::new();
+            let mut key_muted = String::new();
+            let mut lbl_unmuted = String::new();
+            let mut lbl_muted = String::new();
+            let ssz = size(&st, ctx, Quick::Sound);
+            st.sound.mic_muted = false;
+            gfx.offscreen(ssz.0.ceil() as u32, ssz.1.ceil() as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                ui.composited = true;
+                body(&mut ui, Quick::Sound);
+                key_unmuted = ui.out.toggles[0].key.clone();
+                lbl_unmuted = ui.out.spots[0].label.clone();
+            })
+            .expect("sound unmuted");
+            st.sound.mic_muted = true;
+            gfx.offscreen(ssz.0.ceil() as u32, ssz.1.ceil() as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                ui.composited = true;
+                body(&mut ui, Quick::Sound);
+                key_muted = ui.out.toggles[0].key.clone();
+                lbl_muted = ui.out.spots[0].label.clone();
+            })
+            .expect("sound muted");
+            assert_eq!(key_unmuted, key_muted, "Quick::Sound mic toggle key must stay stable across mute flips");
+            assert_ne!(lbl_unmuted, lbl_muted, "Quick::Sound mic spot label should still reflect muted state");
         })
         .join()
         .expect("quick test panicked");

@@ -132,6 +132,7 @@ impl Gfx {
     fn clear_caches(&self) {
         *self.solid_brush.borrow_mut() = None;
         self.bitmap_cache.borrow_mut().clear();
+        crate::effect::clear_blur_factory_cache();
     }
     pub(crate) fn solid_brush(&self, dc: &ID2D1DeviceContext) -> Option<ID2D1SolidColorBrush> {
         let gen = self.generation.get();
