@@ -218,8 +218,9 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
                 }
             }
         }
-        let sys_cmds: [(&str, &str, char, Act); 9] = [
+        let sys_cmds: [(&str, &str, char, Act); 10] = [
             ("restart explorer", tr("Restart Explorer"), g::RESTART, Act::RestartExplorer),
+            ("trim ram", tr("Trim RAM"), g::BOLT, Act::TrimRam),
             ("empty recycle bin", "Empty Recycle Bin", g::DELETE, Act::EmptyRecycleBin),
             ("lock", tr("Lock"), g::LOCK, Act::Session(Session::Lock)),
             ("sleep", tr("Sleep"), g::MOON, Act::Session(Session::Sleep)),
@@ -305,8 +306,9 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             }
         }
     }
-    let commands: [(&'static str, char, Act); 13] = [
+    let commands: [(&'static str, char, Act); 14] = [
         ("Settings", g::SETTINGS, Act::Open(What::Settings(Page::General))),
+        ("Trim RAM", g::BOLT, Act::TrimRam),
         ("Lock", g::LOCK, Act::Session(Session::Lock)),
         ("Sleep", g::MOON, Act::Session(Session::Sleep)),
         ("Restart", g::RESTART, Act::Session(Session::Restart)),

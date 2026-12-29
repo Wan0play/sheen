@@ -178,6 +178,11 @@ pub enum Msg {
         procs: Vec<sheen_core::rules::ProcSample>,
         fg_pid: u32,
     },
+    /// Completed off-thread working-set RAM trim (manual or automatic).
+    RamTrimmed {
+        result: os::stats::TrimResult,
+        auto: bool,
+    },
 }
 
 /// A way back to the interface's thread, which it wakes up.
@@ -1363,6 +1368,27 @@ pub fn restore_balanced_pids(pids: Vec<u32>) {
         for pid in pids {
             let _ = os::live_ops::apply_process_rule(pid, &normal);
         }
+    });
+}
+
+static RAM_TRIM_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Trims accessible process working sets off the UI thread. Overlapping calls are coalesced.
+pub fn trim_ram(link: &Link, auto: bool) {
+    if RAM_TRIM_BUSY.swap(true, SeqCst) {
+        return;
+    }
+    let link = link.clone();
+    pool_spawn(move || {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                RAM_TRIM_BUSY.store(false, SeqCst);
+            }
+        }
+        let _reset = Reset;
+        let result = os::stats::trim_working_sets();
+        link.send(Msg::RamTrimmed { result, auto });
     });
 }
 

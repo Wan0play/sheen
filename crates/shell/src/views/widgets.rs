@@ -30,7 +30,8 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
         }
         What::Widget(i) => match i {
             Island::Gpu => (360.0, (PAD * 2.0 + 122.0 + 60.0 + 64.0 + 34.0 + TOP as f32 * 38.0).min(max)),
-            Island::Memory | Island::Cpu => (340.0, (PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0).min(max)),
+            Island::Memory => (340.0, (PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0 + 40.0).min(max)),
+            Island::Cpu => (340.0, (PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0).min(max)),
             Island::Network => (340.0, (PAD * 2.0 + 30.0 + 150.0 + 66.0).min(max)),
             Island::Disk => (330.0, (PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0).min(max)),
             Island::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) - 10.0 }).min(max).min(620.0)),
@@ -92,6 +93,9 @@ pub fn draw(ui: &mut Ui, w: &What) {
         Island::Memory => {
             let s = &st.stats;
             title(ui, &mut a, tr("Memory"), &format!("{} / {}", bytes(s.mem_used), bytes(s.mem_total)));
+            let foot = a.cut_bottom(34.0);
+            a.cut_bottom(6.0);
+            ui.button(foot, Some(g::BOLT), tr("Trim RAM"), Kind::Normal, Act::TrimRam);
             let need = memory_height(st);
             if need > a.h {
                 ui.out.body = Some((a, need));
@@ -903,5 +907,31 @@ mod tests {
         st.cfg.home.media = true;
         ctx.h = 300.0;
         assert_eq!(size(&st, ctx, &what).1, 210.0);
+    }
+
+    #[test]
+    fn memory_widget_exposes_trim_ram_button_and_reserves_footer_height() {
+        std::thread::spawn(|| {
+            let st = example();
+            let ctx = Ctx { w: 1366.0, h: 900.0, monitor: 1, apps: 1 };
+            let mem_h = size(&st, ctx, &What::Widget(Island::Memory)).1;
+            let cpu_h = size(&st, ctx, &What::Widget(Island::Cpu)).1;
+            assert_eq!(mem_h, cpu_h + 40.0, "Memory widget should reserve 40px for the Trim RAM footer button");
+
+            use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
+            let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+            let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dispatcher queue");
+            let gfx = sheen_compose::Gfx::new().expect("gfx");
+            let mut out = Out::default();
+            gfx.offscreen(340, mem_h.ceil() as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui, &What::Widget(Island::Memory));
+                out = ui.out;
+            })
+            .expect("offscreen");
+            assert!(out.spots.iter().any(|s| matches!(s.act, Act::TrimRam) && s.label == tr("Trim RAM")));
+        })
+        .join()
+        .expect("memory widget test panicked");
     }
 }

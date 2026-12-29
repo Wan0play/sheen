@@ -3,6 +3,13 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.0.5
+
+### Added
+
+- **Windows key taskbar-only mode (Issue #1):** Added **Windows key shows taskbar only** under *Settings → Shortcuts* so pressing `Win` suppresses Windows' Start menu and simply reveals the taskbar (holding auto-hide open briefly and toggling off on a second press) without opening Start & Search automatically. Clicking the Start icon or pressing `Win+S` still opens Start & Search on demand.
+- **Memory Island RAM trim & automatic threshold (Issue #2):** Added **Trim RAM** to the Memory Island right-click menu, the Memory Island popup footer, and Start/Search commands (`> trim ram`) to free standby working-set memory on demand with live feedback. Added **Auto-trim RAM** and a configurable **Auto-trim threshold** (`75%`, `80%`, `85%`, `90%`) under *Settings → Notifications → System guard* to trim automatically in the background with a 5-minute cooldown while skipping fullscreen games.
+
 ## 2.0.4
 
 ### Improved & Fixed

@@ -250,6 +250,8 @@ pub struct App {
     reached: Vec<isize>,
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
+    /// Grace deadline keeping `revealed` open after pressing the Windows key in bar-only mode.
+    pub revealed_until: Option<Instant>,
     pub game: bool,
     /// The window that was in front when the Start menu of Windows opened. Ours is about to.
     instead: Option<Instead>,
@@ -303,6 +305,7 @@ pub struct App {
     ext_widget_due: HashMap<String, Instant>,
     pub(crate) finished_dl_until: Option<Instant>,
     live_dl_progress: HashMap<String, (u64, Instant)>,
+    pub(crate) last_ram_trim: Option<Instant>,
     pub hover_anchor: Option<(isize, f32, f32)>,
     pub(crate) cue_played: std::cell::Cell<bool>,
     pub(crate) click_role: std::cell::Cell<Option<crate::ui::Role>>,
@@ -395,6 +398,7 @@ impl App {
             covered: vec![],
             reached: vec![],
             revealed: None,
+            revealed_until: None,
             game: false,
             instead: None,
             visible: true,
@@ -434,6 +438,7 @@ impl App {
             ext_widget_due: HashMap::new(),
             finished_dl_until: None,
             live_dl_progress: HashMap::new(),
+            last_ram_trim: None,
             hover_anchor: None,
             cue_played: std::cell::Cell::new(false),
             click_role: std::cell::Cell::new(None),
@@ -656,12 +661,16 @@ impl App {
         };
         let measured = |i: &Island| matches!(i, Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network);
         let hud_live = self.st.hud_open && !self.suspended() && !self.run.hands_off;
-        let stats = !self.suspended() && (hud_live || widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured));
+        let visible_stats = hud_live || widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured);
+        let auto_trim = self.st.cfg.general.auto_trim_ram && !self.run.hands_off;
+        let stats = !self.suspended() && (visible_stats || auto_trim);
         if stats && !self.waiting(Tick::Stats) {
             // Real numbers as soon as possible: the processor's load needs two looks.
             self.after(
                 Tick::Stats,
-                if self.st.cpu.len() < 2 {
+                if !visible_stats {
+                    5000
+                } else if self.st.cpu.len() < 2 {
                     250
                 } else if widget.is_some() || hud_live {
                     1000
@@ -1382,6 +1391,21 @@ impl App {
                     st.top = t;
                 }
                 self.dirty |= topic::STATS;
+                if !self.run.hands_off
+                    && !self.game
+                    && os::stats::should_auto_trim(
+                        st.cfg.general.auto_trim_ram,
+                        st.cfg.general.auto_trim_ram_pct,
+                        st.stats.mem_used,
+                        st.stats.mem_total,
+                        self.last_ram_trim,
+                        Instant::now(),
+                        os::stats::AUTO_TRIM_COOLDOWN,
+                    )
+                {
+                    self.last_ram_trim = Some(Instant::now());
+                    jobs::trim_ram(&self.link, true);
+                }
             }
             Msg::Copied(c) => self.copied(c),
             Msg::Dragged => self.drag_on(),
@@ -1771,6 +1795,17 @@ impl App {
                     jobs::apply_balance_plan(plan, self.st.process_rules.clone(), procs);
                 }
             }
+            Msg::RamTrimmed { result, auto } => self.on_ram_trimmed(result, auto),
+        }
+    }
+
+    pub(crate) fn on_ram_trimmed(&mut self, result: os::stats::TrimResult, auto: bool) {
+        self.last_ram_trim = Some(Instant::now());
+        self.later(Tick::Stats, 0);
+        if !auto {
+            let detail = if result.freed_bytes >= 1024 * 1024 { tr("Freed {}").replace("{}", &crate::ui::bytes(result.freed_bytes)) } else { tr("Memory is already clean").into() };
+            self.say(tr("RAM trimmed"), &detail);
+            self.play_cue(Cue::Done);
         }
     }
 
@@ -2202,8 +2237,12 @@ impl App {
                 s.calm(false, self.motion);
             }
         }
+        let hold_until = self.revealed_until.is_some_and(|u| u > Instant::now());
+        if !hold_until {
+            self.revealed_until = None;
+        }
         // Whoever called the bar into a game has it until it is closed again.
-        let called = !self.soft && self.panel().is_some_and(|w| !matches!(w, What::Welcome(_))) || self.shown.menu.is_some() || self.instead.is_some();
+        let called = !self.soft && self.panel().is_some_and(|w| !matches!(w, What::Welcome(_))) || self.shown.menu.is_some() || self.instead.is_some() || hold_until;
         let game = self.st.cfg.games.step_aside && !covered.is_empty() && !called && {
             let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
             let known = exe.contains("\\steamapps\\common\\") || matches_game_exe(&exe, &self.st.cfg.games.exes) || wins::listed_game(&exe);
@@ -2229,11 +2268,16 @@ impl App {
             }
         }
         if let Some(m) = self.revealed {
-            // Shown by the pointer at the edge; hidden again once the pointer is elsewhere.
-            let near = !covered.contains(&m) && self.screens.iter().any(|s| s.m.id == m && self.near(s));
+            // Shown by the pointer at the edge or by pressing the Windows key in bar-only mode;
+            // hidden again once the hold timer expires and the pointer is elsewhere.
+            let near = (!covered.contains(&m) || hold_until) && self.screens.iter().any(|s| s.m.id == m && self.near(s));
             let busy = self.shown.panel.is_some() || self.shown.menu.is_some() || !matches!(self.grab, crate::input::Grab::None);
-            if !near && !busy {
+            if near && self.revealed_until.is_some() {
+                self.revealed_until = Some(Instant::now() + Duration::from_secs(1));
+            }
+            if !near && !busy && !hold_until {
                 self.revealed = None;
+                self.revealed_until = None;
             } else {
                 self.after(Tick::Look, 400);
             }
@@ -2277,6 +2321,27 @@ impl App {
             self.leave_game();
         }
     }
+    /// Show the bar on the active monitor without opening Start & Search, holding auto-hide
+    /// open briefly even when the pointer is away from the screen edge.
+    pub fn reveal_bar_only(&mut self, toggle: bool) {
+        let mon = self.here();
+        let holding = self.revealed == Some(mon) && self.revealed_until.is_some_and(|u| u > Instant::now());
+        if toggle && holding {
+            self.revealed = None;
+            self.revealed_until = None;
+            self.aside();
+            return;
+        }
+        self.revealed = Some(mon);
+        self.revealed_until = Some(Instant::now() + Duration::from_secs(4));
+        self.aside();
+        for s in &self.screens {
+            if s.m.id == mon {
+                s.raise();
+            }
+        }
+        self.after(Tick::Look, 400);
+    }
     /// Keys never reach us from a program that runs as administrator, and some games do. Windows then opens its own Start
     /// menu, so ours dismisses it immediately and takes its place without both overlapping.
     fn instead_of_start(&mut self) {
@@ -2305,6 +2370,8 @@ impl App {
                         }
                     }
                 }
+            } else if self.st.cfg.general.win_key_bar_only {
+                self.reveal_bar_only(false);
             } else {
                 self.open(What::Start, None, None);
                 if state.under != 0 && !wins::is_start(state.under) {
@@ -3157,7 +3224,7 @@ impl App {
             crate::search::pins_changed(&mut self.st);
         }
         let shows = |b: &sheen_core::config::Bar| (b.order.contains(&Island::Disk), b.order.contains(&Island::Gpu), b.disk);
-        if shows(&was.bar) != shows(&now.bar) {
+        if shows(&was.bar) != shows(&now.bar) || (now.general.auto_trim_ram && !was.general.auto_trim_ram) {
             self.later(Tick::Stats, 0);
         }
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify || was.bar.icon_size != now.bar.icon_size {

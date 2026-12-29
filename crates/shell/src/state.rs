@@ -71,6 +71,7 @@ pub enum Menu {
     Uninstall(String),
     File(String),
     Bar,
+    Memory,
     Power,
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
@@ -247,6 +248,7 @@ pub enum Act {
     RestartExplorer,
     // F1: Command palette & system commands
     RestoreTaskbar,
+    TrimRam,
     ToggleHdr,
     ToggleDnd,
     EmptyRecycleBin,

@@ -40,6 +40,70 @@ pub struct Process {
     pub cpu: f32,
     pub memory: u64,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrimResult {
+    pub trimmed_procs: u32,
+    pub before_used: u64,
+    pub after_used: u64,
+    pub freed_bytes: u64,
+}
+
+/// Minimum interval between automatic RAM trims so background trimming cannot thrash paging.
+pub const AUTO_TRIM_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// Pure decision helper for whether periodic stats should trigger an automatic working-set trim.
+pub fn should_auto_trim(enabled: bool, threshold_pct: u8, mem_used: u64, mem_total: u64, last_trim: Option<Instant>, now: Instant, cooldown: Duration) -> bool {
+    if !enabled || mem_total == 0 {
+        return false;
+    }
+    if last_trim.is_some_and(|t| now.saturating_duration_since(t) < cooldown) {
+        return false;
+    }
+    let used_pct = (mem_used as f64 / mem_total as f64) * 100.0;
+    used_pct >= threshold_pct.clamp(50, 95) as f64
+}
+
+fn phys_mem_used() -> u64 {
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() {
+        m.ullTotalPhys.saturating_sub(m.ullAvailPhys)
+    } else {
+        0
+    }
+}
+
+/// Trim process working sets across accessible user processes (and the current process) using
+/// documented least-privilege Win32 APIs (`PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION`
+/// + `EmptyWorkingSet`). Protected/system processes are gracefully skipped.
+pub fn trim_working_sets() -> TrimResult {
+    let before_used = phys_mem_used();
+    let self_pid = std::process::id();
+    let mut trimmed_procs = 0u32;
+    unsafe {
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = Process32FirstW(snap, &mut e).is_ok();
+            while more {
+                let pid = e.th32ProcessID;
+                if pid > 4 && pid != self_pid {
+                    if let Ok(h) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                        if EmptyWorkingSet(h).is_ok() {
+                            trimmed_procs += 1;
+                        }
+                        let _ = CloseHandle(h);
+                    }
+                }
+                more = Process32NextW(snap, &mut e).is_ok();
+            }
+            let _ = CloseHandle(snap);
+        }
+        if EmptyWorkingSet(GetCurrentProcess()).is_ok() {
+            trimmed_procs += 1;
+        }
+    }
+    let after_used = phys_mem_used();
+    TrimResult { trimmed_procs, before_used, after_used, freed_bytes: before_used.saturating_sub(after_used) }
+}
 
 #[derive(Default)]
 pub struct Sampler {
@@ -359,5 +423,34 @@ mod tests {
         assert_eq!(second, "C:\\app1.exe");
         assert_eq!(reused, "C:\\app2.exe");
         assert_eq!(calls, 2);
+    }
+    #[test]
+    fn should_auto_trim_respects_flag_threshold_and_cooldown() {
+        let t0 = Instant::now();
+        let total = 16 * 1024 * 1024 * 1024u64;
+        let used_80 = (total * 80) / 100;
+        let used_86 = (total * 86) / 100;
+        // Disabled never trims.
+        assert!(!should_auto_trim(false, 85, used_86, total, None, t0, AUTO_TRIM_COOLDOWN));
+        // Zero total never trims.
+        assert!(!should_auto_trim(true, 85, used_86, 0, None, t0, AUTO_TRIM_COOLDOWN));
+        // Below threshold does not trim.
+        assert!(!should_auto_trim(true, 85, used_80, total, None, t0, AUTO_TRIM_COOLDOWN));
+        // At/above threshold with no previous trim triggers.
+        assert!(should_auto_trim(true, 85, used_86, total, None, t0, AUTO_TRIM_COOLDOWN));
+        // Within cooldown does not trigger again.
+        assert!(!should_auto_trim(true, 85, used_86, total, Some(t0), t0 + Duration::from_secs(120), AUTO_TRIM_COOLDOWN));
+        // After cooldown expires it triggers again.
+        assert!(should_auto_trim(true, 85, used_86, total, Some(t0), t0 + AUTO_TRIM_COOLDOWN, AUTO_TRIM_COOLDOWN));
+        // Clamped threshold boundaries (below 50 clamps to 50).
+        let used_49 = (total * 49) / 100;
+        assert!(!should_auto_trim(true, 10, used_49, total, None, t0, AUTO_TRIM_COOLDOWN));
+    }
+    #[test]
+    fn trim_working_sets_succeeds_on_current_process() {
+        let res = trim_working_sets();
+        assert!(res.trimmed_procs >= 1, "expected at least the current process to be trimmed");
+        assert!(res.before_used > 0 && res.after_used > 0);
+        assert_eq!(res.freed_bytes, res.before_used.saturating_sub(res.after_used));
     }
 }

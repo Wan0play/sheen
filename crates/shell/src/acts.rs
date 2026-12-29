@@ -520,6 +520,12 @@ impl App {
                 taskbar::give_back(Duration::ZERO);
                 self.say(tr("Restore taskbar"), "");
             }
+            Act::TrimRam => {
+                self.play_cue(Cue::Click);
+                if !self.run.hands_off {
+                    jobs::trim_ram(&self.link, false);
+                }
+            }
             Act::ToggleHdr => {
                 self.close(true);
                 util::thread("hdr", || {

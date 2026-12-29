@@ -1366,7 +1366,13 @@ impl App {
         match k {
             Key::Win => {
                 self.play_cue(sheen_platform::sound_fx::Cue::Click);
-                if self.shown.panel.is_some() && !self.soft && self.panel() != Some(&What::Start) {
+                if self.st.cfg.general.win_key_bar_only {
+                    if self.shown.panel.is_some() && !self.soft {
+                        self.close(true);
+                    } else {
+                        self.reveal_bar_only(true);
+                    }
+                } else if self.shown.panel.is_some() && !self.soft && self.panel() != Some(&What::Start) {
                     self.close(true)
                 } else {
                     toggle(self, What::Start)

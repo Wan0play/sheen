@@ -233,9 +233,11 @@ fn search_index() -> Vec<(Page, &'static str, &'static str, &'static str)> {
         (Page::Alerts, tr("Screenshots"), "", "screenshot pill drag"),
         (Page::Alerts, tr("Runaway process guard"), "", "runaway cpu ram guard alert eco"),
         (Page::Alerts, tr("Foreground balance"), "", "foreground balance priority trim"),
+        (Page::Alerts, tr("Auto-trim RAM"), "", "ram memory trim clean optimize working set threshold"),
         (Page::Alerts, tr("VIP and mute rules"), "", "notification rules vip mute keyword"),
         (Page::Alerts, tr("Agents"), "", "t3 code agents"),
         (Page::Keys, tr("Windows key"), "", "win key start shortcut"),
+        (Page::Keys, tr("Windows key shows taskbar only"), "", "win key start search disable bar only taskbar reveal"),
         (Page::Keys, "Alt+Tab", "", "alt tab switcher"),
         (Page::Keys, tr("Volume keys"), "", "volume media keys"),
         (Page::Keys, "Win+V", "", "clipboard shortcut"),
@@ -908,6 +910,11 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                     .collect()
             });
             l.toggle(tr("Foreground balance"), tr("Gently trims noisy background processes while you work"), cfg.general.foreground_balance, |c| c.general.foreground_balance ^= true);
+            l.toggle(tr("Auto-trim RAM"), tr("Automatically free standby working-set memory when RAM usage gets high"), cfg.general.auto_trim_ram, |c| c.general.auto_trim_ram ^= true);
+            let cur_trim = cfg.general.auto_trim_ram_pct;
+            l.pick(tr("Auto-trim threshold"), "", move || {
+                [75u8, 80, 85, 90].into_iter().map(|pct| (format!("{pct}%"), cur_trim == pct, Rc::new(move |c: &mut Config| c.general.auto_trim_ram_pct = pct) as Change)).collect()
+            });
             l.section(tr("VIP and mute rules"));
             let rule_add_ctl = 340.0f32.min((inner_w * 0.64).max(196.0)).min(inner_w);
             l.row(tr("Add notification rule"), tr("Filter by app name or keyword"), rule_add_ctl, move |ui, q| {
@@ -977,6 +984,9 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.ui().read(topic::CUSTOMIZE);
             l.section(tr("Taken over from Windows"));
             l.toggle(tr("Windows key"), tr("Start, Win+1–9, Win+A, Win+B, Win+S"), cfg.general.win_key, |c| c.general.win_key ^= true);
+            if cfg.general.win_key || cfg.general.win_key_bar_only {
+                l.toggle(tr("Windows key shows taskbar only"), tr("Reveal the bar without opening Start and search"), cfg.general.win_key_bar_only, |c| c.general.win_key_bar_only ^= true);
+            }
             l.toggle("Alt+Tab", tr("Live window switcher; type to filter, Del closes"), cfg.general.alt_tab, |c| c.general.alt_tab ^= true);
             l.toggle(tr("Volume keys"), tr("The pill shows the volume instead of the Windows bubble"), cfg.general.media_keys, |c| c.general.media_keys ^= true);
             l.toggle(
@@ -1394,6 +1404,8 @@ mod tests {
             assert!(alerts_out.spots.iter().any(|s| s.label == tr("Live downloads in the pill")));
             assert!(alerts_out.spots.iter().any(|s| s.label == tr("Runaway process guard")));
             assert!(alerts_out.spots.iter().any(|s| s.label == tr("Foreground balance")));
+            assert!(alerts_out.spots.iter().any(|s| s.label == tr("Auto-trim RAM")));
+            assert!(alerts_out.spots.iter().any(|s| s.label == "75%"));
             assert!(alerts_out.spots.iter().any(|s| s.label == "6 GB"));
             assert!(alerts_out.spots.iter().any(|s| s.label == "85%"));
             assert!(alerts_out.spots.iter().any(|s| matches!(s.act, Act::NotifyRuleAdd)));
@@ -1402,6 +1414,7 @@ mod tests {
             assert!(alerts_out.edits.iter().any(|(f, _, _)| *f == Field::NotifyRuleKw));
 
             let keys_out = render_page(&st, Page::Keys);
+            assert!(keys_out.spots.iter().any(|s| s.label == tr("Windows key shows taskbar only")));
             for slot in ["ocr", "eyedropper", "paste_plain", "pin_top", "pip", "hud", "tile_toggle", "tile_scroll_left", "tile_scroll_right"] {
                 assert!(keys_out.spots.iter().any(|s| matches!(&s.act, Act::RecordHotkey(Some(k)) if k == slot) && s.label != slot), "missing localized hotkey label for slot `{slot}`");
             }

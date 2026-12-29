@@ -147,6 +147,15 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             v.extend([None, i(g::SPEED, tr("Task Manager"), Act::Url("taskmgr.exe".into())), i(g::RESTART, tr("Restart Explorer"), Act::RestartExplorer), None, i(g::CLOSE, tr("Quit"), Act::Quit)]);
             v
         }
+        Menu::Memory => vec![
+            i(g::BOLT, tr("Trim RAM"), Act::TrimRam),
+            i(g::SETTINGS, tr("Auto-trim settings"), Act::Open(What::Settings(Page::Alerts))),
+            None,
+            i(g::SPEED, tr("Task Manager"), Act::Url("taskmgr.exe".into())),
+            i(g::EDIT, tr("Customize Bar"), Act::Open(What::Customize)),
+            None,
+            i(g::CLOSE, tr("Quit"), Act::Quit),
+        ],
         Menu::Power => vec![
             i(g::LOCK, tr("Lock"), Act::Session(Session::Lock)),
             i(g::MOON, tr("Sleep"), Act::Session(Session::Sleep)),
@@ -256,6 +265,7 @@ pub fn draw(ui: &mut Ui, m: &Menu) {
         Menu::App(_) => topic::APPS | topic::ICONS | topic::VIEW | topic::DESKTOPS | topic::GUARD,
         Menu::StartApp(_) => topic::SEARCH | topic::APPS | topic::ICONS | topic::VIEW,
         Menu::Bar => topic::UPDATE | topic::VIEW | topic::CUSTOMIZE | topic::GUARD,
+        Menu::Memory => topic::VIEW | topic::STATS | topic::CUSTOMIZE,
         Menu::Tray(_, _) => topic::TRAY | topic::VIEW,
         Menu::Stash(_) => topic::LISTS | topic::VIEW,
         _ => topic::VIEW | topic::APPS,
@@ -308,6 +318,10 @@ mod tests {
         assert!(bar_menu.iter().flatten().any(|it| matches!(it.act, Act::RunawayEco(555))));
         assert!(bar_menu.iter().flatten().any(|it| matches!(it.act, Act::RunawayDismiss(555))));
         assert!(bar_menu.iter().flatten().any(|it| matches!(it.act, Act::RunawayEnd(555))));
+
+        let mem_menu = items(&st, 1, &Menu::Memory);
+        assert!(mem_menu.iter().flatten().any(|it| matches!(it.act, Act::TrimRam)));
+        assert!(mem_menu.iter().flatten().any(|it| matches!(it.act, Act::Open(What::Settings(Page::Alerts)))));
 
         // Contextual text transforms in Menu::Stash expose JSON / URL / Base64 actions.
         st.stash.push(StashKind::Text(r#"{"a":1}"#.into()), 101, None);

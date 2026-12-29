@@ -154,6 +154,9 @@ const fn default_runaway_ram_gb() -> f32 {
 const fn default_runaway_cpu_pct() -> f32 {
     85.0
 }
+const fn default_auto_trim_ram_pct() -> u8 {
+    85
+}
 const fn default_master_ratio() -> f32 {
     0.55
 }
@@ -469,6 +472,9 @@ pub struct General {
     pub size: Size,
     pub replace_taskbar: bool,
     pub win_key: bool,
+    /// When true, pressing the Windows key only reveals the bar instead of opening Start & Search.
+    #[serde(default)]
+    pub win_key_bar_only: bool,
     pub alt_tab: bool,
     pub media_keys: bool,
     /// Win+V opens our list of copied things.
@@ -508,6 +514,10 @@ pub struct General {
     pub runaway_cpu_pct: f32,
     #[serde(default)]
     pub foreground_balance: bool,
+    #[serde(default)]
+    pub auto_trim_ram: bool,
+    #[serde(default = "default_auto_trim_ram_pct")]
+    pub auto_trim_ram_pct: u8,
     #[serde(default = "yes")]
     pub live_downloads: bool,
     #[serde(default = "yes")]
@@ -678,6 +688,7 @@ impl Default for General {
             size: Size::Normal,
             replace_taskbar: true,
             win_key: true,
+            win_key_bar_only: false,
             alt_tab: true,
             media_keys: true,
             clips_key: true,
@@ -700,6 +711,8 @@ impl Default for General {
             runaway_ram_gb: 6.0,
             runaway_cpu_pct: 85.0,
             foreground_balance: false,
+            auto_trim_ram: false,
+            auto_trim_ram_pct: default_auto_trim_ram_pct(),
             live_downloads: true,
             extensions: true,
         }
@@ -970,6 +983,7 @@ impl Config {
         self.general.focus_dim_alpha = if self.general.focus_dim_alpha.is_finite() { self.general.focus_dim_alpha.clamp(0.0, 0.85) } else { 0.28 };
         self.general.runaway_ram_gb = if self.general.runaway_ram_gb.is_finite() { self.general.runaway_ram_gb.clamp(0.5, 256.0) } else { 6.0 };
         self.general.runaway_cpu_pct = if self.general.runaway_cpu_pct.is_finite() { self.general.runaway_cpu_pct.clamp(10.0, 100.0) } else { 85.0 };
+        self.general.auto_trim_ram_pct = self.general.auto_trim_ram_pct.clamp(50, 95);
         self.tiling.master_ratio = if self.tiling.master_ratio.is_finite() { self.tiling.master_ratio.clamp(0.2, 0.8) } else { 0.55 };
         self.tiling.gap = if self.tiling.gap.is_finite() { self.tiling.gap.clamp(0.0, 48.0) } else { 8.0 };
         self.tiling.strip_width_pct = if self.tiling.strip_width_pct.is_finite() { self.tiling.strip_width_pct.clamp(0.2, 1.0) } else { 0.52 };

@@ -664,6 +664,48 @@ fn stage3_app_runtime_handlers_and_prior_invariants() {
             assert!(!os::wins::ASKED.load(std::sync::atomic::Ordering::Relaxed), "deactivating files_app must stop catching file dialogs");
             app.run.trial = true;
             app.take_folders();
+
+            // Issue #1: Windows key in bar-only mode reveals the bar without opening Start & Search,
+            // toggles off on a second press, closes other open panels, and keeps Win+S opening Start.
+            app.close(false);
+            app.revealed = None;
+            app.revealed_until = None;
+            app.set(|c| c.general.win_key_bar_only = true);
+            app.key(Key::Win);
+            assert!(app.panel().is_none(), "Win key in bar-only mode must not open Start & Search");
+            assert_eq!(app.revealed, Some(mon), "Win key in bar-only mode must reveal the bar");
+            assert!(app.revealed_until.is_some(), "Win key bar-only reveal must hold a grace timer");
+            app.look_around();
+            assert_eq!(app.revealed, Some(mon), "grace timer must prevent immediate hide during look_around");
+            app.key(Key::Win);
+            assert_eq!(app.revealed, None, "second Win press in bar-only mode hides the revealed bar");
+            assert!(app.revealed_until.is_none());
+            // Win+S still opens Start & Search even in bar-only mode; pressing Win closes it cleanly.
+            app.key(Key::Search);
+            assert_eq!(app.panel(), Some(&What::Start));
+            app.key(Key::Win);
+            assert!(app.panel().is_none(), "Win press closes an open panel in bar-only mode");
+            app.set(|c| c.general.win_key_bar_only = false);
+
+            // Issue #2: Manual RAM trim feedback + silent auto-trim handling.
+            app.st.cfg.look.sound_fx = true;
+            app.cues_triggered.borrow_mut().clear();
+            app.st.toast = None;
+            app.act(Act::TrimRam, at);
+            assert!(app.cues_triggered.borrow().contains(&Cue::Click));
+            app.on_ram_trimmed(os::stats::TrimResult { trimmed_procs: 12, before_used: 8_000_000_000, after_used: 7_400_000_000, freed_bytes: 600_000_000 }, false);
+            assert!(app.last_ram_trim.is_some());
+            assert_eq!(app.st.toast.as_ref().map(|t| t.note.title.as_str()), Some(tr("RAM trimmed")));
+            assert!(app.cues_triggered.borrow().contains(&Cue::Done));
+            // Small/zero freed delta shows "Memory is already clean".
+            app.st.toast = None;
+            app.on_ram_trimmed(os::stats::TrimResult { trimmed_procs: 1, before_used: 4_000_000_000, after_used: 4_000_000_000, freed_bytes: 0 }, false);
+            assert_eq!(app.st.toast.as_ref().map(|t| t.note.body.as_str()), Some(tr("Memory is already clean")));
+            // Auto-trim remains silent with no toast.
+            app.st.toast = None;
+            app.on_ram_trimmed(os::stats::TrimResult { trimmed_procs: 8, before_used: 12_000_000_000, after_used: 11_000_000_000, freed_bytes: 1_000_000_000 }, true);
+            assert!(app.st.toast.is_none(), "auto-trim must not spam user-facing toast notifications");
+            app.st.cfg.look.sound_fx = false;
         }
 
         app.look_around();
@@ -701,8 +743,9 @@ fn stage3_app_runtime_handlers_and_prior_invariants() {
 
 #[test]
 fn version_is_2_0_0_and_changelog_documents_release() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.4");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "2.0.5");
     let changelog = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../CHANGELOG.md")).expect("CHANGELOG.md");
+    assert!(changelog.contains("## 2.0.5"), "CHANGELOG.md must contain ## 2.0.5 section");
     assert!(changelog.contains("## 2.0.4"), "CHANGELOG.md must contain ## 2.0.4 section");
     assert!(changelog.contains("## 2.0.3"), "CHANGELOG.md must contain ## 2.0.3 section");
     assert!(changelog.contains("## 2.0.2"), "CHANGELOG.md must contain ## 2.0.2 section");
