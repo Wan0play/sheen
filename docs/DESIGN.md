@@ -48,6 +48,9 @@ changes, because none of them has a size of its own.
 Four backdrops: *live* (blurred windows behind, from the host backdrop brush), *wallpaper* (a blurred picture painted once, the
 cheapest that still looks like glass), *mixed* and *solid* (also used when Windows is told to show no transparency).
 
+With *Liquid Glass edges* on, the rim is brighter and faintly tinted. It does not bend what is behind: `glass::displace_supported` asks once, and the
+compositor takes no displacement map in its effects.
+
 A single visible piece of live glass costs dwm.exe work with every frame of the screen, whatever is behind it. *Mixed* is live, but an
 island has the picture of the wallpaper in its place (`Glass::calm`) as long as no window reaches the strip the bar is in
 (`wins::behind`). The live brush is taken off then, because only that saves anything. What opens from the bar stays live. When Windows does not
@@ -255,8 +258,9 @@ process means nothing. An app counts as gone when its entry is, and only then do
 `shell/update.rs` does it, `core/release.rs` reads what GitHub says. Sheen looks 40 seconds after it starts and every two hours, and tells about each
 version once.
 
-With "Install them by itself" on, which it is unless somebody turns it off, the new version goes in at a quiet moment: nobody has touched the PC
-for a minute, no panel is open, no game or full screen app runs and no timer counts. Until then it tries again every 20 seconds. A version that did not
+With "Install them by itself" on, which it is only once somebody turns it on, the new version goes in at a quiet moment: nobody has touched the PC
+for a minute, no panel is open, no game or full screen app runs and no timer counts. Until then it tries again every 20 seconds.
+Opening a panel while it downloads or checks calls it off, up to the moment the files change names. A version that did not
 start is remembered as `skip` in `update.json` and is not tried again; the next number is.
 
 A release counts if it is neither a draft nor a preview, its number is higher, and it has a file `sheen.exe` in this repository with a
@@ -270,7 +274,7 @@ A running program cannot be overwritten, but it can be renamed. So:
 2. The program is renamed to `sheen.old.exe`, the new one to `sheen.exe`.
 3. `sheen.old.exe --handover` waits for the running copy to end, starts the new one and watches it for 20 seconds. If it ends badly or has no
    windows by then, the names are changed back, the old version starts, and says what happened.
-4. The new copy deletes `sheen.old.exe` once that is over.
+4. `sheen.old.exe` stays until the next update. Should a virus scanner take `sheen.exe` away later, the guard process puts the old one back.
 
 So two things have to stay as they are, because older versions rely on them: the name of the file in a release, and the answer to `--version`.
 

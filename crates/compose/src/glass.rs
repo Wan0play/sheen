@@ -549,8 +549,8 @@ impl Glass {
     /// Opt in to transient GPU optical blur dissolve on panel transitions (default `false`).
     /// Disabling immediately detaches any in-flight layer blur effect.
     pub fn set_blur_bridge(&self, on: bool) {
-        self.blur_bridge.set(on);
-        if !on {
+        // Asked for again with every look at the battery, so what is off already is left alone.
+        if self.blur_bridge.replace(on) && !on {
             self.clear_blur();
         }
     }

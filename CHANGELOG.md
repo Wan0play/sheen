@@ -3,6 +3,20 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.1.1
+
+### Fixed
+
+- **Files and Task Manager draw changes at once again.** Since 2.1.0 a window at rest could keep its old picture until you moved the mouse over it, for example after `Alt+Tab` to another window or after switching between dark and light.
+- **No more lost clicks after window previews.** If a preview was about to close just as you clicked something else on the bar, the click did nothing. The preview now waits until you have let go.
+- **An app icon no longer gets stuck beside the bar** when something opens or closes while you drag it.
+- **Volume, brightness and other sliders give at their ends** when you pull past them. 2.1.0 announced this, but it was never connected.
+- **Rolling numbers move one way.** Going from `09:59` to `10:00`, some digits rolled up and others down. Now they all go up when a number grows and down when it shrinks.
+- **The text cursor jumps to a new line** instead of sweeping across the text after `Enter`.
+- **A touchpad scrolls the list of settings pages exactly as far as your fingers move.** It sped up like a fast mouse wheel before.
+- **A quiet update stops if you come back in time.** Opening a panel calls it off until the moment the files are swapped, also while a virus scanner still looks at the new version.
+- *Liquid Glass edge refraction* is now called **Liquid Glass edges**, and its text says what it does: a brighter, faintly tinted rim. Windows does not let programs bend what is behind the glass.
+
 ## 2.1.0
 
 ### Added & Improved

@@ -197,7 +197,7 @@ fn search_index() -> Vec<(Page, &'static str, &'static str, &'static str)> {
         (Page::Look, tr("Speed"), "", "motion speed relaxed snappy"),
         (Page::Look, tr("Rolling telemetry numbers"), "", "odometer digits clock stats hud telemetry rolling numbers"),
         (Page::Look, tr("Adaptive battery & game motion"), "", "adaptive battery game motion saver gpu power"),
-        (Page::Look, tr("Liquid Glass edge refraction"), "", "liquid glass edge refraction lens gpu"),
+        (Page::Look, tr("Liquid Glass edges"), "", "liquid glass edge refraction lens gpu"),
         (Page::Look, tr("Optical blur transitions"), "", "optical blur bridge transitions crossfade gpu"),
         (Page::Look, tr("Instant reduced motion"), "", "instant reduced motion accessibility crossfade animations"),
         (Page::Look, tr("Colour from the album cover"), "", "album cover music tint"),
@@ -705,7 +705,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.pick(tr("Speed"), "", picks!(cfg.look.speed, look.speed; tr("Relaxed") => MotionSpeed::Relaxed, tr("Normal") => MotionSpeed::Normal, tr("Snappy") => MotionSpeed::Snappy));
             l.toggle(tr("Rolling telemetry numbers"), tr("Animate changing digits in the clock, stats and HUD"), cfg.look.odometer, |c| c.look.odometer ^= true);
             l.toggle(tr("Adaptive battery & game motion"), tr("Steps down heavy glass effects during games or Battery Saver"), cfg.look.adaptive_motion, |c| c.look.adaptive_motion ^= true);
-            l.toggle(tr("Liquid Glass edge refraction"), tr("Bends live backdrop along curved glass edges (uses extra GPU)"), cfg.look.liquid_refraction, |c| c.look.liquid_refraction ^= true);
+            l.toggle(tr("Liquid Glass edges"), tr("Adds a brighter, faintly tinted rim to the glass"), cfg.look.liquid_refraction, |c| c.look.liquid_refraction ^= true);
             l.toggle(tr("Optical blur transitions"), tr("Soft micro-blur when panels crossfade (uses extra GPU)"), cfg.look.blur_bridge, |c| c.look.blur_bridge ^= true);
             l.toggle(tr("Instant reduced motion"), tr("Skip opacity crossfades when Windows animations are off"), cfg.look.instant_reduced, |c| c.look.instant_reduced ^= true);
             l.toggle(tr("Scroll long titles"), "", cfg.look.marquee, |c| c.look.marquee ^= true);
@@ -1570,7 +1570,7 @@ mod tests {
         let _pl = PolishGuard::set(false);
         // Verify search_index finds all new Motion rows cleanly (both English and Polish scheme keywords).
         for (query, expected_title) in [
-            ("refraction", "Liquid Glass edge refraction"),
+            ("refraction", "Liquid Glass edges"),
             ("blur", "Optical blur transitions"),
             ("odometer", "Rolling telemetry numbers"),
             ("crisp", "Character"),
@@ -1613,7 +1613,7 @@ mod tests {
                             let localized = tr(lbl);
                             char_widths.push((localized.to_string(), p.measure(localized, 12.5, 600)));
                         }
-                        for sub in ["Bends live backdrop along curved glass edges (uses extra GPU)", "Soft micro-blur when panels crossfade (uses extra GPU)"] {
+                        for sub in ["Adds a brighter, faintly tinted rim to the glass", "Soft micro-blur when panels crossfade (uses extra GPU)"] {
                             let localized = tr(sub);
                             gpu_sub_widths.push((localized.to_string(), p.measure(localized, 12.0, 400)));
                         }
@@ -1664,7 +1664,7 @@ mod tests {
                     let expected_toggles = [
                         ("Rolling telemetry numbers", true),
                         ("Adaptive battery & game motion", true),
-                        ("Liquid Glass edge refraction", false),
+                        ("Liquid Glass edges", false),
                         ("Optical blur transitions", false),
                         ("Instant reduced motion", false),
                     ];

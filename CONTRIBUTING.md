@@ -38,8 +38,8 @@ cargo test --workspace
 3. Push to `main`.
 
 [The workflow](.github/workflows/release.yml) sees that this version has no release yet, compares the numbers, tests, builds and publishes. A push that
-doesn't change the version publishes nothing. Every copy of Sheen finds the new version within two hours and installs it once its PC is idle, so try the
-build before you push. To take a release back, delete it on GitHub and publish a higher number: nobody goes back to a lower one.
+doesn't change the version publishes nothing. Every copy of Sheen finds the new version within two hours and says so. Copies with *Install them by itself*
+on put it in place once their PC is idle, so try the build before you push. To take a release back, delete it on GitHub and publish a higher number: nobody goes back to a lower one.
 
 ## Reporting a problem
 
