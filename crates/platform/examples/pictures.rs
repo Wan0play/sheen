@@ -33,14 +33,25 @@ fn main() {
         eprintln!("pictures <before> <after> <out>");
         std::process::exit(2);
     };
+    // Windows reads pictures with parts that need this.
+    let _com = sheen_platform::util::CoInitGuard::sta();
     let _ = std::fs::create_dir_all(out);
     let (old, new) = (names(before), names(after));
-    let read = |d: &Path, n: &str| load(&d.join(n).to_string_lossy(), 1 << 14).ok();
+    if old.is_empty() || new.is_empty() {
+        eprintln!("There is nothing to compare: {} pictures before, {} after", old.len(), new.len());
+        std::process::exit(1);
+    }
+    let read = |d: &Path, n: &str| {
+        load(&d.join(n).to_string_lossy(), 1 << 14).unwrap_or_else(|e| {
+            eprintln!("{n} in {} can't be read: {e}", d.display());
+            std::process::exit(1);
+        })
+    };
     let (mut rows, mut same, mut changed) = (String::new(), 0, vec![]);
     for n in &new {
         let view = n.trim_end_matches(".png");
-        let Some(b) = read(after, n) else { continue };
-        let Some(a) = old.contains(n).then(|| read(before, n)).flatten() else {
+        let b = read(after, n);
+        let Some(a) = old.contains(n).then(|| read(before, n)) else {
             let _ = writeln!(rows, "| {view} | new |");
             let _ = save_png(&out.join(n), &b);
             continue;

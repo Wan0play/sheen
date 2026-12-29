@@ -61,6 +61,7 @@ jobs:
       - name: Compare
         run: |
           target\fast\examples\pictures.exe before-pictures after-pictures different
+          if ($LASTEXITCODE) { exit 1 }
           Get-Content different\summary.md | Add-Content $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
