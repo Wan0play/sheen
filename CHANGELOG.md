@@ -3,6 +3,26 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.2.0
+
+### New
+
+- **Start learns what you open.** What you pick for a few letters comes first the next time, and what you open often moves up by itself. Typing `res` brings DaVinci Resolve first once you have chosen it, not Resource Monitor. Old habits fade within weeks. It is all in one small file on your PC: *Settings → Start and search → Learn what I open* turns it off, and *Settings → Privacy* forgets it.
+- **Start forgives slips.** `chorme` finds Chrome and `phtosop` finds Photoshop, when nothing matches properly.
+- **Start finds Sheen's own settings**, such as `magnify` or `tint`.
+- **Files opens where you left off.** Its tabs come back the next time you open it, and `Ctrl+Shift+T` brings back a tab you closed. A right-click on a tab has the switch for it.
+- **Files stored online are treated with care.** A small cloud marks what OneDrive and others keep online. Looking at such a file, or searching for duplicates, no longer downloads it. The preview shows how large it is and has a button that downloads it.
+
+### Changed
+
+- **Files and Task Manager lie on calmer glass:** a still, frosted picture of your wallpaper, blurred once. Before, Windows blurred whatever moved behind them with every frame. If you liked that, turn on *Settings → Appearance → See through Files and Task Manager*.
+- **Rows in Task Manager stay put while your pointer is on them**, so you don't end the wrong app. The numbers go on. What ends meanwhile says so and keeps its place, and the list sorts itself again once the pointer leaves.
+- **Updates install by themselves** on new installs, once you have left the PC alone for a minute and nothing is open. The switch is in the window that tells about a new version, and under *Settings → About*. If yours was off, it stays off.
+
+### For those who work on Sheen
+
+- Each change is drawn and compared on GitHub: every panel and window, before and after.
+
 ## 2.1.1
 
 ### Fixed

@@ -444,6 +444,7 @@ mod tests {
                         act: Act::Launch(format!("app{i}.exe")),
                         more: vec![],
                         score: 0,
+                        habit: String::new(),
                     });
                 }
             },

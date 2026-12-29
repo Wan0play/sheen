@@ -112,6 +112,7 @@ fn entry(name: String, path: String, m: &std::fs::Metadata) -> Entry {
         hidden: a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM).0 != 0,
         kind,
         from: String::new(),
+        online: !dir && raw::online(a),
     }
 }
 
@@ -130,7 +131,7 @@ fn entry_from_find(name: String, path: String, d: &WIN32_FIND_DATAW) -> Entry {
         }
     }
     let kind = kind(&if dir { String::new() } else { ext_of(&name) }, dir);
-    Entry { name, path, dir, size, modified, created, hidden: a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM).0 != 0, kind, from: String::new() }
+    Entry { name, path, dir, size, modified, created, hidden: a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM).0 != 0, kind, from: String::new(), online: !dir && raw::online(a) }
 }
 
 struct FindGuard(HANDLE);
@@ -258,6 +259,7 @@ fn archive_item_to_entry(archive: &str, item: pack::ZipItem, is_zip: bool) -> En
         hidden: false,
         kind,
         from: String::new(),
+        online: false,
     }
 }
 
@@ -455,6 +457,7 @@ impl Thrown {
             modified: util::to_local(self.is.deleted),
             hidden: false,
             from,
+            online: false,
         }
     }
 }
@@ -771,6 +774,27 @@ impl Drop for Watch {
     }
 }
 
+/// Reading a file that is stored online makes Windows bring it here.
+pub fn fetch(path: &str) -> std::result::Result<(), String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(raw::long_path(path)).map_err(|e| e.to_string())?;
+    let mut b = vec![0u8; 1 << 20];
+    loop {
+        match f.read(&mut b) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("It could not be downloaded: {e}")),
+        }
+    }
+}
+/// Google Drive can show itself as a disk of its own. Its files are online too, but nothing in their attributes says so.
+pub fn streams(path: &str) -> bool {
+    let Some(root) = raw::display_path(path).get(..3).filter(|r| r.ends_with(":\\")).map(HSTRING::from) else { return false };
+    let mut b = [0u16; 64];
+    unsafe { GetVolumeInformationW(&root, Some(&mut b), None, None, None, None) }.is_ok() && util::text(&b).starts_with("Google Drive")
+}
+
 /// A picture of a file, or the sign of all files of a kind.
 pub fn picture(of: &str, px: u32) -> Option<sheen_platform::image::Pixels> {
     use sheen_platform::image;
@@ -798,6 +822,9 @@ pub fn picture(of: &str, px: u32) -> Option<sheen_platform::image::Pixels> {
             if let Some((archive, inner)) = pack::parse_entry_path(of) {
                 let extracted = extract_archive_entry(archive, inner).ok()?;
                 sheen_platform::apps::preview(&extracted.to_string_lossy(), px as i32)
+            } else if std::fs::symlink_metadata(raw::long_path(of)).is_ok_and(|m| raw::online(m.file_attributes())) {
+                // Making one would fetch the whole file.
+                sheen_platform::apps::preview_at_hand(of, px as i32).or_else(|| picture(&format!("*.{}", ext_of(sheen_apps::text::name_of(of))), px.min(256)))
             } else {
                 sheen_platform::apps::preview(of, px as i32)
             }

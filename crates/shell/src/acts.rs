@@ -261,6 +261,7 @@ impl App {
             Act::Submit(f) => self.submit(f),
             Act::Result(i) => {
                 if let Some(h) = self.st.results.get(i).cloned() {
+                    self.learn(&h);
                     self.act(h.act, at);
                 }
             }
@@ -762,6 +763,12 @@ impl App {
                 }
                 Page::About => {}
             }),
+            Act::ForgetHabits => {
+                self.st.habits.clear();
+                self.unsaved.habits = true;
+                self.later(Tick::Save, 0);
+                self.dirty |= topic::VIEW;
+            }
             Act::JumpSetting(page, _label) => {
                 self.st.drafts.remove(&Field::SettingsSearch);
                 if self.st.field == Some(Field::SettingsSearch) {
@@ -1540,7 +1547,23 @@ impl App {
         self.poke(id, Poke::Hop(STEP));
         wins::activate(w);
     }
+    /// Something was picked in the search. Apps are counted where they start, however that comes about.
+    pub fn learn(&mut self, h: &Hit) {
+        if !matches!(h.act, Act::Launch(_)) {
+            self.remember(h.habit.clone());
+        }
+    }
+    fn remember(&mut self, habit: String) {
+        if habit.is_empty() || !self.st.cfg.search.learn {
+            return;
+        }
+        let typed = if self.panel() == Some(&What::Start) { self.st.draft(Field::Search).to_string() } else { String::new() };
+        self.st.habits.picked(&habit, &typed, self.st.now);
+        self.unsaved.habits = true;
+        self.later(Tick::Save, 5_000);
+    }
     fn launch(&mut self, id: String, admin: bool) {
+        self.remember(format!("app:{id}"));
         // Explorer stands for folders, and those open in Files. The same goes for the Task Manager of Windows.
         let g = &self.st.cfg.general;
         let ours = sheen_core::tasks::stand_in(&id, g.files_app && g.folders && !admin, g.tasks_app);

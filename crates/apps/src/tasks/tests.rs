@@ -77,6 +77,35 @@ fn the_filter_looks_at_names_numbers_and_titles() {
     assert_eq!(t.groups.len(), 4);
 }
 #[test]
+fn rows_stay_put_while_the_pointer_is_on_them() {
+    let (mut t, mut i) = (some(), input());
+    let names = |t: &Tasks| t.groups.iter().map(|g| g.name.clone()).collect::<Vec<_>>();
+    let news = |v: Vec<Proc>| Msg::Now(Box::new(Now { procs: v, memory: 1, memory_total: 2, ..Default::default() }));
+    i.mouse = (600.0, 300.0);
+    frame(&mut t, &mut i);
+    assert_eq!(names(&t), ["edit", "web", "back", "System"]);
+    // Now "web" works hardest, "back" is gone and "late" has come, with a window.
+    let v = vec![proc(4, "edit", 0.0, 50, true), proc(2, "web", 0.9, 300, true), proc(5, "System", 0.0, 1, false), proc(9, "late", 0.5, 9, true)];
+    let v: Vec<Proc> = v.into_iter().map(|p| if p.pid == 5 { Proc { exe: String::new(), ..p } } else { p }).collect();
+    t.hear(news(v.clone()), 2.0);
+    assert_eq!(names(&t), ["edit", "web", "back", "System", "late"]);
+    assert_eq!(t.groups[1].cpu, 0.9, "the numbers are the new ones");
+    assert_eq!(t.groups[1].procs.iter().map(|p| p.pid).collect::<Vec<_>>(), [3, 2], "also inside a group");
+    // What has ended cannot be ended again: its number may belong to something else by now.
+    t.chosen = Some((t.groups[2].key.clone(), 0));
+    assert_eq!(t.pids(), [0u32; 0]);
+    t.chosen = Some((t.groups[1].key.clone(), 0));
+    assert_eq!(t.pids(), [2]);
+    t.hear(news(v.clone()), 3.0);
+    assert_eq!(names(&t).len(), 5, "and it goes on like that");
+    // The pointer leaves, and the next numbers put everything in order.
+    i.inside = false;
+    frame(&mut t, &mut i);
+    t.hear(news(v), 4.0);
+    assert_eq!(names(&t), ["web", "late", "edit", "System"]);
+    assert!(t.ended.is_empty());
+}
+#[test]
 fn something_new_is_run() {
     let (mut t, mut i) = (some(), input());
     i.ctrl = true;

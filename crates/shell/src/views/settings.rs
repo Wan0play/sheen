@@ -186,6 +186,7 @@ fn search_index() -> Vec<(Page, &'static str, &'static str, &'static str)> {
         (Page::Look, tr("Looks gallery"), "", "preset theme smoked frosted oled liquid"),
         (Page::Look, tr("Theme"), "", "dark light auto theme"),
         (Page::Look, tr("Background"), "", "glass live mixed wallpaper solid"),
+        (Page::Look, tr("See through Files and Task Manager"), "", "live glass transparent windows calm still blur gpu"),
         (Page::Look, tr("Tint"), "", "tint opacity glass color"),
         (Page::Look, tr_ctx("Light|glass", "Light"), "", "light reflection sheen"),
         (Page::Look, tr("Accent"), "", "accent color swatch"),
@@ -225,6 +226,7 @@ fn search_index() -> Vec<(Page, &'static str, &'static str, &'static str)> {
         (Page::Home, tr("Calendar"), "", "calendar agenda home"),
         (Page::Home, tr("Length"), "", "focus minutes duration"),
         (Page::Search, tr("Search the web with"), "", "search engine google duckduckgo bing brave"),
+        (Page::Search, tr("Learn what I open"), "", "learn habits order ranking frequent"),
         (Page::Search, tr("Find files"), "", "search files index"),
         (Page::Search, tr("Instant NTFS search"), "", "ntfs mft instant file index"),
         (Page::Search, tr("Global text snippets"), "", "snippets trigger text expansion template"),
@@ -261,6 +263,7 @@ fn search_index() -> Vec<(Page, &'static str, &'static str, &'static str)> {
         (Page::Privacy, tr("Remember what I copy"), "", "clipboard privacy history"),
         (Page::Privacy, tr("Your data"), "", "data folder local"),
         (Page::About, tr("Look for new versions"), "", "updates github version"),
+        (Page::About, tr("Install updates by itself"), "", "automatic auto update install version"),
         (Page::About, tr("Quit"), "", "quit exit taskbar"),
     ]
 }
@@ -275,6 +278,35 @@ fn search_settings(q: &str) -> Vec<(Page, &'static str, &'static str, i32)> {
         })
         .collect();
     hits.sort_by_key(|a| std::cmp::Reverse(a.3));
+    hits
+}
+
+/// What Start offers of these pages. Few, and below what is named the same: people look there for their apps.
+pub fn for_start(q: &str) -> Vec<Hit> {
+    if q.chars().count() < 3 {
+        return vec![];
+    }
+    let pages = Page::ALL.into_iter().map(|p| (p, page(p).1, ""));
+    let mut hits: Vec<_> = pages
+        .chain(search_index().into_iter().map(|(p, title, _, words)| (p, title, words)))
+        .filter_map(|(p, title, words)| {
+            let by_word = search::score(q, words).filter(|s| *s >= 600).map(|_| 220);
+            let s = search::score(q, title).filter(|s| *s >= 500).map(|s| s - 60).max(by_word)?;
+            Some(Hit {
+                title: title.into(),
+                sub: format!("{} · {}", sheen_core::APP, page(p).1),
+                icon: IconRef::Glyph(page(p).0),
+                act: Act::JumpSetting(p, title.into()),
+                kind: tr("Settings"),
+                more: vec![],
+                score: s,
+                // The words are the same in every language.
+                habit: format!("set:{p:?}:{words}"),
+            })
+        })
+        .collect();
+    hits.sort_by_key(|h| std::cmp::Reverse(h.score));
+    hits.truncate(3);
     hits
 }
 
@@ -674,6 +706,14 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 tr("Mixed is live only over windows"),
                 picks!(cfg.look.glass, look.glass; tr("Live") => Glass::Live, tr("Mixed") => Glass::Mixed, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
             );
+            if matches!(cfg.look.glass, Glass::Live | Glass::Mixed) {
+                l.toggle(
+                    tr("See through Files and Task Manager"),
+                    tr("Windows behind them shimmer through. A still picture is calmer and asks less of the graphics card"),
+                    cfg.look.live_windows,
+                    |c| c.look.live_windows ^= true,
+                );
+            }
             let tint = (cfg.look.tint - 0.05) / 0.9;
             let slider_ctl = 220.0f32.min((inner_w * 0.50).max(120.0)).min(inner_w);
             l.row(tr("Tint"), tr("How strongly the glass is coloured"), slider_ctl, move |ui, q| {
@@ -844,6 +884,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 "",
                 picks!(cfg.search.engine, search.engine; "Google" => Engine::Google, "DuckDuckGo" => Engine::DuckDuckGo, "Bing" => Engine::Bing, "Brave" => Engine::Brave),
             );
+            l.toggle(tr("Learn what I open"), tr("What you pick for a few letters comes first the next time"), cfg.search.learn, |c| c.search.learn ^= true);
             l.toggle(tr("Find files"), tr("Uses the index Windows already keeps"), cfg.search.files, |c| c.search.files ^= true);
             let mft_on = cfg.general.mft_search;
             let mft_ready = l.st().mft_ready;
@@ -1266,6 +1307,9 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.section(tr("What stays here"));
             l.note(tr("There is no account and no tracking. Notes, codes, clipboard and screen time live in one folder on this PC and are never sent anywhere."));
             l.toggle(tr("Remember what I copy"), tr("Passwords from password managers are always skipped"), cfg.feeds.clipboard, |c| c.feeds.clipboard ^= true);
+            if !l.st().habits.is_empty() {
+                l.button(tr("What Start has learned"), tr("Which apps you open, and the letters you type for them"), tr("Forget it"), || Act::ForgetHabits);
+            }
             l.section(tr("What goes online"));
             l.note(tr("GitHub is asked for new versions, unless you switch that off. The rest only if you switch it on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser."));
             l.button(tr("Your data"), "", tr("Open folder"), || Act::Url(sheen_platform::util::data_dir().to_string_lossy().into_owned()));
@@ -1292,7 +1336,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             }
             l.toggle(tr("Look for new versions"), tr("Asks GitHub every two hours"), cfg.general.updates, |c| c.general.updates ^= true);
             if cfg.general.updates {
-                l.toggle(tr("Install them by itself"), tr("Waits until you have left mouse and keyboard alone for a minute"), cfg.general.install_updates, |c| c.general.install_updates ^= true);
+                l.toggle(tr("Install updates by itself"), tr("Waits until you have left mouse and keyboard alone for a minute"), cfg.general.install_updates, |c| c.general.install_updates ^= true);
             }
             l.note(tr("Built on Smooth by fursonek. Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
             l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), || Act::Quit);

@@ -1,0 +1,70 @@
+# Draws every panel and window before and after a change, without a screen, and says which ones look different.
+name: pictures
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: after
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: before
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: pictures-${{ hashFiles('after/Cargo.lock') }}
+      - name: Build both
+        run: |
+          cargo build --manifest-path before\Cargo.toml --profile fast --locked -p sheen-shell
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item target\fast\sheen.exe before.exe
+          cargo build --manifest-path after\Cargo.toml --profile fast --locked -p sheen-shell
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item target\fast\sheen.exe after.exe
+          cargo build --manifest-path after\Cargo.toml --profile fast --locked -p sheen-platform --example pictures
+          exit $LASTEXITCODE
+      - name: Draw
+        run: |
+          # It is a program with windows, so the shell has to be told to wait for it.
+          function draw($exe, [string[]] $what) {
+            $p = Start-Process "$pwd\$exe" -ArgumentList (@('--render') + $what) -PassThru -Wait -WindowStyle Hidden
+            return $p.ExitCode
+          }
+          New-Item -ItemType Directory before-pictures, after-pictures | Out-Null
+          if ((draw 'after.exe' 'every', 'after-pictures') -ne 0) { Write-Error 'Some views could not be drawn'; exit 1 }
+          if ((draw 'before.exe' 'every', 'before-pictures') -ne 0) {
+            # Versions up to 2.1.1 only draw one view at a time.
+            foreach ($f in Get-ChildItem after-pictures -Filter *.png) {
+              $view, $kind = $f.BaseName -split '\.'
+              $more = @{ dark = @(); light = @('light'); pl = @('pl') }[$kind]
+              draw 'before.exe' (@($view, "before-pictures\$($f.Name)") + $more) | Out-Null
+            }
+          }
+      - name: Compare
+        run: |
+          target\fast\examples\pictures.exe before-pictures after-pictures different
+          Get-Content different\summary.md | Add-Content $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pictures
+          path: |
+            different
+            after-pictures

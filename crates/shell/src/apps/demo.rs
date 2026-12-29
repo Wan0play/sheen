@@ -1,0 +1,184 @@
+//! Files and Task Manager with a made-up PC, for `--render`: `files`, `files-icons`, `files-look`, `files-online`, `tasks`, `tasks-speed`.
+use super::disk;
+use super::ink::Ink;
+use sheen_apps::files::{Ask, Drive, Entry, Files, Msg, Place, Spot};
+use sheen_apps::tasks as t;
+use sheen_apps::ui::{g, Input, Key};
+use sheen_apps::{Canvas, Palette, Picture};
+use sheen_compose::gfx::Gfx;
+use sheen_platform::image::Pixels;
+use std::rc::Rc;
+use windows::core::Result;
+
+const SIZE: (f32, f32) = (1180.0, 760.0);
+const GB: u64 = 1 << 30;
+const MB: u64 = 1 << 20;
+/// Enough pictures for everything to have arrived where it is going.
+const FRAMES: usize = 90;
+
+pub fn known(name: &str) -> bool {
+    name == "files" || name == "tasks" || name.starts_with("files-") || name.starts_with("tasks-")
+}
+
+pub fn picture(gfx: &Rc<Gfx>, pal: &Palette, name: &str, now: i64, scale: f32) -> Result<Option<Pixels>> {
+    let mut i = Input { now: 1.0, dt: 0.016, inside: true, focused: true, mouse: (1.0, 1.0), ..Default::default() };
+    let mut paint: Box<dyn FnMut(&mut dyn Canvas, usize)> = match name {
+        "files" | "files-icons" | "files-look" | "files-online" => {
+            let mut f = files(now);
+            let name = name.to_string();
+            Box::new(move |c, n| {
+                answer(&mut f, now);
+                match (name.as_str(), n) {
+                    ("files-icons", 2..=4) => {
+                        (i.mouse, i.ctrl, i.wheel) = ((600.0, 400.0), true, 1.0);
+                    }
+                    ("files-look", 2) | ("files-online", 2..=4) => i.keys.push(Key::Down),
+                    ("files-look" | "files-online", 6) => i.keys.push(Key::Space),
+                    _ => (i.mouse, i.ctrl) = ((1.0, 1.0), false),
+                }
+                f.frame(c, &i, pal, SIZE, scale, now);
+                i.settle();
+                i.now += 0.03;
+            })
+        }
+        "tasks" | "tasks-speed" => {
+            let mut w = t::Tasks::default();
+            for k in 0..40 {
+                w.hear(t::Msg::Now(Box::new(load(k))), k as f64 * 0.01);
+            }
+            w.page = if name == "tasks" { t::Page::Procs } else { t::Page::Speed };
+            Box::new(move |c, _| {
+                for a in w.asks() {
+                    if let t::Ask::Picture(p) = a {
+                        w.hear(t::Msg::Picture(p, None), i.now);
+                    }
+                }
+                w.frame_scaled(c, &i, pal, SIZE, scale);
+                i.settle();
+                i.now += 0.03;
+            })
+        }
+        _ => return Ok(None),
+    };
+    let mut ink = Ink::new(gfx)?;
+    let (w, h) = ((SIZE.0 * scale) as u32, (SIZE.1 * scale) as u32);
+    let mut last = Pixels { w, h, bgra: vec![] };
+    for n in 0..FRAMES {
+        last = ink.shoot(w, h, scale, n + 1 == FRAMES, |c| paint(c, n))?;
+    }
+    // The glass is not part of it, so it lies on what the window would lie on without any.
+    let s = pal.solid;
+    let under = [s.b, s.g, s.r].map(|v| (v * 255.0) as u32);
+    for c in last.bgra.as_chunks_mut::<4>().0 {
+        let a = 255 - c[3] as u32;
+        for (v, u) in c[..3].iter_mut().zip(under) {
+            *v = (*v as u32 + u * a / 255).min(255) as u8;
+        }
+        c[3] = 255;
+    }
+    Ok(Some(last))
+}
+
+fn files(now: i64) -> Files {
+    let mut f = Files::new("{\"pane\":true}", Place::Folder("E:\\Videos\\Harbour film".into()), None);
+    let spot = |name: &str, glyph| Spot { name: name.into(), path: format!("C:\\Users\\Ada\\{name}"), glyph };
+    let drive = |name: &str, path: &str, free, total| Drive { name: name.into(), path: path.into(), free: free * GB, total: total * GB, ..Default::default() };
+    f.hear(
+        Msg::Sides {
+            spots: vec![spot("Desktop", g::DESKTOP), spot("Documents", g::FILE), spot("Downloads", g::DOWN), spot("Pictures", g::PICTURES)],
+            drives: vec![drive("Local Disk (C:)", "C:\\", 296, 953), drive("Media (E:)", "E:\\", 120, 1862)],
+            recent: vec![],
+            user: "Ada".into(),
+        },
+        1.0,
+    );
+    answer(&mut f, now);
+    f
+}
+fn answer(f: &mut Files, now: i64) {
+    for a in f.asks() {
+        match a {
+            Ask::List { tab, gen, place } => {
+                let dir = place.path().unwrap_or("E:").to_string();
+                let v = LIST.iter().enumerate().map(|(n, (name, size, online))| entry(&dir, name, *size, *online, now - n as i64 * 40_000)).collect();
+                f.hear(Msg::Listed { tab, gen, result: Ok(v) }, 1.0);
+            }
+            Ask::Picture(p) => {
+                // Nothing here is a real file, but Windows has a sign for each kind.
+                let kind = if p.of.starts_with("*.") { p.of.clone() } else { format!("*.{}", sheen_apps::text::ext_of(&p.of)) };
+                let made = disk::picture(&kind, p.px).map(|p| Picture::new(p.w, p.h, p.bgra));
+                f.hear(Msg::Picture(p, made), 1.0);
+            }
+            Ask::Glance(p) => f.hear(Msg::Glance(p, Some("The harbour office opens at eight.\nBring the blue folder and both sets of keys.\n".into())), 1.0),
+            _ => {}
+        }
+    }
+}
+/// Names, sizes (0 for a folder), and whether they are stored online.
+const LIST: &[(&str, u64, bool)] = &[
+    ("Footage", 0, false),
+    ("Renders", 0, false),
+    ("Sound", 0, false),
+    ("boat at dawn.mp4", 1840 * MB, false),
+    ("cover.png", 6 * MB, false),
+    ("harbour film.drp", 48 * MB, false),
+    ("interview.mov", 9200 * MB, true),
+    ("letter.docx", 88 << 10, false),
+    ("notes.txt", 2 << 10, false),
+    ("plan.pdf", 3 * MB, true),
+    ("project.zip", 420 * MB, false),
+    ("sheet.xlsx", 61 << 10, false),
+    ("slides.pptx", 14 * MB, false),
+    ("tide.wav", 210 * MB, false),
+    ("tool.exe", 12 * MB, false),
+    ("waves.mp3", 9 * MB, false),
+];
+fn entry(dir: &str, name: &str, size: u64, online: bool, at: i64) -> Entry {
+    let kind = if size == 0 { "Folder".into() } else { format!("{} file", sheen_apps::text::ext_of(name).to_uppercase()) };
+    Entry { name: name.into(), path: format!("{dir}\\{name}"), dir: size == 0, size, modified: at, created: at, kind, online, ..Default::default() }
+}
+
+fn load(k: usize) -> t::Now {
+    let p = |pid, name: &str, window: &str, cpu: f32, mb: u64| t::Proc {
+        pid,
+        exe: format!("C:\\Program Files\\{name}\\{name}.exe"),
+        name: name.into(),
+        windows: if window.is_empty() { vec![] } else { vec![window.into()] },
+        cpu,
+        memory: mb * MB,
+        disk: cpu as f64 * 2e6,
+        gpu: cpu * 0.5,
+        ..Default::default()
+    };
+    let swing = |f: f32, by: f32| by * (k as f32 * f).sin();
+    t::Now {
+        procs: vec![
+            p(100, "Editor", "Harbour film", 0.21, 6200),
+            p(110, "Browser", "Tide table", 0.04, 900),
+            p(111, "Browser", "", 0.02, 420),
+            p(112, "Browser", "", 0.01, 260),
+            p(120, "Notes", "Packing list", 0.0, 88),
+            p(130, "Music", "", 0.01, 190),
+            p(140, "Backup", "", 0.08, 74),
+            p(150, "Search", "", 0.0, 130),
+        ],
+        cpu: 0.41 + swing(0.35, 0.2),
+        cores: (0..16).map(|c| 0.3 + 0.25 * ((c * 3 + k) as f32 * 0.4).sin()).collect(),
+        cpu_name: "AMD Ryzen 7 5800X 8-Core Processor".into(),
+        clock: 4.2,
+        memory: 27 * GB,
+        memory_total: 32 * GB,
+        committed: 31 * GB,
+        commit_limit: 48 * GB,
+        cached: 4 * GB,
+        gpu: vec![("3D".into(), 0.62 + swing(0.7, 0.18)), ("Copy".into(), 0.12)],
+        gpu_name: "NVIDIA GeForce RTX 3070".into(),
+        gpu_memory: 3 * GB,
+        gpu_total: 8 * GB,
+        gpu_heat: Some(58),
+        threads: 2100,
+        handles: 91_000,
+        uptime: 190_000,
+        ..Default::default()
+    }
+}

@@ -492,7 +492,8 @@ pub struct General {
     pub welcomed: bool,
     /// Ask GitHub for new versions.
     pub updates: bool,
-    /// Put them in place without asking, while nobody uses the computer.
+    /// Put them in place without asking, while nobody uses the computer. On, unless somebody turned it off: a choice that
+    /// is already written down is kept, since a file does not say whether it was made or was the default of its day.
     pub install_updates: bool,
     #[serde(default = "yes")]
     pub tips_enabled: bool,
@@ -570,6 +571,8 @@ pub struct Look {
     /// Skip opacity crossfades when Windows animations are off (default false = WCAG 2.3.3 crossfade).
     #[serde(default)]
     pub instant_reduced: bool,
+    /// Files and Task Manager blur what is behind them, all the time. Without it they lie on a still picture of the wallpaper.
+    pub live_windows: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -648,6 +651,8 @@ pub struct SearchCfg {
     pub recent: bool,
     /// Every app below the pins in Start; without it the search still finds them.
     pub all_apps: bool,
+    /// What is opened, and for which letters, moves up in the search.
+    pub learn: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -716,7 +721,7 @@ impl Default for General {
             week_starts_monday: true,
             welcomed: false,
             updates: true,
-            install_updates: false,
+            install_updates: true,
             tips_enabled: true,
             mft_search: true,
             snippets: true,
@@ -759,6 +764,7 @@ impl Default for Look {
             odometer: true,
             adaptive_motion: true,
             instant_reduced: false,
+            live_windows: false,
         }
     }
 }
@@ -799,7 +805,7 @@ impl Default for WeatherCfg {
 }
 impl Default for SearchCfg {
     fn default() -> Self {
-        Self { engine: Engine::Google, files: true, recent: true, all_apps: true }
+        Self { engine: Engine::Google, files: true, recent: true, all_apps: true, learn: true }
     }
 }
 impl Default for Alerts {
@@ -1264,7 +1270,8 @@ snap_down = "Win+Down"
 
         // Existing v1.2.1 values are preserved
         assert_eq!(c.general.name, "Ada");
-        assert!(!c.general.install_updates);
+        assert!(!c.general.install_updates, "what is written down stays");
+        assert!(Config::default().general.install_updates && Config::parse("[general]\nupdates = true").general.install_updates);
         assert_eq!(c.look.theme, Theme::Dark);
         assert!((c.look.tint - 0.22).abs() < 1e-6);
 

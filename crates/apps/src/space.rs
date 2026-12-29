@@ -361,7 +361,9 @@ fn sha256_file(path: &Path, cancel: &dyn Fn() -> bool) -> Result<Option<String>,
 /// 1. Group regular non-empty files (`size >= 1`) by exact byte length (never following symlinks).
 /// 2. Narrow same-size candidates via a 4 KB head + 4 KB tail FNV-1a fingerprint.
 /// 3. Confirm exact duplicates with streaming SHA-256.
-pub fn find_duplicates_with(root: &Path, mut progress: impl FnMut(u64, u64, &str), cancel: impl Fn() -> bool) -> Result<Vec<DupGroup>, String> {
+///
+/// Whatever `skip` says yes to is left out before anything of it is read.
+pub fn find_duplicates_with(root: &Path, mut progress: impl FnMut(u64, u64, &str), cancel: impl Fn() -> bool, skip: impl Fn(&std::fs::Metadata) -> bool) -> Result<Vec<DupGroup>, String> {
     let root_w = win_path(root);
     if !root_w.is_dir() {
         return Err(format!("Folder not found: {}", root.display()));
@@ -395,7 +397,7 @@ pub fn find_duplicates_with(root: &Path, mut progress: impl FnMut(u64, u64, &str
                     let s = path.to_string_lossy();
                     progress(scanned, 0, &s);
                 }
-                if size >= 1 {
+                if size >= 1 && !skip(&meta) {
                     by_size.entry(size).or_default().push(path);
                 }
             }
@@ -580,7 +582,9 @@ mod tests {
         fs::write(d.join("unique.bin"), &big1).unwrap();
 
         let mut progress_calls = 0usize;
-        let groups = find_duplicates_with(&d, |_, _, _| progress_calls += 1, || false).unwrap();
+        let groups = find_duplicates_with(&d, |_, _, _| progress_calls += 1, || false, |_| false).unwrap();
+        let small = find_duplicates_with(&d, |_, _, _| {}, || false, |m| m.len() > 1000).unwrap();
+        assert_eq!(small.iter().map(|g| g.size).collect::<Vec<_>>(), [17], "what is left out is left out");
         assert!(progress_calls > 0);
         assert_eq!(groups.len(), 2, "expected 2 true dup groups, got {groups:?}");
 
@@ -593,7 +597,7 @@ mod tests {
 
         // Cancellation returns Err("Cancelled").
         let cancelled = AtomicBool::new(true);
-        let res = find_duplicates_with(&d, |_, _, _| {}, || cancelled.load(Ordering::Relaxed));
+        let res = find_duplicates_with(&d, |_, _, _| {}, || cancelled.load(Ordering::Relaxed), |_| false);
         assert_eq!(res, Err("Cancelled".into()));
 
         fs::remove_dir_all(&d).unwrap();

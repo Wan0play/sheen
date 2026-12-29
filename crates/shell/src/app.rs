@@ -147,6 +147,7 @@ pub struct Unsaved {
     pub screen: bool,
     pub snippets: bool,
     pub notify_history: bool,
+    pub habits: bool,
 }
 
 /// Something is being started. Until its window comes, the keyboard stays where it was, and that may be
@@ -359,6 +360,7 @@ impl App {
         st.snippets = SnippetStore::load(&file("snippets.json"));
         st.notify_history = NotifyHistory::load(&file("notify_history.json"));
         st.notify_history.prune(util::now());
+        st.habits = store::load(&file("habits.json"));
         st.process_rules = RuleStore::load(&file("process_rules.json"));
         st.hud_open = st.cfg.hud.enabled;
         st.focus_dim_active = st.cfg.general.focus_dim;
@@ -3497,6 +3499,9 @@ impl App {
         }
         if u.snippets {
             ok &= st.snippets.save(&file("snippets.json")).is_ok();
+        }
+        if u.habits {
+            ok &= store::save(&file("habits.json"), &st.habits).is_ok();
         }
         if u.notify_history {
             ok &= st.notify_history.save(&file("notify_history.json")).is_ok();

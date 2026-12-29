@@ -244,7 +244,6 @@ impl Ink {
         Ok(())
     }
     /// Draw into a picture instead; `read` whether it is wanted back.
-    #[cfg(feature = "check")]
     pub fn shoot(&mut self, w: u32, h: u32, scale: f32, read: bool, f: impl FnOnce(&mut Ink)) -> Result<sheen_platform::image::Pixels> {
         self.scale = scale;
         self.frame += 1;

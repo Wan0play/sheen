@@ -289,6 +289,16 @@ pub fn preview(path: &str, px: i32) -> Option<Pixels> {
         p
     }
 }
+/// Only what Windows has made already, so that nothing is read from the file.
+pub fn preview_at_hand(path: &str, px: i32) -> Option<Pixels> {
+    unsafe {
+        let f: IShellItemImageFactory = item(path).ok()?.cast().ok()?;
+        let b = f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_RESIZETOFIT | SIIGBF_INCACHEONLY | SIIGBF_THUMBNAILONLY).ok()?;
+        let p = image::from_hbitmap(b);
+        let _ = DeleteObject(b.into());
+        p
+    }
+}
 /// Open a picture where it can be drawn on: in the Snipping Tool, or in whatever edits pictures here.
 pub fn draw_on(path: &str) -> bool {
     unsafe {

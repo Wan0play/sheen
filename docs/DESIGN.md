@@ -56,6 +56,9 @@ island has the picture of the wallpaper in its place (`Glass::calm`) as long as 
 (`wins::behind`). The live brush is taken off then, because only that saves anything. What opens from the bar stays live. When Windows does not
 fill the screen with the wallpaper, the picture would differ from it, so there is none and everything stays live.
 
+Files and Task Manager cover far more of the screen than the bar, so live glass costs most there. They lie on the still picture of the wallpaper
+(`Host::place` keeps it in line with the desktop), and *See through Files and Task Manager* brings the live one back.
+
 The live backdrop shows what is behind the *window*, never the glass below in the same window. So a menu, which opens over panels, has a second
 blur between backdrop and tint that takes care of those (`Glass::over`).
 
@@ -258,7 +261,7 @@ process means nothing. An app counts as gone when its entry is, and only then do
 `shell/update.rs` does it, `core/release.rs` reads what GitHub says. Sheen looks 40 seconds after it starts and every two hours, and tells about each
 version once.
 
-With "Install them by itself" on, which it is only once somebody turns it on, the new version goes in at a quiet moment: nobody has touched the PC
+With "Install updates by itself" on, as it is unless somebody turned it off, the new version goes in at a quiet moment: nobody has touched the PC
 for a minute, no panel is open, no game or full screen app runs and no timer counts. Until then it tries again every 20 seconds.
 Opening a panel while it downloads or checks calls it off, up to the moment the files change names. A version that did not
 start is remembered as `skip` in `update.json` and is not tried again; the next number is.
@@ -289,6 +292,8 @@ In `%LOCALAPPDATA%\Sheen` (or the folder in `SHEEN_HOME`):
 |---|---|
 | `config.toml` | settings; a wrong value falls back alone, an unreadable file is kept as `config.broken.toml` |
 | `todos.json`, `events.json`, `stash.json`, `screen.json` | your data |
+| `habits.json` | what you open from Start, and the letters you type for it |
+| `files.json`, `tabs.json` | how Files looks, and the tabs it was closed with |
 | `stash` | the pictures that were copied |
 | `taskbar.txt` | there only while the taskbar is hidden |
 | `timer.json` | there only during an update: the timer that was running |
@@ -302,7 +307,8 @@ Every file is written next to the old one and then swapped in, so a power cut le
 
 - `sheen --try` starts beside the taskbar and takes no keys.
 - `sheen --render <view> out.png [light] [pl] [scale=1.5] [wall=picture.jpg]` paints one view with made-up data and no window: `bar`, `home`,
-  `month`, `notes`, `start`, `search`, `clips`, `clips-pictures`, `shot`, `quick`, `wifi`, `sound`, `weather`, `switcher`, `settings-look`, `widget-ai`, `pill-timer`, `update`, `updating`…
+  `month`, `notes`, `start`, `search`, `clips`, `clips-pictures`, `shot`, `quick`, `wifi`, `sound`, `weather`, `switcher`, `settings-look`, `widget-ai`, `pill-timer`, `update`, `updating`, `files`, `tasks`…
+- `sheen --render every <folder>` paints them all, dark, light and in Polish. That is what the picture check on GitHub compares.
 - `sheen --render layers <folder> <view>…` takes views apart: the content without the glass, icons on their own, and `layers.json` with where it all goes.
   Views can have a value there, such as `pill-volume:0.4` or `search:timer 10`.
 - `SHEEN_HOME` is the data folder. Two copies with different folders can run at once.

@@ -293,6 +293,7 @@ pub enum Act {
     BarResetLayout,
     // E2: Settings search & reset
     ResetSettingsPage(Page),
+    ForgetHabits,
     JumpSetting(Page, String),
     // E3: Look presets
     ApplyLookPreset(usize),
@@ -442,6 +443,8 @@ pub struct Hit {
     /// Further things to do: glyph, name, action.
     pub more: Vec<(char, &'static str, Act)>,
     pub score: i32,
+    /// What it is remembered by when it is picked; empty for answers, and for what must not move up by itself.
+    pub habit: String,
 }
 
 #[derive(Clone, Debug)]
@@ -675,6 +678,7 @@ pub struct State {
 
     // V2.0 Stage 2–3 state contracts
     pub snippets: sheen_core::snippets::SnippetStore,
+    pub habits: sheen_core::habits::Habits,
     pub ext_manifests: Vec<sheen_core::extensions::ExtensionManifest>,
     pub ext_widgets: Vec<sheen_core::extensions::ExtWidget>,
     pub ext_results: Vec<sheen_core::extensions::ExtItem>,
@@ -812,6 +816,7 @@ impl State {
             ai_status: AiStatus::default(),
             active_tip: None,
             snippets: Default::default(),
+            habits: Default::default(),
             ext_manifests: vec![],
             ext_widgets: vec![],
             ext_results: vec![],

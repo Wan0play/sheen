@@ -25,8 +25,10 @@ pub struct Entry {
     pub kind: String,
     /// Where it was before it was deleted.
     pub from: String,
+    /// Only the name is here; the content would have to be fetched first.
+    pub online: bool,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Place {
     Home,
     Pc,
@@ -338,6 +340,9 @@ pub enum Ask {
     OpenTasksLock(String),
     EndLocker(u32),
     Save(String),
+    Tabs(String),
+    /// Bring a file here that is stored online.
+    Fetch(String),
     ClearClip,
     /// For the program that asked for files. The window closes then.
     Answer(Answer),
@@ -435,7 +440,11 @@ pub enum Msg {
     Duplicates {
         dir: String,
         groups: Vec<space::DupGroup>,
+        /// Files that were left out because they are stored online.
+        online: u64,
     },
+    /// A file that was stored online is on this PC now, or could not be fetched.
+    Fetched(String, Result<(), String>),
     Checksums {
         path: String,
         sha256: String,
@@ -503,7 +512,28 @@ pub struct Kept {
     /// Persistent file color tags.
     #[serde(default)]
     pub tags: tags::TagStore,
+    /// Files opens with the tabs it was closed with.
+    pub reopen: bool,
 }
+/// The tabs of a window, kept in a file of their own: `Kept` is written by every window, and they would take turns.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tabs {
+    pub places: Vec<Place>,
+    pub on: usize,
+}
+/// Whether the tabs of this window are the ones to come back to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Session {
+    /// There is another window already, or this one chooses files for a program.
+    #[default]
+    No,
+    /// Opened for one folder, by a link or a program. That alone must not push aside what was open before.
+    Several,
+    Yes,
+}
+const MAX_TABS: usize = 40;
+const MAX_CLOSED: usize = 20;
 impl Default for Kept {
     fn default() -> Self {
         Kept {
@@ -517,6 +547,7 @@ impl Default for Kept {
             side: 212.0,
             asked: String::new(),
             tags: tags::TagStore::default(),
+            reopen: true,
         }
     }
 }
@@ -571,6 +602,8 @@ enum Do {
     Go(Place),
     TabOf(Place),
     CloseTab(usize),
+    Reopen,
+    KeepTabs,
     CloseOthers(usize),
 }
 
@@ -707,6 +740,7 @@ struct DupModal {
     dir: String,
     scanning: bool,
     groups: Vec<space::DupGroup>,
+    online: u64,
     checked: HashSet<String>,
     born: f64,
     scroll: Scroll,
@@ -719,6 +753,13 @@ pub struct Files {
     active_pane: u8,
     ids: u64,
     pub kept: Kept,
+    /// Files that are on their way from where they are stored.
+    fetching: HashSet<String>,
+    session: Session,
+    /// The tabs as they were written down last.
+    told: Tabs,
+    /// Closed tabs with the place they had, the last one at the end.
+    closed: Vec<(usize, Tab)>,
     spots: Vec<Spot>,
     drives: Vec<Drive>,
     recent: Vec<Entry>,
@@ -941,6 +982,10 @@ impl Files {
             now: 0,
             scale: 1.0,
             asks: vec![Ask::Sides],
+            fetching: HashSet::new(),
+            session: Session::No,
+            told: Tabs::default(),
+            closed: vec![],
             wish,
             save_name: initial_save_name,
         };
@@ -1054,6 +1099,7 @@ impl Files {
         self.tabs.get(self.on).map_or("Files".into(), |t| t.place.name())
     }
     pub fn asks(&mut self) -> Vec<Ask> {
+        self.tell_tabs();
         std::mem::take(&mut self.asks)
     }
     pub fn typing(&self) -> bool {
@@ -1191,12 +1237,63 @@ impl Files {
         self.on = at;
         self.arrive();
     }
+    /// Closed, but not forgotten yet.
+    fn put_by(&mut self, n: usize, mut t: Tab) {
+        (t.all, t.shown) = (vec![], vec![]);
+        t.chosen.clear();
+        self.closed.push((n, t));
+        if self.closed.len() > MAX_CLOSED {
+            self.closed.remove(0);
+        }
+    }
+    /// The tab that was closed last comes back to where it was, with the way that led to it.
+    fn reopen_tab(&mut self, now: f64) {
+        let Some((n, was)) = self.closed.pop() else { return };
+        self.active_pane = 0;
+        let mut t = self.make_tab(was.place, now);
+        (t.back, t.forward) = (was.back, was.forward);
+        let n = n.min(self.tabs.len());
+        self.tabs.insert(n, t);
+        self.on = n;
+        self.arrive();
+    }
+    /// The tabs of last time, instead of the one this window was made with. Only the one in front is read; the others are when
+    /// somebody looks at them.
+    pub fn resume(mut self, text: &str, session: Session, now: f64) -> Files {
+        self.session = session;
+        let Ok(Tabs { mut places, on }) = serde_json::from_str::<Tabs>(text) else { return self };
+        places.truncate(MAX_TABS);
+        if session != Session::Yes || !self.kept.reopen || self.wish.is_some() || places.is_empty() {
+            return self;
+        }
+        self.tabs.clear();
+        for p in places {
+            let t = self.make_tab(p, now);
+            self.tabs.push(t);
+        }
+        self.on = on.min(self.tabs.len() - 1);
+        self.arrive();
+        self
+    }
+    fn tell_tabs(&mut self) {
+        let mine = match self.session {
+            Session::Yes => true,
+            Session::Several => self.tabs.len() > 1 || !self.told.places.is_empty(),
+            Session::No => false,
+        };
+        if !mine || self.on == self.told.on && self.tabs.iter().map(|t| &t.place).eq(&self.told.places) {
+            return;
+        }
+        self.told = Tabs { places: self.tabs.iter().map(|t| t.place.clone()).collect(), on: self.on };
+        self.asks.push(Ask::Tabs(serde_json::to_string(&self.told).unwrap_or_default()));
+    }
     fn close_tab(&mut self, n: usize, ui_cmds: &mut Vec<Cmd>) {
         if self.tabs.len() == 1 {
             ui_cmds.push(Cmd::Close);
             return;
         }
-        self.tabs.remove(n);
+        let t = self.tabs.remove(n);
+        self.put_by(n, t);
         if self.on > n || self.on >= self.tabs.len() {
             self.on -= 1;
         }
@@ -1663,7 +1760,23 @@ impl Files {
                 self.git_info_use.push_back(key.clone());
                 self.git_info.insert(key, info);
             }
-            Msg::Duplicates { dir, groups } => {
+            Msg::Fetched(path, r) => {
+                self.fetching.remove(&path);
+                match r {
+                    Ok(()) => {
+                        for t in self.tabs.iter_mut().chain(&mut self.right) {
+                            t.all.iter_mut().filter(|e| e.path == path).for_each(|e| e.online = false);
+                        }
+                        self.pics.retain(|k, _| k.of != path);
+                        self.pic_use.retain(|k| k.of != path);
+                        if self.glance.as_ref().is_some_and(|(g, _)| matches!(g, GlanceTarget::Single(p) if *p == path)) {
+                            self.look_at(&path, now - 1.0);
+                        }
+                    }
+                    Err(e) => self.say = Some((e, now, false)),
+                }
+            }
+            Msg::Duplicates { dir, groups, online } => {
                 let mut checked = HashSet::new();
                 for g in &groups {
                     for p in g.paths.iter().skip(1) {
@@ -1671,7 +1784,7 @@ impl Files {
                     }
                 }
                 let born = self.dup_modal.as_ref().map_or(now, |m| m.born);
-                self.dup_modal = Some(DupModal { dir, scanning: false, groups, checked, born, scroll: Scroll::default() });
+                self.dup_modal = Some(DupModal { dir, scanning: false, groups, online, checked, born, scroll: Scroll::default() });
             }
             Msg::Checksums { path, sha256, sha512 } => {
                 self.checksum_pending.remove(&path);
@@ -2084,7 +2197,7 @@ impl Files {
             }
             Do::FindDuplicates => {
                 if let Some(d) = dir {
-                    self.dup_modal = Some(DupModal { dir: d.clone(), scanning: true, groups: vec![], checked: HashSet::new(), born: now, scroll: Scroll::default() });
+                    self.dup_modal = Some(DupModal { dir: d.clone(), scanning: true, groups: vec![], online: 0, checked: HashSet::new(), born: now, scroll: Scroll::default() });
                     self.asks.push(Ask::FindDuplicates(d));
                 }
             }
@@ -2140,8 +2253,16 @@ impl Files {
                 self.asks.push(Ask::Lockers(path));
             }
             Do::CloseTab(n) => self.close_tab(n, &mut ui.out.cmds),
+            Do::Reopen => self.reopen_tab(now),
+            Do::KeepTabs => {
+                self.kept.reopen ^= true;
+                self.save();
+            }
             Do::CloseOthers(n) => {
                 let t = self.tabs.remove(n);
+                for (k, other) in std::mem::take(&mut self.tabs).into_iter().enumerate() {
+                    self.put_by(k, other);
+                }
                 self.tabs = vec![t];
                 self.on = 0;
                 self.active_pane = 0;
@@ -2668,6 +2789,11 @@ impl Files {
             let (ctrl, shift, alt) = (i.ctrl && !i.alt, i.shift, i.alt && !i.ctrl);
             // These work wherever the keyboard is.
             match k {
+                Key::Char('T') if ctrl && shift => {
+                    self.reopen_tab(now);
+                    ui.m.focus = None;
+                    continue;
+                }
                 Key::Char('T') if ctrl => {
                     self.add_tab(Place::Home, now);
                     ui.m.focus = None;
@@ -2777,7 +2903,10 @@ impl Files {
                 // In the middle of a name it is a letter like any other.
                 Key::Space if !i.ctrl && !i.alt && (self.typed.0.is_empty() || now - self.typed.1 > 0.9) => {
                     let chosen: Vec<Entry> = self.t().chosen().into_iter().cloned().collect();
-                    if chosen.len() == 2 && !chosen[0].dir && !chosen[1].dir {
+                    let both = chosen.len() == 2 && !chosen[0].dir && !chosen[1].dir;
+                    if both && chosen.iter().any(|e| e.online) {
+                        self.say = Some(("One of them is stored online. Download it first to compare them".into(), now, false));
+                    } else if both {
                         self.look_at_diff(&chosen[0].path, &chosen[1].path, now);
                     } else if let Some(e) =
                         self.t().at.and_then(|n| self.t().entry(n)).filter(|e| self.t().chosen.contains(&e.path)).map(|e| e.path.clone()).or_else(|| chosen.first().map(|e| e.path.clone()))
@@ -2883,9 +3012,30 @@ impl Files {
         t.scroll.jump(0.0);
         self.refresh();
     }
+    fn is_online(&self, path: &str) -> bool {
+        self.t().all.iter().any(|e| e.online && e.path == path)
+    }
+    fn fetch(&mut self, path: &str) {
+        if self.fetching.insert(path.to_string()) {
+            self.asks.push(Ask::Fetch(path.to_string()));
+        }
+    }
+    /// The button that brings a file here, with how much that is.
+    fn draw_fetch(&mut self, ui: &mut Ui, key: &str, r: Rect, e: &Entry) {
+        if self.fetching.contains(&e.path) {
+            ui.say_mid("Downloading…", r, 12.5, 400, ui.p.dim);
+        } else if ui.button(key, r, &format!("Download {}", bytes(e.size)), false, true) {
+            self.fetch(&e.path);
+        }
+    }
     fn look_at(&mut self, path: &str, now: f64) {
         self.glance = Some((GlanceTarget::Single(path.into()), now));
         self.glance_scroll = Scroll::default();
+        // Looking at it would fetch all of it, so that is left to a button.
+        if self.is_online(path) {
+            self.pdf_glance = None;
+            return;
+        }
         let ext = ext_of(name_of(path));
         if ext == "pdf" {
             self.pdf_glance = Some(PdfGlance { path: path.into(), page: 0, total: 0, picture: None, loading: true });
@@ -2970,6 +3120,8 @@ impl Files {
                     Item::new(g::COPY, "The same again", Do::TabOf(p)),
                     Item::new(g::CLOSE, "Close", Do::CloseTab(k)).keys("Ctrl+W").apart(),
                     Item::new(g::CLOSE, "Close the others", Do::CloseOthers(k)).when(n > 1),
+                    Item::new(g::UNDO, "Reopen closed tab", Do::Reopen).keys("Ctrl+Shift+T").when(!self.closed.is_empty()).apart(),
+                    Item::new(if self.kept.reopen { g::CHECK } else { ' ' }, "Open with these tabs next time", Do::KeepTabs),
                 ];
                 self.menu = Some((Menu::new(ui.i.mouse, m, ui.i.now), "tab".into()));
             }
@@ -3902,6 +4054,9 @@ impl Files {
                     if git_state.is_some() {
                         badges_w += 18.0;
                     }
+                    if e.online {
+                        badges_w += 20.0;
+                    }
                     if badges_w > 0.0 && a.w > badges_w + 32.0 {
                         let name_w = ui.width(&e.name, 13.0, 400);
                         let badge_x = (a.x + name_w + 8.0).min(a.right() - badges_w);
@@ -3922,6 +4077,10 @@ impl Files {
                                 tags::GitState::Clean => ("", ui.p.faint),
                             };
                             ui.say_mid(sym, rect(bx, a.y, 14.0, a.h), 10.5, 700, col);
+                            bx += 18.0;
+                        }
+                        if e.online {
+                            ui.c.icon(g::CLOUD, rect(bx, a.y, 16.0, a.h), 12.0, dim);
                         }
                     } else {
                         ui.say(&e.name, a, 13.0, 400, text);
@@ -3962,7 +4121,12 @@ impl Files {
                     ui.say(&e.name, top, 13.0, 500, text);
                 }
                 let sub = if e.dir { when(e.modified, self.now) } else { format!("{} · {}", bytes(e.size), e.kind) };
-                ui.say(&sub, rect(a.x, a.y + 24.0, a.w, 18.0), 11.5, 400, dim);
+                let mut under = rect(a.x, a.y + 24.0, a.w, 18.0);
+                if e.online {
+                    ui.c.icon(g::CLOUD, under.cut_left(15.0), 11.0, dim);
+                    under.cut_left(4.0);
+                }
+                ui.say(&sub, under, 11.5, 400, dim);
             }
             Look::Icons => {
                 let pic = rect(b.cx() - v.icon / 2.0, b.y + 6.0, v.icon, v.icon);
@@ -3977,6 +4141,11 @@ impl Files {
                         ui.c.circle(tx, b.y + 10.0, 3.2, *col);
                         tx += 9.0;
                     }
+                }
+                if e.online {
+                    let at = rect(pic.right() - 20.0, pic.bottom() - 20.0, 20.0, 20.0);
+                    ui.c.fill(at, 10.0, ui.p.solid.alpha(0.86));
+                    ui.c.icon(g::CLOUD, at, 11.0, ui.p.dim);
                 }
                 let name = rect(b.x + 5.0, pic.bottom() + 7.0, b.w - 10.0, 34.0);
                 if naming {
@@ -4420,7 +4589,12 @@ impl Files {
                     }
                     a.cut_top(6.0);
                 }
-                if !e.dir && pack::parse_entry_path(&e.path).is_none() && a.h >= 72.0 {
+                if e.online && a.h >= 60.0 {
+                    ui.say("Stored online", a.cut_top(17.0), 11.5, 500, ui.p.faint);
+                    a.cut_top(4.0);
+                    let b = a.cut_top(30.0);
+                    self.draw_fetch(ui, "pane_fetch", rect(b.x, b.y, b.w.min(190.0), b.h), e);
+                } else if !e.dir && pack::parse_entry_path(&e.path).is_none() && a.h >= 72.0 {
                     a.cut_top(6.0);
                     self.draw_checksums_block(ui, a, &e.path);
                 }
@@ -4836,10 +5010,16 @@ impl Files {
                     self.pdf_glance = None;
                 }
                 a.cut_top(8.0);
-                let checksum_bar = if !e.dir && pack::parse_entry_path(&path).is_none() && a.h > 220.0 { Some(a.cut_bottom(76.0)) } else { None };
+                let checksum_bar = if !e.dir && !e.online && pack::parse_entry_path(&path).is_none() && a.h > 220.0 { Some(a.cut_bottom(76.0)) } else { None };
                 a.cut_bottom(6.0);
                 let ext = ext_of(&e.name);
-                if is_pdf {
+                if e.online {
+                    self.draw_sign(ui, &e, a.center(120.0, 120.0).offset(0.0, -60.0), 1.0);
+                    let line = a.center(a.w, 22.0).offset(0.0, 28.0);
+                    ui.say_mid("Stored online. It takes no room on this PC until you open it", line, 13.0, 400, ui.p.dim);
+                    let b = a.center(190.0, 34.0).offset(0.0, 66.0);
+                    self.draw_fetch(ui, "gl_fetch", b, &e);
+                } else if is_pdf {
                     self.draw_glance_pdf(ui, a, &e);
                 } else if let Some(s) = self.texts.get(&path).cloned().flatten() {
                     if ext == "csv" {
@@ -5560,6 +5740,7 @@ impl Files {
         } else {
             format!("{} duplicate groups · {} selected to recycle ({})", modal.groups.len(), selected_count, bytes(selected_bytes))
         };
+        let sub = if modal.online > 0 { format!("{sub} · {} stored online left out", modal.online) } else { sub };
         ui.say(&sub, a.cut_top(20.0), 12.0, 400, ui.p.dim);
         a.cut_top(10.0);
         let mut foot = a.cut_bottom(36.0);

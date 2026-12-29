@@ -22,6 +22,8 @@ cargo test --workspace
 ```
 
 - Logic belongs in `core` or `apps`, with a test. A bug that can be tested gets a test that failed before the fix.
+- [The picture check](.github/workflows/pictures.yml) draws every panel and window before and after your change. Look at each one it lists: all of them
+  should be meant.
 - A change to a view comes with a picture: `sheen --render home out.png`, dark and light, and once with `pl`, since Polish texts are longer.
 - Nothing may run while nothing happens. After a change to timers or animations, look at the processor time of an idle copy.
 - Anything near the taskbar must survive `taskkill /F` at any moment.
@@ -38,7 +40,7 @@ cargo test --workspace
 3. Push to `main`.
 
 [The workflow](.github/workflows/release.yml) sees that this version has no release yet, compares the numbers, tests, builds and publishes. A push that
-doesn't change the version publishes nothing. Every copy of Sheen finds the new version within two hours and says so. Copies with *Install them by itself*
+doesn't change the version publishes nothing. Every copy of Sheen finds the new version within two hours and says so. Copies with *Install updates by itself*
 on put it in place once their PC is idle, so try the build before you push. To take a release back, delete it on GitHub and publish a higher number: nobody goes back to a lower one.
 
 ## Reporting a problem

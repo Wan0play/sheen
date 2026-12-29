@@ -1445,7 +1445,7 @@ fn treemap_storage_lens_and_duplicate_finder_recycle_bin_delete() {
     assert!(r.f.dup_modal.as_ref().is_some_and(|m| m.scanning));
 
     let grp = space::DupGroup { size: 4096, hash: "deadbeef12345678".into(), paths: vec!["E:\\a\\sub\\copy1.bin".into(), "E:\\a\\sub\\copy2.bin".into(), "E:\\a\\sub\\copy3.bin".into()] };
-    r.f.hear(Msg::Duplicates { dir: "E:\\a\\sub".into(), groups: vec![grp] }, r.i.now);
+    r.f.hear(Msg::Duplicates { dir: "E:\\a\\sub".into(), groups: vec![grp], online: 0 }, r.i.now);
     let modal = r.f.dup_modal.as_ref().expect("dup modal open");
     assert!(!modal.scanning);
     assert!(!modal.checked.contains("E:\\a\\sub\\copy1.bin"), "newest/first copy must stay unchecked (kept) by default");
@@ -1848,4 +1848,85 @@ fn altgr_characters_do_not_trigger_ctrl_or_alt_shortcuts_in_save_as_or_file_list
     normal.i.alt = false;
     assert_eq!(normal.f.tabs.len(), 2, "AltGr+W must not close the tab");
     assert!(!normal.out.cmds.contains(&Cmd::Close));
+}
+
+#[test]
+fn tabs_come_back() {
+    let dir = |p: &str| Place::Folder(p.into());
+    let told = |f: &mut Files| f.asks().into_iter().filter_map(|a| if let Ask::Tabs(t) = a { Some(t) } else { None }).next_back();
+    let places = |f: &Files| f.tabs.iter().map(|t| t.place.clone()).collect::<Vec<_>>();
+    let mut f = Files::new("", Place::Home, None).resume("", Session::Yes, 0.0);
+    f.add_tab(dir("E:\\a"), 0.0);
+    f.add_tab(Place::Smart(tags::SmartQuery::Images), 0.0);
+    f.add_tab(dir("E:\\b"), 0.0);
+    f.on = 1;
+    let text = told(&mut f).unwrap();
+    assert_eq!(told(&mut f), None, "nothing new, nothing written");
+    let mut g = Files::new("", Place::Home, None).resume(&text, Session::Yes, 0.0);
+    assert_eq!((places(&g), g.on), (places(&f), 1));
+    let lists = g.asks().iter().filter(|a| matches!(a, Ask::List { .. })).count();
+    assert_eq!(lists, 1, "only the tab in front is read");
+    // A second window, one that was opened for a folder, and one of somebody who does not want this.
+    for (keep, session) in [("", Session::No), ("", Session::Several), ("{\"reopen\":false}", Session::Yes)] {
+        assert_eq!(places(&Files::new(keep, dir("E:\\c"), None).resume(&text, session, 0.0)), [dir("E:\\c")]);
+    }
+    let mut h = Files::new("", dir("E:\\c"), None).resume(&text, Session::Several, 0.0);
+    assert_eq!(told(&mut h), None, "one folder does not push aside what was open");
+    h.add_tab(Place::Pc, 0.0);
+    assert!(told(&mut h).is_some());
+    for bad in ["", "{", "{\"places\":[\"Nowhere\"]}", "{\"places\":[],\"on\":9}"] {
+        assert_eq!(places(&Files::new("", Place::Home, None).resume(bad, Session::Yes, 0.0)), [Place::Home]);
+    }
+}
+#[test]
+fn a_closed_tab_is_brought_back() {
+    let mut r = Rig::new();
+    r.f.add_tab(Place::Folder("E:\\b".into()), 1.0);
+    r.list(&[("x.txt", false, 1)]);
+    r.f.add_tab(Place::Pc, 1.0);
+    r.f.on = 1;
+    r.ctrl(Key::Char('W'));
+    assert_eq!(r.f.tabs.len(), 2);
+    r.i.shift = true;
+    r.ctrl(Key::Char('T'));
+    r.i.shift = false;
+    assert_eq!((r.f.tabs.len(), r.f.on), (3, 1));
+    assert_eq!(r.f.tabs[1].place, Place::Folder("E:\\b".into()));
+    r.list(&[("x.txt", false, 1)]);
+    r.i.shift = true;
+    r.ctrl(Key::Char('T'));
+    assert_eq!(r.f.tabs.len(), 3, "there is nothing else to bring back");
+}
+
+#[test]
+fn what_is_stored_online_is_only_fetched_on_request() {
+    for (a, online) in [(0x20, false), (0x40_0000, true), (0x4_0020, true), (0x1020, true), (0x410, false), (0x8_0020, false)] {
+        assert_eq!(raw::online(a), online, "{a:#x}");
+    }
+    let mut r = Rig::new();
+    let far = "E:\\a\\b2.txt";
+    for e in &mut r.f.tabs[0].all {
+        e.online = e.path == far;
+    }
+    r.f.asks();
+    r.f.look_at(far, r.i.now);
+    r.frame();
+    let asks = r.f.asks();
+    assert!(!asks.iter().any(|a| matches!(a, Ask::Glance(_) | Ask::PdfPage { .. } | Ask::Fetch(_))), "{asks:?}");
+    // Pressed twice, fetched once; then it is looked at like any other.
+    r.f.fetch(far);
+    r.f.fetch(far);
+    assert_eq!(r.f.asks().iter().filter(|a| matches!(a, Ask::Fetch(_))).count(), 1);
+    r.f.hear(Msg::Fetched(far.into(), Ok(())), r.i.now);
+    assert!(r.f.asks().contains(&Ask::Glance(far.into())));
+    r.f.hear(Msg::Fetched(far.into(), Err("no net".into())), r.i.now);
+    r.frame();
+    // Two files are compared only when both are here.
+    r.f.glance = None;
+    r.f.tabs[0].all.iter_mut().for_each(|e| e.online = e.path == far);
+    r.f.tabs[0].chosen = [far.to_string(), "E:\\a\\b10.txt".to_string()].into();
+    r.f.asks();
+    r.i.now += 2.0;
+    r.key(Key::Space);
+    assert!(r.f.glance.is_none() && !r.f.asks().iter().any(|a| matches!(a, Ask::Diff(..))));
 }

@@ -2,6 +2,7 @@
 //! the bar can be started again without closing them.
 #[cfg(feature = "check")]
 pub mod check;
+pub mod demo;
 pub(crate) mod disk;
 pub mod files;
 mod hand;

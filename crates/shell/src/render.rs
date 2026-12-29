@@ -59,23 +59,116 @@ pub fn run(args: &[String]) -> Result<()> {
             };
             return layers(&gfx, staged, icons, &dir, &names, scale);
         }
+        let out = args.get(1).cloned().unwrap_or("out.png".into());
+        if name == "every" {
+            return every(&gfx, std::path::Path::new(&out), scale);
+        }
+        if crate::apps::demo::known(name) {
+            match crate::apps::demo::picture(&gfx, &st.pal, name, st.now, scale)? {
+                Some(p) => return os::image::save_png(std::path::Path::new(&out), &p),
+                None => {
+                    eprintln!("unknown view: {name}");
+                    std::process::exit(2);
+                }
+            }
+        }
         let Some(list) = pick(&mut st, name) else {
             eprintln!("unknown view: {name}");
             std::process::exit(2);
         };
-        let out = args.get(1).cloned().unwrap_or("out.png".into());
-        // The first pass finds out which pictures are needed.
-        for _ in 0..2 {
-            let (w, h, px) = paint(&gfx, &st, &list, scale)?;
-            let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
-            for k in wanted {
-                let i = crate::icons::load(&k).map(|p| Bitmap::new(p.w, p.h, p.bgra));
-                st.icons.borrow_mut().insert(k, i);
-            }
-            os::image::save_png(std::path::Path::new(&out), &Pixels { w, h, bgra: px })?;
-        }
-        Ok(())
+        save(&gfx, &st, &list, scale, std::path::Path::new(&out))
     }
+}
+/// What the picture check on GitHub looks at (`.github/workflows/pictures.yml`): every panel, and the windows.
+const VIEWS: &[&str] = &[
+    "bar",
+    "home",
+    "month",
+    "notes",
+    "start",
+    "search",
+    "code",
+    "update",
+    "updated",
+    "stuck",
+    "clips",
+    "clips-search",
+    "clips-empty",
+    "newer",
+    "switcher",
+    "windows",
+    "media-preview",
+    "quick",
+    "wifi",
+    "bluetooth",
+    "mixer",
+    "sound",
+    "power",
+    "weather",
+    "menu",
+    "menu-start",
+    "menu-uninstall",
+    "tip",
+    "welcome0",
+    "welcome1",
+    "welcome2",
+    "about",
+    "settings-general",
+    "settings-look",
+    "settings-bar",
+    "settings-home",
+    "settings-search",
+    "settings-alerts",
+    "settings-keys",
+    "settings-ai",
+    "settings-feeds",
+    "settings-privacy",
+    "widget-ai",
+    "widget-cpu",
+    "widget-memory",
+    "widget-disk",
+    "pill-music",
+    "pill-toast",
+    "pill-agent",
+    "pill-volume",
+    "files",
+    "files-icons",
+    "files-look",
+    "files-online",
+    "tasks",
+    "tasks-speed",
+];
+/// All of them into a folder: dark, light, and the panels in Polish too, since its texts are longer.
+fn every(gfx: &Rc<Gfx>, dir: &std::path::Path, scale: f32) -> Result<()> {
+    let _ = std::fs::create_dir_all(dir);
+    for (kind, dark, polish) in [("dark", true, false), ("light", false, false), ("pl", true, true)] {
+        sheen_core::i18n::set_polish(polish);
+        for name in VIEWS {
+            let at = dir.join(format!("{name}.{kind}.png"));
+            let mut st = demo(dark, None, None);
+            if crate::apps::demo::known(name) {
+                if let (false, Some(p)) = (polish, crate::apps::demo::picture(gfx, &st.pal, name, st.now, scale)?) {
+                    os::image::save_png(&at, &p)?;
+                }
+            } else if let Some(list) = pick(&mut st, name) {
+                save(gfx, &st, &list, scale, &at)?;
+            }
+        }
+    }
+    Ok(())
+}
+fn save(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, out: &std::path::Path) -> Result<()> {
+    // The first pass finds out which pictures are needed.
+    for _ in 0..2 {
+        let (w, h, px) = paint(gfx, st, list, scale)?;
+        let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
+        for k in wanted {
+            let i = crate::icons::load(&k).map(|p| Bitmap::new(p.w, p.h, p.bgra));
+            st.icons.borrow_mut().insert(k, i);
+        }
+        os::image::save_png(out, &Pixels { w, h, bgra: px })?;
+    }
+    Ok(())
 }
 
 fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
