@@ -127,6 +127,8 @@ pub struct Input {
     pub ime_commit: Option<String>,
     pub ctrl_z: bool,
     pub ctrl_y: bool,
+    /// Windows, or the settings, say that nothing should move.
+    pub still: bool,
 }
 impl Input {
     /// What happened once must not happen again in the next frame.
@@ -259,6 +261,10 @@ impl<'a> Ui<'a> {
     pub fn go(&mut self, id: u64, to: f32, speed: f32) -> f32 {
         let now = self.i.now;
         let e = self.m.moving.entry(id).or_insert((to, now));
+        if self.i.still {
+            *e = (to, now);
+            return to;
+        }
         let dt = (now - e.1).clamp(0.0, 0.05) as f32;
         e.0 += (to - e.0) * (1.0 - (-dt * speed).exp());
         e.1 = now;
@@ -274,7 +280,7 @@ impl<'a> Ui<'a> {
     }
     /// 0 to 1 in `secs` since `from`, eased.
     pub fn since(&mut self, from: f64, secs: f64) -> f32 {
-        let t = ((self.i.now - from) / secs) as f32;
+        let t = if self.i.still { 1.0 } else { ((self.i.now - from) / secs) as f32 };
         if t < 1.0 {
             self.out.moving = true;
         }

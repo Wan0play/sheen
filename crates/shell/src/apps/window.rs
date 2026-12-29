@@ -199,6 +199,8 @@ struct Host {
     last: f64,
     moving: bool,
     closing: bool,
+    /// Windows has its animations off, so nothing glides here either.
+    still: bool,
     at: Option<f64>,
     title: String,
 }
@@ -331,6 +333,7 @@ impl Host {
             last: 0.0,
             moving: true,
             closing: false,
+            still: false,
             at: None,
             title: String::new(),
         };
@@ -345,6 +348,7 @@ impl Host {
     }
     fn restyle(&mut self) -> Result<()> {
         self.pal = read_look(&self.cfg, self.accent);
+        self.still = !util::system_look().animations;
         let c = self.gfx.compositor.clone();
         self.base.SetBrush(&c.CreateColorBrushWithColor(ui_color(self.pal.solid.alpha(1.0)))?)?;
         let tint = c.CreateLinearGradientBrush()?;
@@ -486,7 +490,7 @@ impl Host {
         // Avoid a large first-frame jump in `Scroll::run` when waking out of idle.
         let dt = if !self.moving && raw_dt > 0.04 { 1.0 / 60.0 } else { raw_dt };
         let i = INPUT.with_borrow_mut(|i| {
-            (i.now, i.dt) = (now, dt);
+            (i.now, i.dt, i.still) = (now, dt, self.still);
             unsafe {
                 i.maximized = IsZoomed(win).as_bool();
                 (i.ctrl, i.shift, i.alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));

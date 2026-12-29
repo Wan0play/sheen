@@ -1,5 +1,6 @@
 //! The file manager. It asks for things (`Ask`) and is told about them (`Msg`); it never touches a file itself.
 use crate::canvas::{Align, Picture, Text};
+use crate::flow::{between, Flow};
 use crate::text::{self as words, bytes, ext_of, items, join, name_of, natural, parent_of, when};
 use crate::ui::{ease, g, id, nth, Cmd, Cursor, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
 pub use crate::LockInfo as LockerInfo;
@@ -634,6 +635,8 @@ struct Tab {
     rename: bool,
     /// Friendly notice when an archive reports encrypted entries.
     encrypted_note: Option<String>,
+    /// Where things were drawn, so that they can glide when the order changes.
+    flow: Flow<Entry>,
 }
 impl Tab {
     fn entry(&self, n: usize) -> Option<&Entry> {
@@ -776,6 +779,10 @@ pub struct Files {
     /// A name that was clicked alone waits to be renamed.
     slow: Option<(String, f64)>,
     glance: Option<(GlanceTarget, f64)>,
+    /// The icon it grew out of.
+    glance_from: Option<Rect>,
+    /// The one that is just closing, and since when.
+    unglanced: Option<(String, f64)>,
     glance_scroll: Scroll,
     glance_code: Option<(String, Vec<Vec<preview::Span>>)>,
     glance_csv: Option<(String, Vec<Vec<String>>)>,
@@ -941,6 +948,8 @@ impl Files {
             dup_modal: None,
             slow: None,
             glance: None,
+            glance_from: None,
+            unglanced: None,
             glance_scroll: Scroll::default(),
             glance_code: None,
             glance_csv: None,
@@ -1166,6 +1175,7 @@ impl Files {
             want: vec![],
             rename: false,
             encrypted_note: None,
+            flow: Flow::default(),
         }
     }
     fn open_right_pane(&mut self, place: Place) {
@@ -1345,6 +1355,7 @@ impl Files {
     fn leave_fields(&mut self) {
         self.mem.focus = None;
         (self.editing, self.rename, self.slow, self.glance, self.pdf_glance, self.ask_at) = (false, None, None, None, None, None);
+        self.unglanced = None;
         self.held = Held::No;
     }
     pub fn refresh(&mut self) {
@@ -1443,6 +1454,7 @@ impl Files {
         t.chosen.clear();
         (t.at, t.anchor, t.came, t.side) = (None, 0, now, side);
         t.scroll = Scroll::default();
+        t.flow.clear();
         self.arrive();
     }
     fn back(&mut self, now: f64) {
@@ -1536,10 +1548,20 @@ impl Files {
         t.shown = v;
         let there: HashSet<&String> = t.shown.iter().map(|i| &t.all[*i].path).collect();
         t.chosen.retain(|p| there.contains(p));
+        // The results of a search come in by and by, which would never come to rest.
+        if t.query.is_empty() {
+            t.flow.due(|p| there.contains(&p.to_string()));
+        } else {
+            t.flow.clear();
+        }
         t.at = at.and_then(|p| (0..t.shown.len()).find(|n| t.all[t.shown[*n]].path == p));
     }
     fn set_view(&mut self, change: impl FnOnce(&mut View)) {
+        let was = self.t().view;
         change(&mut self.tab().view);
+        if (was.look, was.icon) != (self.t().view.look, self.t().view.icon) {
+            self.tab().flow.clear();
+        }
         let v = self.t().view;
         match self.t().place.path().map(str::to_lowercase) {
             Some(p) => {
@@ -2715,6 +2737,7 @@ impl Files {
         if l.side.w > 0.0 {
             self.drag_side(&mut ui, l.side);
         }
+        self.draw_unglance(&mut ui, size);
         if self.glance.is_some() {
             ui.live = self.menu.is_none() && self.conflict.is_none() && self.batch_rename.is_none() && self.locker_modal.is_none() && self.dup_modal.is_none();
             self.draw_glance(&mut ui, size);
@@ -3029,6 +3052,10 @@ impl Files {
         }
     }
     fn look_at(&mut self, path: &str, now: f64) {
+        if self.glance.is_none() {
+            self.glance_from = self.t().flow.sign(path);
+        }
+        self.unglanced = None;
         self.glance = Some((GlanceTarget::Single(path.into()), now));
         self.glance_scroll = Scroll::default();
         // Looking at it would fetch all of it, so that is left to a button.
@@ -3868,11 +3895,45 @@ impl Files {
         let first = ((self.t().scroll.at / h).floor().max(0.0) as usize) * cols;
         let last = (((self.t().scroll.at + list.h) / h).ceil() as usize + 1) * cols;
         let mut hits = vec![];
-        for k in first..last.min(n) {
-            let r = self.cell(list, k).offset(dx, 0.0);
-            let Some(e) = self.t().entry(k).cloned() else { continue };
-            hits.push((k, self.draw_item(ui, &e, k, r, pane)));
+        let seen: Vec<(usize, Entry)> = (first..last.min(n)).filter_map(|k| Some((k, self.t().entry(k)?.clone()))).collect();
+        let mut flow = std::mem::take(&mut self.tab().flow);
+        flow.begin(ui.i.now, ui.i.still, &seen.iter().map(|(_, e)| e.path.as_str()).collect());
+        // From the top left of the list to where that is in the window.
+        let at = (list.x + dx, list.y - self.t().scroll.at);
+        let (leaving, left) = flow.leaving(ui.i.now);
+        if !leaving.is_empty() {
+            let live = std::mem::replace(&mut ui.live, false);
+            ui.c.layer(left);
+            for l in leaving {
+                let c = self.cell(list, 0);
+                self.draw_item(ui, &l.e, usize::MAX, rect(at.0 + l.at.0, at.1 + l.at.1, c.w, c.h), pane);
+            }
+            ui.c.unlayer();
+            ui.live = live;
         }
+        let (mut drawn, mut late, mut arrived) = (Vec::with_capacity(seen.len()), vec![], true);
+        for (k, e) in seen {
+            let c = self.cell(list, k);
+            let to = (c.x - list.x, c.y - list.y + self.t().scroll.at);
+            let p = flow.place(&e.path, to, ui.i.dt);
+            arrived &= p.at == to;
+            let r = rect(at.0 + p.at.0, at.1 + p.at.1, c.w, c.h);
+            if p.new {
+                late.push((k, e.clone(), r));
+            } else {
+                hits.push((k, self.draw_item(ui, &e, k, r, pane)));
+            }
+            drawn.push((e.path.clone(), p, self.sign_in(r), e));
+        }
+        if !late.is_empty() {
+            ui.c.layer(flow.coming(ui.i.now));
+            for (k, e, r) in &late {
+                hits.push((*k, self.draw_item(ui, e, *k, *r, pane)));
+            }
+            ui.c.unlayer();
+        }
+        ui.out.moving |= flow.end(ui.i.now, drawn, arrived);
+        self.tab().flow = flow;
         ui.c.unlayer();
         if n == 0 {
             self.draw_nothing(ui, list, t);
@@ -3979,6 +4040,18 @@ impl Files {
         out[0] = a;
         out
     }
+    /// Where the icon is in the place of a thing.
+    fn sign_in(&self, r: Rect) -> Rect {
+        let v = self.t().view;
+        match v.look {
+            Look::Details => self.columns(r)[0].cut_left(22.0).center(21.0, 21.0),
+            Look::Tiles => r.inset(4.0, 3.0).inset(10.0, 6.0).cut_left(44.0).center(42.0, 42.0),
+            Look::Icons => {
+                let b = r.inset(4.0, 3.0);
+                rect(b.cx() - v.icon / 2.0, b.y + 6.0, v.icon, v.icon)
+            }
+        }
+    }
     fn draw_item(&mut self, ui: &mut Ui, e: &Entry, k: usize, r: Rect, pane: u8) -> Hit {
         let v = self.t().view;
         let (on, at) = (self.t().chosen.contains(&e.path), self.t().at == Some(k) && ui.i.focused && pane == self.active_pane);
@@ -4038,7 +4111,8 @@ impl Files {
             Look::Details => {
                 let c = self.columns(r);
                 let mut a = c[0];
-                let icon_box = a.cut_left(22.0).center(21.0, 21.0);
+                a.cut_left(22.0);
+                let icon_box = self.sign_in(r);
                 self.draw_sign(ui, e, icon_box, k);
                 if let Some(col) = git_dot_col {
                     ui.c.circle(icon_box.right() - 2.0, icon_box.bottom() - 2.0, 3.0, col);
@@ -4101,7 +4175,8 @@ impl Files {
             }
             Look::Tiles => {
                 let mut a = b.inset(10.0, 6.0);
-                let icon_box = a.cut_left(44.0).center(42.0, 42.0);
+                a.cut_left(44.0);
+                let icon_box = self.sign_in(r);
                 self.draw_sign(ui, e, icon_box, k);
                 if let Some(col) = git_dot_col {
                     ui.c.circle(icon_box.right() - 3.0, icon_box.bottom() - 3.0, 3.6, col);
@@ -4129,7 +4204,7 @@ impl Files {
                 ui.say(&sub, under, 11.5, 400, dim);
             }
             Look::Icons => {
-                let pic = rect(b.cx() - v.icon / 2.0, b.y + 6.0, v.icon, v.icon);
+                let pic = self.sign_in(r);
                 let grow = 1.0 + 0.035 * o;
                 self.draw_sign(ui, e, pic.center(v.icon * grow, v.icon * grow), k);
                 if let Some(col) = git_dot_col {
@@ -4947,9 +5022,7 @@ impl Files {
                 for k in keys {
                     let by = match k {
                         Key::Escape | Key::Space => {
-                            self.glance = None;
-                            self.pdf_glance = None;
-                            return;
+                            return self.unglance(ui.i.now);
                         }
                         Key::Enter => {
                             self.glance = None;
@@ -4993,28 +5066,31 @@ impl Files {
                     self.pdf_glance = None;
                     return;
                 };
-                let t = ui.since(at, 0.22);
+                let t = ui.since(at, 0.24);
                 ui.c.fill(rect(0.0, 0.0, size.0, size.1), 0.0, Color::BLACK.alpha(0.45 * t));
-                let (w, h) = ((size.0 - 90.0).min(1180.0), size.1 - 90.0);
-                let r = rect((size.0 - w) / 2.0, (size.1 - h) / 2.0, w, h);
+                let whole = glance_box(size);
+                // It grows out of the icon it belongs to, with the picture ahead of everything else.
+                let from = self.glance_from.filter(|_| t < 1.0);
                 let k = 0.94 + 0.06 * t;
-                ui.c.layer(t);
-                let r = r.center(w * k, h * k);
-                ui.float(r, 22.0);
-                let mut a = r.inset(20.0, 14.0);
-                let head = a.cut_top(34.0);
+                let r = from.map_or_else(|| whole.center(whole.w * k, whole.h * k), |f| between(f, whole, t));
+                ui.c.layer(if from.is_some() { (t * 4.0).min(1.0) } else { t });
+                ui.float(r, 22.0_f32.min(r.h * 0.2));
+                if from.is_some() {
+                    ui.clip(r);
+                    ui.c.layer(((t - 0.4) / 0.6).max(0.0));
+                }
+                let r = if from.is_some() { whole } else { r };
+                let (head, a, checksum_bar) = glance_parts(r, &e);
                 ui.say(&e.name, rect(head.x, head.y, head.w - 230.0, head.h), 14.5, 600, ui.p.text);
                 ui.say_right(&if e.dir { e.kind.clone() } else { format!("{} · {}", bytes(e.size), when(e.modified, self.now)) }, rect(head.x, head.y, head.w - 40.0, head.h), 12.5, 400, ui.p.dim);
                 if ui.icon_button("unglance", head.right_part(32.0), g::CLOSE, "", true) {
-                    self.glance = None;
-                    self.pdf_glance = None;
+                    self.unglance(ui.i.now);
                 }
-                a.cut_top(8.0);
-                let checksum_bar = if !e.dir && !e.online && pack::parse_entry_path(&path).is_none() && a.h > 220.0 { Some(a.cut_bottom(76.0)) } else { None };
-                a.cut_bottom(6.0);
                 let ext = ext_of(&e.name);
                 if e.online {
-                    self.draw_sign(ui, &e, a.center(120.0, 120.0).offset(0.0, -60.0), 1.0);
+                    if from.is_none() {
+                        self.draw_sign(ui, &e, glance_sign(a, &e), 1.0);
+                    }
                     let line = a.center(a.w, 22.0).offset(0.0, 28.0);
                     ui.say_mid("Stored online. It takes no room on this PC until you open it", line, 13.0, 400, ui.p.dim);
                     let b = a.center(190.0, 34.0).offset(0.0, 66.0);
@@ -5044,30 +5120,53 @@ impl Files {
                         self.glance_scroll = sc;
                         ui.unclip();
                     }
-                } else {
-                    self.draw_sign(
-                        ui,
-                        &e,
-                        if e.dir {
-                            a.center(180.0, 180.0)
-                        } else if PICTURES.contains(&ext.as_str()) {
-                            a
-                        } else {
-                            a.center(180.0, 180.0)
-                        },
-                        1.0,
-                    );
+                } else if from.is_none() {
+                    self.draw_sign(ui, &e, glance_sign(a, &e), 1.0);
                 }
                 if let Some(cb) = checksum_bar {
                     self.draw_glance_checksums(ui, cb, &path);
                 }
+                if let Some(f) = from {
+                    ui.c.unlayer();
+                    // What is shown as text or pages has its icon make way for that.
+                    let words = is_pdf || self.texts.get(&path).is_some_and(Option::is_some);
+                    self.draw_sign(ui, &e, between(f, glance_sign(a, &e), t), if words { 1.0 - t } else { 1.0 });
+                    ui.unclip();
+                }
                 ui.c.unlayer();
                 if ui.i.press[0] && !r.contains(ui.i.mouse.0, ui.i.mouse.1) {
-                    self.glance = None;
-                    self.pdf_glance = None;
+                    self.unglance(ui.i.now);
                 }
             }
         }
+    }
+    /// Close the preview: it shrinks back into the file it belongs to, wherever that is by now.
+    fn unglance(&mut self, now: f64) {
+        self.pdf_glance = None;
+        if let Some((GlanceTarget::Single(path), _)) = self.glance.take() {
+            self.unglanced = Some((path, now));
+        }
+    }
+    fn draw_unglance(&mut self, ui: &mut Ui, size: (f32, f32)) {
+        let Some((path, at)) = self.unglanced.clone() else { return };
+        let t = ui.since(at, 0.2);
+        let e = self.t().all.iter().find(|e| e.path == path).cloned();
+        let (Some(e), true) = (e, t < 1.0) else {
+            self.unglanced = None;
+            return;
+        };
+        ui.c.fill(rect(0.0, 0.0, size.0, size.1), 0.0, Color::BLACK.alpha(0.45 * (1.0 - t)));
+        let whole = glance_box(size);
+        let to = self.t().flow.sign(&path).filter(|_| self.t().query.is_empty() || !self.t().searching);
+        let r = to.map_or_else(|| whole.center(whole.w * (1.0 - 0.05 * t), whole.h * (1.0 - 0.05 * t)), |to| between(whole, to, t));
+        ui.c.layer(1.0 - t * t);
+        ui.float(r, 22.0_f32.min(r.h * 0.2));
+        if let Some(to) = to {
+            let words = ext_of(&e.name) == "pdf" || self.texts.get(&path).is_some_and(Option::is_some);
+            let (_, a, _) = glance_parts(whole, &e);
+            self.draw_sign(ui, &e, between(glance_sign(a, &e), to, t), if words { t } else { 1.0 });
+        }
+        ui.c.unlayer();
     }
     fn step_pdf_page(&mut self, delta: i32) {
         let Some(pg) = &mut self.pdf_glance else { return };
@@ -6031,6 +6130,28 @@ fn page(ui: &mut Ui, r: Rect, ext: &str, k: f32) {
     if r.w >= 40.0 {
         let s: String = ext.chars().take(4).collect::<String>().to_uppercase();
         ui.say_mid(&s, rect(p.x, p.bottom() - p.h * 0.36, p.w, p.h * 0.26), (r.w * 0.15).min(20.0), 700, ui.p.text.alpha(0.75 * k));
+    }
+}
+/// Where a preview goes in a window of this size.
+fn glance_box(size: (f32, f32)) -> Rect {
+    let (w, h) = ((size.0 - 90.0).min(1180.0), size.1 - 90.0);
+    rect((size.0 - w) / 2.0, (size.1 - h) / 2.0, w, h)
+}
+/// Its head, the part that shows something, and the one for checksums.
+fn glance_parts(r: Rect, e: &Entry) -> (Rect, Rect, Option<Rect>) {
+    let mut a = r.inset(20.0, 14.0);
+    let head = a.cut_top(34.0);
+    a.cut_top(8.0);
+    let sums = (!e.dir && !e.online && pack::parse_entry_path(&e.path).is_none() && a.h > 220.0).then(|| a.cut_bottom(76.0));
+    a.cut_bottom(6.0);
+    (head, a, sums)
+}
+/// How large the picture or the icon is in it.
+fn glance_sign(a: Rect, e: &Entry) -> Rect {
+    match ext_of(&e.name) {
+        _ if e.online => a.center(120.0, 120.0).offset(0.0, -60.0),
+        x if !e.dir && PICTURES.contains(&x.as_str()) => a,
+        _ => a.center(180.0, 180.0),
     }
 }
 /// A long name on two lines.

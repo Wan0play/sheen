@@ -1930,3 +1930,58 @@ fn what_is_stored_online_is_only_fetched_on_request() {
     r.key(Key::Space);
     assert!(r.f.glance.is_none() && !r.f.asks().iter().any(|a| matches!(a, Ask::Diff(..))));
 }
+
+#[test]
+fn rows_glide_when_the_order_changes() {
+    let mut r = Rig::new();
+    for _ in 0..30 {
+        r.frame();
+    }
+    assert!(!r.out.moving, "at rest");
+    let y = |r: &Rig, name: &str| r.f.t().flow.sign(&join("E:\\a", name)).map(|s| s.cy());
+    let (sub, a) = (y(&r, "sub").unwrap(), y(&r, "a.png").unwrap());
+    r.f.set_view(|v| v.down = true);
+    r.frame();
+    assert_eq!(r.names(), ["sub", "b10.txt", "b2.txt", "a.png"]);
+    let first = y(&r, "a.png").unwrap();
+    assert!(first > a && first < a + ROW * 2.0, "on its way: {first}");
+    assert_eq!(y(&r, "sub"), Some(sub), "what keeps its place does not move");
+    let mut n = 0;
+    while r.out.moving {
+        r.frame();
+        n += 1;
+    }
+    assert!(n < 25, "{n} frames");
+    assert_eq!(y(&r, "a.png"), Some(a + ROW * 2.0));
+    // Not when Windows says that nothing should move.
+    r.i.still = true;
+    r.f.set_view(|v| v.down = false);
+    r.frame();
+    assert_eq!((y(&r, "a.png"), r.out.moving), (Some(a), false));
+}
+#[test]
+fn a_preview_grows_out_of_its_file_and_shrinks_back() {
+    let mut r = Rig::new();
+    for _ in 0..30 {
+        r.frame();
+    }
+    let (x, y) = r.row(1);
+    r.click(x, y);
+    r.key(Key::Space);
+    let path = join("E:\\a", "a.png");
+    assert_eq!(r.f.glance_from, r.f.t().flow.sign(&path));
+    assert!(r.f.glance_from.is_some());
+    for _ in 0..30 {
+        r.frame();
+    }
+    assert!(!r.out.moving);
+    // On to the next one, and back into that.
+    r.key(Key::Down);
+    r.key(Key::Escape);
+    assert!(r.f.glance.is_none());
+    assert_eq!(r.f.unglanced.as_ref().map(|u| u.0.clone()), Some(join("E:\\a", "b2.txt")));
+    for _ in 0..30 {
+        r.frame();
+    }
+    assert!(r.f.unglanced.is_none() && !r.out.moving);
+}
