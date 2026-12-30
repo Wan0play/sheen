@@ -33,6 +33,8 @@ fn probe() {
     println!("RESULT who {}", ps("(Get-Process | ? { $_.Modules.ModuleName -match 'wpncore|wpnuserservice|wpnapps' } | % { \"$($_.Name) $($_.Id)\" }) -join ' | '"));
     println!("RESULT start {}", ps("Get-Service WpnUserService* | Start-Service; (Get-Service WpnUserService* | % { \"$($_.Name) $($_.Status)\" }) -join ' | '"));
     println!("RESULT service {}", ps("Get-Service Wpn* | % { \"$($_.Name) $($_.Status)\" }"));
+    println!("RESULT consent {}", ps("foreach($r in 'HKCU:','HKLM:'){ foreach($k in 'userNotificationListener','userNotificationListener\\NonPackaged'){ $p=\"$r\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\$k\"; $was=(Get-ItemProperty $p -ErrorAction SilentlyContinue).Value; if(!(Test-Path $p)){New-Item $p -Force >$null}; Set-ItemProperty $p Value Allow; \"$r $k was $was; \" } }"));
+    std::thread::sleep(Duration::from_secs(2));
     println!("RESULT files {}", files());
     toasts(3, 100);
     std::thread::sleep(Duration::from_secs(3));
