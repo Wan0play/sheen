@@ -1131,7 +1131,7 @@ impl Tasks {
             }
         }
         let mut b = rect(side.x, side.bottom() - 44.0, side.w, 40.0);
-        if !self.now.admin && self.at > 0.0 {
+        if !self.now.admin && !sheen_core::in_store() && self.at > 0.0 {
             let w = ui.width(tr("Run as administrator"), 12.5, 500);
             if w + 50.0 < b.w {
                 let (_, c) = ui.chip("admin", b.x + 1.0, b.y + 4.0, Some(g::SHIELD), tr("Run as administrator"), false, false);

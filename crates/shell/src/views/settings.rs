@@ -282,9 +282,13 @@ fn search_index() -> Vec<(Page, &'static str, &'static str, &'static str)> {
     ]
 }
 
+fn not_in_store() -> [&'static str; 4] {
+    [tr("Instant NTFS search"), tr("Run as administrator"), tr("Look for new versions"), tr("Install updates by itself")]
+}
 fn search_settings(q: &str) -> Vec<(Page, &'static str, &'static str, i32)> {
     let mut hits: Vec<_> = search_index()
         .into_iter()
+        .filter(|(_, title, ..)| !sheen_core::in_store() || !not_in_store().contains(title))
         .filter_map(|(pg, title, sub, kw)| {
             let p_name = page(pg).1;
             let s = search::score(q, title).into_iter().chain(search::score(q, p_name)).chain(search::score(q, kw)).max()?;
@@ -630,7 +634,9 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.button(tr("Weather for my town"), &cfg.weather.town.as_ref().map(|t| t.name.clone()).unwrap_or_default(), tr("Choose"), || Act::Open(What::Settings(Page::Feeds)));
             l.section(tr("In the background"));
             l.switch(tr("Start with Windows"), "", autostart, || Act::Autostart(!autostart));
-            l.toggle(tr("Install updates by itself"), tr("Waits until you have left mouse and keyboard alone for a minute"), cfg.general.install_updates, |c| c.general.install_updates ^= true);
+            if !sheen_core::in_store() {
+                l.toggle(tr("Install updates by itself"), tr("Waits until you have left mouse and keyboard alone for a minute"), cfg.general.install_updates, |c| c.general.install_updates ^= true);
+            }
         }
         Page::General => {
             l.ui().read(topic::EDIT);
@@ -943,15 +949,18 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             let mft_badge = if mft_on && mft_ready { format!("{mft_count} {}", tr("indexed")) } else { tr("Uses Windows Search").to_string() };
             let mft_ok = mft_on && mft_ready;
             let mft_bw = (l.ui().p.measure(&mft_badge, 11.5, 600) + 16.0).clamp(76.0, 168.0);
-            l.row(tr("Instant NTFS search"), tr("Direct MFT file index when running as administrator"), (52.0 + mft_bw).min(inner_w), move |ui, q| {
-                let pad = row_pad(ui.st);
-                let full_card = q.inset(-pad, 0.0);
-                let bw = mft_bw.min((q.w - 52.0).max(0.0));
-                let br = rect(q.right() - 52.0 - bw, q.cy() - 12.0, bw, 24.0);
-                ui.p.fill(br, 8.0, if mft_ok { ui.c.good.alpha(0.2) } else { ui.c.track });
-                ui.center(&mft_badge, br.inset(6.0, 0.0), 11.5, 600, if mft_ok { ui.c.good } else { ui.c.dim });
-                ui.toggle(full_card, pad, ROW_RADIUS, mft_on, tr("Instant NTFS search"), Act::Set(Rc::new(|c| c.general.mft_search ^= true)));
-            });
+            // It reads the disk itself, which takes an administrator.
+            if !sheen_core::in_store() {
+                l.row(tr("Instant NTFS search"), tr("Direct MFT file index when running as administrator"), (52.0 + mft_bw).min(inner_w), move |ui, q| {
+                    let pad = row_pad(ui.st);
+                    let full_card = q.inset(-pad, 0.0);
+                    let bw = mft_bw.min((q.w - 52.0).max(0.0));
+                    let br = rect(q.right() - 52.0 - bw, q.cy() - 12.0, bw, 24.0);
+                    ui.p.fill(br, 8.0, if mft_ok { ui.c.good.alpha(0.2) } else { ui.c.track });
+                    ui.center(&mft_badge, br.inset(6.0, 0.0), 11.5, 600, if mft_ok { ui.c.good } else { ui.c.dim });
+                    ui.toggle(full_card, pad, ROW_RADIUS, mft_on, tr("Instant NTFS search"), Act::Set(Rc::new(|c| c.general.mft_search ^= true)));
+                });
+            }
             l.section(tr("Snippets"));
             l.toggle(tr("Global text snippets"), tr("Type triggers like ;email anywhere to expand"), cfg.general.snippets, |c| c.general.snippets ^= true);
             let snip_ctl = 340.0f32.min((inner_w * 0.64).max(196.0)).min(inner_w);
@@ -1115,7 +1124,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.toggle("Win+E", tr("Opens Files, and so do folders and “Show in folder” here"), cfg.general.files_app, |c| c.general.files_app ^= true);
             l.toggle("Ctrl+Shift+Esc", tr("Opens our Task Manager instead of the one of Windows"), cfg.general.tasks_app, |c| c.general.tasks_app ^= true);
             let tasks_everywhere = l.st().tasks_everywhere;
-            if cfg.general.tasks_app || tasks_everywhere {
+            if !sheen_core::in_store() && (cfg.general.tasks_app || tasks_everywhere) {
                 l.switch(tr("Our Task Manager everywhere"), tr("From Ctrl+Alt+Del and other programs too; needs an administrator"), tasks_everywhere, move || Act::TasksEverywhere(!tasks_everywhere));
             }
             let elevated_on = l.st().elevated_running || l.st().elevated_task;
@@ -1124,7 +1133,9 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             } else {
                 tr("Intercepts the Windows key in games and admin apps with no Start flash; needs an administrator")
             };
-            l.switch(tr("Run as administrator"), elevated_sub, elevated_on, move || Act::ElevatedMode(!elevated_on));
+            if !sheen_core::in_store() {
+                l.switch(tr("Run as administrator"), elevated_sub, elevated_on, move || Act::ElevatedMode(!elevated_on));
+            }
             l.section(tr("All shortcuts"));
             let conflicts = cfg.hotkeys.conflicts();
             let recording = l.st().recording_hotkey.clone();
@@ -1372,6 +1383,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             let title = format!("{} {}", tr("Version"), Version::own());
             let last = || u.looked.map_or(String::new(), |t| format!("{} {}", tr("looked at"), l.st().clock(minutes(t))));
             match (&u.stage, u.newer()) {
+                _ if sheen_core::in_store() => l.row(&title, tr("The Microsoft Store keeps it up to date"), 0.0, |_, _| {}),
                 (Stage::Fetching(_) | Stage::Ready, _) => l.row(&title, tr("Fetching the new version"), 0.0, |_, _| {}),
                 (_, Some(r)) => {
                     let msg = tr("Sheen {} is here").replace("{}", &r.version.to_string());
@@ -1385,8 +1397,10 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
                 (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("This is the newest version"), last()), tr("Look again"), || Act::LookForUpdate),
                 (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), || Act::LookForUpdate),
             }
-            l.toggle(tr("Look for new versions"), tr("Asks GitHub every two hours"), cfg.general.updates, |c| c.general.updates ^= true);
-            if cfg.general.updates {
+            if !sheen_core::in_store() {
+                l.toggle(tr("Look for new versions"), tr("Asks GitHub every two hours"), cfg.general.updates, |c| c.general.updates ^= true);
+            }
+            if cfg.general.updates && !sheen_core::in_store() {
                 l.toggle(tr("Install updates by itself"), tr("Waits until you have left mouse and keyboard alone for a minute"), cfg.general.install_updates, |c| c.general.install_updates ^= true);
             }
             l.note(tr("Built on Smooth by fursonek. Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));

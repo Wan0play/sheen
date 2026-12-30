@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- NAME, PUBLISHER and VERSION are filled in by make.ps1. For the Store, Partner Center says what the first two are. -->
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+         xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         IgnorableNamespaces="uap uap5 desktop rescap">
+  <Identity Name="NAME" Publisher="PUBLISHER" Version="VERSION" ProcessorArchitecture="x64"/>
+  <Properties>
+    <DisplayName>Sheen</DisplayName>
+    <PublisherDisplayName>Wan0play</PublisherDisplayName>
+    <Logo>assets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0"/>
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-us"/>
+    <Resource Language="pl-pl"/>
+  </Resources>
+  <Applications>
+    <Application Id="Sheen" Executable="sheen.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Sheen" Description="A shell for Windows 11" BackgroundColor="transparent"
+                          Square150x150Logo="assets\Square150x150Logo.png" Square44x44Logo="assets\Square44x44Logo.png"/>
+      <Extensions>
+        <desktop:Extension Category="windows.startupTask" Executable="sheen.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="Sheen" Enabled="false" DisplayName="Sheen"/>
+        </desktop:Extension>
+        <uap5:Extension Category="windows.appExecutionAlias" Executable="sheen.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap5:AppExecutionAlias>
+            <uap5:ExecutionAlias Alias="sheen.exe"/>
+          </uap5:AppExecutionAlias>
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust"/>
+  </Capabilities>
+</Package>

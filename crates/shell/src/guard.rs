@@ -107,10 +107,10 @@ fn mutex_name(prefix: &str, dir: &std::path::Path) -> String {
     format!("Local\\{prefix}-{id:016x}")
 }
 fn name() -> HSTRING {
-    HSTRING::from(mutex_name("SheenShell", &util::data_dir()))
+    HSTRING::from(mutex_name("SheenShell", &util::instance_dir()))
 }
 fn taskbar_name() -> HSTRING {
-    HSTRING::from(mutex_name("SheenTaskbar", &util::data_dir()))
+    HSTRING::from(mutex_name("SheenTaskbar", &util::instance_dir()))
 }
 fn taskbar_running() -> bool {
     unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &taskbar_name()).map(|m| CloseHandle(m)).is_ok() }

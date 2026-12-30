@@ -1252,3 +1252,6 @@ Sheen has been removed. This one file is still in use, and you can delete it lat
 The file of Sheen is no longer on this PC. An antivirus program may have removed it. = Pliku Sheen nie ma już na tym komputerze. Mógł go usunąć program antywirusowy.
 If it named a threat, look at that first. = Jeśli wskazał zagrożenie, najpierw to sprawdź.
 The version before it is still here. Do you want to go back to it? = Poprzednia wersja nadal tu jest. Czy chcesz do niej wrócić?
+Windows has it switched off, under Settings > Apps > Startup = System Windows ma to wyłączone, w Ustawienia > Aplikacje > Autostart
+The version from the Store cannot change this. Windows can, under Settings > Apps > Startup = Wersja ze Sklepu nie może tego zmienić. Można to zrobić w systemie Windows, w Ustawienia > Aplikacje > Autostart
+The Microsoft Store keeps it up to date = Aktualizuje go Microsoft Store

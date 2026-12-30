@@ -257,7 +257,9 @@ impl TasksApp {
             }),
             Ask::Starts => util::thread("starts", move || link.send(Msg::Starts(procs::starts()))),
             Ask::SetStart(s, on) => util::thread("starts", move || {
-                if !procs::set_start(&s, on) {
+                if sheen_core::in_store() {
+                    link.send(Msg::Failed(tr("The version from the Store cannot change this. Windows can, under Settings > Apps > Startup").into()));
+                } else if !procs::set_start(&s, on) {
                     link.send(Msg::Failed(tr("This could not be changed").into()));
                 }
                 link.send(Msg::Starts(procs::starts()));

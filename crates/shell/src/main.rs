@@ -62,6 +62,7 @@ fn main() {
     };
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     sheen_core::i18n::set_polish(util::system_look().polish);
+    sheen_core::set_in_store(util::package().is_some());
     #[cfg(feature = "check")]
     if first.is_empty() {
         return apps::check::run();
@@ -97,6 +98,7 @@ fn main() {
         install::EVERYWHERE => end(install::set_tasks_everywhere(arg(1) == "on")),
         install::ELEVATED => end(install::set_elevated_task(arg(1) == "on", arg(2) != "--no-relaunch")),
         "--claude-statusline" => install::claude_line(),
+        "--store-check" => install::store_check(),
         "--version" => println!("{} {}", sheen_core::APP, env!("CARGO_PKG_VERSION")),
         "--help" | "-h" | "/?" => println!("{HELP}"),
         other => {
@@ -138,6 +140,7 @@ fn run(trial: bool, ready_event: Option<String>) {
     let var = |k: &str| std::env::var(k).ok();
     let screens = var("SHEEN_SCREEN").map_or(0, |s| s.split(',').filter_map(|n| n.trim().parse::<u32>().ok()).filter(|n| *n < 32).fold(0, |bits, n| bits | 1 << n));
     let how = app::Run { trial, hands_off: var("SHEEN_TEST").is_some(), screens, ready_event };
+    install::bring_data();
     if !trial {
         // A copy that did not end properly may have left the taskbar hidden.
         taskbar::give_back(PATIENCE);
