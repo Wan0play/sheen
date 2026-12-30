@@ -70,6 +70,23 @@ pub fn store_check() {
     let child = Command::new(system32("cmd.exe")).raw_arg(format!("/c {line}")).creation_flags(CREATE_NO_WINDOW.0).output();
     say(format!("child: {:?}", child.map(|o| (String::from_utf8_lossy(&o.stdout).trim().replace("\r\n", " "), String::from_utf8_lossy(&o.stderr).trim().to_string()))));
     say(format!("autostart {:?}", store_task(|t| t.State())));
+    if std::env::args().nth(2).as_deref() == Some("sta") {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let ask = StartupTask::GetAsync(&HSTRING::from(APP)).and_then(|o| o.join()).and_then(|t| t.RequestEnableAsync());
+            say(format!("sta asked {:?}", ask.as_ref().map(drop)));
+            if let Ok(o) = ask {
+                for _ in 0..300 {
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                say(format!("sta {:?} {:?}", o.Status(), o.GetResults()));
+            }
+        }
+    }
     say(format!("on: {:?}", set_autostart(true).map_err(|e| e.to_string())));
     say(format!("now {}", autostart()));
     say(format!("off: {:?}", set_autostart(false).map_err(|e| e.to_string())));

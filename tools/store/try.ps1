@@ -16,7 +16,8 @@ $alias = "$env:LOCALAPPDATA\Microsoft\WindowsApps\sheen.exe"; "alias: $(Test-Pat
 function trace { '  -- trace'; Get-Content C:\Users\Public\sheen-trace.txt | Select-Object -Skip $script:seen; $script:seen = @(Get-Content C:\Users\Public\sheen-trace.txt).Count }
 $seen = 0
 function begin { Start-Process explorer.exe $app; Start-Sleep 9 }
-'## inside'; Start-Process $alias '--store-check'; Start-Sleep 8; Get-Content C:\Users\Public\sheen-trace.txt
+'## inside'; foreach ($a in '--store-check', '--store-check sta') { $q = Start-Process $alias $a -PassThru; $null = $q.Handle; if ($q.WaitForExit(15000)) { "$a ended with $('{0:X}' -f $q.ExitCode)" } else { "$a still there"; shot 'asks' } }
+Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error'} -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { $_.Message -split "`n" | Select-Object -First 8 }; Get-Content C:\Users\Public\sheen-trace.txt
 "seen from outside: HKCU value = $((Get-ItemProperty HKCU:\Software\SheenCheck -ErrorAction SilentlyContinue).x)"
 "seen from outside: a child of it wrote = $((Get-ItemProperty HKCU:\Software\SheenChild -ErrorAction SilentlyContinue).x)"
 begin; say 'started'; shot 'started'
@@ -29,9 +30,9 @@ main | Stop-Process -Force; Start-Sleep 5; say 'killed'
 begin; say 'started again'
 '## update while it runs, as the Store does when nobody closes it'
 try { Add-AppxPackage "$root\two.msix" -DeferRegistrationWhenPackagesAreInUse -ErrorAction Stop; 'accepted' } catch { "refused: $($_.Exception.Message -split "`n" | Select-Object -First 1)" }
-Start-Sleep 4; say 'update waiting'; "installed: $((Get-AppxPackage Wan0play.Sheen).Version)"
+Start-Sleep 9; say 'update waiting'; "installed: $((Get-AppxPackage Wan0play.Sheen).Version)"
 Start-Process $alias '--quit' -Wait; Start-Sleep 3; say 'quit'; begin; say 'started after the update'; "installed: $((Get-AppxPackage Wan0play.Sheen).Version)"
-Start-Sleep 55; '## update that closes it'
+'## update that closes it'
 try { Add-AppxPackage "$root\three.msix" -ForceApplicationShutdown -ErrorAction Stop; 'accepted' } catch { "refused: $($_.Exception.Message -split "`n" | Select-Object -First 1)" }
 foreach ($s in 2, 6, 15) { Start-Sleep $s; say "+$s s" }; trace; shot 'after-forced-update'
 "installed: $((Get-AppxPackage Wan0play.Sheen).Version)"

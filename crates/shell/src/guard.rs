@@ -34,7 +34,7 @@ pub fn return_after_update() {
 }
 /// Before it updates or removes a copy from the Store, Windows ends all its processes, this one too. It says so a moment
 /// earlier, and that is when the taskbar has to come back.
-fn package_goes() -> windows::core::Result<windows::ApplicationModel::PackageCatalog> {
+fn package_goes(main: u32) -> windows::core::Result<windows::ApplicationModel::PackageCatalog> {
     use windows::ApplicationModel::*;
     use windows::Foundation::TypedEventHandler;
     let c = PackageCatalog::OpenForCurrentPackage()?;
@@ -44,8 +44,24 @@ fn package_goes() -> windows::core::Result<windows::ApplicationModel::PackageCat
         crate::install::trace("restored");
         Ok(())
     }))?;
-    c.PackageUpdating(&TypedEventHandler::new(|_, a: windows::core::Ref<PackageUpdatingEventArgs>| {
+    // An update may also wait until Sheen ends by itself. If it still runs a moment later, all is as it was.
+    let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    c.PackageUpdating(&TypedEventHandler::new(move |_, a: windows::core::Ref<PackageUpdatingEventArgs>| {
+        use std::sync::atomic::Ordering::SeqCst;
         crate::install::trace(&format!("updating {:?}", a.as_ref().and_then(|a| a.Progress().ok())));
+        if taskbar::hidden() && !busy.swap(true, SeqCst) {
+            taskbar::restore();
+            crate::install::trace("restored");
+            let busy = busy.clone();
+            util::thread("update", move || {
+                if !ended(main, Duration::from_secs(4)) {
+                    taskbar::hide();
+                    taskbar::finish(Duration::from_secs(2));
+                    crate::install::trace("hidden again");
+                }
+                busy.store(false, SeqCst);
+            });
+        }
         Ok(())
     }))?;
     Ok(c)
@@ -55,7 +71,7 @@ fn package_goes() -> windows::core::Result<windows::ApplicationModel::PackageCat
 pub fn watch(pid: u32) {
     let _catalog = sheen_core::in_store().then(|| {
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
-        let c = package_goes();
+        let c = package_goes(pid);
         crate::install::trace(&format!("catalog {:?}", c.as_ref().map(drop)));
         c
     });
