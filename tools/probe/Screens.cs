@@ -30,6 +30,8 @@ public static class S {
     foreach (var m in All()) Console.WriteLine("  screen "+m.dev+" "+m.mon+" room "+m.work+" kept "+((m.work.t-m.mon.t))+"/"+(m.mon.b-m.work.b)+" dpi "+(m.flags>>8)+((m.flags&1)!=0?" main":""));
     EnumWindows(delegate(IntPtr h, IntPtr l){ var t=Text(h); if (t.StartsWith("try-")||Class(h).EndsWith("TrayWnd")) { if (t.StartsWith("try-") && !IsWindowVisible(h)) return true; R r,f; GetWindowRect(h,out r); DwmGetWindowAttribute(h,9,out f,16); Console.WriteLine("  window "+h+" '"+t+"' "+Class(h)+" "+r+" seen "+f+(IsZoomed(h)?" MAXIMISED":"")+(IsWindowVisible(h)?"":" hidden")+" style "+GetWindowLongW(h,-16).ToString("x8")); } return true; }, IntPtr.Zero); Console.Out.Flush(); }
   public static IntPtr Find(string t){ IntPtr o=IntPtr.Zero; EnumWindows(delegate(IntPtr h, IntPtr l){ if (Text(h)==t && IsWindowVisible(h)) { o=h; return false; } return true; }, IntPtr.Zero); return o; }
+  [DllImport("ntdll")] public static extern int NtSuspendProcess(IntPtr h);
+  [DllImport("ntdll")] public static extern int NtResumeProcess(IntPtr h);
   public static int Move(string dev, int x, int y, int w, int h){ var m=new DM(); m.size=(short)Marshal.SizeOf(typeof(DM)); EnumDisplaySettingsW(dev,-1,ref m); m.fields=0x20; m.x=x; m.y=y; if (w>0){ m.fields|=0x180000; m.w=w; m.h=h; } return ChangeDisplaySettingsExW(dev, ref m, IntPtr.Zero, 1, IntPtr.Zero); }
   // The scaling of a screen, in steps from the recommended one, as the Settings app sets it.
   [StructLayout(LayoutKind.Sequential)] struct LUID { public uint lo; public int hi; }
