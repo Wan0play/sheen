@@ -797,11 +797,11 @@ impl<'a> Ui<'a> {
             let h = self.hit(i, r);
             self.part(i, r, Part::Button, || {
                 tr(if n == "shut" {
-                    "Close"
+                    tr("Close")
                 } else if n == "min" {
-                    "Minimise"
+                    tr("Minimise")
                 } else {
-                    "Maximise"
+                    tr("Maximise")
                 })
                 .into()
             });

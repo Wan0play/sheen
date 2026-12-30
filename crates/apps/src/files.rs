@@ -9,8 +9,9 @@ use crate::{pack, preview, raw, signs, space, tags};
 use crate::{rect, Canvas, Color, Palette, Rect};
 use serde::{Deserialize, Serialize};
 use sheen_core::edit::TextBox;
-use sheen_core::i18n::tr;
+use sheen_core::i18n::{tr, tr_ctx};
 use sheen_core::rename::{has_collisions, preview_batch_with_existing, CaseTransform, RenamePreview, RenameSpec};
+use sheen_core::trf;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -132,9 +133,9 @@ impl Place {
     }
     pub fn name(&self) -> String {
         match self {
-            Place::Home => "Home".into(),
-            Place::Pc => "This PC".into(),
-            Place::Bin => "Recycle Bin".into(),
+            Place::Home => tr_ctx("Home|files", "Home").into(),
+            Place::Pc => tr("This PC").into(),
+            Place::Bin => tr("Recycle Bin").into(),
             Place::Folder(p) => name_of(p).into(),
             Place::Archive { archive, inner } => {
                 if inner.is_empty() {
@@ -1127,13 +1128,13 @@ impl Files {
     pub fn title(&self) -> String {
         if let Some(w) = &self.wish {
             return match w.mode {
-                WishKind::Save => "Save file",
-                WishKind::Folder => "Choose a folder",
+                WishKind::Save => tr("Save file"),
+                WishKind::Folder => tr("Choose a folder"),
                 WishKind::Open => {
                     if w.many {
-                        "Choose files"
+                        tr("Choose files")
                     } else {
-                        "Choose a file"
+                        tr("Choose a file")
                     }
                 }
             }
@@ -1144,7 +1145,7 @@ impl Files {
                 return r.place.name();
             }
         }
-        self.tabs.get(self.on).map_or("Files".into(), |t| t.place.name())
+        self.tabs.get(self.on).map_or(tr("Files").into(), |t| t.place.name())
     }
     pub fn asks(&mut self) -> Vec<Ask> {
         self.tell_tabs();
@@ -1724,7 +1725,7 @@ impl Files {
                     op.total = total;
                     op.current = current;
                 } else {
-                    self.active_ops.push(ActiveOp { id, label: "Working…", started: now, done, total, current });
+                    self.active_ops.push(ActiveOp { id, label: tr("Working…"), started: now, done, total, current });
                 }
             }
             Msg::Conflict { id, path, is_dir } => {
@@ -1770,7 +1771,7 @@ impl Files {
                     }
                     self.say = Some((e, now, true));
                 } else if !made.is_empty() && self.t().place.is_archive() && made.iter().all(|m| pack::parse_entry_path(m).is_none()) {
-                    let msg = if made.len() == 1 { format!("Extracted to {}", name_of(&made[0])) } else { format!("Extracted {} items", made.len()) };
+                    let msg = if made.len() == 1 { trf!("Extracted to {}", name_of(&made[0])) } else { trf!("Extracted {} items", made.len()) };
                     self.say = Some((msg, now, false));
                 }
                 if !made.is_empty() {
@@ -2084,22 +2085,22 @@ impl Files {
                     let entries: Vec<String> = paths.iter().filter_map(|p| pack::parse_entry_path(p).map(|(_, i)| i.to_string())).collect();
                     if !entries.is_empty() {
                         self.cut_paste = false;
-                        self.emit_op(Op::ZipDelete { archive, entries }, OpMode::Normal { cut_paste: false }, "Removing from archive…", now);
+                        self.emit_op(Op::ZipDelete { archive, entries }, OpMode::Normal { cut_paste: false }, tr("Removing from archive…"), now);
                     }
                 }
             }
             Do::Delete if !paths.is_empty() => {
                 self.cut_paste = false;
-                self.emit_op(Op::Delete { paths, forever: place == Place::Bin }, OpMode::Normal { cut_paste: false }, "Deleting…", now);
+                self.emit_op(Op::Delete { paths, forever: place == Place::Bin }, OpMode::Normal { cut_paste: false }, tr("Deleting…"), now);
             }
             Do::Forever if !paths.is_empty() => {
                 self.cut_paste = false;
-                self.emit_op(Op::Delete { paths, forever: true }, OpMode::Normal { cut_paste: false }, "Deleting…", now);
+                self.emit_op(Op::Delete { paths, forever: true }, OpMode::Normal { cut_paste: false }, tr("Deleting…"), now);
             }
             Do::Restore => {
                 let pairs = self.t().chosen().into_iter().filter(|e| !e.from.is_empty()).map(|e| (e.path.clone(), join(&e.from, &e.name))).collect();
                 self.cut_paste = false;
-                self.emit_op(Op::Back { pairs }, OpMode::Normal { cut_paste: false }, "Restoring…", now);
+                self.emit_op(Op::Back { pairs }, OpMode::Normal { cut_paste: false }, tr("Restoring…"), now);
             }
             Do::EmptyBin => self.asks.push(Ask::EmptyBin),
             Do::NewFolder => {
@@ -2107,32 +2108,32 @@ impl Files {
                     if pack::is_writable_archive(&archive) {
                         self.tab().rename = true;
                         self.cut_paste = false;
-                        self.emit_op(Op::ZipNewFolder { archive, inner }, OpMode::Normal { cut_paste: false }, "Creating folder…", now);
+                        self.emit_op(Op::ZipNewFolder { archive, inner }, OpMode::Normal { cut_paste: false }, tr("Creating folder…"), now);
                     }
                 } else if let Some(into) = dir {
                     self.tab().rename = true;
                     self.cut_paste = false;
-                    self.emit_op(Op::NewFolder { into }, OpMode::Normal { cut_paste: false }, "Creating…", now);
+                    self.emit_op(Op::NewFolder { into }, OpMode::Normal { cut_paste: false }, tr("Creating…"), now);
                 }
             }
             Do::NewFile(name) => {
                 if let Some(into) = dir {
                     self.tab().rename = true;
                     self.cut_paste = false;
-                    self.emit_op(Op::NewFile { into, name: name.into() }, OpMode::Normal { cut_paste: false }, "Creating…", now);
+                    self.emit_op(Op::NewFile { into, name: name.into() }, OpMode::Normal { cut_paste: false }, tr("Creating…"), now);
                 }
             }
             Do::Zip => {
                 if let (Some(into), false) = (dir, paths.is_empty()) {
                     self.cut_paste = false;
-                    self.emit_op(Op::Zip { paths, into }, OpMode::Normal { cut_paste: false }, "Compressing…", now);
+                    self.emit_op(Op::Zip { paths, into }, OpMode::Normal { cut_paste: false }, tr("Compressing…"), now);
                 }
             }
             Do::Unzip => {
                 for path in paths {
                     if let Some(into) = parent_of(&path) {
                         self.cut_paste = false;
-                        self.emit_op(Op::Unzip { path, into }, OpMode::Normal { cut_paste: false }, "Extracting…", now);
+                        self.emit_op(Op::Unzip { path, into }, OpMode::Normal { cut_paste: false }, tr("Extracting…"), now);
                     }
                 }
             }
@@ -2141,7 +2142,7 @@ impl Files {
                     let into = self.other_dir().or_else(|| parent_of(&archive));
                     if let Some(into) = into {
                         self.cut_paste = false;
-                        self.emit_op(Op::ZipExtract { archive, entries: vec![], into }, OpMode::Normal { cut_paste: false }, "Extracting…", now);
+                        self.emit_op(Op::ZipExtract { archive, entries: vec![], into }, OpMode::Normal { cut_paste: false }, tr("Extracting…"), now);
                     }
                 }
             }
@@ -2151,7 +2152,7 @@ impl Files {
                     let into = self.other_dir().or_else(|| parent_of(&archive));
                     if let (Some(into), false) = (into, entries.is_empty()) {
                         self.cut_paste = false;
-                        self.emit_op(Op::ZipExtract { archive, entries, into }, OpMode::Normal { cut_paste: false }, "Extracting…", now);
+                        self.emit_op(Op::ZipExtract { archive, entries, into }, OpMode::Normal { cut_paste: false }, tr("Extracting…"), now);
                     }
                 }
             }
@@ -2199,13 +2200,13 @@ impl Files {
             Do::Undo => {
                 if let Some(op) = self.undo.pop() {
                     self.cut_paste = false;
-                    self.emit_op(op, OpMode::Undo, "Undoing…", now);
+                    self.emit_op(op, OpMode::Undo, tr("Undoing…"), now);
                 }
             }
             Do::Redo => {
                 if let Some(op) = self.redo.pop() {
                     self.cut_paste = false;
-                    self.emit_op(op, OpMode::Redo, "Redoing…", now);
+                    self.emit_op(op, OpMode::Redo, tr("Redoing…"), now);
                 }
             }
             Do::All if self.one() => {}
@@ -2238,18 +2239,18 @@ impl Files {
                         let entries: Vec<String> = paths.iter().filter_map(|p| pack::parse_entry_path(p).map(|(_, i)| i.to_string())).collect();
                         if !entries.is_empty() {
                             self.cut_paste = false;
-                            self.emit_op(Op::ZipExtract { archive, entries, into }, OpMode::Normal { cut_paste: false }, "Extracting…", now);
+                            self.emit_op(Op::ZipExtract { archive, entries, into }, OpMode::Normal { cut_paste: false }, tr("Extracting…"), now);
                         }
                     }
                 } else if let Some((dst_archive, dst_inner)) = self.other_writable_archive() {
                     if !paths.is_empty() && place != Place::Bin {
                         self.cut_paste = false;
-                        self.emit_op(Op::ZipAdd { archive: dst_archive, inner: dst_inner, paths }, OpMode::Normal { cut_paste: false }, "Adding to archive…", now);
+                        self.emit_op(Op::ZipAdd { archive: dst_archive, inner: dst_inner, paths }, OpMode::Normal { cut_paste: false }, tr("Adding to archive…"), now);
                     }
                 } else if let Some(into) = self.other_dir() {
                     if !paths.is_empty() && place != Place::Bin {
                         self.cut_paste = false;
-                        self.emit_op(Op::Copy { from: paths, into }, OpMode::Normal { cut_paste: false }, "Copying…", now);
+                        self.emit_op(Op::Copy { from: paths, into }, OpMode::Normal { cut_paste: false }, tr("Copying…"), now);
                     }
                 }
             }
@@ -2257,7 +2258,7 @@ impl Files {
                 if let Some(into) = self.other_dir() {
                     if !paths.is_empty() && place != Place::Bin && !place.is_archive() {
                         self.cut_paste = false;
-                        self.emit_op(Op::Move { from: paths, into }, OpMode::Normal { cut_paste: false }, "Moving…", now);
+                        self.emit_op(Op::Move { from: paths, into }, OpMode::Normal { cut_paste: false }, tr("Moving…"), now);
                     }
                 }
             }
@@ -2290,7 +2291,7 @@ impl Files {
                         .collect();
                     let any_tagged = paths.iter().any(|p| !self.kept.tags.tags_of(p).is_empty());
                     if any_tagged {
-                        items.push(Item::new(g::CLOSE, "Clear tags", Do::ClearTags).apart());
+                        items.push(Item::new(g::CLOSE, tr("Clear tags"), Do::ClearTags).apart());
                     }
                     self.menu = Some((Menu::new(at, items, now), "tags".into()));
                 }
@@ -2452,7 +2453,7 @@ impl Files {
                     self.say = Some((e.into(), now, true));
                 } else {
                     self.cut_paste = false;
-                    self.emit_op(Op::ZipRename { archive: archive.to_string(), entry: entry.to_string(), name }, OpMode::Normal { cut_paste: false }, "Renaming…", now);
+                    self.emit_op(Op::ZipRename { archive: archive.to_string(), entry: entry.to_string(), name }, OpMode::Normal { cut_paste: false }, tr("Renaming…"), now);
                 }
             }
             return;
@@ -2462,7 +2463,7 @@ impl Files {
                 self.say = Some((e.into(), now, true));
             } else {
                 self.cut_paste = false;
-                self.emit_op(Op::Rename { path, name }, OpMode::Normal { cut_paste: false }, "Renaming…", now);
+                self.emit_op(Op::Rename { path, name }, OpMode::Normal { cut_paste: false }, tr("Renaming…"), now);
             }
         }
     }
@@ -2477,38 +2478,38 @@ impl Files {
         let mut m: Vec<Item<Do>> = vec![];
         if bin {
             if n > 0 {
-                m.push(Item::new(g::UNDO, "Restore", Do::Restore).when(!picker));
-                m.push(Item::new(g::DELETE, "Delete permanently", Do::Forever).when(!picker).alarm());
-                m.push(Item::new(g::INFO, "Properties", Do::Properties).apart());
+                m.push(Item::new(g::UNDO, tr("Restore"), Do::Restore).when(!picker));
+                m.push(Item::new(g::DELETE, tr("Delete permanently"), Do::Forever).when(!picker).alarm());
+                m.push(Item::new(g::INFO, tr("Properties"), Do::Properties).apart());
             } else {
-                m.push(Item::new(g::DELETE, "Empty the Recycle Bin", Do::EmptyBin).when(!picker && !self.t().all.is_empty()).alarm());
-                m.push(Item::new(g::REFRESH, "Refresh", Do::Refresh).keys("F5"));
+                m.push(Item::new(g::DELETE, tr("Empty the Recycle Bin"), Do::EmptyBin).when(!picker && !self.t().all.is_empty()).alarm());
+                m.push(Item::new(g::REFRESH, tr("Refresh"), Do::Refresh).keys("F5"));
             }
         } else if in_archive {
             let writable = self.t().place.is_writable_archive();
             if let Some(e) = one {
-                m.push(Item::new(if e.dir { g::FOLDER } else { g::WINDOW }, "Open", Do::Open).keys("Enter"));
+                m.push(Item::new(if e.dir { g::FOLDER } else { g::WINDOW }, tr("Open"), Do::Open).keys("Enter"));
                 if e.dir {
-                    m.push(Item::new(g::ADD, "Open in a new tab", Do::OpenTab));
+                    m.push(Item::new(g::ADD, tr("Open in a new tab"), Do::OpenTab));
                 }
                 if found {
-                    m.push(Item::new(g::FOLDER, "Open file location", Do::Show));
+                    m.push(Item::new(g::FOLDER, tr("Open file location"), Do::Show));
                 }
-                m.push(Item::new(g::ZIP, if self.right.is_some() && self.other_dir().is_some() { "Extract to other pane" } else { "Extract selected" }, Do::ArchiveExtractSelected).apart());
-                m.push(Item::new(g::ZIP, "Extract all", Do::ArchiveExtractAll));
+                m.push(Item::new(g::ZIP, if self.right.is_some() && self.other_dir().is_some() { tr("Extract to other pane") } else { tr("Extract selected") }, Do::ArchiveExtractSelected).apart());
+                m.push(Item::new(g::ZIP, tr("Extract all"), Do::ArchiveExtractAll));
                 if !picker {
-                    m.push(Item::new(g::RENAME, "Rename", Do::Rename).keys("F2").when(writable).apart());
-                    m.push(Item::new(g::DELETE, "Delete from archive", Do::Delete).keys("Del").when(writable).alarm());
+                    m.push(Item::new(g::RENAME, tr("Rename"), Do::Rename).keys("F2").when(writable).apart());
+                    m.push(Item::new(g::DELETE, tr("Delete from archive"), Do::Delete).keys("Del").when(writable).alarm());
                 }
-                m.push(Item::new(g::FOLDER, "Show archive in folder", Do::ArchiveOpenFolder).apart());
+                m.push(Item::new(g::FOLDER, tr("Show archive in folder"), Do::ArchiveOpenFolder).apart());
             } else {
-                m.push(Item::new(g::ZIP, "Extract all", Do::ArchiveExtractAll));
+                m.push(Item::new(g::ZIP, tr("Extract all"), Do::ArchiveExtractAll));
                 if !picker {
-                    m.push(Item::new(g::NEW_FOLDER, "New folder", Do::NewFolder).keys("Ctrl+Shift+N").when(writable).apart());
-                    m.push(Item::new(g::PASTE, "Add copied files to archive", Do::Paste).keys("Ctrl+V").when(self.can_paste && writable));
+                    m.push(Item::new(g::NEW_FOLDER, tr("New folder"), Do::NewFolder).keys("Ctrl+Shift+N").when(writable).apart());
+                    m.push(Item::new(g::PASTE, tr("Add copied files to archive"), Do::Paste).keys("Ctrl+V").when(self.can_paste && writable));
                 }
-                m.push(Item::new(g::REFRESH, "Refresh", Do::Refresh).keys("F5").apart());
-                m.push(Item::new(g::FOLDER, "Show archive in folder", Do::ArchiveOpenFolder));
+                m.push(Item::new(g::REFRESH, tr("Refresh"), Do::Refresh).keys("F5").apart());
+                m.push(Item::new(g::FOLDER, tr("Show archive in folder"), Do::ArchiveOpenFolder));
             }
         } else if let Some(e) = one {
             let is_arch = !e.dir && pack::is_archive_ext(&e.name);
@@ -2521,77 +2522,77 @@ impl Files {
                     } else {
                         g::WINDOW
                     },
-                    if picker && !e.dir { "Choose" } else { "Open" },
+                    if picker && !e.dir { tr("Choose") } else { tr("Open") },
                     Do::Open,
                 )
                 .keys("Enter"),
             );
             if e.dir || (is_arch && !picker) {
-                m.push(Item::new(g::ADD, "Open in a new tab", Do::OpenTab));
+                m.push(Item::new(g::ADD, tr("Open in a new tab"), Do::OpenTab));
                 if !picker {
-                    m.push(Item::new(g::WINDOW, "Open in a new window", Do::OpenWindow));
+                    m.push(Item::new(g::WINDOW, tr("Open in a new window"), Do::OpenWindow));
                 }
             }
             if found || self.t().place.is_smart() {
-                m.push(Item::new(g::FOLDER, "Open file location", Do::Show));
+                m.push(Item::new(g::FOLDER, tr("Open file location"), Do::Show));
             }
             if !picker {
-                m.push(Item::new(g::PIN, "Tag…", Do::TagMenu(at)).apart());
-                m.push(Item::new(g::CUT, "Cut", Do::Cut).keys("Ctrl+X").apart());
+                m.push(Item::new(g::PIN, tr("Tag…"), Do::TagMenu(at)).apart());
+                m.push(Item::new(g::CUT, tr("Cut"), Do::Cut).keys("Ctrl+X").apart());
             }
-            m.push(Item::new(g::COPY, "Copy", Do::Copy).keys("Ctrl+C").apart());
-            m.push(Item::new(g::LINK, "Copy as path", Do::CopyPath).keys("Ctrl+Shift+C"));
+            m.push(Item::new(g::COPY, tr("Copy"), Do::Copy).keys("Ctrl+C").apart());
+            m.push(Item::new(g::LINK, tr("Copy as path"), Do::CopyPath).keys("Ctrl+Shift+C"));
             if !picker {
-                m.push(Item::new(g::RENAME, if n > 1 { "Batch rename…" } else { "Rename" }, Do::Rename).keys("F2").apart());
-                m.push(Item::new(g::DELETE, "Delete", Do::Delete).keys("Del").alarm());
+                m.push(Item::new(g::RENAME, if n > 1 { tr("Batch rename…") } else { tr("Rename") }, Do::Rename).keys("F2").apart());
+                m.push(Item::new(g::DELETE, tr("Delete"), Do::Delete).keys("Del").alarm());
                 if self.right.is_some() && (self.other_dir().is_some() || self.other_writable_archive().is_some()) {
-                    m.push(Item::new(g::COPY, if self.other_writable_archive().is_some() { "Add to archive in other pane" } else { "Copy to other pane" }, Do::CopyToOther).apart());
+                    m.push(Item::new(g::COPY, if self.other_writable_archive().is_some() { tr("Add to archive in other pane") } else { tr("Copy to other pane") }, Do::CopyToOther).apart());
                     if self.other_dir().is_some() {
-                        m.push(Item::new(g::FORWARD, "Move to other pane", Do::MoveToOther));
+                        m.push(Item::new(g::FORWARD, tr("Move to other pane"), Do::MoveToOther));
                     }
                 }
                 if !e.dir && n == 1 && pack::is_archive_ext(&e.name) {
-                    m.push(Item::new(g::ZIP, "Extract here", Do::Unzip).apart());
+                    m.push(Item::new(g::ZIP, tr("Extract here"), Do::Unzip).apart());
                 } else {
-                    m.push(Item::new(g::ZIP, "Compress to a ZIP file", Do::Zip).apart());
+                    m.push(Item::new(g::ZIP, tr("Compress to a ZIP file"), Do::Zip).apart());
                 }
             }
             if !e.dir && n == 1 {
-                m.push(Item::new(g::INFO, "Checksums (SHA-256 / SHA-512)", Do::Checksums(e.path.clone())).apart());
+                m.push(Item::new(g::INFO, tr("Checksums (SHA-256 / SHA-512)"), Do::Checksums(e.path.clone())).apart());
             }
             if !picker && n == 1 {
-                m.push(Item::new(g::LINK, "Who locks this?", Do::Lockers(e.path.clone())));
+                m.push(Item::new(g::LINK, tr("Who locks this?"), Do::Lockers(e.path.clone())));
             }
             if e.dir && n == 1 {
                 m.push(if self.kept.pins.iter().any(|p| p.eq_ignore_ascii_case(&e.path)) {
-                    Item::new(g::UNPIN, "Unpin from the sidebar", Do::Unpin(e.path.clone()))
+                    Item::new(g::UNPIN, tr("Unpin from the sidebar"), Do::Unpin(e.path.clone()))
                 } else {
-                    Item::new(g::PIN, "Pin to the sidebar", Do::Pin(e.path.clone()))
+                    Item::new(g::PIN, tr("Pin to the sidebar"), Do::Pin(e.path.clone()))
                 });
-                m.push(Item::new(g::TERMINAL, "Open in Terminal", Do::Terminal(false)));
+                m.push(Item::new(g::TERMINAL, tr("Open in Terminal"), Do::Terminal(false)));
             }
-            m.push(Item::new(g::INFO, "Properties", Do::Properties).keys("Alt+Enter").apart());
-            m.push(Item::new(g::MORE, "Show more options", Do::More).keys("Shift+F10"));
+            m.push(Item::new(g::INFO, tr("Properties"), Do::Properties).keys("Alt+Enter").apart());
+            m.push(Item::new(g::MORE, tr("Show more options"), Do::More).keys("Shift+F10"));
         } else if dir.is_some() {
-            m.push(Item::new(g::NEW_FOLDER, "New folder", Do::NewFolder).keys("Ctrl+Shift+N"));
+            m.push(Item::new(g::NEW_FOLDER, tr("New folder"), Do::NewFolder).keys("Ctrl+Shift+N"));
             if !picker {
-                m.push(Item::new(g::FILE, "New text file", Do::NewFile("New text file.txt")));
-                m.push(Item::new(g::PASTE, "Paste", Do::Paste).keys("Ctrl+V").when(self.can_paste).apart());
-                m.push(Item::new(g::UNDO, "Undo", Do::Undo).keys("Ctrl+Z").when(!self.undo.is_empty()));
-                m.push(Item::new(g::FORWARD, "Redo", Do::Redo).keys("Ctrl+Y").when(!self.redo.is_empty()));
+                m.push(Item::new(g::FILE, tr("New text file"), Do::NewFile("New text file.txt")));
+                m.push(Item::new(g::PASTE, tr("Paste"), Do::Paste).keys("Ctrl+V").when(self.can_paste).apart());
+                m.push(Item::new(g::UNDO, tr("Undo"), Do::Undo).keys("Ctrl+Z").when(!self.undo.is_empty()));
+                m.push(Item::new(g::FORWARD, tr("Redo"), Do::Redo).keys("Ctrl+Y").when(!self.redo.is_empty()));
             }
-            m.push(Item::new(g::REFRESH, "Refresh", Do::Refresh).keys("F5").apart());
+            m.push(Item::new(g::REFRESH, tr("Refresh"), Do::Refresh).keys("F5").apart());
             if let Some(d) = &dir {
-                m.push(Item::new(g::SPEED, "Scan folder sizes", Do::FolderSizes(d.clone())));
+                m.push(Item::new(g::SPEED, tr("Scan folder sizes"), Do::FolderSizes(d.clone())));
                 if !picker {
-                    m.push(Item::new(g::COPY, "Find duplicate files", Do::FindDuplicates));
+                    m.push(Item::new(g::COPY, tr("Find duplicate files"), Do::FindDuplicates));
                 }
             }
-            m.push(Item::new(g::EYE, if self.kept.hidden { "Hide hidden files" } else { "Show hidden files" }, Do::Hidden).keys("Ctrl+H"));
-            m.push(Item::new(g::TERMINAL, "Open in Terminal", Do::Terminal(false)).apart());
-            m.push(Item::new(g::SHIELD, "Terminal as administrator", Do::Terminal(true)));
-            m.push(Item::new(g::INFO, "Properties", Do::Properties).apart());
-            m.push(Item::new(g::MORE, "Show more options", Do::More));
+            m.push(Item::new(g::EYE, if self.kept.hidden { tr("Hide hidden files") } else { tr("Show hidden files") }, Do::Hidden).keys("Ctrl+H"));
+            m.push(Item::new(g::TERMINAL, tr("Open in Terminal"), Do::Terminal(false)).apart());
+            m.push(Item::new(g::SHIELD, tr("Terminal as administrator"), Do::Terminal(true)));
+            m.push(Item::new(g::INFO, tr("Properties"), Do::Properties).apart());
+            m.push(Item::new(g::MORE, tr("Show more options"), Do::More));
         } else {
             return;
         }
@@ -2705,32 +2706,32 @@ impl Files {
             out.push((rect(side.x, y, side.w, h), p, r));
             y += h;
         };
-        add(34.0, Place::Home, SideRow::Item("Home".into(), g::HOME));
-        add(28.0, Place::Home, SideRow::Head("Pinned"));
+        add(34.0, Place::Home, SideRow::Item(tr_ctx("Home|files", "Home").into(), g::HOME));
+        add(28.0, Place::Home, SideRow::Head(tr("Pinned")));
         for s in &self.spots {
             add(32.0, Place::Folder(s.path.clone()), SideRow::Item(s.name.clone(), s.glyph));
         }
         for p in &self.kept.pins {
             add(32.0, Place::Folder(p.clone()), SideRow::Item(name_of(p).into(), g::FOLDER));
         }
-        add(28.0, Place::Pc, SideRow::Head("This PC"));
+        add(28.0, Place::Pc, SideRow::Head(tr("This PC")));
         for (n, d) in self.drives.iter().enumerate() {
             add(if d.total > 0 { 44.0 } else { 32.0 }, if d.foreign { Place::Pc } else { Place::Folder(d.path.clone()) }, SideRow::Drive(n));
         }
         add(12.0, Place::Pc, SideRow::Head(""));
-        add(32.0, Place::Bin, SideRow::Item("Recycle Bin".into(), g::DELETE));
-        add(28.0, Place::Home, SideRow::Section("Smart Collections", SectionKind::Smart, self.smart_open));
+        add(32.0, Place::Bin, SideRow::Item(tr("Recycle Bin").into(), g::DELETE));
+        add(28.0, Place::Home, SideRow::Section(tr("Smart Collections"), SectionKind::Smart, self.smart_open));
         if self.smart_open {
             for (label, glyph, query) in [
-                ("Large > 100 MB", g::SPEED, tags::SmartQuery::LargeFiles(100 << 20)),
-                ("Modified today", g::CLOCK, tags::SmartQuery::ModifiedWithinSecs(86_400)),
-                ("Archives", g::ZIP, tags::SmartQuery::Archives),
-                ("Images", g::PICTURES, tags::SmartQuery::Images),
+                (tr("Large > 100 MB"), g::SPEED, tags::SmartQuery::LargeFiles(100 << 20)),
+                (tr("Modified today"), g::CLOCK, tags::SmartQuery::ModifiedWithinSecs(86_400)),
+                (tr("Archives"), g::ZIP, tags::SmartQuery::Archives),
+                (tr("Images"), g::PICTURES, tags::SmartQuery::Images),
             ] {
                 add(28.0, Place::Smart(query), SideRow::Item(label.into(), glyph));
             }
         }
-        add(28.0, Place::Home, SideRow::Section("Tags", SectionKind::Tags, self.tags_open));
+        add(28.0, Place::Home, SideRow::Section(tr("Tags"), SectionKind::Tags, self.tags_open));
         if self.tags_open {
             for (idx, def) in self.kept.tags.defs.iter().enumerate() {
                 add(26.0, Place::Smart(tags::SmartQuery::Tagged(def.id.clone())), SideRow::Tag(idx));
@@ -2989,7 +2990,7 @@ impl Files {
                     let chosen: Vec<Entry> = self.t().chosen().into_iter().cloned().collect();
                     let both = chosen.len() == 2 && !chosen[0].dir && !chosen[1].dir;
                     if both && chosen.iter().any(|e| e.online) {
-                        self.say = Some(("One of them is stored online. Download it first to compare them".into(), now, false));
+                        self.say = Some((tr("One of them is stored online. Download it first to compare them").into(), now, false));
                     } else if both {
                         self.look_at_diff(&chosen[0].path, &chosen[1].path, now);
                     } else if let Some(e) =
@@ -3107,8 +3108,8 @@ impl Files {
     /// The button that brings a file here, with how much that is.
     fn draw_fetch(&mut self, ui: &mut Ui, key: &str, r: Rect, e: &Entry) {
         if self.fetching.contains(&e.path) {
-            ui.say_mid("Downloading…", r, 12.5, 400, ui.p.dim);
-        } else if ui.button(key, r, &format!("Download {}", bytes(e.size)), false, true) {
+            ui.say_mid(tr("Downloading…"), r, 12.5, 400, ui.p.dim);
+        } else if ui.button(key, r, &trf!("Download {}", bytes(e.size)), false, true) {
             self.fetch(&e.path);
         }
     }
@@ -3210,12 +3211,12 @@ impl Files {
             if h.right {
                 let p = self.tabs[k].place.clone();
                 let m = vec![
-                    Item::new(g::ADD, "New tab", Do::TabOf(Place::Home)).keys("Ctrl+T"),
-                    Item::new(g::COPY, "The same again", Do::TabOf(p)),
-                    Item::new(g::CLOSE, "Close", Do::CloseTab(k)).keys("Ctrl+W").apart(),
-                    Item::new(g::CLOSE, "Close the others", Do::CloseOthers(k)).when(n > 1),
-                    Item::new(g::UNDO, "Reopen closed tab", Do::Reopen).keys("Ctrl+Shift+T").when(!self.closed.is_empty()).apart(),
-                    Item::new(if self.kept.reopen { g::CHECK } else { ' ' }, "Open with these tabs next time", Do::KeepTabs),
+                    Item::new(g::ADD, tr("New tab"), Do::TabOf(Place::Home)).keys("Ctrl+T"),
+                    Item::new(g::COPY, tr("The same again"), Do::TabOf(p)),
+                    Item::new(g::CLOSE, tr("Close"), Do::CloseTab(k)).keys("Ctrl+W").apart(),
+                    Item::new(g::CLOSE, tr("Close the others"), Do::CloseOthers(k)).when(n > 1),
+                    Item::new(g::UNDO, tr("Reopen closed tab"), Do::Reopen).keys("Ctrl+Shift+T").when(!self.closed.is_empty()).apart(),
+                    Item::new(if self.kept.reopen { g::CHECK } else { ' ' }, tr("Open with these tabs next time"), Do::KeepTabs),
                 ];
                 self.menu = Some((Menu::new(ui.i.mouse, m, ui.i.now), "tab".into()));
             }
@@ -3248,7 +3249,7 @@ impl Files {
             ui.out.moving = true;
         }
         let plus = rect(x + 2.0, a.y + 2.0, 30.0, 30.0);
-        if ui.icon_button("plus", plus, g::ADD, "New tab (Ctrl+T)", true) {
+        if ui.icon_button("plus", plus, g::ADD, tr("New tab (Ctrl+T)"), true) {
             self.add_tab(Place::Home, ui.i.now);
         }
         if let Some(k) = close {
@@ -3271,16 +3272,16 @@ impl Files {
         let mut a = r.inset(0.0, 4.0);
         let now = ui.i.now;
         let (b, f) = (!self.t().back.is_empty(), !self.t().forward.is_empty());
-        if ui.icon_button("back", a.cut_left(36.0), g::BACK, "Back (Alt+Left)", b) {
+        if ui.icon_button("back", a.cut_left(36.0), g::BACK, tr("Back (Alt+Left)"), b) {
             self.back(now);
         }
-        if ui.icon_button("forward", a.cut_left(36.0), g::FORWARD, "Forward (Alt+Right)", f) {
+        if ui.icon_button("forward", a.cut_left(36.0), g::FORWARD, tr("Forward (Alt+Right)"), f) {
             self.forward(now);
         }
-        if ui.icon_button("up", a.cut_left(36.0), g::UP, "Up (Alt+Up)", self.t().place != Place::Home) {
+        if ui.icon_button("up", a.cut_left(36.0), g::UP, tr("Up (Alt+Up)"), self.t().place != Place::Home) {
             self.up(now);
         }
-        if ui.icon_button("again", a.cut_left(36.0), g::REFRESH, "Refresh (F5)", true) {
+        if ui.icon_button("again", a.cut_left(36.0), g::REFRESH, tr("Refresh (F5)"), true) {
             self.act(Do::Refresh, ui);
         }
         a.cut_left(6.0);
@@ -3290,7 +3291,7 @@ impl Files {
         ui.card(a, 12.0);
         let i = id(PATH);
         if self.editing {
-            let t = ui.field(i, a.inset(14.0, 0.0), "Type a path", 13.0);
+            let t = ui.field(i, a.inset(14.0, 0.0), tr("Type a path"), 13.0);
             if t.enter {
                 let s = ui.typed(i).trim().trim_matches('"').to_string();
                 self.editing = false;
@@ -3307,7 +3308,7 @@ impl Files {
                                     self.go(Place::Folder(up), now);
                                     self.tab().want = vec![archive];
                                 } else {
-                                    self.say = Some(("Archives cannot be opened in a file picker".into(), now, true));
+                                    self.say = Some((tr("Archives cannot be opened in a file picker").into(), now, true));
                                 }
                             } else {
                                 self.go(Place::archive(archive, inner), now);
@@ -3338,7 +3339,7 @@ impl Files {
                 self.clear_search(ui);
             }
         }
-        let hint = format!("Search {}", self.place_name(&self.t().place));
+        let hint = trf!("Search {}", self.place_name(&self.t().place));
         let t = ui.field(i, q, &hint, 13.0);
         if t.escape {
             self.clear_search(ui);
@@ -3380,7 +3381,7 @@ impl Files {
                     let chip_r = rect(chip_slot.x + 2.0, chip_slot.y + 6.0, chip_slot.w - 8.0, chip_slot.h - 12.0);
                     let gid = id("git_chip");
                     let gh = ui.hit(gid, chip_r);
-                    ui.part(gid, chip_r, Part::Button, || format!("Git, {chip_txt}"));
+                    ui.part(gid, chip_r, Part::Button, || trf!("Git, {}", chip_txt));
                     git_hit = gh.over;
                     let tone = if git.dirty_count > 0 { ui.p.warn } else { ui.p.accent };
                     ui.c.fill(chip_r, 8.0, tone.alpha(if gh.over { 0.24 } else { 0.16 }));
@@ -3388,9 +3389,9 @@ impl Files {
                     ui.c.circle(chip_r.x + 10.0, chip_r.cy(), 3.2, if git.dirty_count > 0 { ui.p.warn } else { ui.p.good });
                     ui.say(&chip_txt, rect(chip_r.x + 18.0, chip_r.y, (chip_r.w - 22.0).max(10.0), chip_r.h), 11.5, 600, ui.p.text);
                     let tip = if git.dirty_count > 0 {
-                        format!("Git: {} ({} modified/untracked) — {}", git.branch, git.dirty_count, git.root.display())
+                        trf!("Git: {} ({} modified/untracked) — {}", git.branch, git.dirty_count, git.root.display())
                     } else {
-                        format!("Git: {} (clean) — {}", git.branch, git.root.display())
+                        trf!("Git: {} (clean) — {}", git.branch, git.root.display())
                     };
                     ui.tip(gid, chip_r, gh.over, &tip);
                 }
@@ -3611,7 +3612,7 @@ impl Files {
                     }
                     ui.say(&d.name, q, 13.0, if on { 600 } else { 400 }, ui.p.text);
                     if d.total > 0 {
-                        ui.tip(i, b, h.over, &format!("{} free of {}", bytes(d.free), bytes(d.total)));
+                        ui.tip(i, b, h.over, &trf!("{} free of {}", bytes(d.free), bytes(d.total)));
                     }
                 }
                 SideRow::Head(_) | SideRow::Section(..) => {}
@@ -3629,14 +3630,14 @@ impl Files {
                 act = Some(Do::TabOf(p.clone()));
             }
             if h.right {
-                let mut m = vec![Item::new(g::FOLDER, "Open", Do::Go(p.clone())), Item::new(g::ADD, "Open in a new tab", Do::TabOf(p.clone()))];
+                let mut m = vec![Item::new(g::FOLDER, tr("Open"), Do::Go(p.clone())), Item::new(g::ADD, tr("Open in a new tab"), Do::TabOf(p.clone()))];
                 if let Some(path) = p.path() {
                     if self.kept.pins.iter().any(|x| x == path) {
-                        m.push(Item::new(g::UNPIN, "Unpin from the sidebar", Do::Unpin(path.into())).apart());
+                        m.push(Item::new(g::UNPIN, tr("Unpin from the sidebar"), Do::Unpin(path.into())).apart());
                     }
                 }
                 if *p == Place::Bin {
-                    m.push(Item::new(g::DELETE, "Empty the Recycle Bin", Do::EmptyBin).alarm().apart());
+                    m.push(Item::new(g::DELETE, tr("Empty the Recycle Bin"), Do::EmptyBin).alarm().apart());
                 }
                 self.menu = Some((Menu::new(ui.i.mouse, m, ui.i.now), "side".into()));
             }
@@ -3661,7 +3662,7 @@ impl Files {
         let mut act = None;
         if bin {
             if !picker {
-                let (w, c) = ui.chip("restore", x, y, Some(g::UNDO), if some { "Restore" } else { "Restore all" }, false, false);
+                let (w, c) = ui.chip("restore", x, y, Some(g::UNDO), if some { tr("Restore") } else { tr("Restore all") }, false, false);
                 if c && !self.t().all.is_empty() {
                     if !some {
                         self.act(Do::All, ui);
@@ -3669,30 +3670,30 @@ impl Files {
                     act = Some(Do::Restore);
                 }
                 x += w + 4.0;
-                let (_, c) = ui.chip("empty", x, y, Some(g::DELETE), "Empty the bin", false, false);
+                let (_, c) = ui.chip("empty", x, y, Some(g::DELETE), tr("Empty the bin"), false, false);
                 if c {
                     act = Some(Do::EmptyBin);
                 }
             }
         } else if in_archive {
             let writable_arch = self.t().place.is_writable_archive();
-            let (w, c) = ui.chip("extract_all", x, y, Some(g::ZIP), "Extract all", false, true);
+            let (w, c) = ui.chip("extract_all", x, y, Some(g::ZIP), tr("Extract all"), false, true);
             if c && !picker {
                 act = Some(Do::ArchiveExtractAll);
             }
             x += w + 6.0;
             if some {
-                let (w, c) = ui.chip("extract_sel", x, y, Some(g::ZIP), "Extract selected", false, false);
+                let (w, c) = ui.chip("extract_sel", x, y, Some(g::ZIP), tr("Extract selected"), false, false);
                 if c && !picker {
                     act = Some(Do::ArchiveExtractSelected);
                 }
                 x += w + 6.0;
             }
             for (name, gl, tip, d, on) in [
-                ("arch_mkdir", g::NEW_FOLDER, "New folder (Ctrl+Shift+N)", Do::NewFolder, !picker && writable_arch),
-                ("arch_paste", g::PASTE, "Add copied files (Ctrl+V)", Do::Paste, self.can_paste && !picker && writable_arch),
-                ("arch_rename", g::RENAME, "Rename (F2)", Do::Rename, some && !picker && writable_arch),
-                ("arch_del", g::DELETE, "Delete from archive (Del)", Do::Delete, some && !picker && writable_arch),
+                ("arch_mkdir", g::NEW_FOLDER, tr("New folder (Ctrl+Shift+N)"), Do::NewFolder, !picker && writable_arch),
+                ("arch_paste", g::PASTE, tr("Add copied files (Ctrl+V)"), Do::Paste, self.can_paste && !picker && writable_arch),
+                ("arch_rename", g::RENAME, tr("Rename (F2)"), Do::Rename, some && !picker && writable_arch),
+                ("arch_del", g::DELETE, tr("Delete from archive (Del)"), Do::Delete, some && !picker && writable_arch),
             ] {
                 if ui.icon_button(name, rect(x, y, 34.0, 32.0), gl, tip, on) {
                     act = Some(d);
@@ -3700,43 +3701,43 @@ impl Files {
                 x += 35.0;
             }
             if self.right.is_some() && some && !picker && self.other_dir().is_some() {
-                if ui.icon_button("extract_other", rect(x, y, 34.0, 32.0), g::RIGHT, "Extract to other pane", true) {
+                if ui.icon_button("extract_other", rect(x, y, 34.0, 32.0), g::RIGHT, tr("Extract to other pane"), true) {
                     act = Some(Do::CopyToOther);
                 }
                 x += 35.0;
             }
             if !writable_arch {
-                let ro_w = ui.width("Read-only", 11.5, 600) + 18.0;
+                let ro_w = ui.width(tr("Read-only"), 11.5, 600) + 18.0;
                 let ro_r = rect(x + 4.0, y + 4.0, ro_w, 24.0);
                 ui.c.fill(ro_r, 8.0, ui.p.well);
                 ui.c.stroke(ro_r, 8.0, 1.0, ui.p.line);
-                ui.say_mid("Read-only", ro_r, 11.5, 600, ui.p.dim);
+                ui.say_mid(tr("Read-only"), ro_r, 11.5, 600, ui.p.dim);
                 x += ro_w + 8.0;
             }
         } else {
             if picker {
-                if ui.button("new_folder", rect(x, y, 104.0, 32.0), "New folder", false, dir) {
+                if ui.button("new_folder", rect(x, y, 104.0, 32.0), tr("New folder"), false, dir) {
                     act = Some(Do::NewFolder);
                 }
                 x += 110.0;
             } else {
-                let (w, c) = ui.chip("new", x, y, Some(g::ADD), "New", true, false);
+                let (w, c) = ui.chip("new", x, y, Some(g::ADD), tr("New"), true, false);
                 if c {
                     let m = vec![
-                        Item::new(g::NEW_FOLDER, "Folder", Do::NewFolder).keys("Ctrl+Shift+N").when(dir),
-                        Item::new(g::FILE, "Text file", Do::NewFile("New text file.txt")).when(dir),
-                        Item::new(g::FILE, "Markdown file", Do::NewFile("New note.md")).when(dir),
+                        Item::new(g::NEW_FOLDER, tr("Folder"), Do::NewFolder).keys("Ctrl+Shift+N").when(dir),
+                        Item::new(g::FILE, tr("Text file"), Do::NewFile("New text file.txt")).when(dir),
+                        Item::new(g::FILE, tr("Markdown file"), Do::NewFile("New note.md")).when(dir),
                     ];
                     self.menu = Some((Menu::new((x, y + 36.0), m, ui.i.now), "new".into()));
                 }
                 x += w + 6.0;
             }
             for (name, gl, tip, d, on) in [
-                ("cut", g::CUT, "Cut (Ctrl+X)", Do::Cut, some && !picker),
-                ("copy", g::COPY, "Copy (Ctrl+C)", Do::Copy, some),
-                ("paste", g::PASTE, "Paste (Ctrl+V)", Do::Paste, self.can_paste && dir && !picker),
-                ("name", g::RENAME, "Rename (F2)", Do::Rename, some && !picker),
-                ("del", g::DELETE, "Delete (Del)", Do::Delete, some && !picker),
+                ("cut", g::CUT, tr("Cut (Ctrl+X)"), Do::Cut, some && !picker),
+                ("copy", g::COPY, tr("Copy (Ctrl+C)"), Do::Copy, some),
+                ("paste", g::PASTE, tr("Paste (Ctrl+V)"), Do::Paste, self.can_paste && dir && !picker),
+                ("name", g::RENAME, tr("Rename (F2)"), Do::Rename, some && !picker),
+                ("del", g::DELETE, tr("Delete (Del)"), Do::Delete, some && !picker),
             ] {
                 if ui.icon_button(name, rect(x, y, 34.0, 32.0), gl, tip, on) {
                     act = Some(d);
@@ -3744,13 +3745,13 @@ impl Files {
                 x += 35.0;
             }
             if self.right.is_some() && some && !picker && (self.other_dir().is_some() || self.other_writable_archive().is_some()) {
-                let tip = if self.other_writable_archive().is_some() { "Add to archive in other pane" } else { "Copy to other pane" };
+                let tip = if self.other_writable_archive().is_some() { tr("Add to archive in other pane") } else { tr("Copy to other pane") };
                 if ui.icon_button("copy_other", rect(x, y, 34.0, 32.0), g::RIGHT, tip, true) {
                     act = Some(Do::CopyToOther);
                 }
                 x += 35.0;
                 if self.other_dir().is_some() {
-                    if ui.icon_button("move_other", rect(x, y, 34.0, 32.0), g::FORWARD, "Move to other pane", true) {
+                    if ui.icon_button("move_other", rect(x, y, 34.0, 32.0), g::FORWARD, tr("Move to other pane"), true) {
                         act = Some(Do::MoveToOther);
                     }
                     x += 35.0;
@@ -3759,23 +3760,23 @@ impl Files {
         }
         let v = self.t().view;
         let mut q = rect(r.x, y, r.w - 8.0, 32.0);
-        if ui.icon_button("pane", q.cut_right(34.0), g::PANE, "Details (Alt+P)", ui.size.0 > 860.0) {
+        if ui.icon_button("pane", q.cut_right(34.0), g::PANE, tr("Details (Alt+P)"), ui.size.0 > 860.0) {
             self.kept.pane ^= true;
             self.save();
         }
-        if !picker && ui.icon_button("split", q.cut_right(34.0), g::WINDOW, "Split view (F3)", ui.size.0 > 520.0) {
+        if !picker && ui.icon_button("split", q.cut_right(34.0), g::WINDOW, tr("Split view (F3)"), ui.size.0 > 520.0) {
             act = Some(Do::ToggleSplit);
         }
         if let Some(d_path) = self.t().place.path().map(str::to_string) {
-            if ui.icon_button("sizes", q.cut_right(34.0), g::SPEED, "Scan folder sizes", true) {
+            if ui.icon_button("sizes", q.cut_right(34.0), g::SPEED, tr("Scan folder sizes"), true) {
                 act = Some(Do::FolderSizes(d_path));
             }
-            if !picker && ui.icon_button("dups", q.cut_right(34.0), g::COPY, "Find duplicate files", true) {
+            if !picker && ui.icon_button("dups", q.cut_right(34.0), g::COPY, tr("Find duplicate files"), true) {
                 act = Some(Do::FindDuplicates);
             }
         }
         if q.right() - 210.0 > x {
-            let lw = 43.0 + ui.width("View", 12.5, 500) + 17.0;
+            let lw = 43.0 + ui.width(tr("View"), 12.5, 500) + 17.0;
             let at = q.right() - lw;
             let (_, c) = ui.chip(
                 "view",
@@ -3785,7 +3786,7 @@ impl Files {
                     Look::Details => g::LIST,
                     _ => g::GRID,
                 }),
-                "View",
+                tr("View"),
                 true,
                 false,
             );
@@ -3793,29 +3794,29 @@ impl Files {
                 let on = |l: Look, s: f32| v.look == l && (l != Look::Icons || v.icon == s);
                 let mut m = vec![];
                 for (gl, name, look, s, k) in [
-                    (g::GRID, "Extra large icons", Look::Icons, 224.0, "Ctrl+Shift+1"),
-                    (g::GRID, "Large icons", Look::Icons, 144.0, ""),
-                    (g::GRID, "Medium icons", Look::Icons, 96.0, ""),
-                    (g::GRID, "Small icons", Look::Icons, 56.0, ""),
-                    (g::LIST, "Tiles", Look::Tiles, 0.0, ""),
-                    (g::LIST, "Details", Look::Details, 0.0, "Ctrl+Shift+6"),
+                    (g::GRID, tr("Extra large icons"), Look::Icons, 224.0, "Ctrl+Shift+1"),
+                    (g::GRID, tr("Large icons"), Look::Icons, 144.0, ""),
+                    (g::GRID, tr("Medium icons"), Look::Icons, 96.0, ""),
+                    (g::GRID, tr("Small icons"), Look::Icons, 56.0, ""),
+                    (g::LIST, tr("Tiles"), Look::Tiles, 0.0, ""),
+                    (g::LIST, tr("Details"), Look::Details, 0.0, "Ctrl+Shift+6"),
                 ] {
                     let _ = k;
                     m.push(Item::new(if on(look, s) { g::CHECK } else { gl }, name, Do::Look(look, s)));
                 }
-                m.push(Item::new(if self.kept.hidden { g::CHECK } else { g::EYE }, "Hidden files", Do::Hidden).keys("Ctrl+H").apart());
-                m.push(Item::new(if self.kept.own_icons { g::CHECK } else { g::FILE }, "Sheen's file icons", Do::OwnIcons));
+                m.push(Item::new(if self.kept.hidden { g::CHECK } else { g::EYE }, tr("Hidden files"), Do::Hidden).keys("Ctrl+H").apart());
+                m.push(Item::new(if self.kept.own_icons { g::CHECK } else { g::FILE }, tr("Sheen's file icons"), Do::OwnIcons));
                 self.menu = Some((Menu::new((at, y + 36.0), m, ui.i.now), "view".into()));
             }
-            let sw = 43.0 + ui.width("Sort", 12.5, 500) + 17.0;
+            let sw = 43.0 + ui.width(tr("Sort"), 12.5, 500) + 17.0;
             let at = at - sw - 2.0;
-            let (_, c) = ui.chip("sort", at, y, Some(g::SORT), "Sort", true, false);
+            let (_, c) = ui.chip("sort", at, y, Some(g::SORT), tr("Sort"), true, false);
             if c {
-                let mut m: Vec<Item<Do>> = [("Name", By::Name), ("Date modified", By::Date), ("Type", By::Kind), ("Size", By::Size)]
+                let mut m: Vec<Item<Do>> = [(tr("Name"), By::Name), (tr("Date modified"), By::Date), (tr("Type"), By::Kind), (tr("Size"), By::Size)]
                     .into_iter()
                     .map(|(n, b)| Item::new(if v.by == b { g::CHECK } else { ' ' }, n, Do::By(b)))
                     .collect();
-                m.push(Item::new(if v.down { g::UPWARD } else { g::DOWN }, if v.down { "Ascending" } else { "Descending" }, Do::Turn).apart());
+                m.push(Item::new(if v.down { g::UPWARD } else { g::DOWN }, if v.down { tr("Ascending") } else { tr("Descending") }, Do::Turn).apart());
                 self.menu = Some((Menu::new((at, y + 36.0), m, ui.i.now), "sort".into()));
             }
         }
@@ -4024,7 +4025,7 @@ impl Files {
                 let mut bq = banner.inset(10.0, 0.0);
                 ui.c.icon(g::SHIELD, bq.cut_left(18.0), 14.0, ui.p.warn);
                 bq.cut_left(8.0);
-                if ui.icon_button("enc_dismiss", bq.cut_right(24.0).center(22.0, 22.0), g::CLOSE, "Dismiss", true) {
+                if ui.icon_button("enc_dismiss", bq.cut_right(24.0).center(22.0, 22.0), g::CLOSE, tr("Dismiss"), true) {
                     self.tab().encrypted_note = None;
                 }
                 ui.say(&note, bq, 12.0, 500, ui.p.text);
@@ -4138,19 +4139,19 @@ impl Files {
         let c = self.columns(rect(r.x + 8.0, r.y, r.w - 22.0, r.h));
         let v = self.t().view;
         for (n, (name, by)) in [
-            ("Name", By::Name),
-            (if bin { "Date deleted" } else { "Date modified" }, By::Date),
+            (tr("Name"), By::Name),
+            (if bin { tr("Date deleted") } else { tr("Date modified") }, By::Date),
             (
                 if !self.t().query.is_empty() || self.t().place.is_smart() {
-                    "Folder"
+                    tr("Folder")
                 } else if bin {
-                    "Original folder"
+                    tr("Original folder")
                 } else {
-                    "Type"
+                    tr("Type")
                 },
                 By::Kind,
             ),
-            ("Size", By::Size),
+            (tr("Size"), By::Size),
         ]
         .into_iter()
         .enumerate()
@@ -4472,19 +4473,19 @@ impl Files {
     fn draw_nothing(&mut self, ui: &mut Ui, r: Rect, t: f32) {
         let tab = self.t();
         let (gl, one, two, accent_col) = match (&tab.error, tab.loading || tab.searching, tab.query.is_empty(), &tab.place) {
-            (Some(e), .., Place::Archive { .. }) if is_encrypted_error(e) => (g::SHIELD, "Password-protected archive".to_string(), e.clone(), Some(ui.p.warn)),
-            (Some(e), .., Place::Archive { .. }) => (g::WARN, "This archive cannot be opened".to_string(), e.clone(), None),
-            (Some(e), ..) => (g::WARN, "This folder cannot be opened".to_string(), e.clone(), None),
+            (Some(e), .., Place::Archive { .. }) if is_encrypted_error(e) => (g::SHIELD, tr("Password-protected archive").to_string(), e.clone(), Some(ui.p.warn)),
+            (Some(e), .., Place::Archive { .. }) => (g::WARN, tr("This archive cannot be opened").to_string(), e.clone(), None),
+            (Some(e), ..) => (g::WARN, tr("This folder cannot be opened").to_string(), e.clone(), None),
             (_, true, true, _) => return,
-            (_, true, false, _) => (g::SEARCH, "Searching…".into(), String::new(), None),
-            (_, _, false, _) => (g::SEARCH, format!("Nothing is called “{}”", tab.query), "Only names are searched".into(), None),
-            _ if self.wish.is_some() && !tab.all.is_empty() => (g::FILE, "Nothing here is of the kind that was asked for".into(), "The list below shows other kinds".into(), None),
-            (_, _, _, Place::Bin) => (g::DELETE, "The Recycle Bin is empty".into(), String::new(), None),
-            (_, _, _, Place::Archive { archive, .. }) if !pack::is_writable_archive(archive) => (g::ZIP, "This archive is empty".into(), "Read-only archive format".into(), None),
-            (_, _, _, Place::Archive { .. }) => (g::ZIP, "This archive is empty".into(), "Drop files here or paste to add them".into(), None),
-            (_, _, _, Place::Smart(tags::SmartQuery::Tagged(_))) => (g::PIN, "No items have this tag".into(), "Right-click any file or folder and choose Tag…".into(), None),
-            (_, _, _, Place::Smart(_)) => (g::SEARCH, "No matching files".into(), "Files matching this smart collection appear here".into(), None),
-            _ => (g::FOLDER, "This folder is empty".into(), "Drop files here, or press Ctrl+Shift+N for a folder".into(), None),
+            (_, true, false, _) => (g::SEARCH, tr("Searching…").into(), String::new(), None),
+            (_, _, false, _) => (g::SEARCH, trf!("Nothing is called “{}”", tab.query), tr("Only names are searched").into(), None),
+            _ if self.wish.is_some() && !tab.all.is_empty() => (g::FILE, tr("Nothing here is of the kind that was asked for").into(), tr("The list below shows other kinds").into(), None),
+            (_, _, _, Place::Bin) => (g::DELETE, tr("The Recycle Bin is empty").into(), String::new(), None),
+            (_, _, _, Place::Archive { archive, .. }) if !pack::is_writable_archive(archive) => (g::ZIP, tr("This archive is empty").into(), tr("Read-only archive format").into(), None),
+            (_, _, _, Place::Archive { .. }) => (g::ZIP, tr("This archive is empty").into(), tr("Drop files here or paste to add them").into(), None),
+            (_, _, _, Place::Smart(tags::SmartQuery::Tagged(_))) => (g::PIN, tr("No items have this tag").into(), tr("Right-click any file or folder and choose Tag…").into(), None),
+            (_, _, _, Place::Smart(_)) => (g::SEARCH, tr("No matching files").into(), tr("Files matching this smart collection appear here").into(), None),
+            _ => (g::FOLDER, tr("This folder is empty").into(), tr("Drop files here, or press Ctrl+Shift+N for a folder").into(), None),
         };
         let y = r.cy() - 46.0;
         let icon_col = accent_col.unwrap_or(ui.p.faint);
@@ -4623,9 +4624,9 @@ impl Files {
         let top = a.y;
         let hour = words::civil(self.now).3;
         let part = match hour {
-            5..=11 => "Good morning",
-            12..=17 => "Good afternoon",
-            _ => "Good evening",
+            5..=11 => tr("Good morning"),
+            12..=17 => tr("Good afternoon"),
+            _ => tr("Good evening"),
         };
         let hi = if self.user.is_empty() { part.to_string() } else { format!("{part}, {}", self.user) };
         ui.say(&hi, a.cut_top(34.0), 23.0, 600, ui.p.text);
@@ -4656,7 +4657,7 @@ impl Files {
         }
         a.cut_top(spots.len().div_ceil(cols) as f32 * 118.0 + 10.0);
         if !self.recent.is_empty() {
-            ui.say("Recent", a.cut_top(28.0), 14.0, 600, ui.p.dim);
+            ui.say(tr("Recent"), a.cut_top(28.0), 14.0, 600, ui.p.dim);
         }
         let mut open = None;
         for (n, e) in self.recent.clone().iter().enumerate() {
@@ -4677,7 +4678,7 @@ impl Files {
             }
             if h.right {
                 if let Some(up) = parent_of(&e.path) {
-                    self.menu = Some((Menu::new(ui.i.mouse, vec![Item::new(g::FOLDER, "Open file location", Do::Go(Place::Folder(up)))], ui.i.now), "recent".into()));
+                    self.menu = Some((Menu::new(ui.i.mouse, vec![Item::new(g::FOLDER, tr("Open file location"), Do::Go(Place::Folder(up)))], ui.i.now), "recent".into()));
                 }
             }
         }
@@ -4731,7 +4732,7 @@ impl Files {
         ui.c.layer(t);
         let mut a = rect(r.x + 24.0, r.y + 18.0 - self.t().scroll.at, r.w - 48.0, 1e4);
         let top = a.y;
-        ui.say("Disks and devices", a.cut_top(30.0), 16.0, 600, ui.p.text);
+        ui.say(tr("Disks and devices"), a.cut_top(30.0), 16.0, 600, ui.p.text);
         a.cut_top(10.0);
         let cols = ((a.w / 280.0) as usize).max(1);
         let w = a.w / cols as f32;
@@ -4776,11 +4777,11 @@ impl Files {
             q.cut_left(16.0);
             ui.say(&d.name, rect(q.x, c.y + 26.0, q.w, 22.0), 14.5, 600, ui.p.text);
             let sub = if d.foreign {
-                "Opens in Windows Explorer".to_string()
+                tr("Opens in Windows Explorer").to_string()
             } else if d.total > 0 {
-                format!("{} free of {}", bytes(d.free), bytes(d.total))
+                trf!("{} free of {}", bytes(d.free), bytes(d.total))
             } else {
-                "Empty".into()
+                tr("Empty").into()
             };
             ui.say(&sub, rect(q.x, c.y + 50.0, q.w, 20.0), 12.5, 400, ui.p.dim);
             if h.click {
@@ -4811,7 +4812,7 @@ impl Files {
         let mut a = r.inset(18.0, 18.0);
         match v.as_slice() {
             [] => {
-                ui.say_mid("Select something to see its details", rect(a.x, r.cy() - 12.0, a.w, 24.0), 12.5, 400, ui.p.faint);
+                ui.say_mid(tr("Select something to see its details"), rect(a.x, r.cy() - 12.0, a.w, 24.0), 12.5, 400, ui.p.faint);
             }
             [e] => {
                 let pic = a.cut_top(a.w.min(a.h * 0.45));
@@ -4820,20 +4821,20 @@ impl Files {
                 a.cut_top(16.0);
                 ui.c.paragraph(&e.name, a.cut_top(44.0), Text { size: 15.0, weight: 600, color: ui.p.text, align: Align::Left });
                 a.cut_top(8.0);
-                let mut rows = vec![("Type", if e.kind.is_empty() { "Folder".into() } else { e.kind.clone() })];
+                let mut rows = vec![(tr("Type"), if e.kind.is_empty() { tr("Folder").into() } else { e.kind.clone() })];
                 if !e.dir {
-                    rows.push(("Size", format!("{} ({})", bytes(e.size), words::count(e.size))));
+                    rows.push((tr("Size"), format!("{} ({})", bytes(e.size), words::count(e.size))));
                 }
                 if let Some(f) = self.film_of(e) {
                     if f.secs > 0.0 {
-                        rows.push(("Length", films::clock(f.secs)));
+                        rows.push((tr("Length"), films::clock(f.secs)));
                     }
                     if f.w > 0 {
-                        rows.push(("Picture", f.long()));
+                        rows.push((tr("Picture"), f.long()));
                     }
                 }
-                rows.push(("Modified", words::long_date(e.modified)));
-                rows.push(("Created", words::long_date(e.created)));
+                rows.push((tr("Modified"), words::long_date(e.modified)));
+                rows.push((tr("Created"), words::long_date(e.created)));
                 let loc = if let Some((a, inner)) = pack::parse_entry_path(&e.path) {
                     pack::inner_parent(inner).filter(|p| !p.is_empty()).map_or_else(|| name_of(a).to_string(), |p| format!("{}\\{}", name_of(a), p.replace('/', "\\")))
                 } else if e.from.is_empty() {
@@ -4841,7 +4842,7 @@ impl Files {
                 } else {
                     e.from.clone()
                 };
-                rows.push((if pack::parse_entry_path(&e.path).is_some() { "Archive" } else { "Folder" }, loc));
+                rows.push((if pack::parse_entry_path(&e.path).is_some() { tr("Archive") } else { tr("Folder") }, loc));
                 for (k, s) in rows {
                     if a.h < 40.0 {
                         break;
@@ -4851,7 +4852,7 @@ impl Files {
                     a.cut_top(6.0);
                 }
                 if self.wish.is_none() && pack::parse_entry_path(&e.path).is_none() && self.t().place != Place::Bin && a.h >= 42.0 {
-                    ui.say("Tags", a.cut_top(17.0), 11.5, 500, ui.p.faint);
+                    ui.say(tr("Tags"), a.cut_top(17.0), 11.5, 500, ui.p.faint);
                     let row = a.cut_top(24.0);
                     let defs = self.kept.tags.defs.clone();
                     let mut toggled = None;
@@ -4886,7 +4887,7 @@ impl Files {
                     a.cut_top(6.0);
                 }
                 if e.online && a.h >= 60.0 {
-                    ui.say("Stored online", a.cut_top(17.0), 11.5, 500, ui.p.faint);
+                    ui.say(tr("Stored online"), a.cut_top(17.0), 11.5, 500, ui.p.faint);
                     a.cut_top(4.0);
                     let b = a.cut_top(30.0);
                     self.draw_fetch(ui, "pane_fetch", rect(b.x, b.y, b.w.min(190.0), b.h), e);
@@ -4903,7 +4904,7 @@ impl Files {
                 }
                 a.cut_top(180.0);
                 ui.say(&items(v.len()), a.cut_top(26.0), 16.0, 600, ui.p.text);
-                ui.say(&format!("{} in the files", bytes(size)), a.cut_top(22.0), 12.5, 400, ui.p.dim);
+                ui.say(&trf!("{} in the files", bytes(size)), a.cut_top(22.0), 12.5, 400, ui.p.dim);
             }
         }
     }
@@ -4913,24 +4914,24 @@ impl Files {
         let btn_w = if w.mode == WishKind::Folder { 132.0 } else { 112.0 };
         let btn_r = a.cut_right(btn_w);
         a.cut_right(8.0);
-        if ui.button("never mind", a.cut_right(88.0), "Cancel", false, true) {
+        if ui.button("never mind", a.cut_right(88.0), tr("Cancel"), false, true) {
             ui.out.cmds.push(Cmd::Close);
         }
         a.cut_right(8.0);
         let b = a.cut_right(34.0);
-        if ui.icon_button("windows", b, g::WINDOW, "Use the window of Windows instead", true) {
+        if ui.icon_button("windows", b, g::WINDOW, tr("Use the window of Windows instead"), true) {
             self.asks.push(Ask::Answer(Answer::Windows));
             ui.out.cmds.push(Cmd::Close);
         }
         a.cut_right(8.0);
         if w.mode != WishKind::Folder && !w.kinds.is_empty() && a.w > 330.0 {
-            let on = w.kinds.get(w.kind).map_or("All files", |k| Wish::label(k));
+            let on = w.kinds.get(w.kind).map_or(tr("All files"), |k| Wish::label(k));
             let wide = 37.0 + ui.width(on, 12.5, 500);
             let c = a.cut_right(wide.min(220.0));
             if ui.chip("kinds", c.x, c.y + 1.0, None, on, true, false).1 {
                 let mut m: Vec<Item<Do>> = w.kinds.iter().enumerate().map(|(n, k)| Item::new(if n == w.kind { g::CHECK } else { ' ' }, Wish::label(k), Do::Of(n))).collect();
                 if (w.kind == w.kinds.len() || w.ends().is_some()) && !w.kinds.iter().any(|k| k.contains("*.*")) {
-                    m.push(Item::new(if w.kind == w.kinds.len() { g::CHECK } else { ' ' }, "All files", Do::Of(w.kinds.len())));
+                    m.push(Item::new(if w.kind == w.kinds.len() { g::CHECK } else { ' ' }, tr("All files"), Do::Of(w.kinds.len())));
                 }
                 self.menu = Some((Menu::new((c.x, c.y - 10.0 - 34.0 * m.len() as f32), m, ui.i.now), "kinds".into()));
             }
@@ -4942,13 +4943,13 @@ impl Files {
             }
             let in_folder = matches!(self.t().place, Place::Folder(_));
             if !in_folder && a.w > 260.0 {
-                let hint_txt = "Open a folder to save here";
+                let hint_txt = tr("Open a folder to save here");
                 let hw = (ui.width(hint_txt, 12.0, 500) + 12.0).min(a.w * 0.45);
                 ui.say_right(hint_txt, a.cut_right(hw), 12.0, 500, ui.p.dim);
                 a.cut_right(8.0);
             }
             ui.c.fill(a, 9.0, ui.p.well);
-            let typed = ui.field(id(SAVE_NAME), a.inset(10.0, 0.0), "File name", 13.0);
+            let typed = ui.field(id(SAVE_NAME), a.inset(10.0, 0.0), tr("File name"), 13.0);
             let current_name = ui.typed(id(SAVE_NAME)).to_string();
             self.save_name = current_name.clone();
             let trimmed = current_name.trim();
@@ -4964,7 +4965,7 @@ impl Files {
             if let Some(err) = bad_err {
                 ui.tip(id(SAVE_NAME), a, ui.over(a), err);
             } else if !in_folder {
-                ui.tip(id(SAVE_NAME), a, ui.over(a), "Open a folder to save here");
+                ui.tip(id(SAVE_NAME), a, ui.over(a), tr("Open a folder to save here"));
             }
             if typed.escape {
                 ui.m.focus = None;
@@ -4979,9 +4980,9 @@ impl Files {
             let files = self.answer_with("");
             let (s, col) = match (w.mode, files.as_slice()) {
                 (WishKind::Folder, [one]) => (one.clone(), ui.p.text),
-                (WishKind::Folder, _) => ("Open a folder or choose one".to_string(), ui.p.dim),
-                (_, []) if w.many => ("Choose one or more files".to_string(), ui.p.dim),
-                (_, []) => ("Choose a file".to_string(), ui.p.dim),
+                (WishKind::Folder, _) => (tr("Open a folder or choose one").to_string(), ui.p.dim),
+                (_, []) if w.many => (tr("Choose one or more files").to_string(), ui.p.dim),
+                (_, []) => (tr("Choose a file").to_string(), ui.p.dim),
                 (_, [one]) => (name_of(one).to_string(), ui.p.text),
                 (_, v) => (format!("{} files, {}", v.len(), bytes(self.t().chosen().iter().filter(|e| !e.dir).map(|e| e.size).sum())), ui.p.text),
             };
@@ -4990,11 +4991,11 @@ impl Files {
         };
         let one_dir = matches!(w.mode, WishKind::Open | WishKind::Save) && files.is_empty() && self.t().place != Place::Bin && self.t().chosen().len() == 1 && self.t().chosen()[0].dir;
         let action_label = match w.mode {
-            WishKind::Save if one_dir => "Open folder",
-            WishKind::Save => "Save",
-            WishKind::Folder => "Choose folder",
-            WishKind::Open if one_dir => "Open folder",
-            WishKind::Open => "Choose",
+            WishKind::Save if one_dir => tr("Open folder"),
+            WishKind::Save => tr("Save"),
+            WishKind::Folder => tr("Choose folder"),
+            WishKind::Open if one_dir => tr("Open folder"),
+            WishKind::Open => tr("Choose"),
         };
         let can_submit = !files.is_empty() || one_dir;
         if ui.button("answer", btn_r, action_label, true, can_submit) {
@@ -5020,7 +5021,7 @@ impl Files {
         let t = self.t();
         let mut s = match (&t.place, t.query.is_empty()) {
             (Place::Home | Place::Pc, true) => String::new(),
-            _ if t.searching => format!("{} so far…", items(t.shown.len())),
+            _ if t.searching => trf!("{} so far…", items(t.shown.len())),
             _ => items(t.shown.len()),
         };
         let v = t.chosen();
@@ -5037,9 +5038,9 @@ impl Files {
         } else if t.place.is_writable_archive() {
             ui.say_right("ZIP archive", a, 12.0, 400, ui.p.faint);
         } else if t.place.is_archive() {
-            ui.say_right("Archive (read-only)", a, 12.0, 400, ui.p.faint);
+            ui.say_right(tr("Archive (read-only)"), a, 12.0, 400, ui.p.faint);
         } else if t.place.is_smart() {
-            ui.say_right("Smart collection", a, 12.0, 400, ui.p.faint);
+            ui.say_right(tr("Smart collection"), a, 12.0, 400, ui.p.faint);
         }
     }
     /// What is being done, and what came of it.
@@ -5077,7 +5078,7 @@ impl Files {
                     ui.again(ui.i.now + 0.016);
                 }
                 ui.say(&text, rect(b.x + 40.0, b.y, b.w - 80.0, b.h), 13.0, 500, ui.p.text);
-                if ui.icon_button("cancel_op", rect(b.right() - 36.0, b.cy() - 14.0, 28.0, 28.0), g::CLOSE, "Cancel", true) {
+                if ui.icon_button("cancel_op", rect(b.right() - 36.0, b.cy() - 14.0, 28.0, 28.0), g::CLOSE, tr("Cancel"), true) {
                     self.asks.push(Ask::CancelOp(op.id));
                 }
                 ui.c.unlayer();
@@ -5120,7 +5121,7 @@ impl Files {
         ui.c.layer(t);
         ui.float(r, 20.0);
         let mut a = r.inset(22.0, 18.0);
-        let title = if c.is_dir { "Folder already exists" } else { "File already exists" };
+        let title = if c.is_dir { tr("Folder already exists") } else { tr("File already exists") };
         ui.say(title, a.cut_top(26.0), 16.0, 600, ui.p.text);
         a.cut_top(4.0);
         ui.say(name_of(&c.path), a.cut_top(22.0), 13.5, 500, ui.p.text);
@@ -5132,15 +5133,15 @@ impl Files {
             self.conflict = Some(c.clone());
         }
         row.cut_left(8.0);
-        ui.say("Apply to all remaining items", row, 12.5, 400, ui.p.dim);
+        ui.say(tr("Apply to all remaining items"), row, 12.5, 400, ui.p.dim);
         a.cut_top(14.0);
         let mut btns = a.cut_top(34.0);
         let mut picked = None;
         for (key, label, choice, strong) in [
-            ("c_replace", "Replace", ConflictChoice::Replace, true),
-            ("c_keep", "Keep both", ConflictChoice::KeepBoth, false),
-            ("c_skip", "Skip", ConflictChoice::Skip, false),
-            ("c_cancel", "Cancel", ConflictChoice::Cancel, false),
+            ("c_replace", tr("Replace"), ConflictChoice::Replace, true),
+            ("c_keep", tr("Keep both"), ConflictChoice::KeepBoth, false),
+            ("c_skip", tr("Skip"), ConflictChoice::Skip, false),
+            ("c_cancel", tr("Cancel"), ConflictChoice::Cancel, false),
         ] {
             let bw = (btns.w / 4.0 - 6.0).max(70.0);
             if ui.button(key, btns.cut_left(bw), label, strong, true) {
@@ -5182,12 +5183,12 @@ impl Files {
                 ui.float(r, 22.0);
                 let mut a = r.inset(20.0, 14.0);
                 let head = a.cut_top(34.0);
-                let title = format!("Diff: {} ↔ {}", name_of(&left), name_of(&right));
+                let title = trf!("Diff: {} ↔ {}", name_of(&left), name_of(&right));
                 ui.say(&title, rect(head.x, head.y, (head.w - 220.0).max(80.0), head.h), 14.5, 600, ui.p.text);
                 if let Some(ref dl) = lines {
                     let added = dl.iter().filter(|l| l.kind == preview::DiffKind::Added).count();
                     let removed = dl.iter().filter(|l| l.kind == preview::DiffKind::Removed).count();
-                    let stats = if added == 0 && removed == 0 { "Identical".to_string() } else { format!("+{added}  −{removed}") };
+                    let stats = if added == 0 && removed == 0 { tr("Identical").to_string() } else { format!("+{added}  −{removed}") };
                     ui.say_right(&stats, rect(head.x, head.y, (head.w - 42.0).max(40.0), head.h), 12.5, 600, if added + removed == 0 { ui.p.good } else { ui.p.dim });
                 }
                 if ui.icon_button("unglance", head.right_part(32.0), g::CLOSE, "", true) {
@@ -5197,10 +5198,10 @@ impl Files {
                 ui.c.fill(a, 12.0, ui.p.well);
                 match lines {
                     None => {
-                        ui.say_mid("Comparing files…", a, 13.0, 400, ui.p.dim);
+                        ui.say_mid(tr("Comparing files…"), a, 13.0, 400, ui.p.dim);
                     }
                     Some(dl) if dl.is_empty() => {
-                        ui.say_mid("Files are empty and identical", a, 13.0, 400, ui.p.dim);
+                        ui.say_mid(tr("Files are empty and identical"), a, 13.0, 400, ui.p.dim);
                     }
                     Some(dl) => {
                         let inner = a.inset(10.0, 10.0);
@@ -5318,7 +5319,7 @@ impl Files {
                         self.draw_sign(ui, &e, glance_sign(a, &e), 1.0);
                     }
                     let line = a.center(a.w, 22.0).offset(0.0, 28.0);
-                    ui.say_mid("Stored online. It takes no room on this PC until you open it", line, 13.0, 400, ui.p.dim);
+                    ui.say_mid(tr("Stored online. It takes no room on this PC until you open it"), line, 13.0, 400, ui.p.dim);
                     let b = a.center(190.0, 34.0).offset(0.0, 66.0);
                     self.draw_fetch(ui, "gl_fetch", b, &e);
                 } else if is_pdf {
@@ -5383,7 +5384,7 @@ impl Files {
         }
         let mut bar = rect(a.x + 6.0, a.bottom() + 8.0, a.w - 12.0, 36.0);
         if now.failed {
-            ui.say_mid("Windows can't play this file. Press Enter to open it in its app", bar, 12.5, 400, ui.p.dim);
+            ui.say_mid(tr("Windows can't play this file. Press Enter to open it in its app"), bar, 12.5, 400, ui.p.dim);
             return;
         }
         let toggle = |f: &mut Files| {
@@ -5392,12 +5393,12 @@ impl Files {
                 f.film_seek = Some(0.0);
             }
         };
-        let (gl, tip) = if self.film_on { (g::PAUSE, "Pause (K)") } else { (g::PLAY_ON, "Play (K)") };
+        let (gl, tip) = if self.film_on { (g::PAUSE, tr("Pause (K)")) } else { (g::PLAY_ON, tr("Play (K)")) };
         if ui.icon_button("film_play", bar.cut_left(36.0).center(32.0, 32.0), gl, tip, true) {
             toggle(self);
         }
         let muted = self.kept.muted;
-        if ui.icon_button("film_mute", bar.cut_right(36.0).center(32.0, 32.0), if muted { g::MUTE } else { g::SOUND }, if muted { "Sound on (M)" } else { "Sound off (M)" }, true) {
+        if ui.icon_button("film_mute", bar.cut_right(36.0).center(32.0, 32.0), if muted { g::MUTE } else { g::SOUND }, if muted { tr("Sound on (M)") } else { tr("Sound off (M)") }, true) {
             self.kept.muted = !muted;
             self.save();
         }
@@ -5505,25 +5506,25 @@ impl Files {
                     ui.c.picture(pic, fit, 8.0, 1.0, false);
                     ui.c.stroke(fit, 8.0, 1.0, ui.p.line);
                 } else if info.loading {
-                    ui.say_mid("Rendering PDF page…", a, 13.0, 400, ui.p.dim);
+                    ui.say_mid(tr("Rendering PDF page…"), a, 13.0, 400, ui.p.dim);
                 } else {
                     self.draw_sign(ui, e, a.center(180.0, 180.0), 1.0);
                 }
                 let mut crow = bar.center(bar.w.min(340.0), 32.0);
                 let can_prev = info.page > 0;
                 let can_next = info.total > 0 && info.page + 1 < info.total;
-                if ui.button("pdf_prev", crow.cut_left(82.0), "Prev", false, can_prev) {
+                if ui.button("pdf_prev", crow.cut_left(82.0), tr("Prev"), false, can_prev) {
                     self.step_pdf_page(-1);
                 }
-                if ui.button("pdf_next", crow.cut_right(82.0), "Next", false, can_next) {
+                if ui.button("pdf_next", crow.cut_right(82.0), tr("Next"), false, can_next) {
                     self.step_pdf_page(1);
                 }
                 let label = if info.total > 0 {
-                    format!("Page {} / {}", info.page + 1, info.total)
+                    trf!("Page {} / {}", info.page + 1, info.total)
                 } else if info.loading {
-                    "Loading PDF…".into()
+                    tr("Loading PDF…").into()
                 } else {
-                    "PDF preview unavailable".into()
+                    tr("PDF preview unavailable").into()
                 };
                 ui.say_mid(&label, crow, 12.5, 600, ui.p.text);
             }
@@ -5577,7 +5578,7 @@ impl Files {
         let rows = self.glance_csv.as_ref().map(|(_, r)| r.clone()).unwrap_or_default();
         ui.c.fill(a, 12.0, ui.p.well);
         if rows.is_empty() {
-            ui.say_mid("Empty CSV file", a, 13.0, 400, ui.p.dim);
+            ui.say_mid(tr("Empty CSV file"), a, 13.0, 400, ui.p.dim);
             return;
         }
         let num_cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
@@ -5645,11 +5646,11 @@ impl Files {
         ui.c.fill(rect(a.x, a.y, a.w, 1.0), 0.0, ui.p.line);
         a.cut_top(8.0);
         let head = a.cut_top(26.0);
-        ui.say("Checksums", rect(head.x, head.y, 110.0, head.h), 12.0, 600, ui.p.dim);
+        ui.say(tr("Checksums"), rect(head.x, head.y, 110.0, head.h), 12.0, 600, ui.p.dim);
         let pending = self.checksum_pending.contains(path);
         let computed = self.checksums.get(path).cloned();
         if let Some((sha256, sha512)) = computed {
-            if ui.icon_button("cs_re", head.right_part(24.0), g::REFRESH, "Recompute checksums", true) {
+            if ui.icon_button("cs_re", head.right_part(24.0), g::REFRESH, tr("Recompute checksums"), true) {
                 self.checksums.remove(path);
                 self.request_checksums(path);
             }
@@ -5660,7 +5661,7 @@ impl Files {
                 }
                 let row = a.cut_top(18.0);
                 ui.say(label, rect(row.x, row.y, 80.0, row.h), 11.0, 600, ui.p.faint);
-                if ui.icon_button(btn_id, rect(row.right() - 22.0, row.y - 2.0, 22.0, 22.0), g::COPY, "Copy", true) {
+                if ui.icon_button(btn_id, rect(row.right() - 22.0, row.y - 2.0, 22.0, 22.0), g::COPY, tr("Copy"), true) {
                     self.asks.push(Ask::Say(val.clone()));
                 }
                 let short = if val.len() > 22 { format!("{}…{}", &val[..10], &val[val.len() - 8..]) } else { val.clone() };
@@ -5671,23 +5672,23 @@ impl Files {
                 let fbox = a.cut_top(30.0);
                 ui.c.fill(fbox, 8.0, ui.p.well);
                 ui.c.stroke(fbox, 8.0, 1.0, ui.p.line);
-                ui.field(id(COMPARE_HASH), fbox.inset(8.0, 0.0), "Compare hash…", 11.5);
+                ui.field(id(COMPARE_HASH), fbox.inset(8.0, 0.0), tr("Compare hash…"), 11.5);
                 let cmp = ui.typed(id(COMPARE_HASH)).trim().to_ascii_lowercase();
                 if !cmp.is_empty() {
                     let (msg, col) = if !sha256.is_empty() && cmp == sha256.to_ascii_lowercase() {
-                        ("Matches SHA-256", ui.p.good)
+                        (tr("Matches SHA-256"), ui.p.good)
                     } else if !sha512.is_empty() && cmp == sha512.to_ascii_lowercase() {
-                        ("Matches SHA-512", ui.p.good)
+                        (tr("Matches SHA-512"), ui.p.good)
                     } else {
-                        ("Mismatch", ui.p.bad)
+                        (tr("Mismatch"), ui.p.bad)
                     };
                     a.cut_top(4.0);
                     ui.say(msg, a.cut_top(18.0), 11.5, 600, col);
                 }
             }
         } else if pending {
-            ui.say("Computing…", a.cut_top(22.0), 12.0, 400, ui.p.faint);
-        } else if ui.button("cs_go", a.cut_top(30.0), "Compute SHA-256 / 512", false, true) {
+            ui.say(tr("Computing…"), a.cut_top(22.0), 12.0, 400, ui.p.faint);
+        } else if ui.button("cs_go", a.cut_top(30.0), tr("Compute SHA-256 / 512"), false, true) {
             self.request_checksums(path);
         }
     }
@@ -5698,11 +5699,11 @@ impl Files {
         let pending = self.checksum_pending.contains(path);
         if let Some((sha256, sha512)) = self.checksums.get(path).cloned() {
             let mut top = a.cut_top(26.0);
-            if ui.button("gl_cp512", top.cut_right(94.0), "Copy 512", false, !sha512.is_empty()) {
+            if ui.button("gl_cp512", top.cut_right(94.0), tr("Copy 512"), false, !sha512.is_empty()) {
                 self.asks.push(Ask::Say(sha512.clone()));
             }
             top.cut_right(6.0);
-            if ui.button("gl_cp256", top.cut_right(94.0), "Copy 256", false, !sha256.is_empty()) {
+            if ui.button("gl_cp256", top.cut_right(94.0), tr("Copy 256"), false, !sha256.is_empty()) {
                 self.asks.push(Ask::Say(sha256.clone()));
             }
             top.cut_right(8.0);
@@ -5714,21 +5715,21 @@ impl Files {
             if badge_w > 0.0 {
                 let b = bot.cut_right(badge_w);
                 let (msg, col) = if !sha256.is_empty() && cmp == sha256.to_ascii_lowercase() {
-                    ("Matches SHA-256", ui.p.good)
+                    (tr("Matches SHA-256"), ui.p.good)
                 } else if !sha512.is_empty() && cmp == sha512.to_ascii_lowercase() {
-                    ("Matches SHA-512", ui.p.good)
+                    (tr("Matches SHA-512"), ui.p.good)
                 } else {
-                    ("Mismatch", ui.p.bad)
+                    (tr("Mismatch"), ui.p.bad)
                 };
                 ui.say_right(msg, b, 12.0, 600, col);
                 bot.cut_right(8.0);
             }
             ui.c.fill(bot, 8.0, ui.p.card);
-            ui.field(id(COMPARE_HASH), bot.inset(10.0, 0.0), "Paste hash to compare…", 12.0);
+            ui.field(id(COMPARE_HASH), bot.inset(10.0, 0.0), tr("Paste hash to compare…"), 12.0);
         } else {
             let mut row = a.center(a.w, 32.0);
-            ui.say(if pending { "Computing SHA-256 & SHA-512…" } else { "File integrity checksums" }, rect(row.x, row.y, row.w - 170.0, row.h), 12.5, 400, ui.p.dim);
-            if !pending && ui.button("gl_cs", row.cut_right(160.0), "Compute checksums", false, true) {
+            ui.say(if pending { tr("Computing SHA-256 & SHA-512…") } else { tr("File integrity checksums") }, rect(row.x, row.y, row.w - 170.0, row.h), 12.5, 400, ui.p.dim);
+            if !pending && ui.button("gl_cs", row.cut_right(160.0), tr("Compute checksums"), false, true) {
                 self.request_checksums(path);
             }
         }
@@ -5741,29 +5742,29 @@ impl Files {
         ui.top_sheen(box_r, 12.0);
         let mut a = box_r.inset(12.0, 8.0);
         let mut head = a.cut_top(26.0);
-        ui.say("Storage lens", rect(head.x, head.y, 110.0, head.h), 12.5, 600, ui.p.text);
-        if ui.icon_button("sizes_close", head.cut_right(26.0), g::CLOSE, "Close", true) {
+        ui.say(tr("Storage lens"), rect(head.x, head.y, 110.0, head.h), 12.5, 600, ui.p.text);
+        if ui.icon_button("sizes_close", head.cut_right(26.0), g::CLOSE, tr("Close"), true) {
             self.show_sizes = None;
             if self.size_scanning.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&dir)) {
                 self.size_scanning = None;
             }
             return;
         }
-        if ui.icon_button("sizes_refresh", head.cut_right(28.0), g::REFRESH, "Rescan", true) {
+        if ui.icon_button("sizes_refresh", head.cut_right(28.0), g::REFRESH, tr("Rescan"), true) {
             self.size_scanning = Some(dir.clone());
             self.asks.push(Ask::FolderSizes(dir.clone()));
         }
         head.cut_right(6.0);
-        if ui.button("sizes_list_mode", head.cut_right(54.0), "List", !self.sizes_treemap, true) {
+        if ui.button("sizes_list_mode", head.cut_right(54.0), tr("List"), !self.sizes_treemap, true) {
             self.sizes_treemap = false;
         }
         head.cut_right(4.0);
-        if ui.button("sizes_tree_mode", head.cut_right(72.0), "Treemap", self.sizes_treemap, true) {
+        if ui.button("sizes_tree_mode", head.cut_right(72.0), tr("Treemap"), self.sizes_treemap, true) {
             self.sizes_treemap = true;
         }
         if self.wish.is_none() && head.w > 220.0 {
             head.cut_right(6.0);
-            if ui.button("sizes_dups", head.cut_right(84.0), "Duplicates", false, true) {
+            if ui.button("sizes_dups", head.cut_right(84.0), tr("Duplicates"), false, true) {
                 self.act(Do::FindDuplicates, ui);
             }
         }
@@ -5788,14 +5789,14 @@ impl Files {
         }
         let total_bytes: u64 = space_items.iter().map(|it| it.size).sum();
         if total_bytes > 0 && head.w > 190.0 {
-            ui.say_right(&format!("Total: {}", bytes(total_bytes)), rect(head.x + 112.0, head.y, (head.w - 118.0).max(20.0), head.h), 11.5, 400, ui.p.dim);
+            ui.say_right(&trf!("Total: {}", bytes(total_bytes)), rect(head.x + 112.0, head.y, (head.w - 118.0).max(20.0), head.h), 11.5, 400, ui.p.dim);
         }
         a.cut_top(4.0);
         ui.clip(a);
         if scanning && space_items.is_empty() {
-            ui.say_mid("Scanning folder sizes…", a, 12.5, 400, ui.p.dim);
+            ui.say_mid(tr("Scanning folder sizes…"), a, 12.5, 400, ui.p.dim);
         } else if space_items.is_empty() {
-            ui.say_mid("No items measured", a, 12.5, 400, ui.p.faint);
+            ui.say_mid(tr("No items measured"), a, 12.5, 400, ui.p.faint);
         } else if self.sizes_treemap {
             let tiles = space::squarify(&space_items, a);
             let mut nav: Option<String> = None;
@@ -5925,16 +5926,16 @@ impl Files {
         ui.float(r, 20.0);
         let mut a = r.inset(22.0, 18.0);
         let head = a.cut_top(30.0);
-        ui.say(&format!("Batch rename ({} items)", modal.names.len()), rect(head.x, head.y, head.w - 36.0, head.h), 16.0, 600, ui.p.text);
+        ui.say(&trf!("Batch rename ({} items)", modal.names.len()), rect(head.x, head.y, head.w - 36.0, head.h), 16.0, 600, ui.p.text);
         let mut close = false;
-        if ui.icon_button("br_close", head.right_part(28.0), g::CLOSE, "Close", true) {
+        if ui.icon_button("br_close", head.right_part(28.0), g::CLOSE, tr("Close"), true) {
             close = true;
         }
         a.cut_top(8.0);
         // Row 1: Find & Replace
         let row1 = a.cut_top(32.0);
         let half = (row1.w - 10.0) * 0.5;
-        for (fid, hint, xr) in [(BR_FIND, "Find in name…", rect(row1.x, row1.y, half, row1.h)), (BR_REPLACE, "Replace with…", rect(row1.x + half + 10.0, row1.y, half, row1.h))] {
+        for (fid, hint, xr) in [(BR_FIND, tr("Find in name…"), rect(row1.x, row1.y, half, row1.h)), (BR_REPLACE, tr("Replace with…"), rect(row1.x + half + 10.0, row1.y, half, row1.h))] {
             ui.c.fill(xr, 9.0, ui.p.well);
             ui.c.stroke(xr, 9.0, 1.0, ui.p.line);
             ui.field(id(fid), xr.inset(10.0, 0.0), hint, 12.5);
@@ -5942,7 +5943,7 @@ impl Files {
         a.cut_top(8.0);
         // Row 2: Prefix & Suffix
         let row2 = a.cut_top(32.0);
-        for (fid, hint, xr) in [(BR_PREFIX, "Prefix…", rect(row2.x, row2.y, half, row2.h)), (BR_SUFFIX, "Suffix…", rect(row2.x + half + 10.0, row2.y, half, row2.h))] {
+        for (fid, hint, xr) in [(BR_PREFIX, tr("Prefix…"), rect(row2.x, row2.y, half, row2.h)), (BR_SUFFIX, tr("Suffix…"), rect(row2.x + half + 10.0, row2.y, half, row2.h))] {
             ui.c.fill(xr, 9.0, ui.p.well);
             ui.c.stroke(xr, 9.0, 1.0, ui.p.line);
             ui.field(id(fid), xr.inset(10.0, 0.0), hint, 12.5);
@@ -5951,10 +5952,10 @@ impl Files {
         // Row 3: Pattern ({n}, {name}, {ext}) + Case + Start/Pad
         let mut row3 = a.cut_top(32.0);
         let case_label = match modal.spec.case {
-            CaseTransform::Keep => "Case: Keep",
-            CaseTransform::Lower => "Case: lower",
-            CaseTransform::Upper => "Case: UPPER",
-            CaseTransform::Title => "Case: Title",
+            CaseTransform::Keep => tr("Case: Keep"),
+            CaseTransform::Lower => tr("Case: lower"),
+            CaseTransform::Upper => tr("Case: UPPER"),
+            CaseTransform::Title => tr("Case: Title"),
         };
         if ui.button("br_case", row3.cut_right(110.0), case_label, false, true) {
             modal.spec.case = match modal.spec.case {
@@ -5965,17 +5966,17 @@ impl Files {
             };
         }
         row3.cut_right(8.0);
-        if ui.button("br_pad", row3.cut_right(76.0), &format!("Pad: {}", modal.spec.pad_width), false, true) {
+        if ui.button("br_pad", row3.cut_right(76.0), &trf!("Pad: {}", modal.spec.pad_width), false, true) {
             modal.spec.pad_width = (modal.spec.pad_width % 4) + 1;
         }
         row3.cut_right(8.0);
-        if ui.button("br_start", row3.cut_right(78.0), &format!("Start: {}", modal.spec.start_index), false, true) {
+        if ui.button("br_start", row3.cut_right(78.0), &trf!("Start: {}", modal.spec.start_index), false, true) {
             modal.spec.start_index = if modal.spec.start_index == 1 { 0 } else { 1 };
         }
         row3.cut_right(8.0);
         ui.c.fill(row3, 9.0, ui.p.well);
         ui.c.stroke(row3, 9.0, 1.0, ui.p.line);
-        ui.field(id(BR_PATTERN), row3.inset(10.0, 0.0), "Pattern ({n}, {name}, {ext})…", 12.5);
+        ui.field(id(BR_PATTERN), row3.inset(10.0, 0.0), tr("Pattern ({n}, {name}, {ext})…"), 12.5);
 
         modal.spec.find = ui.typed(id(BR_FIND)).to_string();
         modal.spec.replace = ui.typed(id(BR_REPLACE)).to_string();
@@ -5992,15 +5993,15 @@ impl Files {
         a.cut_top(10.0);
         let mut foot = a.cut_bottom(36.0);
         a.cut_bottom(10.0);
-        let apply = ui.button("br_apply", foot.cut_right(112.0), "Apply", true, !collided && any_changed);
+        let apply = ui.button("br_apply", foot.cut_right(112.0), tr("Apply"), true, !collided && any_changed);
         foot.cut_right(8.0);
-        if ui.button("br_cancel", foot.cut_right(88.0), "Cancel", false, true) {
+        if ui.button("br_cancel", foot.cut_right(88.0), tr("Cancel"), false, true) {
             close = true;
         }
         if collided {
-            ui.say("Collision or invalid filename detected", foot, 12.0, 600, ui.p.bad);
+            ui.say(tr("Collision or invalid filename detected"), foot, 12.0, 600, ui.p.bad);
         } else {
-            ui.say("Tokens: {n} number, {name} stem, {ext} extension", foot, 11.5, 400, ui.p.faint);
+            ui.say(tr("Tokens: {n} number, {name} stem, {ext} extension"), foot, 11.5, 400, ui.p.faint);
         }
 
         ui.c.fill(a, 10.0, ui.p.well);
@@ -6034,7 +6035,7 @@ impl Files {
             let pairs: Vec<(String, String)> = modal.paths.iter().zip(previews.iter()).filter(|(_, pv)| pv.renamed != pv.original).map(|(p, pv)| (p.clone(), pv.renamed.clone())).collect();
             if !pairs.is_empty() {
                 self.cut_paste = false;
-                self.emit_op(Op::RenameBatch { pairs }, OpMode::Normal { cut_paste: false }, "Renaming…", ui.i.now);
+                self.emit_op(Op::RenameBatch { pairs }, OpMode::Normal { cut_paste: false }, tr("Renaming…"), ui.i.now);
             }
             self.batch_rename = None;
             ui.m.focus = None;
@@ -6061,9 +6062,9 @@ impl Files {
         ui.float(r, 20.0);
         let mut a = r.inset(22.0, 18.0);
         let head = a.cut_top(28.0);
-        ui.say("File in use", rect(head.x, head.y, head.w - 34.0, head.h), 16.0, 600, ui.p.text);
+        ui.say(tr("File in use"), rect(head.x, head.y, head.w - 34.0, head.h), 16.0, 600, ui.p.text);
         let mut close = false;
-        if ui.icon_button("lk_close", head.right_part(28.0), g::CLOSE, "Close", true) {
+        if ui.icon_button("lk_close", head.right_part(28.0), g::CLOSE, tr("Close"), true) {
             close = true;
         }
         a.cut_top(4.0);
@@ -6071,22 +6072,22 @@ impl Files {
         a.cut_top(10.0);
         let mut foot = a.cut_bottom(34.0);
         a.cut_bottom(10.0);
-        if ui.button("lk_ok", foot.cut_right(88.0), "Close", false, true) {
+        if ui.button("lk_ok", foot.cut_right(88.0), tr("Close"), false, true) {
             close = true;
         }
         foot.cut_right(8.0);
-        if ui.button("lk_recheck", foot.cut_right(96.0), "Re-check", false, true) {
+        if ui.button("lk_recheck", foot.cut_right(96.0), tr("Re-check"), false, true) {
             self.asks.push(Ask::Lockers(modal.path.clone()));
         }
         foot.cut_right(8.0);
-        if ui.button("lk_tm", foot.cut_right(148.0), "Find in Task Manager", true, true) {
+        if ui.button("lk_tm", foot.cut_right(148.0), tr("Find in Task Manager"), true, true) {
             self.asks.push(Ask::OpenTasksLock(modal.path.clone()));
             close = true;
         }
         ui.c.fill(a, 10.0, ui.p.well);
         ui.clip(a);
         if modal.lockers.is_empty() {
-            ui.say_mid("No locking process found (handle may be held by the kernel or already released)", a.inset(12.0, 0.0), 12.5, 400, ui.p.dim);
+            ui.say_mid(tr("No locking process found (handle may be held by the kernel or already released)"), a.inset(12.0, 0.0), 12.5, 400, ui.p.dim);
         } else {
             const LH: f32 = 52.0;
             let total = modal.lockers.len() as f32 * LH + 8.0;
@@ -6103,7 +6104,7 @@ impl Files {
                 ui.say(&title, rect(q.x, row.y + 6.0, q.w, 19.0), 13.0, 600, ui.p.text);
                 ui.say(&lk.exe, rect(q.x, row.y + 25.0, q.w, 17.0), 11.5, 400, ui.p.faint);
                 let can_end = !lk.vital && lk.pid > 4;
-                if ui.button(&format!("lk_end_{idx}"), end_r, if can_end { "End process" } else { "Critical" }, false, can_end) {
+                if ui.button(&format!("lk_end_{idx}"), end_r, if can_end { tr("End process") } else { tr("Critical") }, false, can_end) {
                     self.asks.push(Ask::EndLocker(lk.pid));
                     self.asks.push(Ask::Lockers(modal.path.clone()));
                 }
@@ -6134,34 +6135,34 @@ impl Files {
         ui.float(r, 20.0);
         let mut a = r.inset(22.0, 18.0);
         let head = a.cut_top(28.0);
-        ui.say("Duplicate files", rect(head.x, head.y, head.w - 34.0, head.h), 16.0, 600, ui.p.text);
+        ui.say(tr("Duplicate files"), rect(head.x, head.y, head.w - 34.0, head.h), 16.0, 600, ui.p.text);
         let mut close = false;
-        if ui.icon_button("dup_close", head.right_part(28.0), g::CLOSE, "Close", true) {
+        if ui.icon_button("dup_close", head.right_part(28.0), g::CLOSE, tr("Close"), true) {
             close = true;
         }
         a.cut_top(4.0);
         let selected_count = modal.checked.len();
         let selected_bytes: u64 = modal.groups.iter().map(|g| g.size.saturating_mul(g.paths.iter().filter(|p| modal.checked.contains(*p)).count() as u64)).sum();
         let sub = if modal.scanning {
-            format!("Scanning {}…", modal.dir)
+            trf!("Scanning {}…", modal.dir)
         } else if modal.groups.is_empty() {
-            format!("{} — no exact duplicates found", modal.dir)
+            trf!("{} — no exact duplicates found", modal.dir)
         } else {
-            format!("{} duplicate groups · {} selected to recycle ({})", modal.groups.len(), selected_count, bytes(selected_bytes))
+            trf!("{} duplicate groups · {} selected to recycle ({})", modal.groups.len(), selected_count, bytes(selected_bytes))
         };
-        let sub = if modal.online > 0 { format!("{sub} · {} stored online left out", modal.online) } else { sub };
+        let sub = if modal.online > 0 { format!("{sub} · {}", trf!("{} stored online left out", modal.online)) } else { sub };
         ui.say(&sub, a.cut_top(20.0), 12.0, 400, ui.p.dim);
         a.cut_top(10.0);
         let mut foot = a.cut_bottom(36.0);
         a.cut_bottom(10.0);
         let can_recycle = !modal.scanning && !modal.checked.is_empty() && self.wish.is_none();
-        let do_recycle = ui.button("dup_recycle", foot.cut_right(216.0), "Move duplicates to Recycle Bin", true, can_recycle);
+        let do_recycle = ui.button("dup_recycle", foot.cut_right(216.0), tr("Move duplicates to Recycle Bin"), true, can_recycle);
         foot.cut_right(8.0);
-        if ui.button("dup_cancel", foot.cut_right(84.0), "Close", false, true) {
+        if ui.button("dup_cancel", foot.cut_right(84.0), tr("Close"), false, true) {
             close = true;
         }
         if !modal.scanning && !modal.groups.is_empty() {
-            if ui.button("dup_auto", foot.cut_left(136.0), "Keep newest/first", false, true) {
+            if ui.button("dup_auto", foot.cut_left(136.0), tr("Keep newest/first"), false, true) {
                 modal.checked.clear();
                 for g in &modal.groups {
                     for p in g.paths.iter().skip(1) {
@@ -6170,16 +6171,16 @@ impl Files {
                 }
             }
             foot.cut_left(6.0);
-            if ui.button("dup_none", foot.cut_left(84.0), "Clear", false, !modal.checked.is_empty()) {
+            if ui.button("dup_none", foot.cut_left(84.0), tr_ctx("Clear|empty", "Clear"), false, !modal.checked.is_empty()) {
                 modal.checked.clear();
             }
         }
         ui.c.fill(a, 10.0, ui.p.well);
         ui.clip(a);
         if modal.scanning {
-            ui.say_mid("Scanning files (size → 4 KB head/tail → SHA-256)…", a.inset(14.0, 0.0), 13.0, 400, ui.p.dim);
+            ui.say_mid(tr("Scanning files (size → 4 KB head/tail → SHA-256)…"), a.inset(14.0, 0.0), 13.0, 400, ui.p.dim);
         } else if modal.groups.is_empty() {
-            ui.say_mid("No exact duplicate files found in this folder", a.inset(14.0, 0.0), 13.0, 400, ui.p.dim);
+            ui.say_mid(tr("No exact duplicate files found in this folder"), a.inset(14.0, 0.0), 13.0, 400, ui.p.dim);
         } else {
             const GH: f32 = 28.0;
             const RH: f32 = 28.0;
@@ -6193,7 +6194,7 @@ impl Files {
                     ui.c.fill(g_hdr, 6.0, ui.p.card);
                     let waste = grp.size.saturating_mul(grp.paths.len().saturating_sub(1) as u64);
                     let short_hash = &grp.hash[..grp.hash.len().min(8)];
-                    let hdr_txt = format!("Group {} · {} copies · {} each ({} reclaimable)", g_idx + 1, grp.paths.len(), bytes(grp.size), bytes(waste));
+                    let hdr_txt = trf!("Group {} · {} copies · {} each ({} reclaimable)", g_idx + 1, grp.paths.len(), bytes(grp.size), bytes(waste));
                     ui.say(&hdr_txt, rect(g_hdr.x + 10.0, g_hdr.y, (g_hdr.w - 92.0).max(40.0), g_hdr.h), 12.0, 600, ui.p.text);
                     ui.say_right(short_hash, rect(g_hdr.right() - 80.0, g_hdr.y, 72.0, g_hdr.h), 11.0, 400, ui.p.faint);
                 }
@@ -6217,7 +6218,7 @@ impl Files {
                         if !is_checked && p_idx == 0 {
                             let badge = q.cut_right(46.0).center(44.0, 18.0);
                             ui.c.fill(badge, 6.0, ui.p.good.alpha(0.18));
-                            ui.say_mid("Keep", badge, 10.5, 600, ui.p.good);
+                            ui.say_mid(tr("Keep"), badge, 10.5, 600, ui.p.good);
                             q.cut_right(6.0);
                         }
                         let name = name_of(path);
@@ -6245,7 +6246,7 @@ impl Files {
             let paths: Vec<String> = modal.groups.iter().flat_map(|g| g.paths.iter()).filter(|p| modal.checked.contains(*p)).cloned().collect();
             if !paths.is_empty() {
                 self.cut_paste = false;
-                self.emit_op(Op::Delete { paths, forever: false }, OpMode::Normal { cut_paste: false }, "Moving duplicates to Recycle Bin…", ui.i.now);
+                self.emit_op(Op::Delete { paths, forever: false }, OpMode::Normal { cut_paste: false }, tr("Moving duplicates to Recycle Bin…"), ui.i.now);
             }
             self.dup_modal = None;
         } else if close || (ui.i.press[0] && !r.contains(ui.i.mouse.0, ui.i.mouse.1)) {
@@ -6269,11 +6270,11 @@ fn norm_folder(p: &str) -> String {
 
 fn smart_label(q: &tags::SmartQuery, store: Option<&tags::TagStore>) -> String {
     match q {
-        tags::SmartQuery::LargeFiles(min) => format!("Large > {}", bytes(*min)),
-        tags::SmartQuery::ModifiedWithinSecs(secs) if *secs <= 86_400 => "Modified today".into(),
-        tags::SmartQuery::ModifiedWithinSecs(_) => "Recently modified".into(),
-        tags::SmartQuery::Archives => "Archives".into(),
-        tags::SmartQuery::Images => "Images".into(),
+        tags::SmartQuery::LargeFiles(min) => trf!("Large > {}", bytes(*min)),
+        tags::SmartQuery::ModifiedWithinSecs(secs) if *secs <= 86_400 => tr("Modified today").into(),
+        tags::SmartQuery::ModifiedWithinSecs(_) => tr("Recently modified").into(),
+        tags::SmartQuery::Archives => tr("Archives").into(),
+        tags::SmartQuery::Images => tr("Images").into(),
         tags::SmartQuery::Tagged(id) => store.and_then(|s| s.def(id)).map_or_else(|| id.clone(), |d| d.name.clone()),
     }
 }

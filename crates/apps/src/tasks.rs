@@ -6,8 +6,9 @@ pub use crate::LockInfo;
 use crate::{rect, Canvas, Color, Palette, Rect};
 use serde::{Deserialize, Serialize};
 use sheen_core::edit::TextBox;
-use sheen_core::i18n::tr;
+use sheen_core::i18n::{tr, tr_ctx};
 use sheen_core::rules::{ProcessRule, RuleStore, RunawayAlert, PRIORITY_ABOVE, PRIORITY_BELOW, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_REALTIME};
+use sheen_core::trf;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -486,7 +487,7 @@ impl Tasks {
                 self.affinity = Some(AffinityModal { pids, name, mask: proc_mask, sys_mask, born: t });
             }
             Msg::Dumped { result, .. } => match result {
-                Ok(path) => self.say = Some((format!("Saved dump: {path}"), t)),
+                Ok(path) => self.say = Some((trf!("Saved dump: {}", path), t)),
                 Err(e) => self.say = Some((e, t)),
             },
             Msg::Connections(pid, list) => {
@@ -651,10 +652,10 @@ impl Tasks {
         let mut out = vec![];
         for (n, g) in self.groups.iter().enumerate() {
             if n == 0 && apps > 0 {
-                out.push(Row::Head("Apps", apps));
+                out.push(Row::Head(tr("Apps"), apps));
             }
             if n == apps {
-                out.push(Row::Head("Background processes", self.groups.len() - apps));
+                out.push(Row::Head(tr("Background processes"), self.groups.len() - apps));
             }
             out.push(Row::Group(n));
             if self.open.contains(&g.key) && g.procs.len() > 1 {
@@ -703,14 +704,14 @@ impl Tasks {
         match d {
             Do::End if !v.is_empty() => {
                 if self.vital() {
-                    self.say = Some(("Windows needs this one to run".into(), ui.i.now));
+                    self.say = Some((tr("Windows needs this one to run").into(), ui.i.now));
                 } else {
                     self.asks.push(Ask::End(v));
                 }
             }
             Do::EndTree(p) => {
                 if self.vital() || self.now.procs.iter().any(|x| x.pid == p && x.vital) {
-                    self.say = Some(("Windows needs this one to run".into(), ui.i.now));
+                    self.say = Some((tr("Windows needs this one to run").into(), ui.i.now));
                 } else {
                     self.asks.push(Ask::EndTree(p));
                 }
@@ -724,7 +725,7 @@ impl Tasks {
             Do::Eco(on) => self.asks.push(Ask::Eco(v, on)),
             Do::Suspend(p) => {
                 if self.vital() || self.now.procs.iter().any(|x| x.pid == p && x.vital) || p <= 4 {
-                    self.say = Some(("Windows needs this one to run".into(), ui.i.now));
+                    self.say = Some((tr("Windows needs this one to run").into(), ui.i.now));
                 } else {
                     self.asks.push(Ask::Suspend(p));
                 }
@@ -760,12 +761,12 @@ impl Tasks {
             Do::Priorities => {
                 let at = self.menu.as_ref().map_or(ui.i.mouse, |m| m.at);
                 let m = [
-                    ("Realtime", Priority::Realtime),
-                    ("High", Priority::High),
-                    ("Above normal", Priority::Above),
-                    ("Normal", Priority::Normal),
-                    ("Below normal", Priority::Below),
-                    ("Low", Priority::Low),
+                    (tr("Realtime"), Priority::Realtime),
+                    (tr("High"), Priority::High),
+                    (tr("Above normal"), Priority::Above),
+                    (tr("Normal"), Priority::Normal),
+                    (tr("Below normal"), Priority::Below),
+                    (tr("Low"), Priority::Low),
                 ];
                 self.menu = Some(Menu::new(at, m.into_iter().map(|(n, p)| Item::new(g::SPEED, n, Do::Set(p))).collect(), ui.i.now));
             }
@@ -775,34 +776,38 @@ impl Tasks {
                 let items = vec![
                     Item::new(
                         g::LEAF,
-                        "Always Below Normal + Eco",
+                        tr("Always Below Normal + Eco"),
                         Do::SaveRule(ProcessRule { exe: exe.clone(), priority: Some(PRIORITY_BELOW), eco: Some(true), affinity: None, auto_balance: false }),
                     ),
-                    Item::new(g::SPEED, "Always High Priority", Do::SaveRule(ProcessRule { exe: exe.clone(), priority: Some(PRIORITY_HIGH), eco: Some(false), affinity: None, auto_balance: false })),
-                    Item::new(g::PIN, "Save current Priority/Eco as rule", Do::SaveRule(ProcessRule { exe, priority: cur_prio, eco: Some(eco), affinity: None, auto_balance: false })),
-                    Item::new(g::DELETE, "Clear saved rule", Do::DeleteRule(delete_key)).when(has_rule).apart(),
+                    Item::new(
+                        g::SPEED,
+                        tr("Always High Priority"),
+                        Do::SaveRule(ProcessRule { exe: exe.clone(), priority: Some(PRIORITY_HIGH), eco: Some(false), affinity: None, auto_balance: false }),
+                    ),
+                    Item::new(g::PIN, tr("Save current Priority/Eco as rule"), Do::SaveRule(ProcessRule { exe, priority: cur_prio, eco: Some(eco), affinity: None, auto_balance: false })),
+                    Item::new(g::DELETE, tr("Clear saved rule"), Do::DeleteRule(delete_key)).when(has_rule).apart(),
                 ];
                 self.menu = Some(Menu::new(at, items, ui.i.now));
             }
             Do::SaveRule(rule) => {
                 if self.vital() || rule.exe.trim().is_empty() {
-                    self.say = Some(("Windows needs this one to run".into(), ui.i.now));
+                    self.say = Some((tr("Windows needs this one to run").into(), ui.i.now));
                 } else {
                     let label = rule.exe.clone();
                     self.rules.upsert(rule.clone());
                     self.asks.push(Ask::SaveRule(rule));
-                    self.say = Some((format!("Saved rule for {label}"), ui.i.now));
+                    self.say = Some((trf!("Saved rule for {}", label), ui.i.now));
                 }
             }
             Do::DeleteRule(exe) => {
                 if self.rules.remove(&exe) {
                     self.asks.push(Ask::DeleteRule(exe.clone()));
-                    self.say = Some((format!("Cleared rule for {exe}"), ui.i.now));
+                    self.say = Some((trf!("Cleared rule for {}", exe), ui.i.now));
                 }
             }
             Do::RunawayEco(pid) => {
                 if self.is_vital_pid(pid) {
-                    self.say = Some(("Windows needs this one to run".into(), ui.i.now));
+                    self.say = Some((tr("Windows needs this one to run").into(), ui.i.now));
                 } else {
                     self.asks.push(Ask::Eco(vec![pid], true));
                     self.runaway = None;
@@ -810,7 +815,7 @@ impl Tasks {
             }
             Do::RunawaySuspend(pid) => {
                 if self.is_vital_pid(pid) {
-                    self.say = Some(("Windows needs this one to run".into(), ui.i.now));
+                    self.say = Some((tr("Windows needs this one to run").into(), ui.i.now));
                 } else {
                     self.asks.push(Ask::Suspend(pid));
                     self.runaway = None;
@@ -818,7 +823,7 @@ impl Tasks {
             }
             Do::RunawayEndTree(pid) => {
                 if self.is_vital_pid(pid) {
-                    self.say = Some(("Windows needs this one to run".into(), ui.i.now));
+                    self.say = Some((tr("Windows needs this one to run").into(), ui.i.now));
                 } else {
                     self.asks.push(Ask::EndTree(pid));
                     self.runaway = None;
@@ -831,7 +836,8 @@ impl Tasks {
             Do::Service(s, on) => self.asks.push(Ask::SetService(s, on)),
             Do::ServiceModes(name, cur) => {
                 let at = self.menu.as_ref().map_or(ui.i.mouse, |m| m.at);
-                let modes = [("Automatic", ServiceMode::Automatic), ("Automatic (Delayed)", ServiceMode::Delayed), ("Manual", ServiceMode::Manual), ("Disabled", ServiceMode::Disabled)];
+                let modes =
+                    [(tr("Automatic"), ServiceMode::Automatic), (tr("Automatic (Delayed)"), ServiceMode::Delayed), (tr("Manual"), ServiceMode::Manual), (tr("Disabled"), ServiceMode::Disabled)];
                 let items = modes.into_iter().map(|(label, mode)| Item::new(if cur == label { g::CHECK } else { ' ' }, label, Do::ServiceMode(name.clone(), mode))).collect();
                 self.menu = Some(Menu::new(at, items, ui.i.now));
             }
@@ -1002,7 +1008,7 @@ impl Tasks {
 
     fn draw_top(&mut self, ui: &mut Ui, r: Rect) {
         let a = ui.frame(rect(0.0, 0.0, ui.size.0, 56.0));
-        ui.say("Task Manager", rect(r.x + 14.0, r.y, 180.0, r.h), 15.0, 600, ui.p.text);
+        ui.say(tr("Task Manager"), rect(r.x + 14.0, r.y, 180.0, r.h), 15.0, 600, ui.p.text);
         let w = (a.right() - 330.0 - 210.0).clamp(140.0, 340.0);
         let find = rect((ui.size.0 - w) / 2.0, r.y + 11.0, w, 34.0);
         ui.card(find, 12.0);
@@ -1017,7 +1023,7 @@ impl Tasks {
                 self.regroup(ui);
             }
         }
-        let t = ui.field(i, q, "Name, file or number", 13.0);
+        let t = ui.field(i, q, tr("Name, file or number"), 13.0);
         if t.escape {
             ui.m.boxes.remove(&i);
             ui.m.focus = None;
@@ -1038,11 +1044,11 @@ impl Tasks {
     fn draw_side(&mut self, ui: &mut Ui, side: Rect) {
         let mut a = rect(side.x, side.y + 2.0, side.w, side.h);
         for (n, (p, gl, name)) in [
-            (Page::Procs, g::APPS, "Processes"),
-            (Page::Speed, g::SPEED, "Performance"),
-            (Page::Starts, g::POWER, "Startup apps"),
-            (Page::Services, g::SERVICE, "Services"),
-            (Page::Locks, g::LINK, "File locks"),
+            (Page::Procs, g::APPS, tr("Processes")),
+            (Page::Speed, g::SPEED, tr_ctx("Performance|page", "Performance")),
+            (Page::Starts, g::POWER, tr("Startup apps")),
+            (Page::Services, g::SERVICE, tr("Services")),
+            (Page::Locks, g::LINK, tr("File locks")),
         ]
         .into_iter()
         .enumerate()
@@ -1067,12 +1073,12 @@ impl Tasks {
         // The four that matter, always in sight.
         let n = self.now.clone();
         let part = |a: u64, b: u64| if b > 0 { a as f32 / b as f32 } else { 0.0 };
-        let mut v = vec![("cpu".to_string(), "CPU", n.cpu), ("memory".into(), "Memory", part(n.memory, n.memory_total))];
+        let mut v = vec![("cpu".to_string(), tr("CPU"), n.cpu), ("memory".into(), tr("Memory"), part(n.memory, n.memory_total))];
         if !n.gpu_name.is_empty() {
-            v.push(("gpu".into(), "GPU", n.gpu.first().map_or(0.0, |g| g.1)));
+            v.push(("gpu".into(), tr("GPU"), n.gpu.first().map_or(0.0, |g| g.1)));
         }
         if let Some(d) = n.disks.iter().max_by(|a, b| a.busy.total_cmp(&b.busy)) {
-            v.push((format!("disk {}", d.name), "Disk", d.busy));
+            v.push((format!("disk {}", d.name), tr("Disk"), d.busy));
         }
         // The page about performance has them already.
         if self.page == Page::Speed {
@@ -1101,9 +1107,9 @@ impl Tasks {
         }
         let mut b = rect(side.x, side.bottom() - 44.0, side.w, 40.0);
         if !self.now.admin && self.at > 0.0 {
-            let w = ui.width("Run as administrator", 12.5, 500);
+            let w = ui.width(tr("Run as administrator"), 12.5, 500);
             if w + 50.0 < b.w {
-                let (_, c) = ui.chip("admin", b.x + 1.0, b.y + 4.0, Some(g::SHIELD), "Run as administrator", false, false);
+                let (_, c) = ui.chip("admin", b.x + 1.0, b.y + 4.0, Some(g::SHIELD), tr("Run as administrator"), false, false);
                 if c {
                     self.asks.push(Ask::Admin);
                 }
@@ -1154,22 +1160,22 @@ impl Tasks {
         let compact_bar = bar.w < if v.is_empty() { 560.0 } else { 860.0 };
         let mut x = bar.x + 9.0;
         let max_x = bar.right() - 8.0;
-        let (w, c) = ui.chip("runnew", x, bar.y + 8.0, Some(g::ADD), if compact_bar { "Run" } else { "Run new task" }, false, false);
+        let (w, c) = ui.chip("runnew", x, bar.y + 8.0, Some(g::ADD), if compact_bar { tr("Run") } else { tr("Run new task") }, false, false);
         if c {
             self.ask_run(ui);
         }
         x += w + 6.0;
-        let (wc, c) = ui.chip("cmdcol", x, bar.y + 8.0, Some(g::TERMINAL), if compact_bar { "Cmd" } else { "Command line" }, false, self.show_cmd);
+        let (wc, c) = ui.chip("cmdcol", x, bar.y + 8.0, Some(g::TERMINAL), if compact_bar { tr("Cmd") } else { tr("Command line") }, false, self.show_cmd);
         if c {
             self.act(Do::ToggleCmd, ui);
         }
         x += wc + 6.0;
-        let (wl, c) = ui.chip("findlock", x, bar.y + 8.0, Some(g::LINK), if compact_bar { "Locks" } else { "Find file lock" }, false, false);
+        let (wl, c) = ui.chip("findlock", x, bar.y + 8.0, Some(g::LINK), if compact_bar { tr("Locks") } else { tr("Find file lock") }, false, false);
         if c {
             self.act(Do::FindLocks, ui);
         }
         x += wl + 6.0;
-        let (wb, c) = ui.chip("fgbalance", x, bar.y + 8.0, Some(g::SPEED), if compact_bar { "Balance" } else { "Foreground balance" }, false, self.foreground_balance);
+        let (wb, c) = ui.chip("fgbalance", x, bar.y + 8.0, Some(g::SPEED), if compact_bar { tr("Balance") } else { tr("Foreground balance") }, false, self.foreground_balance);
         if c {
             self.act(Do::ToggleForegroundBalance, ui);
         }
@@ -1178,14 +1184,14 @@ impl Tasks {
         if !v.is_empty() {
             let label = if v.len() > 1 {
                 if compact_bar {
-                    format!("End ({})", v.len())
+                    trf!("End ({})", v.len())
                 } else {
-                    format!("End {} processes", v.len())
+                    trf!("End {} processes", v.len())
                 }
             } else if compact_bar {
-                "End".into()
+                tr("End").into()
             } else {
-                "End task".into()
+                tr("End task").into()
             };
             let (w2, c) = ui.chip("end", x, bar.y + 8.0, Some(g::STOP), &label, false, true);
             if c {
@@ -1195,14 +1201,14 @@ impl Tasks {
             if x + 64.0 < max_x {
                 let eco_lbl = if compact_bar {
                     if eco {
-                        "Full"
+                        tr("Full")
                     } else {
-                        "Eco"
+                        tr("Eco")
                     }
                 } else if eco {
-                    "Full speed"
+                    tr("Full speed")
                 } else {
-                    "Efficiency mode"
+                    tr("Efficiency mode")
                 };
                 let (w3, c) = ui.chip("eco", x, bar.y + 8.0, Some(g::LEAF), eco_lbl, false, false);
                 if c {
@@ -1211,7 +1217,7 @@ impl Tasks {
                 x += w3 + 6.0;
             }
             if let Some(&first_pid) = v.first().filter(|&&pid| pid > 0 && x + 70.0 < max_x) {
-                let (w4, c) = ui.chip("ports", x, bar.y + 8.0, Some(g::NETWORK), if compact_bar { "Ports" } else { "Network ports" }, false, self.conns_open == Some(first_pid));
+                let (w4, c) = ui.chip("ports", x, bar.y + 8.0, Some(g::NETWORK), if compact_bar { tr("Ports") } else { tr("Network ports") }, false, self.conns_open == Some(first_pid));
                 if c {
                     if self.conns_open == Some(first_pid) {
                         self.conns_open = None;
@@ -1238,7 +1244,7 @@ impl Tasks {
         let part = |a: u64, b: u64| if b > 0 { a as f32 / b as f32 } else { 0.0 };
         let disk = n.disks.iter().map(|d| d.busy).fold(0.0, f32::max);
         let whole = [0.0, n.cpu, part(n.memory, n.memory_total), disk, n.gpu.first().map_or(0.0, |g| g.1)];
-        for (k, (name, by)) in [("Name", By::Name), ("CPU", By::Cpu), ("Memory", By::Memory), ("Disk", By::Disk), ("GPU", By::Gpu)].into_iter().enumerate() {
+        for (k, (name, by)) in [(tr("Name"), By::Name), (tr("CPU"), By::Cpu), (tr("Memory"), By::Memory), (tr("Disk"), By::Disk), (tr("GPU"), By::Gpu)].into_iter().enumerate() {
             if c[k].w < 20.0 {
                 continue;
             }
@@ -1263,7 +1269,7 @@ impl Tasks {
             }
         }
         if cmd_col.w > 40.0 {
-            ui.say("Command line", rect(cmd_col.x, cmd_col.y + 22.0, cmd_col.w, 20.0), 12.0, 400, ui.p.dim);
+            ui.say(tr("Command line"), rect(cmd_col.x, cmd_col.y + 22.0, cmd_col.w, 20.0), 12.0, 400, ui.p.dim);
         }
         ui.c.fill(rect(a.x + 1.0, a.y - 1.0, a.w - 2.0, 1.0), 0.0, ui.p.line);
         let conns_panel = if self.conns_open.is_some() && a.h > 260.0 {
@@ -1322,7 +1328,7 @@ impl Tasks {
                     let g = self.groups[*n].clone();
                     let many = g.procs.len() > 1;
                     let alive = g.procs.iter().filter(|p| !self.ended.contains(&p.pid)).count();
-                    let title = if alive == 0 { Some("Ended".into()) } else { g.procs.iter().find_map(|p| p.windows.first().cloned()) };
+                    let title = if alive == 0 { Some(tr("Ended").into()) } else { g.procs.iter().find_map(|p| p.windows.first().cloned()) };
                     let cmd = g.procs.iter().find(|p| !p.cmd.is_empty()).map_or("", |p| p.cmd.as_str());
                     let hung = g.procs.iter().any(|p| p.hung);
                     let eco = g.procs.iter().all(|p| p.eco);
@@ -1371,7 +1377,7 @@ impl Tasks {
                     let (key, p) = (self.groups[*n].key.clone(), self.groups[*n].procs[*k].clone());
                     let name = p.windows.first().cloned().unwrap_or_else(|| p.name.clone());
                     let ended = self.ended.contains(&p.pid);
-                    let sub = if ended { "Ended".to_string() } else { format!("{}", p.pid) };
+                    let sub = if ended { tr("Ended").to_string() } else { format!("{}", p.pid) };
                     let h = self.draw_row(
                         ui,
                         r,
@@ -1401,7 +1407,7 @@ impl Tasks {
             }
         }
         if rows.is_empty() && self.at > 0.0 {
-            ui.say_mid("Nothing like that is running", rect(a.x, a.y + 60.0, a.w, 24.0), 14.0, 500, ui.p.dim);
+            ui.say_mid(tr("Nothing like that is running"), rect(a.x, a.y + 60.0, a.w, 24.0), 14.0, 500, ui.p.dim);
         }
         let mut s = self.scroll[0];
         s.run(ui, "procs", a, total);
@@ -1415,20 +1421,20 @@ impl Tasks {
             let eco = !v.is_empty() && self.now.procs.iter().filter(|x| v.contains(&x.pid)).all(|x| x.eco);
             let suspended = !v.is_empty() && self.now.procs.iter().filter(|x| v.contains(&x.pid)).all(|x| x.suspended);
             let vital = self.vital();
-            let mut m = vec![Item::new(g::STOP, "End task", Do::End).keys("Del").when(!vital).alarm(), Item::new(g::STOP, "End process tree", Do::EndTree(p.pid)).when(!vital).alarm()];
+            let mut m = vec![Item::new(g::STOP, tr("End task"), Do::End).keys("Del").when(!vital).alarm(), Item::new(g::STOP, tr("End process tree"), Do::EndTree(p.pid)).when(!vital).alarm()];
             if !p.windows.is_empty() {
-                m.insert(0, Item::new(g::WINDOW, "Bring to the front", Do::Show(p.pid)));
+                m.insert(0, Item::new(g::WINDOW, tr("Bring to the front"), Do::Show(p.pid)));
             }
-            m.push(Item::new(g::LEAF, if eco { "Full speed" } else { "Efficiency mode" }, Do::Eco(!eco)).apart());
+            m.push(Item::new(g::LEAF, if eco { tr("Full speed") } else { tr("Efficiency mode") }, Do::Eco(!eco)).apart());
             if suspended {
-                m.push(Item::new(g::PLAY, "Resume", Do::Resume(p.pid)).when(!vital && p.pid > 4));
+                m.push(Item::new(g::PLAY, tr("Resume"), Do::Resume(p.pid)).when(!vital && p.pid > 4));
             } else {
-                m.push(Item::new(g::CLOCK, "Suspend", Do::Suspend(p.pid)).when(!vital && p.pid > 4));
+                m.push(Item::new(g::CLOCK, tr("Suspend"), Do::Suspend(p.pid)).when(!vital && p.pid > 4));
             }
-            m.push(Item::new(g::NETWORK, "Network ports", Do::Connections(p.pid)).when(p.pid > 0));
-            m.push(Item::new(g::SPEED, "Priority…", Do::Priorities));
-            m.push(Item::new(g::CPU, "Set affinity…", Do::Affinity(p.pid)).when(p.pid > 4));
-            m.push(Item::new(g::INFO, "Create dump file", Do::Dump(p.pid)).when(p.pid > 4));
+            m.push(Item::new(g::NETWORK, tr("Network ports"), Do::Connections(p.pid)).when(p.pid > 0));
+            m.push(Item::new(g::SPEED, tr("Priority…"), Do::Priorities));
+            m.push(Item::new(g::CPU, tr("Set affinity…"), Do::Affinity(p.pid)).when(p.pid > 4));
+            m.push(Item::new(g::INFO, tr("Create dump file"), Do::Dump(p.pid)).when(p.pid > 4));
             let existing_rule = self.rule_for(&p.exe, &p.name);
             let has_rule = existing_rule.is_some();
             let delete_key = existing_rule.map(|r| r.exe.clone()).unwrap_or_default();
@@ -1436,16 +1442,16 @@ impl Tasks {
             let group_key = if p.exe.is_empty() { p.name.to_lowercase() } else { p.exe.to_lowercase() };
             let cur_prio = p.priority.or_else(|| self.last_priority.get(&group_key).copied()).or_else(|| existing_rule.and_then(ProcessRule::clamped_priority));
             m.push(
-                Item::new(g::PIN, "Always apply rule…", Do::RuleMenu { exe: rule_exe.clone(), delete_key, eco, priority: cur_prio, has_rule })
+                Item::new(g::PIN, tr("Always apply rule…"), Do::RuleMenu { exe: rule_exe.clone(), delete_key, eco, priority: cur_prio, has_rule })
                     .when(!vital && p.pid > 4 && !rule_exe.is_empty())
                     .apart(),
             );
             let known = !p.exe.is_empty();
-            m.push(Item::new(g::FOLDER, "Open file location", Do::Reveal(p.exe.clone())).when(known).apart());
-            m.push(Item::new(g::GLOBE, "Search online", Do::Web(format!("{} {}", crate::text::name_of(&p.exe), p.name))));
-            m.push(Item::new(g::COPY, "Copy path", Do::Copy(p.exe.clone())).when(known));
-            m.push(Item::new(g::COPY, "Copy command line", Do::Copy(p.cmd.clone())).when(!p.cmd.is_empty()));
-            m.push(Item::new(g::INFO, "Properties", Do::Properties(p.exe.clone())).when(known));
+            m.push(Item::new(g::FOLDER, tr("Open file location"), Do::Reveal(p.exe.clone())).when(known).apart());
+            m.push(Item::new(g::GLOBE, tr("Search online"), Do::Web(format!("{} {}", crate::text::name_of(&p.exe), p.name))));
+            m.push(Item::new(g::COPY, tr("Copy path"), Do::Copy(p.exe.clone())).when(known));
+            m.push(Item::new(g::COPY, tr("Copy command line"), Do::Copy(p.cmd.clone())).when(!p.cmd.is_empty()));
+            m.push(Item::new(g::INFO, tr("Properties"), Do::Properties(p.exe.clone())).when(known));
             self.menu = Some(Menu::new(ui.i.mouse, m, ui.i.now));
         }
     }
@@ -1465,11 +1471,11 @@ impl Tasks {
         let susp_r = q.cut_right(74.0).center(74.0, 28.0);
         q.cut_right(6.0);
         let eco_w = if banner.w < 640.0 { 52.0 } else { 116.0 };
-        let eco_label = if banner.w < 640.0 { "Eco" } else { "Efficiency Mode" };
+        let eco_label = if banner.w < 640.0 { tr("Eco") } else { tr("Efficiency Mode") };
         let eco_r = q.cut_right(eco_w).center(eco_w, 28.0);
         q.cut_right(10.0);
         if q.w > 40.0 {
-            ui.say(&format!("Runaway process: {}", alert.name), rect(q.x, banner.y + 5.0, q.w, 18.0), 12.5, 600, ui.p.text);
+            ui.say(&trf!("Runaway process: {}", alert.name), rect(q.x, banner.y + 5.0, q.w, 18.0), 12.5, 600, ui.p.text);
             let cpu_pct = if alert.cpu_pct.is_finite() { alert.cpu_pct.max(0.0) } else { 0.0 };
             let detail = format!("{} RAM · {:.0}% CPU for {}s (PID {})", bytes(alert.ram_bytes), cpu_pct, alert.sustained_secs, alert.pid);
             ui.say(&detail, rect(q.x, banner.y + 23.0, q.w, 17.0), 11.5, 400, ui.p.dim);
@@ -1477,13 +1483,13 @@ impl Tasks {
         if ui.button("runaway_eco", eco_r, eco_label, false, !is_vital) {
             self.act(Do::RunawayEco(alert.pid), ui);
         }
-        if ui.button("runaway_suspend", susp_r, "Suspend", false, !is_vital) {
+        if ui.button("runaway_suspend", susp_r, tr("Suspend"), false, !is_vital) {
             self.act(Do::RunawaySuspend(alert.pid), ui);
         }
-        if ui.button("runaway_end_tree", end_r, "End Tree", false, !is_vital) {
+        if ui.button("runaway_end_tree", end_r, tr("End Tree"), false, !is_vital) {
             self.act(Do::RunawayEndTree(alert.pid), ui);
         }
-        if ui.button("runaway_dismiss", dismiss_r, "Dismiss", false, true) {
+        if ui.button("runaway_dismiss", dismiss_r, tr("Dismiss"), false, true) {
             self.act(Do::RunawayDismiss(alert.pid, alert.exe.clone()), ui);
         }
     }
@@ -1496,24 +1502,24 @@ impl Tasks {
         let head = a.cut_top(28.0);
         let proc_name = self.now.procs.iter().find(|p| p.pid == pid).map_or_else(|| format!("PID {pid}"), |p| format!("{} (PID {pid})", p.name));
         let conns = self.conns.get(&pid).cloned();
-        let count_str = conns.as_ref().map_or_else(|| "Loading…".into(), |v| format!("{} connections", v.len()));
-        ui.say(&format!("Network ports — {proc_name}"), rect(head.x, head.y, head.w - 180.0, head.h), 13.0, 600, ui.p.text);
+        let count_str = conns.as_ref().map_or_else(|| tr("Loading…").into(), |v| format!("{} connections", v.len()));
+        ui.say(&trf!("Network ports — {}", proc_name), rect(head.x, head.y, head.w - 180.0, head.h), 13.0, 600, ui.p.text);
         let mut right = head;
-        if ui.icon_button("conns_close", right.cut_right(26.0), g::CLOSE, "Close", true) {
+        if ui.icon_button("conns_close", right.cut_right(26.0), g::CLOSE, tr("Close"), true) {
             self.conns_open = None;
             return;
         }
-        if ui.icon_button("conns_refresh", right.cut_right(28.0), g::REFRESH, "Refresh", true) {
+        if ui.icon_button("conns_refresh", right.cut_right(28.0), g::REFRESH, tr("Refresh"), true) {
             self.asks.push(Ask::Connections(pid));
         }
         ui.say_right(&count_str, rect(right.x, right.y, right.w - 8.0, right.h), 11.5, 400, ui.p.dim);
         let cols_r = a.cut_top(22.0);
         let (pw, sw) = (56.0, 96.0);
         let lw = ((cols_r.w - pw - sw - 24.0) * 0.5).max(80.0);
-        ui.say("Proto", rect(cols_r.x, cols_r.y, pw, cols_r.h), 11.0, 600, ui.p.faint);
-        ui.say("Local", rect(cols_r.x + pw + 6.0, cols_r.y, lw, cols_r.h), 11.0, 600, ui.p.faint);
-        ui.say("Remote", rect(cols_r.x + pw + lw + 12.0, cols_r.y, lw, cols_r.h), 11.0, 600, ui.p.faint);
-        ui.say_right("State", rect(cols_r.right() - sw - 12.0, cols_r.y, sw, cols_r.h), 11.0, 600, ui.p.faint);
+        ui.say(tr("Proto"), rect(cols_r.x, cols_r.y, pw, cols_r.h), 11.0, 600, ui.p.faint);
+        ui.say(tr("Local"), rect(cols_r.x + pw + 6.0, cols_r.y, lw, cols_r.h), 11.0, 600, ui.p.faint);
+        ui.say(tr("Remote"), rect(cols_r.x + pw + lw + 12.0, cols_r.y, lw, cols_r.h), 11.0, 600, ui.p.faint);
+        ui.say_right(tr("State"), rect(cols_r.right() - sw - 12.0, cols_r.y, sw, cols_r.h), 11.0, 600, ui.p.faint);
         ui.c.fill(rect(a.x, a.y, a.w, 1.0), 0.0, ui.p.line);
         ui.clip(a);
         const CH: f32 = 24.0;
@@ -1531,7 +1537,7 @@ impl Tasks {
             ui.say_right(&c.state, rect(row.right() - sw, row.y, sw, row.h), 11.5, 400, ui.p.dim);
         }
         if list.is_empty() {
-            ui.say_mid("No active TCP/UDP sockets", a, 12.0, 400, ui.p.faint);
+            ui.say_mid(tr("No active TCP/UDP sockets"), a, 12.0, 400, ui.p.faint);
         }
         let mut sc = self.conns_scroll;
         sc.run(ui, "conns_scroll", a, total);
@@ -1541,8 +1547,8 @@ impl Tasks {
     fn draw_locks(&mut self, ui: &mut Ui, r: Rect) {
         let mut a = r.inset(16.0, 14.0);
         let head = a.cut_top(38.0);
-        ui.say("Find file lock", rect(head.x, head.y, 260.0, head.h), 15.0, 600, ui.p.text);
-        ui.say_right("Windows Restart Manager", rect(head.x + 260.0, head.y, head.w - 260.0, head.h), 12.0, 400, ui.p.faint);
+        ui.say(tr("Find file lock"), rect(head.x, head.y, 260.0, head.h), 15.0, 600, ui.p.text);
+        ui.say_right(tr("Windows Restart Manager"), rect(head.x + 260.0, head.y, head.w - 260.0, head.h), 12.0, 400, ui.p.faint);
         a.cut_top(6.0);
         let mut bar = a.cut_top(38.0);
         let go_btn = bar.cut_right(94.0);
@@ -1554,7 +1560,7 @@ impl Tasks {
         q.cut_left(8.0);
         if !ui.typed(id(LOCK_PATH)).is_empty() {
             let clr = q.cut_right(24.0).center(22.0, 22.0);
-            if ui.icon_button("lock_clear", clr, g::CLOSE, "Clear", true) {
+            if ui.icon_button("lock_clear", clr, g::CLOSE, tr_ctx("Clear|empty", "Clear"), true) {
                 ui.m.boxes.remove(&id(LOCK_PATH));
                 self.locks = None;
                 self.lock_query.clear();
@@ -1562,11 +1568,11 @@ impl Tasks {
                 self.lock_refresh_pids.clear();
             }
         }
-        let typed = ui.field(id(LOCK_PATH), q, "Enter file or folder path (e.g. C:\\work\\report.docx)", 13.0);
+        let typed = ui.field(id(LOCK_PATH), q, tr("Enter file or folder path (e.g. C:\\work\\report.docx)"), 13.0);
         if typed.escape {
             ui.m.focus = None;
         }
-        let trigger = typed.enter || ui.button("lock_search", go_btn, "Search", true, !ui.typed(id(LOCK_PATH)).trim().is_empty());
+        let trigger = typed.enter || ui.button("lock_search", go_btn, tr_ctx("Search|do", "Search"), true, !ui.typed(id(LOCK_PATH)).trim().is_empty());
         if trigger {
             let p = ui.typed(id(LOCK_PATH)).trim().trim_matches('"').to_string();
             if !p.is_empty() {
@@ -1582,10 +1588,10 @@ impl Tasks {
         a.cut_top(8.0);
         ui.clip(a);
         if self.lock_loading {
-            ui.say_mid("Checking locking processes…", a, 13.5, 500, ui.p.dim);
+            ui.say_mid(tr("Checking locking processes…"), a, 13.5, 500, ui.p.dim);
         } else if let Some(list) = self.locks.clone() {
             if list.is_empty() {
-                ui.say_mid("No locking processes found for this path", a, 13.5, 500, ui.p.dim);
+                ui.say_mid(tr("No locking processes found for this path"), a, 13.5, 500, ui.p.dim);
             } else {
                 const LH: f32 = 58.0;
                 let total = list.len() as f32 * LH + 8.0;
@@ -1611,7 +1617,7 @@ impl Tasks {
                     let title = if l.kind.is_empty() { format!("{}  (PID {})", l.name, l.pid) } else { format!("{}  (PID {} · {})", l.name, l.pid, l.kind) };
                     ui.say(&title, rect(q.x, row.y + 8.0, q.w, 20.0), 13.0, 600, ui.p.text);
                     ui.say(&l.exe, rect(q.x, row.y + 29.0, q.w, 18.0), 11.5, 400, ui.p.faint);
-                    if ui.button(&format!("lock_jump_{idx}"), jump_btn, "Show process", false, true) {
+                    if ui.button(&format!("lock_jump_{idx}"), jump_btn, tr("Show process"), false, true) {
                         if !ui.typed(id(FIND)).is_empty() {
                             ui.m.boxes.remove(&id(FIND));
                             self.regroup(ui);
@@ -1619,7 +1625,7 @@ impl Tasks {
                         self.focus_pid(l.pid, ui.i.now);
                     }
                     let can_end = !l.vital && l.pid > 4 && !self.now.procs.iter().any(|p| p.pid == l.pid && p.vital);
-                    if ui.button(&format!("lock_end_{idx}"), end_btn, if can_end { "End task" } else { "Critical" }, false, can_end) {
+                    if ui.button(&format!("lock_end_{idx}"), end_btn, if can_end { tr("End task") } else { tr("Critical") }, false, can_end) {
                         self.asks.push(Ask::End(vec![l.pid]));
                         if !self.lock_query.is_empty() {
                             self.lock_refresh_pids.insert(l.pid);
@@ -1633,7 +1639,7 @@ impl Tasks {
                 self.lock_scroll = sc;
             }
         } else {
-            ui.say_mid("Enter a locked file path above to see which processes hold it", a, 13.0, 400, ui.p.faint);
+            ui.say_mid(tr("Enter a locked file path above to see which processes hold it"), a, 13.0, 400, ui.p.faint);
         }
         ui.unclip();
     }
@@ -1697,11 +1703,11 @@ impl Tasks {
             rest.cut_left(4.0);
         }
         if l.suspended && rest.w > 70.0 {
-            ui.say("Suspended", rest.cut_left(68.0), 11.5, 600, ui.p.warn);
+            ui.say(tr("Suspended"), rest.cut_left(68.0), 11.5, 600, ui.p.warn);
             rest.cut_left(4.0);
         }
         if l.hung && rest.w > 60.0 {
-            ui.say("Not responding", rest, 12.0, 500, ui.p.bad);
+            ui.say(tr("Not responding"), rest, 12.0, 500, ui.p.bad);
         } else if let Some(s) = l.sub.filter(|s| *s != l.name && rest.w > 50.0) {
             ui.say(s, rest, 12.0, 400, ui.p.faint);
         }
@@ -1756,9 +1762,10 @@ impl Tasks {
         let n = self.now.clone();
         let part = |a: u64, b: u64| if b > 0 { a as f32 / b as f32 } else { 0.0 };
         // A list of everything that is measured, then one of them in full.
-        let mut list = vec![("cpu".to_string(), "CPU".to_string(), pct(n.cpu), g::CPU), ("memory".into(), "Memory".into(), format!("{} of {}", bytes(n.memory), bytes(n.memory_total)), g::MEMORY)];
+        let mut list =
+            vec![("cpu".to_string(), tr("CPU").to_string(), pct(n.cpu), g::CPU), ("memory".into(), tr("Memory").into(), format!("{} of {}", bytes(n.memory), bytes(n.memory_total)), g::MEMORY)];
         if !n.gpu_name.is_empty() {
-            list.push(("gpu".into(), "GPU".into(), format!("{}{}", pct(n.gpu.first().map_or(0.0, |g| g.1)), n.gpu_heat.map_or(String::new(), |t| format!(", {t} °C"))), g::DESKTOP));
+            list.push(("gpu".into(), tr("GPU").into(), format!("{}{}", pct(n.gpu.first().map_or(0.0, |g| g.1)), n.gpu_heat.map_or(String::new(), |t| format!(", {t} °C"))), g::DESKTOP));
         }
         list.extend(n.disks.iter().map(|d| (format!("disk {}", d.name), d.name.clone(), format!("{} busy", pct(d.busy)), g::DRIVE)));
         list.extend(n.nets.iter().enumerate().map(|(idx, w)| {
@@ -1815,44 +1822,44 @@ impl Tasks {
         let mut facts: Vec<(&str, String)> = vec![];
         let (title, sub, big) = match key.as_str() {
             "cpu" => {
-                facts.push(("In use", pct(n.cpu)));
+                facts.push((tr("In use"), pct(n.cpu)));
                 if n.clock > 0.0 {
-                    facts.push(("Speed", format!("{:.2} GHz", n.clock)));
+                    facts.push((tr("Speed"), format!("{:.2} GHz", n.clock)));
                 }
                 facts.extend([
-                    ("Processes", count(n.procs.len() as u64)),
-                    ("Threads", count(n.threads as u64)),
-                    ("Handles", count(n.handles as u64)),
-                    ("Up time", span(n.uptime)),
-                    ("Logical processors", n.cores.len().to_string()),
+                    (tr("Processes"), count(n.procs.len() as u64)),
+                    (tr("Threads"), count(n.threads as u64)),
+                    (tr("Handles"), count(n.handles as u64)),
+                    (tr("Up time"), span(n.uptime)),
+                    (tr("Logical processors"), n.cores.len().to_string()),
                 ]);
-                ("CPU".to_string(), n.cpu_name.clone(), n.cpu)
+                (tr("CPU").to_string(), n.cpu_name.clone(), n.cpu)
             }
             "memory" => {
                 facts.extend([
-                    ("In use", bytes(n.memory)),
-                    ("Available", bytes(n.memory_total.saturating_sub(n.memory))),
-                    ("Cached", bytes(n.cached)),
-                    ("Committed", format!("{} of {}", bytes(n.committed), bytes(n.commit_limit))),
+                    (tr("In use"), bytes(n.memory)),
+                    (tr("Available"), bytes(n.memory_total.saturating_sub(n.memory))),
+                    (tr("Cached"), bytes(n.cached)),
+                    (tr("Committed"), format!("{} of {}", bytes(n.committed), bytes(n.commit_limit))),
                 ]);
-                ("Memory".into(), bytes(n.memory_total), part(n.memory, n.memory_total))
+                (tr("Memory").into(), bytes(n.memory_total), part(n.memory, n.memory_total))
             }
             "gpu" => {
                 facts.extend(n.gpu.iter().take(4).map(|g| (engine(&g.0), pct(g.1))));
-                facts.push(("Video memory", if n.gpu_total > 0 { format!("{} of {}", bytes(n.gpu_memory), bytes(n.gpu_total)) } else { bytes(n.gpu_memory) }));
+                facts.push((tr("Video memory"), if n.gpu_total > 0 { format!("{} of {}", bytes(n.gpu_memory), bytes(n.gpu_total)) } else { bytes(n.gpu_memory) }));
                 if let Some(t) = n.gpu_heat {
-                    facts.push(("Temperature", format!("{t} °C")));
+                    facts.push((tr("Temperature"), format!("{t} °C")));
                 }
-                ("GPU".into(), n.gpu_name.clone(), n.gpu.first().map_or(0.0, |g| g.1))
+                (tr("GPU").into(), n.gpu_name.clone(), n.gpu.first().map_or(0.0, |g| g.1))
             }
             k if k.starts_with("disk ") => {
                 let d = n.disks.iter().find(|d| k == format!("disk {}", d.name)).cloned().unwrap_or_default();
-                facts.extend([("Active time", pct(d.busy)), ("Read", rate(d.read)), ("Write", rate(d.write)), ("Free", format!("{} of {}", bytes(d.free), bytes(d.total)))]);
+                facts.extend([(tr("Active time"), pct(d.busy)), (tr("Read"), rate(d.read)), (tr("Write"), rate(d.write)), (tr("Free"), format!("{} of {}", bytes(d.free), bytes(d.total)))]);
                 (d.name.clone(), String::new(), d.busy)
             }
             k => {
                 let w = n.nets.iter().enumerate().find(|(idx, _)| k == format!("net {}", net_key(&n.nets, *idx))).map(|(_, w)| w.clone()).unwrap_or_default();
-                facts.extend([("Receive", rate(w.down)), ("Send", rate(w.up)), ("Connection", if w.speed > 0 { format!("{} Mbit/s", w.speed / 1_000_000) } else { "–".into() })]);
+                facts.extend([(tr("Receive"), rate(w.down)), (tr("Send"), rate(w.up)), (tr("Connection"), if w.speed > 0 { format!("{} Mbit/s", w.speed / 1_000_000) } else { "–".into() })]);
                 (w.name.clone(), String::new(), -1.0)
             }
         };
@@ -1868,7 +1875,7 @@ impl Tasks {
         ui.say_right(&sub, rect(head.x + title_w, head.y, (head.w - title_w - right_pad).max(0.0), head.h), 13.0, 400, ui.p.dim);
         if key == "cpu" {
             let w = 92.0;
-            let (_, c) = ui.chip("cores", head.right() - w + 4.0, head.y + 4.0, None, if self.cores { "One graph" } else { "All cores" }, false, self.cores);
+            let (_, c) = ui.chip("cores", head.right() - w + 4.0, head.y + 4.0, None, if self.cores { tr("One graph") } else { tr("All cores") }, false, self.cores);
             if c {
                 self.cores ^= true;
                 self.save();
@@ -1938,7 +1945,7 @@ impl Tasks {
     fn draw_starts(&mut self, ui: &mut Ui, r: Rect) {
         let mut a = r;
         let head = a.cut_top(54.0).inset(18.0, 0.0);
-        ui.say("What starts with Windows", head, 15.0, 600, ui.p.text);
+        ui.say(tr("What starts with Windows"), head, 15.0, 600, ui.p.text);
         let q = ui.typed(id(FIND)).to_lowercase();
         let v: Vec<Start> = self.starts.iter().flatten().filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q)).cloned().collect();
         ui.say_right(&format!("{} on, {} off", v.iter().filter(|s| s.on).count(), v.iter().filter(|s| !s.on).count()), head, 12.0, 400, ui.p.faint);
@@ -1962,7 +1969,7 @@ impl Tasks {
             ui.glow(i, c, 12.0, h, false);
             if !can_toggle {
                 ui.c.icon(g::SHIELD, sw, 15.0, ui.p.faint);
-                ui.tip(i, sw, ui.over(sw), "Only an administrator can change this one");
+                ui.tip(i, sw, ui.over(sw), tr("Only an administrator can change this one"));
             } else if ui.toggle(nth(i, 1), sw, s.on) {
                 self.asks.push(Ask::SetStart(s.clone(), !s.on));
                 if let Some(x) = self.starts.iter_mut().flatten().find(|x| x.key == s.key) {
@@ -1981,7 +1988,7 @@ impl Tasks {
             ui.say(&s.command, rect(q.x, c.y + 28.0, q.w, 18.0), 11.5, 400, ui.p.faint);
         }
         if self.starts.is_some() && v.is_empty() {
-            ui.say_mid("Nothing here", rect(a.x, a.y + 60.0, a.w, 24.0), 14.0, 500, ui.p.dim);
+            ui.say_mid(tr("Nothing here"), rect(a.x, a.y + 60.0, a.w, 24.0), 14.0, 500, ui.p.dim);
         }
         let mut s = self.scroll[2];
         s.run(ui, "starts", a, v.len() as f32 * 58.0 + 14.0);
@@ -1991,7 +1998,7 @@ impl Tasks {
     fn draw_services(&mut self, ui: &mut Ui, r: Rect) {
         let mut a = r;
         let head = a.cut_top(54.0).inset(18.0, 0.0);
-        ui.say("Services", head, 15.0, 600, ui.p.text);
+        ui.say(tr("Services"), head, 15.0, 600, ui.p.text);
         let q = ui.typed(id(FIND)).to_lowercase();
         let v: Vec<Service> = self.services.iter().flatten().filter(|s| q.is_empty() || s.title.to_lowercase().contains(&q) || s.name.to_lowercase().contains(&q)).cloned().collect();
         ui.say_right(&format!("{} of {} running", v.iter().filter(|s| s.running).count(), v.len()), head, 12.0, 400, ui.p.faint);
@@ -2016,11 +2023,11 @@ impl Tasks {
             ui.say(&s.title, q, 13.0, 400, if s.running { ui.p.text } else { ui.p.dim });
             if h.right {
                 let m = vec![
-                    Item::new(g::PLAY, "Start", Do::Service(s.name.clone(), true)).when(!s.running),
-                    Item::new(g::STOP, "Stop", Do::Service(s.name.clone(), false)).when(s.running),
-                    Item::new(g::SERVICE, "Startup type…", Do::ServiceModes(s.name.clone(), s.mode.clone())).apart(),
-                    Item::new(g::GLOBE, "Search online", Do::Web(format!("{} Windows service", s.title))).apart(),
-                    Item::new(g::COPY, "Copy the name", Do::Copy(s.name.clone())),
+                    Item::new(g::PLAY, tr("Start"), Do::Service(s.name.clone(), true)).when(!s.running),
+                    Item::new(g::STOP, tr("Stop"), Do::Service(s.name.clone(), false)).when(s.running),
+                    Item::new(g::SERVICE, tr("Startup type…"), Do::ServiceModes(s.name.clone(), s.mode.clone())).apart(),
+                    Item::new(g::GLOBE, tr("Search online"), Do::Web(format!("{} Windows service", s.title))).apart(),
+                    Item::new(g::COPY, tr("Copy the name"), Do::Copy(s.name.clone())),
                 ];
                 self.menu = Some(Menu::new(ui.i.mouse, m, ui.i.now));
             }
@@ -2038,12 +2045,12 @@ impl Tasks {
         ui.c.layer(t);
         ui.float(r, 22.0);
         let mut a = r.inset(22.0, 16.0);
-        ui.say("Run new task", a.cut_top(28.0), 16.0, 600, ui.p.text);
+        ui.say(tr("Run new task"), a.cut_top(28.0), 16.0, 600, ui.p.text);
         a.cut_top(6.0);
         let f = a.cut_top(38.0);
         ui.c.fill(f, 11.0, ui.p.well);
         ui.c.stroke(f, 11.0, 1.0, ui.p.accent.alpha(0.7));
-        let e = ui.field(id(RUN), f.inset(13.0, 0.0), "A program, folder, document or address", 13.5);
+        let e = ui.field(id(RUN), f.inset(13.0, 0.0), tr("A program, folder, document or address"), 13.5);
         a.cut_top(12.0);
         let mut b = a.cut_top(34.0);
         if ui.toggle(id("asadmin"), b.cut_left(42.0), admin) {
@@ -2051,8 +2058,8 @@ impl Tasks {
             ui.m.focus = Some(id(RUN));
         }
         b.cut_left(8.0);
-        ui.say("With administrator rights", rect(b.x, b.y, (b.w - 66.0).max(0.0), b.h), 13.0, 400, ui.p.dim);
-        let (_, go) = ui.chip("go", b.right() - 58.0, b.y + 1.0, None, "Run", false, true);
+        ui.say(tr("With administrator rights"), rect(b.x, b.y, (b.w - 66.0).max(0.0), b.h), 13.0, 400, ui.p.dim);
+        let (_, go) = ui.chip("go", b.right() - 58.0, b.y + 1.0, None, tr("Run"), false, true);
         ui.c.unlayer();
         if e.enter || go {
             let s = ui.typed(id(RUN)).trim().to_string();
@@ -2085,7 +2092,7 @@ impl Tasks {
         ui.c.layer(t);
         ui.float(r, 20.0);
         let mut a = r.inset(22.0, 18.0);
-        ui.say(&format!("Processor affinity — {}", modal.name), a.cut_top(26.0), 15.5, 600, ui.p.text);
+        ui.say(&trf!("Processor affinity — {}", modal.name), a.cut_top(26.0), 15.5, 600, ui.p.text);
         a.cut_top(6.0);
         let all_on = modal.mask == modal.sys_mask;
         let mut all_row = a.cut_top(30.0);
@@ -2094,7 +2101,7 @@ impl Tasks {
             modal.mask = if all_on { first.max(1) } else { modal.sys_mask };
         }
         all_row.cut_left(8.0);
-        ui.say("All processors", all_row, 13.0, 500, ui.p.text);
+        ui.say(tr("All processors"), all_row, 13.0, 500, ui.p.text);
         a.cut_top(8.0);
         let grid_h = rows as f32 * 32.0;
         let grid = a.cut_top(grid_h);
@@ -2116,12 +2123,12 @@ impl Tasks {
         a.cut_top(12.0);
         let mut btns = a.cut_top(34.0);
         let mut close = false;
-        if ui.button("aff_ok", btns.cut_right(92.0), "Apply", true, modal.mask != 0) {
+        if ui.button("aff_ok", btns.cut_right(92.0), tr("Apply"), true, modal.mask != 0) {
             self.asks.push(Ask::SetAffinity(modal.pids.clone(), modal.mask));
             close = true;
         }
         btns.cut_right(8.0);
-        if ui.button("aff_cancel", btns.cut_right(88.0), "Cancel", false, true) {
+        if ui.button("aff_cancel", btns.cut_right(88.0), tr("Cancel"), false, true) {
             close = true;
         }
         ui.c.unlayer();
@@ -2160,20 +2167,20 @@ fn priority_to_u8(p: Priority) -> u8 {
 
 fn rule_badge(rule: &ProcessRule) -> String {
     let prio = rule.clamped_priority().map(|p| match p {
-        PRIORITY_LOW => "Low",
-        PRIORITY_BELOW => "Below",
-        PRIORITY_NORMAL => "Normal",
-        PRIORITY_ABOVE => "Above",
-        PRIORITY_HIGH => "High",
-        _ => "Realtime",
+        PRIORITY_LOW => tr("Low"),
+        PRIORITY_BELOW => tr("Below"),
+        PRIORITY_NORMAL => tr("Normal"),
+        PRIORITY_ABOVE => tr("Above"),
+        PRIORITY_HIGH => tr("High"),
+        _ => tr("Realtime"),
     });
     let eco = rule.eco == Some(true);
     match (prio, eco) {
-        (Some(p), true) => format!("{p} · Eco"),
-        (Some(p), false) => format!("Rule: {p}"),
-        (None, true) => "Rule: Eco".into(),
-        (None, false) if rule.affinity.is_some() => "Rule: Affinity".into(),
-        (None, false) => "Rule".into(),
+        (Some(p), true) => trf!("{} · Eco", p),
+        (Some(p), false) => trf!("Rule: {}", p),
+        (None, true) => tr("Rule: Eco").into(),
+        (None, false) if rule.affinity.is_some() => tr("Rule: Affinity").into(),
+        (None, false) => tr("Rule").into(),
     }
 }
 
@@ -2201,14 +2208,14 @@ fn load(p: &Palette, v: f32) -> Color {
 fn engine(s: &str) -> &'static str {
     match s.replace(' ', "").as_str() {
         "3D" => "3D",
-        "Copy" => "Copying",
-        "VideoDecode" => "Decoding video",
-        "VideoEncode" => "Encoding video",
-        "VideoProcessing" => "Processing video",
-        s if s.starts_with("Compute") => "Computing",
-        "HighPriorityCompute" => "Urgent computing",
-        "HighPriority3D" => "Urgent 3D",
-        _ => "Other work",
+        "Copy" => tr("Copying"),
+        "VideoDecode" => tr("Decoding video"),
+        "VideoEncode" => tr("Encoding video"),
+        "VideoProcessing" => tr("Processing video"),
+        s if s.starts_with("Compute") => tr("Computing"),
+        "HighPriorityCompute" => tr("Urgent computing"),
+        "HighPriority3D" => tr("Urgent 3D"),
+        _ => tr("Other work"),
     }
 }
 

@@ -182,7 +182,7 @@ fn measuring(r: &mut Report) {
     let sv = procs::services();
     r.say(
         "services",
-        sv.len() > 50 && sv.iter().filter(|s| s.running).count() > 20 && sv.iter().any(|s| s.mode == "Automatic"),
+        sv.len() > 50 && sv.iter().filter(|s| s.running).count() > 20 && sv.iter().any(|s| s.mode == sheen_core::i18n::tr("Automatic")),
         format!("{} of them, {} running", sv.len(), sv.iter().filter(|s| s.running).count()),
     );
 }

@@ -3,6 +3,8 @@
 use sheen_apps::files::{ConflictChoice, Msg, Op, OpId};
 use sheen_apps::text::{ext_of, join, name_of, parent_of};
 use sheen_apps::{pack, raw};
+use sheen_core::i18n::tr;
+use sheen_core::trf;
 use sheen_platform::util::{hwnd, take};
 use std::cell::RefCell;
 use std::os::windows::process::CommandExt;
@@ -329,7 +331,7 @@ fn untar(from: &str, into: &str) -> std::result::Result<(), String> {
         return Ok(());
     }
     let said = String::from_utf8_lossy(&out.stderr);
-    Err(said.lines().next().unwrap_or("This did not work").trim_start_matches("tar.exe: ").to_string())
+    Err(said.lines().next().unwrap_or(tr("This did not work")).trim_start_matches("tar.exe: ").to_string())
 }
 
 /// Do it with live progress, conflict prompts, and cancellation support. Runs on a thread of its own.
@@ -590,7 +592,7 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
                     if e == "Cancelled" {
                         cancelled()
                     } else if is_zip && pack::is_encrypted_zip(Path::new(&path)) {
-                        bad("Password-protected archive: encrypted entries cannot be extracted yet.".into())
+                        bad(tr("Password-protected archive: encrypted entries cannot be extracted yet.").into())
                     } else {
                         bad(e)
                     }
@@ -631,7 +633,7 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
                         if e == "Cancelled" {
                             cancelled()
                         } else if is_zip && pack::is_encrypted_zip(Path::new(&archive)) {
-                            bad("Password-protected archive: encrypted entries cannot be extracted yet.".into())
+                            bad(tr("Password-protected archive: encrypted entries cannot be extracted yet.").into())
                         } else {
                             bad(e)
                         }
@@ -663,14 +665,14 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
                         fine(made, undo)
                     }
                     Err(e) if e == "Cancelled" => cancelled(),
-                    Err(_) if is_zip && pack::is_encrypted_zip(Path::new(&archive)) => bad("Password-protected archive: encrypted entries cannot be extracted yet.".into()),
+                    Err(_) if is_zip && pack::is_encrypted_zip(Path::new(&archive)) => bad(tr("Password-protected archive: encrypted entries cannot be extracted yet.").into()),
                     Err(e) => bad(e),
                 }
             }
         }
         Op::ZipAdd { archive, inner, paths } => {
             if !pack::is_writable_archive(&archive) {
-                return bad("This archive format is read-only".into());
+                return bad(tr("This archive format is read-only").into());
             }
             let input_paths: Vec<std::path::PathBuf> = paths.iter().map(Into::into).collect();
             let res = pack::add_entries_with(
@@ -696,7 +698,7 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
         }
         Op::ZipDelete { archive, entries } => {
             if !pack::is_writable_archive(&archive) {
-                return bad("This archive format is read-only".into());
+                return bad(tr("This archive format is read-only").into());
             }
             let res = pack::delete_entries_with(
                 Path::new(&archive),
@@ -719,7 +721,7 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
         }
         Op::ZipRename { archive, entry, name } => {
             if !pack::is_writable_archive(&archive) {
-                return bad("This archive format is read-only".into());
+                return bad(tr("This archive format is read-only").into());
             }
             let norm_old = pack::norm_inner(&entry);
             let old_leaf = norm_old.rsplit('/').next().unwrap_or("").to_string();
@@ -735,7 +737,7 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
         }
         Op::ZipNewFolder { archive, inner } => {
             if !pack::is_writable_archive(&archive) {
-                return bad("This archive format is read-only".into());
+                return bad(tr("This archive format is read-only").into());
             }
             match pack::create_dir_entry(Path::new(&archive), &inner, "New folder") {
                 Ok(created) => {
@@ -785,7 +787,7 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
                         made.push(target);
                     }
                     Err(e) if e.code() == HRESULT::from_win32(ERROR_ALREADY_EXISTS.0) || e.code() == HRESULT::from_win32(ERROR_FILE_EXISTS.0) => {
-                        error = Some(format!("There already is something called {}", name_of(&target)));
+                        error = Some(trf!("There already is something called {}", name_of(&target)));
                         break;
                     }
                     Err(e) => {
@@ -814,8 +816,10 @@ pub fn run_with(owner: isize, id: OpId, op: Op, link: Option<Link<Msg>>, ctrl: O
 /// Some things in the bin, for good.
 fn empty_some(owner: isize, id: OpId, paths: Vec<String>) -> Msg {
     use windows::Win32::UI::WindowsAndMessaging::*;
-    let what = if paths.len() == 1 { "Delete this item permanently?".to_string() } else { format!("Delete these {} items permanently?", paths.len()) };
-    let sure = unsafe { MessageBoxW(Some(hwnd(owner)), &HSTRING::from(format!("{what}\nThis cannot be undone.")), w!("Recycle Bin"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) } == IDYES;
+    let what = if paths.len() == 1 { tr("Delete this item permanently?").to_string() } else { trf!("Delete these {} items permanently?", paths.len()) };
+    let sure =
+        unsafe { MessageBoxW(Some(hwnd(owner)), &HSTRING::from(format!("{what}\n{}", tr("This cannot be undone."))), &HSTRING::from(tr("Recycle Bin")), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) }
+            == IDYES;
     let mut error = None;
     for p in paths.iter().filter(|_| sure) {
         let lp = raw::long_path(p);

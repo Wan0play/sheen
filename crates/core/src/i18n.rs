@@ -31,6 +31,25 @@ pub fn tr_ctx(key: &'static str, en: &'static str) -> &'static str {
         en
     }
 }
+/// A text with places for what is not known beforehand: every `{}` takes the next one. Use it through [`trf!`].
+pub fn fill(text: &str, with: &[&dyn std::fmt::Display]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(text.len() + 16 * with.len());
+    let mut parts = text.split("{}");
+    out.push_str(parts.next().unwrap_or_default());
+    for (k, part) in parts.enumerate() {
+        if let Some(w) = with.get(k) {
+            let _ = write!(out, "{w}");
+        }
+        out.push_str(part);
+    }
+    out
+}
+/// `trf!("{} free of {}", free, total)`: like `format!`, in the language of the user.
+#[macro_export]
+macro_rules! trf {
+    ($en:literal $(, $with:expr)* $(,)?) => { $crate::i18n::fill($crate::i18n::tr($en), &[$(&$with as &dyn std::fmt::Display),*]) };
+}
 pub fn known(en: &str) -> bool {
     table().contains_key(en)
 }

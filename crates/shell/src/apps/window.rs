@@ -7,7 +7,7 @@ use sheen_apps::{Canvas, Color, Palette, Rect};
 use sheen_compose::gfx::{Gfx, Layer};
 use sheen_compose::glass::{fade, quiet, ui_color};
 use sheen_compose::painter::Bitmap;
-use sheen_core::config::{Config, Glass, Theme};
+use sheen_core::config::{Config, Glass, Lang, Theme};
 use sheen_platform::image::Pixels;
 use sheen_platform::util::{self, hwnd, id};
 use std::cell::{Cell, RefCell};
@@ -372,6 +372,11 @@ impl Host {
     }
     fn restyle(&mut self) -> Result<()> {
         let sys = util::system_look();
+        sheen_core::i18n::set_polish(match self.cfg.general.language {
+            Lang::Auto => sys.polish,
+            Lang::En => false,
+            Lang::Pl => true,
+        });
         self.pal = read_look(&self.cfg, self.accent, &sys);
         self.still = !sys.animations;
         TEXT.set(sys.text);

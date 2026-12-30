@@ -145,13 +145,18 @@ const VIEWS: &[&str] = &[
 /// All of them into a folder: dark, light, and the panels in Polish too, since its texts are longer.
 fn every(gfx: &Rc<Gfx>, dir: &std::path::Path, scale: f32) -> Result<()> {
     let _ = std::fs::create_dir_all(dir);
-    for (kind, dark, polish) in [("dark", true, false), ("light", false, false), ("pl", true, true)] {
+    for (kind, dark, polish) in [("dark", true, false), ("light", false, false), ("pl", true, true), ("contrast", true, false)] {
         sheen_core::i18n::set_polish(polish);
-        for name in VIEWS {
+        let views = if kind == "contrast" { &["bar", "home", "quick", "settings-everyday", "menu-recent", "files", "tasks"][..] } else { VIEWS };
+        for name in views {
             let at = dir.join(format!("{name}.{kind}.png"));
             let mut st = demo(dark, None, None);
+            if kind == "contrast" {
+                // "Aquatic", as it comes with Windows 11.
+                st.pal = Palette::of_contrast([0x202020, 0xffffff, 0x8ee3f0, 0x263b50].map(rgb));
+            }
             if crate::apps::demo::known(name) {
-                if let (false, Some(p)) = (polish, crate::apps::demo::picture(gfx, &st.pal, name, st.now, scale)?) {
+                if let Some(p) = crate::apps::demo::picture(gfx, &st.pal, name, st.now, scale)? {
                     os::image::save_png(&at, &p)?;
                 }
             } else if let Some(list) = pick(&mut st, name) {
