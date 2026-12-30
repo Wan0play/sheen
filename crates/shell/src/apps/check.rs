@@ -49,6 +49,7 @@ pub fn run() {
         measuring(&mut r);
         drawing(&mut r, &root)?;
         windows_too(&mut r, &root);
+        film_too(&mut r, &root);
         Ok(())
     });
     r.say("the end was reached", true, "");
@@ -104,7 +105,7 @@ fn engine(r: &mut Report, root: &Path) {
         step("unzip", Op::Unzip { path: z.clone(), into: s(b.clone()) }, &|m| m.len() == 1 && names(Path::new(&m[0])) == ["one ż.txt", "two.txt"]);
     }
     // The clipboard of the user is left alone: only making the object and reading it back is tried.
-    let ok = hand::round_trip(&[one.clone()]);
+    let ok = hand::round_trip(std::slice::from_ref(&one));
     r.say("files as an object for other programs", ok == [one], format!("{ok:?}"));
 }
 
@@ -300,7 +301,7 @@ fn windows_too(r: &mut Report, root: &Path) {
             let p = front.then(|| shot(util::id(h))).flatten();
             let size = p.as_ref().map(|p| (p.w, p.h));
             let saved = p.is_some_and(|p| sheen_platform::image::save_png(&at, &p).is_ok());
-            let hand = if name.contains("files") { handle(h, &at) } else { String::new() };
+            let hand = if name.contains("files") { format!("{}{}", hear(h), handle(h, &at)) } else { hear(h) };
             *told.lock().unwrap() = format!("{hand}there after {} ms, in front {front}, {size:?}, saved {saved}", there.as_millis());
             unsafe {
                 let _ = PostMessageW(Some(h), WM_CLOSE, Default::default(), Default::default());
@@ -313,6 +314,106 @@ fn windows_too(r: &mut Report, root: &Path) {
         let most = f.iter().skip(3).fold(0.0f32, |a, b| a.max(*b));
         r.say(name, done.is_ok() && !f.is_empty(), format!("{}; {} frames, {avg:.2} ms each to draw, at most {most:.1}; {:?}", seen.lock().unwrap(), f.len(), done.err()));
     }
+}
+/// What a screen reader gets to know, and what it can do.
+fn hear(h: windows::Win32::Foundation::HWND) -> String {
+    use windows::core::Interface;
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Accessibility::*;
+    let _com = util::CoInitGuard::mta();
+    let look = || -> windows::core::Result<String> {
+        unsafe {
+            let all: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let window = all.ElementFromHandle(h)?;
+            let any = all.CreateTrueCondition()?;
+            // The first question only wakes it up.
+            let _ = window.FindAll(TreeScope_Descendants, &any)?.Length()?;
+            std::thread::sleep(Duration::from_millis(300));
+            let list = || -> windows::core::Result<Vec<IUIAutomationElement>> {
+                let v = window.FindAll(TreeScope_Descendants, &any)?;
+                (0..v.Length()?).map(|i| v.GetElement(i)).collect()
+            };
+            let of = |v: &[IUIAutomationElement], kind: UIA_CONTROLTYPE_ID| v.iter().filter(|e| e.CurrentControlType().is_ok_and(|k| k == kind)).cloned().collect::<Vec<_>>();
+            let began = Instant::now();
+            let v = list()?;
+            let took = began.elapsed().as_millis();
+            let rows = of(&v, UIA_ListItemControlTypeId);
+            let mut out = format!(
+                "heard {} things in {took} ms: {} rows, {} buttons, {} tabs, {} fields, {} without a name; ",
+                v.len(),
+                rows.len(),
+                of(&v, UIA_ButtonControlTypeId).len(),
+                of(&v, UIA_TabItemControlTypeId).len(),
+                of(&v, UIA_EditControlTypeId).len(),
+                v.iter().filter(|e| e.CurrentName().is_ok_and(|n| n.is_empty())).count()
+            );
+            if let Some(row) = rows.get(2) {
+                let name = row.CurrentName()?.to_string();
+                let r = row.CurrentBoundingRectangle()?;
+                let mut w = windows::Win32::Foundation::RECT::default();
+                windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut w)?;
+                let inside = r.left >= w.left && r.right <= w.right && r.top > w.top && r.bottom <= w.bottom && r.bottom > r.top;
+                row.GetCurrentPattern(UIA_SelectionItemPatternId)?.cast::<IUIAutomationSelectionItemPattern>()?.Select()?;
+                std::thread::sleep(Duration::from_millis(300));
+                let v = list()?;
+                let now = of(&v, UIA_ListItemControlTypeId).into_iter().find(|e| e.CurrentName().is_ok_and(|n| n == name.as_str()));
+                let on = now.as_ref().and_then(|e| e.GetCurrentPattern(UIA_SelectionItemPatternId).ok()?.cast::<IUIAutomationSelectionItemPattern>().ok()?.CurrentIsSelected().ok());
+                let focus = now.as_ref().map(|e| e.CurrentHasKeyboardFocus());
+                out += &format!("row {name:?} at {r:?}, inside {inside}, chosen {on:?}, focus {focus:?}; ");
+            }
+            Ok(out)
+        }
+    };
+    look().unwrap_or_else(|e| format!("NOT heard: {e}; "))
+}
+/// A film from outside (`SHEEN_FILM`), opened and played the way somebody would.
+fn film_too(r: &mut Report, root: &Path) {
+    use windows::Win32::Foundation::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    static SAID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let Some(dir) = std::env::var_os("SHEEN_FILM") else { return };
+    let root = root.to_path_buf();
+    std::thread::spawn(move || unsafe {
+        let wait = |ms| std::thread::sleep(Duration::from_millis(ms));
+        let mut h = None;
+        for _ in 0..500 {
+            h = FindWindowW(windows::core::w!("SheenFiles"), None).ok();
+            if h.is_some() {
+                break;
+            }
+            wait(10);
+        }
+        let Some(h) = h else { return };
+        let key = |v: usize| {
+            let _ = PostMessageW(Some(h), WM_KEYDOWN, WPARAM(v), LPARAM(0));
+            wait(80);
+        };
+        wait(2500);
+        key(0x28);
+        key(0x20);
+        wait(1500);
+        let one = shot(util::id(h));
+        wait(1200);
+        let two = shot(util::id(h));
+        key(b'K' as usize);
+        wait(400);
+        let three = shot(util::id(h));
+        wait(600);
+        let four = shot(util::id(h));
+        let middle = |p: &Option<Pixels>| p.as_ref().map(|p| p.bgra[((p.h / 2 * p.w + p.w / 2) * 4) as usize..][..3].to_vec());
+        let all = [&one, &two, &three, &four].map(middle);
+        for (n, p) in [&one, &two].into_iter().enumerate() {
+            if let Some(p) = p {
+                let _ = sheen_platform::image::save_png(&root.join(format!("film-{n}.png")), p);
+            }
+        }
+        *SAID.lock().unwrap() =
+            format!("{} its middle while playing {:?} > {:?}, stopped {:?} > {:?}", if all[0] != all[1] && all[2] == all[3] { "ok" } else { "CHECK" }, all[0], all[1], all[2], all[3]);
+        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+    });
+    let done = files::run(&dir.to_string_lossy(), None);
+    let said = SAID.lock().unwrap().clone();
+    r.say("a film plays", done.is_ok() && said.starts_with("ok"), said);
 }
 /// Do to the window what a hand would, by sending it what Windows would send. The real pointer stays where it is.
 fn handle(h: windows::Win32::Foundation::HWND, at: &Path) -> String {
