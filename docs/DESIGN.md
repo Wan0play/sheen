@@ -215,7 +215,8 @@ which is not documented. It hides the other windows and shows the one, also when
 A larger live picture of our own would lie above everything and would have nothing to show for a minimised window. Our windows are excluded from it
 (`DWMWA_EXCLUDED_FROM_PEEK`), so the bar and the previews stay. The first one comes after 400 ms, the next at once, and it goes 150 ms after the
 pointer has left, so the gap between two previews does not show the desktop for a moment. Whatever closes the preview ends it at once
-(`App::stop_peek`), and so does starting: one of us may have died in the middle of it. Windows refuses all of it while *Enable Peek* is off in
+(`App::stop_peek`), and the guard ends it when Sheen is gone: Windows does not, and would leave
+the other windows hidden. Windows refuses all of it while *Enable Peek* is off in
 its performance options, as on servers. That choice is left alone, and the settings say so.
 
 ## Notification-area icons

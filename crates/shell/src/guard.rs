@@ -41,6 +41,8 @@ pub fn watch(pid: u32) {
         let _ = CloseHandle(p);
         (code, util::now() - started)
     };
+    // Windows would leave the others hidden for good if it died while one window was shown in full.
+    sheen_platform::peek::clear();
     // The next copy may be there already. It looks after the taskbar itself.
     if !taskbar_running() {
         taskbar::restore();

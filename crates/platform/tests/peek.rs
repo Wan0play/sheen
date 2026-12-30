@@ -73,6 +73,17 @@ impl Drop for Switch {
     }
 }
 
+/// The program that dies in the middle of it. Does nothing unless the test below started it.
+#[test]
+fn child() -> Result<()> {
+    let Some(below) = std::env::var("SHEEN_PEEK_CHILD").ok().and_then(|h| h.parse::<isize>().ok()) else { return Ok(()) };
+    let bar = unsafe { window(w!("PeekChild"), BLUE, WS_EX_TOPMOST | WS_EX_TOOLWINDOW, (600, 500, 200, 100))? };
+    let mut p = Peek::default();
+    assert!(p.show(below, id(bar)));
+    assert_eq!(seen(300, 280, RED), RED, "shown by the other program");
+    std::process::abort();
+}
+
 #[test]
 fn a_covered_window_is_shown_and_covered_again() -> Result<()> {
     unsafe {
@@ -99,6 +110,16 @@ fn a_covered_window_is_shown_and_covered_again() -> Result<()> {
         assert!(p.end());
         assert_eq!(p.window(), None);
         assert_eq!(seen(300, 280, BLUE), BLUE, "the window in front, afterwards");
+
+        // Whoever is left behind by a crash can bring the others back, as the guard does.
+        let me = std::env::current_exe().expect("this program");
+        let mut other = std::process::Command::new(me).args(["child", "--exact"]).env("SHEEN_PEEK_CHILD", id(below).to_string()).spawn().expect("the other program");
+        while matches!(other.try_wait(), Ok(None)) {
+            pump(20);
+        }
+        assert_eq!(seen(300, 280, RED), RED, "it got that far, and Windows leaves it that way");
+        peek::clear();
+        assert_eq!(seen(300, 280, BLUE), BLUE, "brought back from here");
 
         // One that is minimised has no place on the screen, and is shown in the one it will have.
         let _ = ShowWindow(below, SW_SHOWMINNOACTIVE);

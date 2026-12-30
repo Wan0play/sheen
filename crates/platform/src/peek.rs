@@ -34,7 +34,7 @@ fn off() -> bool {
 pub fn allowed() -> bool {
     reg_u32(HKEY_CURRENT_USER, KEY, SWITCH) != Some(0)
 }
-/// Bring everything back, whoever left it that way: one of us may have died in the middle of it.
+/// Bring everything back, whoever left it that way. Windows does not when the program that asked for it dies.
 pub fn clear() {
     off();
 }
