@@ -360,7 +360,12 @@ pub fn file(name: &str) -> PathBuf {
 impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
-        let cfg = Config::load(&file("config.toml"));
+        let mut cfg = Config::load(&file("config.toml"));
+        if sheen_core::in_store() && !cfg.general.welcomed {
+            // Somebody from the Store sees what Sheen would replace, and says yes to it, before any of it happens.
+            cfg.general.replace_taskbar = false;
+            cfg.general.take_keys(false);
+        }
         let look = util::system_look();
         win::register()?;
         let host = win::host()?;

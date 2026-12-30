@@ -1571,7 +1571,7 @@ impl App {
                 } else if let Some(f) = self.st.field {
                     self.submit(f);
                 } else if let Some(What::Welcome(n)) = self.panel() {
-                    let next = if *n < 2 { Act::Open(What::Welcome(n + 1)) } else { Act::Close };
+                    let next = crate::views::welcome::onward(*n, &self.st.cfg.general);
                     self.click_act(Role::Button, next, self.keyboard());
                 }
                 return;

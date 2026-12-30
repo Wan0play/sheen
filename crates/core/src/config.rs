@@ -717,6 +717,17 @@ pub struct Ai {
     pub accounts: BTreeMap<String, Seat>,
 }
 
+impl General {
+    /// Everything that takes the place of a part of Windows, except the taskbar itself: the keys, Files and Task Manager.
+    pub fn take_keys(&mut self, on: bool) {
+        for k in [&mut self.win_key, &mut self.alt_tab, &mut self.media_keys, &mut self.clips_key, &mut self.files_app, &mut self.folders, &mut self.uploads, &mut self.tasks_app] {
+            *k = on;
+        }
+    }
+    pub fn takes_keys(&self) -> bool {
+        self.win_key && self.alt_tab
+    }
+}
 impl Default for General {
     fn default() -> Self {
         Self {
