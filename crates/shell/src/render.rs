@@ -115,6 +115,7 @@ const VIEWS: &[&str] = &[
     "welcome1",
     "welcome2",
     "about",
+    "settings-everyday",
     "settings-general",
     "settings-look",
     "settings-bar",

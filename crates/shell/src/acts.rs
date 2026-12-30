@@ -761,7 +761,7 @@ impl App {
                     c.feeds.clipboard = true;
                     c.games = Games::default();
                 }
-                Page::About => {}
+                Page::Everyday | Page::About => {}
             }),
             Act::OpenIn(app, path) => {
                 self.expect();

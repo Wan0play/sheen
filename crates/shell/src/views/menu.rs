@@ -155,7 +155,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             }
             v.extend([
                 i(g::EDIT, tr("Customize Bar"), Act::Open(What::Customize)),
-                i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))),
+                i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Everyday))),
                 i(g::APPS, tr("What is on the bar"), Act::Open(What::Settings(Page::Bar))),
             ]);
             if !st.cfg.profiles.is_empty() {
