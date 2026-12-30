@@ -5287,7 +5287,8 @@ impl Files {
                         self.glance_scroll = sc;
                         ui.unclip();
                     }
-                } else if from.is_none() {
+                } else if from.is_none() && !ui.i.film.as_ref().is_some_and(|f| f.path == e.path && f.size.0 > 0 && f.at > 0.0) {
+                    // The film itself lies on top by then, and may have another shape than its icon.
                     self.draw_sign(ui, &e, glance_sign(a, &e), 1.0);
                 }
                 if plays {
