@@ -76,6 +76,26 @@ pub fn mark(db: &Path) -> Option<Mark> {
     Some(Mark::Files(of(db)?, of(&db.with_extension("db-wal"))))
 }
 
+/// WPN may rewrite HandlerSettings when asked for the list. That changes the WAL
+/// index even if every toast is still the same. Compare only metadata here, and
+/// leave deciding which notifications we may display to the Windows listener.
+#[derive(Default)]
+pub struct ToastChanges {
+    previous: Option<Vec<Vec<String>>>,
+}
+
+impl ToastChanges {
+    /// Call after the cheap file check and the access check. A missing or busy
+    /// database must leave the existing Windows fallback available.
+    pub fn due(&mut self, db: Option<&Path>, force: bool) -> bool {
+        let current =
+            db.and_then(Db::open).and_then(|db| db.rows(c"SELECT Id, HandlerId, ArrivalTime, DataVersion FROM Notification WHERE Type = 'toast' ORDER BY Id, HandlerId, ArrivalTime, DataVersion", 0));
+        let due = force || current.is_none() || current != self.previous;
+        self.previous = current;
+        due
+    }
+}
+
 /// Between two questions whether anything was written.
 const TURN: u32 = 1500;
 /// Asking Windows for the list may itself make Windows write something down. Whoever then looks again at once never
@@ -214,6 +234,7 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
         let (mut looked, mut late): (Vec<u32>, u32) = (vec![], 0);
         let mut seen: Option<HashSet<u32>> = None;
         let mut looks = Looks::default();
+        let mut toasts = ToastChanges::default();
         let mut first = true;
         // Looks in a row that found nothing new.
         let mut vain = 0;
@@ -226,19 +247,20 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
                 }
             }
             first = false;
+            let mut force = late > 0;
             let mut disconnected = false;
             loop {
                 let cmd = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
                 match cmd {
                     Some(Some(Cmd::Remove(id))) => {
                         let _ = l.RemoveNotification(id);
-                        looks.again();
+                        force = true;
                     }
                     Some(Some(Cmd::Clear)) => {
                         let _ = l.ClearNotifications();
-                        looks.again();
+                        force = true;
                     }
-                    Some(Some(Cmd::Look)) => looks.again(),
+                    Some(Some(Cmd::Look)) => force = true,
                     Some(None) => {
                         disconnected = true;
                         break;
@@ -249,19 +271,26 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
             if disconnected || stopped_w.load(Relaxed) {
                 break;
             }
-            if !looks.due(db.as_deref().and_then(mark)) {
+            if !looks.due(db.as_deref().and_then(mark)) && !force {
                 vain = 0;
                 continue;
             }
             vain += 1;
             if !allowed(l.GetAccessStatus()) {
+                toasts = ToastChanges::default();
+                continue;
+            }
+            // Snapshot before asking Windows so a concurrent arrival is seen on the next turn.
+            if !toasts.due(db.as_deref(), force) {
+                vain = 0;
                 continue;
             }
             let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join()) else {
+                toasts = ToastChanges::default();
                 continue;
             };
             let ids: Vec<u32> = (&list).into_iter().filter_map(|n| n.Id().ok()).collect();
-            if seen.is_some() && ids.len() == looked.len() && ids.iter().all(|i| looked.contains(i)) {
+            if toasts.previous.is_none() && seen.is_some() && ids.len() == looked.len() && ids.iter().all(|i| looked.contains(i)) {
                 continue;
             }
             let mut now = match read(&ids, &last) {

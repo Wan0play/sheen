@@ -1,4 +1,4 @@
-use sheen_platform::notify::{mark, read_from_db, start, stop, Cmd, Mark, Note};
+use sheen_platform::notify::{mark, read_from_db, start, stop, Cmd, Mark, Note, ToastChanges};
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
@@ -83,6 +83,49 @@ fn a_write_shows_at_once_and_a_read_does_not() {
     }
     unsafe { sqlite3_close(db) };
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn handler_writes_do_not_trigger_another_windows_query() {
+    let dir = std::env::temp_dir().join(format!("sheen-notify-toasts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("wpndatabase.db");
+    let mut changes = ToastChanges::default();
+    assert!(changes.due(None, false));
+    create_test_wpndb(&path);
+    let file = Some(path.as_path());
+    assert!(changes.due(file, false), "old schema");
+    assert!(changes.due(file, false), "fallback remains available");
+
+    let c_path = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+    let mut db = null_mut();
+    assert_eq!(unsafe { sqlite3_open_v2(c_path.as_ptr(), &mut db, 2, null()) }, 0);
+    let run = |sql: &str| {
+        let sql = CString::new(sql).unwrap();
+        assert_eq!(unsafe { sqlite3_exec(db, sql.as_ptr(), null(), null_mut(), null_mut()) }, 0);
+    };
+    run("PRAGMA journal_mode=WAL; ALTER TABLE Notification ADD COLUMN Type TEXT DEFAULT 'toast';
+         ALTER TABLE Notification ADD COLUMN DataVersion INTEGER DEFAULT 0;
+         CREATE TABLE HandlerSettings (Value INTEGER); INSERT INTO HandlerSettings VALUES (0)");
+    assert!(changes.due(file, false));
+    for _ in 0..8 {
+        let before = mark(&path);
+        run("UPDATE HandlerSettings SET Value = Value + 1");
+        assert_ne!(mark(&path), before);
+        assert!(!changes.due(file, false));
+    }
+    assert!(changes.due(file, true), "explicit refresh or retry");
+    run("UPDATE Notification SET DataVersion = 1 WHERE Id = 10");
+    assert!(changes.due(file, false), "updated in place");
+    run("DELETE FROM Notification");
+    assert!(changes.due(file, false), "cleared");
+    assert!(!changes.due(file, false));
+    run("INSERT INTO Notification (Id, Type) VALUES (30, 'badge')");
+    assert!(!changes.due(file, false));
+    run("INSERT INTO Notification (Id, Type) VALUES (40, 'toast')");
+    assert!(changes.due(file, false), "new toast");
+    unsafe { sqlite3_close(db) };
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
