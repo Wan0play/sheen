@@ -234,7 +234,14 @@ pub fn publish_app(win: isize, title: &str, said: &[Said], scale: f32, corner: (
         out.nodes.push(n);
     }
     let focus = out.focus;
-    SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(out)));
+    let old = SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(out)));
+    if !old.is_some_and(|o| o.nodes.iter().map(|n| n.id).eq(snap(win).nodes.iter().map(|n| n.id))) {
+        // Other things than before: whoever keeps a list has to read it again.
+        let root: IRawElementProviderSimple = Root { win }.into();
+        unsafe {
+            let _ = UiaRaiseStructureChangedEvent(&root, StructureChangeType_ChildrenInvalidated, std::ptr::null_mut(), 0);
+        }
+    }
     let was = WINDOWS.with_borrow_mut(|w| w.insert(win, focus));
     if focus != 0 && was != Some(focus) {
         let it: IRawElementProviderSimple = Item { win, id: focus }.into();
