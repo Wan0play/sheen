@@ -1,4 +1,4 @@
-//! Files and Task Manager with a made-up PC, for `--render`: `files`, `files-icons`, `files-look`, `files-film`, `files-online`, `tasks`, `tasks-speed`.
+//! Files and Task Manager with a made-up PC, for `--render`: `files`, `files-icons`, `files-look`, `files-film`, `files-online`, `tasks`, `tasks-speed`, `tasks-slow`.
 use super::disk;
 use super::ink::Ink;
 use sheen_apps::files::{Ask, Drive, Entry, Files, Msg, Place, Spot};
@@ -48,12 +48,19 @@ pub fn picture(gfx: &Rc<Gfx>, pal: &Palette, name: &str, now: i64, scale: f32) -
                 i.now += 0.03;
             })
         }
-        "tasks" | "tasks-speed" => {
+        "tasks" | "tasks-speed" | "tasks-slow" => {
             let mut w = t::Tasks::default();
             for k in 0..40 {
                 w.hear(t::Msg::Now(Box::new(load(k))), k as f64 * 0.01);
             }
-            w.page = if name == "tasks" { t::Page::Procs } else { t::Page::Speed };
+            w.page = match name {
+                "tasks" => t::Page::Procs,
+                "tasks-speed" => t::Page::Speed,
+                _ => t::Page::Slow,
+            };
+            if name == "tasks-slow" {
+                w.hear(t::Msg::Slow(Some((slow(now), now))), 0.5);
+            }
             Box::new(move |c, _| {
                 for a in w.asks() {
                     if let t::Ask::Picture(p) = a {
@@ -86,6 +93,19 @@ pub fn picture(gfx: &Rc<Gfx>, pal: &Palette, name: &str, now: i64, scale: f32) -
     Ok(Some(last))
 }
 
+fn slow(now: i64) -> Vec<sheen_core::slow::Slow> {
+    use sheen_core::slow::{Full, Slow, Who};
+    let one = |what, ago: i64, secs: i64, most, who: &[(&str, f64)]| {
+        let who = who.iter().map(|w| Who { exe: w.0.into(), part: w.1 }).collect();
+        Slow { what, from: now - ago, to: now - ago + secs, most, who }
+    };
+    vec![
+        one(Full::Disk('C'), 170_000, 60, 1.0, &[("backup.exe", 9.1e9), ("search.exe", 4e8)]),
+        one(Full::Cpu, 93_000, 1_620, 1.0, &[("editor.exe", 0.81), ("browser.exe", 0.07), ("backup.exe", 0.04)]),
+        one(Full::Memory, 15_000, 240, 0.96, &[("editor.exe", 1.9e10), ("browser.exe", 6.2e9), ("music.exe", 4e8)]),
+        one(Full::Cpu, 2_400, 210, 0.97, &[("editor.exe", 0.74), ("browser.exe", 0.11)]),
+    ]
+}
 fn files(now: i64) -> Files {
     let mut f = Files::new("{\"pane\":true}", Place::Folder("E:\\Videos\\Harbour film".into()), None);
     let spot = |name: &str, glyph| Spot { name: name.into(), path: format!("C:\\Users\\Ada\\{name}"), glyph };

@@ -141,6 +141,7 @@ const VIEWS: &[&str] = &[
     "files-online",
     "tasks",
     "tasks-speed",
+    "tasks-slow",
 ];
 /// All of them into a folder: dark, light, and the panels in Polish too, since its texts are longer.
 fn every(gfx: &Rc<Gfx>, dir: &std::path::Path, scale: f32) -> Result<()> {

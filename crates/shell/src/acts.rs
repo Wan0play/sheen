@@ -557,7 +557,7 @@ impl App {
                 let target = if hwnd != 0 { hwnd } else { self.before() };
                 self.close(false);
                 if target != 0 {
-                    wins::snap_window(target, zone);
+                    wins::snap_window(target, zone, self.glides());
                     self.play_cue(Cue::Snap);
                     self.after(Tick::Windows, 120);
                 }

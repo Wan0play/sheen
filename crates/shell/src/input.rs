@@ -490,7 +490,7 @@ impl App {
     fn drop_window(&mut self) {
         self.dirty |= topic::VIEW;
         let Some((win, to)) = self.shown.cargo.take().and_then(|c| Some((c.win, c.to?))) else { return };
-        if wins::move_to(win, &to) {
+        if if self.glides() { wins::glide_to(win, &to) } else { wins::move_to(win, &to) } {
             if !self.run.hands_off {
                 wins::front(win);
             }
@@ -1758,7 +1758,7 @@ impl App {
             Key::Snap(zone) => {
                 let front = wins::foreground();
                 if front != 0 && !self.screens.iter().any(|s| s.input == front) {
-                    wins::snap_window(front, zone);
+                    wins::snap_window(front, zone, self.glides());
                     self.play_cue(sheen_platform::sound_fx::Cue::Snap);
                     self.after(Tick::Windows, 120);
                 }

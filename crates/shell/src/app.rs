@@ -502,6 +502,7 @@ impl App {
         a.windows();
         a.build()?;
         a.take_over();
+        jobs::slow(a.st.cfg.trying.slow && !a.run.trial);
         // Everything else arrives while the bar is already there.
         a.watchers = vec![wins::watch_guarded(a.link.post(Msg::Windows)), os::privacy::watch_guarded(a.link.post(Msg::InUse)), os::apps::watch_guarded(a.link.post(|()| Msg::AppsChanged))];
         if !hands_off {
@@ -1966,6 +1967,10 @@ impl App {
         self.perf_hud.set_motion_full(cfg.look.odometer, self.motion);
         self.snap_overlay.set_motion(self.motion);
     }
+    /// Whether windows are carried to their places. Not where movement is unwanted or a game needs the time.
+    pub fn glides(&self) -> bool {
+        self.st.cfg.trying.glide && self.st.look.animations && !self.governor_throttled
+    }
     /// Without transparency in Windows there is nothing to blur.
     fn solid(&self) -> bool {
         self.st.pal.contrast || self.st.cfg.look.glass == Glass::Solid || !self.st.look.transparency && !self.clear_glass()
@@ -3426,6 +3431,9 @@ impl App {
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify || was.bar.icon_size != now.bar.icon_size {
             self.after(Tick::Restyle, 0);
         }
+        if was.trying.slow != now.trying.slow {
+            jobs::slow(now.trying.slow && !self.run.trial);
+        }
         if was.bar.badges != now.bar.badges {
             tray::listen(now.bar.badges);
             self.st.marks.clear();
@@ -3579,6 +3587,7 @@ impl App {
             jobs::restore_balanced_pids(restore);
         }
         jobs::stop_mft();
+        jobs::slow(false);
         self.screen_time();
         self.save();
         self.watchers.clear();

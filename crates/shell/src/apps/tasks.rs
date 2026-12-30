@@ -266,6 +266,7 @@ impl TasksApp {
                 }
                 link.send(Msg::Starts(procs::starts()));
             }),
+            Ask::Slow => util::thread("slow", move || link.send(Msg::Slow(slow()))),
             Ask::Services => util::thread("services", move || link.send(Msg::Services(procs::services()))),
             Ask::SetService(n, on) => util::thread("services", move || {
                 if !procs::set_service(&n, on) {
@@ -354,6 +355,19 @@ impl TasksApp {
     }
 }
 
+/// What the bar wrote down, if it is meant to.
+fn slow() -> Option<(Vec<sheen_core::slow::Slow>, i64)> {
+    let on = sheen_core::config::Config::load(&crate::app::file("config.toml")).trying.slow;
+    on.then(|| {
+        let now = util::now();
+        let mut v = sheen_core::slow::Watch::load(&crate::app::file(crate::jobs::SLOW), now).past;
+        for s in &mut v {
+            (s.from, s.to) = (util::to_local(s.from), util::to_local(s.to));
+        }
+        (v, util::to_local(now))
+    })
+}
+
 impl App for TasksApp {
     fn title(&self) -> String {
         tr("Task Manager").into()
@@ -432,6 +446,7 @@ pub fn run() -> windows::core::Result<()> {
         let guard_cfg = GuardCfg { enabled: cfg.general.runaway_guard, ram_gb: cfg.general.runaway_ram_gb, cpu_pct: cfg.general.runaway_cpu_pct };
         measure(link.clone(), bell, seen.clone(), gpu_index.clone(), rules.clone(), rules_gen.clone(), foreground_balance.clone(), guard_cfg);
         link.send(Msg::Rules(initial_rules));
+        link.send(Msg::Slow(slow()));
         if let Some(p) = lock_path {
             link.send(Msg::FindLock(p));
         }
