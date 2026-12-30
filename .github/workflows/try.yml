@@ -1,0 +1,59 @@
+# Throwaway: tries the reserved strip with two screens. Never merged.
+name: two-screens
+on:
+  push:
+    branches: [claude/probe-two-screens]
+permissions:
+  contents: read
+jobs:
+  driver:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: microsoft/Windows-driver-samples
+          sparse-checkout: video/IndirectDisplay
+          path: samples
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build
+        run: |
+          cd samples\video\IndirectDisplay
+          Get-ChildItem -Recurse -File | ForEach-Object { $_.FullName }
+          (Get-Content IddSampleDriver\Driver.cpp) -replace 'IDD_SAMPLE_MONITOR_COUNT = \d+', 'IDD_SAMPLE_MONITOR_COUNT = 1' | Set-Content IddSampleDriver\Driver.cpp
+          Select-String -Path IddSampleDriver\Driver.cpp -Pattern 'MONITOR_COUNT'
+          msbuild IddSampleDriver.sln /p:Configuration=Release /p:Platform=x64 /v:m
+          if ($LASTEXITCODE) { exit 1 }
+          Get-ChildItem -Recurse -Include *.dll,*.inf,*.cat,*.cer,*.exe | ForEach-Object { $_.FullName }
+          New-Item -ItemType Directory $env:GITHUB_WORKSPACE\out | Out-Null
+          Get-ChildItem -Recurse -Include *.dll,*.inf,*.cat,*.cer,IddSampleApp.exe | Where-Object FullName -Match 'Release' | Copy-Item -Destination $env:GITHUB_WORKSPACE\out -Force
+      - uses: actions/upload-artifact@v4
+        with: { name: driver, path: out }
+  sheen:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo build --profile fast --locked -p sheen-shell
+      - uses: actions/upload-artifact@v4
+        with: { name: sheen-fast, path: target/fast/sheen.exe }
+  try:
+    needs: [driver, sheen]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+      - name: Install the screen
+        run: |
+          Get-ChildItem driver, sheen-fast
+          $cer = Get-ChildItem driver -Filter *.cer | Select-Object -First 1
+          if (-not $cer) {
+            $sig = Get-AuthenticodeSignature (Get-ChildItem driver -Filter *.cat | Select-Object -First 1).FullName
+            [IO.File]::WriteAllBytes("$pwd\driver\made.cer", $sig.SignerCertificate.RawData); $cer = Get-Item driver\made.cer
+          }
+          certutil -addstore -f Root $cer.FullName
+          certutil -addstore -f TrustedPublisher $cer.FullName
+          pnputil /add-driver (Get-ChildItem driver -Filter *.inf | Select-Object -First 1).FullName /install
+      - run: npm install --prefix tools/probe/app electron
+      - name: Try
+        timeout-minutes: 14
+        run: powershell -ExecutionPolicy Bypass -File tools\probe\try.ps1
