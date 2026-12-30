@@ -1083,7 +1083,7 @@ impl Tasks {
             (Page::Starts, g::POWER, tr("Startup apps")),
             (Page::Services, g::SERVICE, tr("Services")),
             (Page::Locks, g::LINK, tr("File locks")),
-            (Page::Slow, g::CLOCK, tr("What slowed my PC?")),
+            (Page::Slow, g::CLOCK, tr_ctx("What slowed my PC?|page", "What slowed my PC?")),
         ]
         .into_iter()
         .filter(|p| p.0 != Page::Slow || remembered)

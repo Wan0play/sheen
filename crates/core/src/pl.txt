@@ -1247,3 +1247,4 @@ Memory full for {} = Pamięć pełna przez {}
 Disk {} busy for {} = Dysk {} zajęty przez {}
 Nothing was full = Nic nie było pełne
 Processor, memory and disks had room all the time = Procesor, pamięć i dyski cały czas miały zapas
+What slowed my PC?|page = Co spowalniało?
