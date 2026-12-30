@@ -22,16 +22,31 @@ function Spell($name,$secs,$gap,$tag){
   "RESULT   sheen itself: $(($b.Keys | ? { $_ -like 'sheen*' } | % { "$([math]::Round(($b[$_]-[int64]$a[$_])/1KB))KB" }) -join ' + ')"
   "RESULT   files: $f"
 }
-$was=(Get-FileHash sheen\sheen.exe).Hash
-$now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-$items=1..200 | % { @{id=900000+$_;app='Chat';title="Somebody $_";body=('Some words that a message may well have in it. ' * 5);at_unix=$now-$_*60} }
-[IO.File]::WriteAllText("$h\notify_history.json", (@{items=$items} | ConvertTo-Json -Depth 4))
-Spell 'without Sheen, toasts' 30 1300
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$as=([System.WindowsRuntimeSystemExtensions].GetMethods() | ? { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+[Windows.UI.Notifications.Management.UserNotificationListener,Windows.UI.Notifications,ContentType=WindowsRuntime]>$null
+$l=[Windows.UI.Notifications.Management.UserNotificationListener]::Current
+$t=$as.MakeGenericMethod([System.Collections.Generic.IReadOnlyList[Windows.UI.Notifications.UserNotification]])
+$cam="$env:ProgramData\Microsoft\Windows\CapabilityAccessManager"
+function Marks { (Get-ChildItem $cam -ErrorAction SilentlyContinue | % { "$($_.Name) $($_.Length) $($_.LastWriteTime.ToString('HH:mm:ss'))" }) -join ' | ' }
+function Svc { Get-CimInstance Win32_Service -Filter "State='Running'" | ? { $_.Name -match 'camsvc|Wpn|StateRepository' } | % { "RESULT svc $($_.Name) $($_.ProcessId)" } }
+function Calls($name,$n,$do){
+  $a=Snap; $s=[Diagnostics.Stopwatch]::StartNew(); for($i=0;$i -lt $n;$i++){ & $do }; $e=[math]::Round($s.Elapsed.TotalSeconds,1); Start-Sleep 6; $b=Snap
+  $top=($b.Keys | % { [pscustomobject]@{n=$_;d=($b[$_]-[int64]$a[$_])} } | sort d -desc | select -first 6 | % { "$($_.n)=$([math]::Round($_.d/1KB))KB" }) -join ', '
+  "RESULT $name x$n in $e s: $top"; "RESULT   cam: $(Marks)"
+}
+Toast 1; Toast 2; Start-Sleep 20
+"RESULT cam: $(Marks)"
+Svc
+"RESULT status $($l.GetAccessStatus())"
+Calls 'nothing' 1 { }
+Calls 'status' 300 { $l.GetAccessStatus() >$null }
+Calls 'ask' 300 { $q=$t.Invoke($null,@($l.GetNotificationsAsync(1))); $q.Wait(5000)>$null }
+Calls 'nothing' 1 { }
+Calls 'ask again' 300 { $q=$t.Invoke($null,@($l.GetNotificationsAsync(1))); $q.Wait(5000)>$null }
+"RESULT seen by the listener $($t.Invoke($null,@($l.GetNotificationsAsync(1))).Result.Count)"
+Svc
 $p=Start-Process sheen\sheen.exe -PassThru; Start-Sleep 12
-"RESULT running $(!$p.HasExited) $((Get-Process sheen -ErrorAction SilentlyContinue).Id)"
-Spell 'Sheen idle' 30 0
-Spell 'Sheen, toasts' 40 1300
-Spell 'Sheen, same toast' 25 1300 'same'
-Get-ChildItem $h -Recurse -File | % { "RESULT size $($_.Name) $($_.Length)" }
-"RESULT same exe $($was -eq (Get-FileHash sheen\sheen.exe).Hash)"
+$f="$h\notify_history.json"
+foreach($i in 101..108){ $t0=Get-Date; Toast $i; Start-Sleep 5; $c=if(Test-Path $f){ [regex]::Matches([IO.File]::ReadAllText($f),'"title": "Title (\d+)"') | % { $_.Groups[1].Value } | sort -Unique }; "RESULT toast $i, five seconds later in the list: $($c -join ' ')" }
 Get-Process sheen -ErrorAction SilentlyContinue | Stop-Process -Force
