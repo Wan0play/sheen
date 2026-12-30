@@ -3008,8 +3008,9 @@ impl App {
         let secs = Duration::from_secs(self.st.cfg.alerts.seconds as u64);
         let app_name = if n.app.is_empty() { tr("Notifications").to_string() } else { n.app.clone() };
         self.st.notify_history.push(NoteEntry { id: n.id, app: app_name.clone(), title: n.title.clone(), body: n.body.clone(), at_unix: if n.at != 0 { n.at } else { util::now() } });
+        // The whole list is written each time, so many that come together are written once.
         self.unsaved.notify_history = true;
-        self.after(Tick::Save, 1000);
+        self.after(Tick::Save, 60_000);
 
         let rule = notify_rules::evaluate_rules(&self.st.cfg.notify_rules, &app_name, &n.title, &n.body);
         if rule == RuleAction::Mute {

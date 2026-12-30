@@ -3,6 +3,14 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.7.2
+
+### Fixed
+
+- **Notifications show within a few seconds.** Sheen could miss them until Windows had written dozens to the disk, since 1.1.0.
+- **Far fewer writes to the disk.** On some versions of Windows 11, asking for the list of notifications makes Windows write more than 100 MB, and Sheen could ask again and again. It now reads the list without asking, and saves its own at most once a minute.
+- **Clearing all notifications clears them in Windows too.** They could come back with the next one.
+
 ## 2.7.1
 
 ### Fewer false virus warnings

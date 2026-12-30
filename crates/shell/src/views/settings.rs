@@ -1450,10 +1450,11 @@ fn short_url(u: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    static SETTINGS_I18N_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// The language belongs to the whole process. A test that draws or changes it holds this meanwhile.
+    pub static SETTINGS_I18N_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct PolishGuard(bool);
     impl PolishGuard {
