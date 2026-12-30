@@ -1,4 +1,4 @@
-use sheen_platform::notify::{mark, read_from_db, start, stop, Cmd, Mark, Note, ToastChanges};
+use sheen_platform::notify::{mark, read_from_db, start, stop, there, Cmd, Mark, Note};
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
@@ -85,17 +85,16 @@ fn a_write_shows_at_once_and_a_read_does_not() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// On some builds of Windows asking for the list writes the settings of every app, which must not lead to another look.
 #[test]
-fn handler_writes_do_not_trigger_another_windows_query() {
-    let dir = std::env::temp_dir().join(format!("sheen-notify-toasts-{}", std::process::id()));
+fn only_a_notification_changes_what_is_there() {
+    let dir = std::env::temp_dir().join(format!("sheen-notify-there-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("wpndatabase.db");
-    let mut changes = ToastChanges::default();
-    assert!(changes.due(None, false));
+    assert_eq!(there(&path), None);
     create_test_wpndb(&path);
-    let file = Some(path.as_path());
-    assert!(changes.due(file, false), "old schema");
-    assert!(changes.due(file, false), "fallback remains available");
+    assert_eq!(there(&path), None, "a list that looks different is left to Windows");
 
     let c_path = CString::new(path.to_string_lossy().as_bytes()).unwrap();
     let mut db = null_mut();
@@ -106,26 +105,32 @@ fn handler_writes_do_not_trigger_another_windows_query() {
     };
     run("PRAGMA journal_mode=WAL; ALTER TABLE Notification ADD COLUMN Type TEXT DEFAULT 'toast';
          ALTER TABLE Notification ADD COLUMN DataVersion INTEGER DEFAULT 0;
-         CREATE TABLE HandlerSettings (Value INTEGER); INSERT INTO HandlerSettings VALUES (0)");
-    assert!(changes.due(file, false));
+         CREATE TABLE HandlerSettings (HandlerId INTEGER, SettingKey TEXT, Value INTEGER);
+         INSERT INTO HandlerSettings VALUES (1, 's:toast', 1), (1, 's:audio', 1)");
+    let ids = || there(&path).unwrap().iter().map(|r| r[0].clone()).collect::<Vec<_>>();
+    assert_eq!(ids(), ["10", "20"]);
+    let mut was = there(&path);
     for _ in 0..8 {
         let before = mark(&path);
-        run("UPDATE HandlerSettings SET Value = Value + 1");
+        run("UPDATE HandlerSettings SET Value = Value");
         assert_ne!(mark(&path), before);
-        assert!(!changes.due(file, false));
+        assert_eq!(there(&path), was);
     }
-    assert!(changes.due(file, true), "explicit refresh or retry");
-    run("UPDATE Notification SET DataVersion = 1 WHERE Id = 10");
-    assert!(changes.due(file, false), "updated in place");
-    run("DELETE FROM Notification");
-    assert!(changes.due(file, false), "cleared");
-    assert!(!changes.due(file, false));
-    run("INSERT INTO Notification (Id, Type) VALUES (30, 'badge')");
-    assert!(!changes.due(file, false));
-    run("INSERT INTO Notification (Id, Type) VALUES (40, 'toast')");
-    assert!(changes.due(file, false), "new toast");
+    run("INSERT INTO Notification (Id, HandlerId, Type) VALUES (30, 1, 'badge')");
+    assert_eq!(there(&path), was, "a number on an icon is no notification");
+    for (sql, why) in [
+        ("UPDATE Notification SET DataVersion = 1 WHERE Id = 10", "changed in place"),
+        ("INSERT INTO Notification (Id, HandlerId, Type) VALUES (40, 1, 'toast')", "a new one"),
+        ("DELETE FROM Notification WHERE Id = 20", "one less"),
+    ] {
+        run(sql);
+        let now = there(&path);
+        assert_ne!(now, was, "{why}");
+        was = now;
+    }
+    assert_eq!(ids(), ["10", "40"]);
     unsafe { sqlite3_close(db) };
-    std::fs::remove_dir_all(dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

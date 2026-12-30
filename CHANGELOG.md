@@ -8,7 +8,8 @@ those who use Sheen: what they will notice, in plain words.
 ### Fixed
 
 - **Notifications show within a few seconds.** Sheen could miss them until Windows had written dozens to the disk, since 1.1.0.
-- **Fewer writes to the disk.** The list of past notifications is saved at most once a minute instead of after every one, and Sheen asks Windows less often when there is nothing new.
+- **Far fewer writes to the disk.** On some versions of Windows 11, asking for the list of notifications makes Windows write more than 100 MB, and Sheen could ask again and again. It now reads the list without asking, and saves its own at most once a minute.
+- **Clearing all notifications clears them in Windows too.** They could come back with the next one.
 
 ## 2.7.1
 
