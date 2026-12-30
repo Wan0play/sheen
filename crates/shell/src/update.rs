@@ -104,8 +104,12 @@ pub(crate) fn restore_from_old(old_path: &Path, exe_path: &Path) -> bool {
     exe_path.is_file()
 }
 
-/// Watchdog recovery: if `exe_path` vanished while running (for example, quarantined by antivirus
-/// shortly after an update), restore `sheen.old.exe` -> `sheen.exe` and mark `failed_version`
+pub fn has_backup(exe_path: &Path) -> bool {
+    old(exe_path).is_file()
+}
+
+/// If `exe_path` vanished while running (for example, quarantined by antivirus shortly after an
+/// update) and the person wants the version before it back, restore `sheen.old.exe` -> `sheen.exe` and mark `failed_version`
 /// in `update.json` so Sheen does not auto-loop back into the quarantined version.
 pub fn recover_from_backup(exe_path: &Path, failed_version: &str) -> Option<PathBuf> {
     recover_from_backup_at(exe_path, failed_version, &memory_file())

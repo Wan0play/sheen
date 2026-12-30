@@ -39,6 +39,9 @@ jobs:
       - run: rustup update stable --no-self-update && rustup default stable
       - run: cargo build --release --locked -p sheen-shell
       - run: target\release\sheen.exe --version
+      - name: Microsoft Defender finds nothing in it
+        shell: pwsh
+        run: ./tools/defender.ps1 -File target/release/sheen.exe
       - uses: actions/upload-artifact@v4
         with:
           name: sheen-x64

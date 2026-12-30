@@ -16,6 +16,7 @@ pub mod image;
 pub mod keys;
 pub mod live_ops;
 pub mod locker;
+pub mod logon;
 pub mod media;
 pub mod mft;
 pub mod net;

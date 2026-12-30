@@ -3,6 +3,20 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.7.1
+
+### Fewer false virus warnings
+
+Some people were told that Sheen is a trojan. It is not, but a few things in it looked like what bad programs do. Those are gone.
+
+- **Task Manager no longer makes dump files.** The part of Windows behind it is the one password thieves use, so a scanner is right to be wary of it. The Task Manager of Windows can still make one.
+- **Sheen no longer starts hidden commands** to remove itself, or to start with administrator rights when you sign in. It asks Windows directly.
+- **If an antivirus takes Sheen away, Sheen asks you first.** Before, the version before it came back by itself. Your Windows taskbar returns at once, as always.
+- **Every release is scanned with Microsoft Defender** before it goes out, and is not published if Defender names a threat.
+- **You can check where your download was made.** GitHub now keeps a record that `sheen.exe` was built there, from the source everyone can read.
+
+Windows can still say *Windows protected your PC* for a new version. That is a different message: it means that few people have this file yet.
+
 ## 2.7.0
 
 ### New

@@ -9,7 +9,15 @@ Every release also publishes `SHA256SUMS.txt` alongside `sheen.exe`.
 
 ---
 
-## Windows Authenticode Signing (Eliminates SmartScreen & Defender False Positives)
+## Windows Authenticode Signing
+
+Two different things warn people, and a signature helps with them differently:
+
+- **SmartScreen** (*Windows protected your PC*, *unknown publisher*) goes by how well it knows a file. Unsigned, it knows only the sum of the file, so every version starts from nothing. Signed, it can also know the publisher, and that carries over to the next version. It still builds up over weeks and downloads, and an EV certificate no longer skips that. Only the Microsoft Store does.
+- **Antivirus programs** (*Trojan:...*) go by what is in the file and what it does. A signature makes a false alarm less likely. It doesn't rule one out.
+
+Sheen has no certificate yet. What is ready for one:
+
 
 [`.github/workflows/release.yml`](../.github/workflows/release.yml) automatically detects whichever Authenticode backend you configure (checked in priority order: **Microsoft Artifact Signing** → **SignPath** → **PFX certificate**), signs `dist/sheen.exe`, and verifies `Get-AuthenticodeSignature` returns `Valid` before publishing.
 
@@ -17,7 +25,7 @@ Configure these under **GitHub Repository → Settings → Secrets and variables
 
 ### Option A: SignPath Foundation (Free for GPL Open-Source Projects)
 
-SignPath Foundation provides free, publicly trusted Authenticode signing for open-source repositories built on GitHub-hosted runners.
+SignPath Foundation provides free, publicly trusted Authenticode signing for open-source repositories built on GitHub-hosted runners. It turned Sheen down on 29 December 2026 because of how few people know it so far, and allows a new application later.
 
 1. Apply for an open-source organization at <https://signpath.org/> (GPL-3.0 on GitHub qualifies) and install the official **SignPath GitHub App** on `Wan0play/sheen`.
 2. Create a project and a release signing policy in SignPath (configured to sign `.exe` files from the uploaded artifact).
@@ -30,7 +38,7 @@ SignPath Foundation provides free, publicly trusted Authenticode signing for ope
 
 ### Option B: Microsoft Artifact Signing (formerly Azure Trusted Signing)
 
-Microsoft's cloud code-signing service issues short-lived publicly trusted certificates with rapid SmartScreen reputation.
+Microsoft's cloud code-signing service issues short-lived publicly trusted certificates. In December 2026 it took individuals from the USA and Canada only.
 
 1. In the Azure Portal, create an **Artifact Signing** account, complete identity validation, and create a **Public Trust** certificate profile.
 2. Create a Microsoft Entra ID **App Registration**, assign it the **Artifact Signing Certificate Profile Signer** role on your certificate profile, and add a **Federated Credential** for GitHub Actions (`repo:Wan0play/sheen:ref:refs/heads/main`) for secret-less OIDC login.
@@ -45,7 +53,9 @@ Microsoft's cloud code-signing service issues short-lived publicly trusted certi
      - `AZURE_SIGNING_ACCOUNT` — your Artifact Signing account name
      - `AZURE_SIGNING_CERT_PROFILE` — your certificate profile name
 
-### Option C: Direct `.pfx` Code-Signing Certificate (OV / EV / Certum Open Source)
+### Option C: Direct `.pfx` Code-Signing Certificate
+
+Certificates sold today keep their key on a token or in the cloud of the issuer, so there is no `.pfx` to download. This option is for a key that exists as a file. A cloud key needs a step of its own in the workflow, such as the one SSL.com offers for GitHub Actions.
 
 Add these **Secrets** in GitHub **Settings → Secrets and variables → Actions**:
 
@@ -97,10 +107,13 @@ cargo run --release --locked --example sign_release -- target/release/sheen.exe
 
 ---
 
-## Clearing Unsigned False Positives with Microsoft Defender
+## When an antivirus names a threat
 
-Before Authenticode signing is configured, newly compiled unsigned Windows shell binaries can occasionally trigger Microsoft Defender cloud ML false positives:
+`tools/defender.ps1` scans every build with Microsoft Defender, in `ci` and before a release is published. That catches what Defender knows about the file itself. It can't show what another antivirus says, or what Defender thinks of a program while it runs on somebody's PC.
 
-1. Check **Windows Security → Protection history** to note the exact detection name.
-2. Submit the release binary at Microsoft Security Intelligence: <https://www.microsoft.com/en-us/wdsi/filesubmission>
-3. Choose **Software developer** → select *"Incorrectly detected as malware/malicious"* and attach `sheen.exe` (or link the GitHub Release URL). Microsoft typically clears confirmed false positives within a few hours.
+1. Ask for the exact name, the antivirus and the version of Sheen. In Defender the name is under **Windows Security → Virus & threat protection → Protection history**.
+2. Take the name seriously first. Compare the sum of their file with `SHA256SUMS.txt`: a different sum means a different file.
+3. Report it to those who make that antivirus. For Defender: <https://www.microsoft.com/en-us/wdsi/filesubmission>, as **Software developer**, with *Incorrectly detected as malware/malicious*, that name and the published `sheen.exe`. It needs a Microsoft account, and the answer comes by mail.
+4. Look for what set it off, and change it if Sheen can do without it.
+
+Never ask people to switch their antivirus off or to leave Sheen out of its scans.

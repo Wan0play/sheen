@@ -8,6 +8,7 @@ on:
 permissions:
   contents: write
   id-token: write
+  attestations: write
 
 concurrency:
   group: release
@@ -183,6 +184,16 @@ jobs:
 
       - name: It says what it should
         run: test "$(dist/sheen.exe --version | tr -d '\r')" = "Sheen $V"
+
+      - name: Microsoft Defender finds nothing in it
+        shell: pwsh
+        run: ./tools/defender.ps1 -File dist/sheen.exe
+
+      # Anyone can check that a download was built here, from this source: gh attestation verify sheen.exe -R Wan0play/sheen
+      - name: Say where the file was built
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/sheen.exe
 
       - name: Generate SHA256SUMS.txt
         run: |

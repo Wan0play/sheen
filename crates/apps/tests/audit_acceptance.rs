@@ -400,7 +400,7 @@ fn tasks_power_suite_persistence_cmdline_and_service_modes() {
     let asks = t2.asks();
     assert!(asks.contains(&TaskAsk::Gpu(1)));
 
-    // Verify ServiceMode and Dump/Affinity Ask types compile & round-trip through Tasks
-    let _ = (TaskAsk::GetAffinity(100), TaskAsk::SetAffinity(vec![100], 3), TaskAsk::Dump(100), TaskAsk::SetServiceMode("wuauserv".into(), ServiceMode::Manual));
+    // Verify ServiceMode and Affinity Ask types compile & round-trip through Tasks
+    let _ = (TaskAsk::GetAffinity(100), TaskAsk::SetAffinity(vec![100], 3), TaskAsk::SetServiceMode("wuauserv".into(), ServiceMode::Manual));
     i.settle();
 }

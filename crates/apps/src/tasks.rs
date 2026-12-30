@@ -144,7 +144,6 @@ pub enum Ask {
     SetAffinity(Vec<u32>, usize),
     Connections(u32),
     FindLocks(String),
-    Dump(u32),
     /// Bring its window forward.
     Show(u32),
     Reveal(String),
@@ -178,10 +177,6 @@ pub enum Msg {
         pid: u32,
         proc_mask: usize,
         sys_mask: usize,
-    },
-    Dumped {
-        pid: u32,
-        result: Result<String, String>,
     },
     Connections(u32, Vec<ProcConn>),
     Locks(String, Vec<LockInfo>),
@@ -240,7 +235,6 @@ enum Do {
     Connections(u32),
     FindLocks,
     Affinity(u32),
-    Dump(u32),
     Show(u32),
     Reveal(String),
     Properties(String),
@@ -508,10 +502,6 @@ impl Tasks {
                 };
                 self.affinity = Some(AffinityModal { pids, name, mask: proc_mask, sys_mask, born: t });
             }
-            Msg::Dumped { result, .. } => match result {
-                Ok(path) => self.say = Some((trf!("Saved dump: {}", path), t)),
-                Err(e) => self.say = Some((e, t)),
-            },
             Msg::Connections(pid, list) => {
                 if let Some(pos) = self.conns_use.iter().position(|x| *x == pid) {
                     self.conns_use.remove(pos);
@@ -760,7 +750,6 @@ impl Tasks {
             }
             Do::FindLocks => self.turn(Page::Locks, ui.i.now),
             Do::Affinity(p) => self.asks.push(Ask::GetAffinity(p)),
-            Do::Dump(p) => self.asks.push(Ask::Dump(p)),
             Do::Show(p) => self.asks.push(Ask::Show(p)),
             Do::Reveal(p) => self.asks.push(Ask::Reveal(p)),
             Do::Properties(p) => self.asks.push(Ask::Properties(p)),
@@ -1470,7 +1459,6 @@ impl Tasks {
             m.push(Item::new(g::NETWORK, tr("Network ports"), Do::Connections(p.pid)).when(p.pid > 0));
             m.push(Item::new(g::SPEED, tr("Priority…"), Do::Priorities));
             m.push(Item::new(g::CPU, tr("Set affinity…"), Do::Affinity(p.pid)).when(p.pid > 4));
-            m.push(Item::new(g::INFO, tr("Create dump file"), Do::Dump(p.pid)).when(p.pid > 4));
             let existing_rule = self.rule_for(&p.exe, &p.name);
             let has_rule = existing_rule.is_some();
             let delete_key = existing_rule.map(|r| r.exe.clone()).unwrap_or_default();
