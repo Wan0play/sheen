@@ -1306,6 +1306,7 @@ impl Page {
                 }
                 _ => {
                     let changed = live.sprite.draw != s.draw || live.sprite.r.w != s.r.w;
+                    let news = !fresh && matches!((&live.sprite.draw, &s.draw), (Drawn::Icon(..) | Drawn::Letter(_), Drawn::Badged(..)));
                     if live.pic.is_none() {
                         let (holder, l) = (cx.gfx.compositor.CreateContainerVisual()?, cx.gfx.layer()?);
                         holder.Children()?.InsertAtTop(&l.visual)?;
@@ -1343,6 +1344,9 @@ impl Page {
                         } else {
                             glide(holder, r.x, r.y, spring)?;
                         }
+                    }
+                    if news {
+                        scale(&l.visual, Some(0.88), 1.0, cx.motion.bounce(), Duration::ZERO)?;
                     }
                     if fresh && !first {
                         fade(holder, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;

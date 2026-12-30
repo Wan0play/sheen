@@ -31,6 +31,8 @@ fn gap_h(st: &State) -> f32 {
 }
 /// Marks a line that only says something.
 const QUESTION: char = ' ';
+/// Marks the name of the lines below it.
+const HEADING: char = '\0';
 
 /// Names what the uninstaller belongs to, which may be more than the app that was clicked.
 pub fn question(st: &State, id: &str) -> String {
@@ -39,6 +41,24 @@ pub fn question(st: &State, id: &str) -> String {
         _ => st.app_name(id),
     };
     tr("Uninstall {}?").replace("{}", &name)
+}
+/// What the app had open last, with the folder where two are called the same.
+fn recent(st: &State, id: &str) -> Vec<Option<Item>> {
+    if st.recents.is_empty() {
+        return vec![];
+    }
+    let part = |p: &str, n: usize| p.trim_end_matches('\\').rsplit('\\').nth(n).unwrap_or(p).to_string();
+    let folders = id == crate::apps::files::ID || id.eq_ignore_ascii_case(sheen_core::tasks::EXPLORER);
+    let mut v = vec![Some(Item { glyph: HEADING, label: if folders { tr("Often used") } else { tr("Recent files") }.into(), act: Act::None, bad: false })];
+    for p in &st.recents {
+        let name = part(p, 0);
+        let twin = st.recents.iter().filter(|q| part(q, 0) == name).count() > 1;
+        let label = if twin { format!("{name} · {}", part(p, 1)) } else { name };
+        let act = if folders { Act::Url(p.clone()) } else { Act::OpenIn(id.into(), p.clone()) };
+        v.push(Some(Item { glyph: if folders { g::FOLDER } else { g::FILE }, label, act, bad: false }));
+    }
+    v.push(None);
+    v
 }
 fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
     let i = |glyph, label: &str, act| Some(Item { glyph, label: label.into(), act, bad: false });
@@ -49,7 +69,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             let windows = st.windows_on(id, monitor).len();
             let open = windows > 0;
             let game = id.starts_with("steam:");
-            let mut v = vec![];
+            let mut v = recent(st, id);
             if open && !game {
                 v.push(i(g::ADD, tr("New window"), Act::NewWindow(id.clone())));
             } else if !open {
@@ -93,7 +113,8 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
         }
         Menu::StartApp(id) => {
             let [run, pins, gone] = search::with_app(st, id);
-            let mut v = vec![i(g::WINDOW, tr("Open"), Act::Launch(id.clone()))];
+            let mut v = recent(st, id);
+            v.push(i(g::WINDOW, tr("Open"), Act::Launch(id.clone())));
             v.extend(run.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
             v.push(None);
             v.extend(pins.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
@@ -284,6 +305,10 @@ pub fn draw(ui: &mut Ui, m: &Menu) {
             ui.text(&i.label, r.inset(11.0, 0.0), 13.0, 600, c.text);
             continue;
         }
+        if i.glyph == HEADING {
+            ui.text(&i.label, r.inset(11.0, 0.0), 11.5, 600, c.dim);
+            continue;
+        }
         ui.spot(r, &i.label, 11.0, i.act);
         let mut q = r.inset(11.0, 0.0);
         let col = if i.bad { c.bad } else { c.text };
@@ -299,6 +324,24 @@ mod tests {
     use sheen_core::rules::{RunawayAlert, RunawayReason};
     use sheen_platform::util::SystemLook;
 
+    #[test]
+    fn what_was_open_last_comes_first() {
+        let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        let menu = Menu::App("Editor".into());
+        let lines = items(&st, 1, &menu).len();
+        st.recents = vec![r"E:\film\cut.drp".into(), r"E:\old\cut.drp".into(), r"E:\notes.txt".into()];
+        let v = items(&st, 1, &menu);
+        assert_eq!(v.len(), lines + 5, "a heading, three files and a gap");
+        let label = |n: usize| v[n].as_ref().unwrap().label.clone();
+        assert_eq!((label(1), label(2), label(3)), ("cut.drp · film".into(), "cut.drp · old".into(), "notes.txt".into()));
+        assert!(matches!(&v[1].as_ref().unwrap().act, Act::OpenIn(a, p) if a == "Editor" && p == r"E:\film\cut.drp"));
+        // Files opens folders itself.
+        st.recents = vec![r"E:\film".into(), "E:\\".into()];
+        let v = items(&st, 1, &Menu::App(crate::apps::files::ID.into()));
+        assert!(matches!(&v[1].as_ref().unwrap().act, Act::Url(p) if p == r"E:\film"));
+        assert_eq!(v[2].as_ref().unwrap().label, "E:");
+    }
     #[test]
     fn menus_expose_ocr_action_palette_and_runaway_entries() {
         let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };

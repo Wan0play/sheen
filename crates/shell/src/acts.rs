@@ -763,6 +763,15 @@ impl App {
                 }
                 Page::About => {}
             }),
+            Act::OpenIn(app, path) => {
+                self.expect();
+                self.close(false);
+                self.starts(&app);
+                let target = self.st.app(&app).map_or(app.clone(), |a| a.target.clone());
+                util::thread("open", move || {
+                    sheen_platform::recent::open(&app, &target, &path);
+                });
+            }
             Act::ForgetHabits => {
                 self.st.habits.clear();
                 self.unsaved.habits = true;

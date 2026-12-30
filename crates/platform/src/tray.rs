@@ -80,6 +80,8 @@ pub enum Event {
         title: String,
         body: String,
     },
+    /// Something an app wants to be seen on its icon on the bar, and for which of its windows.
+    Said(isize, crate::band::Said),
 }
 
 /// One request to add, change or remove an icon, as it travels between processes.
@@ -295,17 +297,29 @@ fn can_forward_user(m: u32, w: usize, l: isize, is_win: impl Fn(isize) -> bool) 
 }
 
 /// Programs look on the first taskbar for the window that keeps the list of tasks. Without it `ITaskbarList` refuses to
-/// work at all, which some programs do not survive. Explorer still has one, and a new one whenever it starts again.
+/// work at all, which some programs do not survive. Ours listens and hands on. Without it they get the one of Explorer,
+/// which has a new one whenever it starts again.
 unsafe fn lend_tasks(h: HWND) -> isize {
-    const NAME: PCWSTR = w!("TaskbandHWND");
     unsafe {
-        let bar = explorer();
-        let real = bar.map(|e| GetPropW(e, NAME)).unwrap_or_default();
-        if real != GetPropW(h, NAME) {
-            let _ = if real.is_invalid() { RemovePropW(h, NAME).map(|_| ()) } else { SetPropW(h, NAME, Some(real)) };
+        let ours = if LISTEN.load(Relaxed) { BAND.load(Relaxed) } else { 0 };
+        let lent = if ours != 0 { HANDLE(ours as _) } else { explorers_band().map(|b| HANDLE(b.0)).unwrap_or_default() };
+        if lent != GetPropW(h, TASKS) {
+            let _ = if lent.is_invalid() { RemovePropW(h, TASKS).map(|_| ()) } else { SetPropW(h, TASKS, Some(lent)) };
         }
-        bar.map_or(0, id)
+        explorer().map_or(0, id)
     }
+}
+const TASKS: PCWSTR = w!("TaskbandHWND");
+static BAND: AtomicIsize = AtomicIsize::new(0);
+static LISTEN: AtomicBool = AtomicBool::new(true);
+fn explorers_band() -> Option<HWND> {
+    let h = unsafe { GetPropW(explorer()?, TASKS) };
+    (!h.is_invalid()).then_some(HWND(h.0))
+}
+/// Whether to listen to what apps report about themselves. Takes a moment, and an app that is open already may stay with
+/// what it found.
+pub fn listen(on: bool) {
+    LISTEN.store(on, Relaxed);
 }
 
 const RAISE: usize = 1;
@@ -396,7 +410,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 LRESULT(0)
             }
             WM_DESTROY => {
-                let _ = RemovePropW(h, w!("TaskbandHWND"));
+                let _ = RemovePropW(h, TASKS);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -595,6 +609,9 @@ pub fn start(post: Post<Event>) {
         };
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
         RegisterClassW(&wc);
+        let said = post.clone();
+        let band = crate::band::start(Arc::new(move |(window, s)| said(Event::Said(window, s))), explorers_band);
+        BAND.store(band.as_ref().map_or(0, |b| b.window), Relaxed);
         HOST.set(Some(Host { icons: vec![], post, restart: Restart::default(), forward: Some(fwd_tx), hydrated: hydrated_w }));
         let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else {
             HOST.set(None);
@@ -635,6 +652,8 @@ pub fn start(post: Post<Event>) {
         while !tray_stopped.load(Relaxed) && GetMessageW(&mut m, None, 0, 0).0 > 0 {
             DispatchMessageW(&m);
         }
+        BAND.store(0, Relaxed);
+        drop(band);
         WINDOW.store(0, Relaxed);
         HOST.set(None);
         let _ = UnregisterClassW(w!("Shell_TrayWnd"), Some(hi.into()));

@@ -210,6 +210,18 @@ passes it on unchanged, so Explorer stays up to date and takes over without a ga
 not documented by Microsoft; the notes of the [ManagedShell](https://github.com/cairoshell/ManagedShell) project (Apache-2.0) were the source.
 The parser accepts any bytes without panicking.
 
+## Badges and progress
+
+`ITaskbarList` finds the property `TaskbandHWND` on the first `Shell_TrayWnd` and sends everything to the window in it. That is a small window of
+ours (`platform/band.rs`), which reads progress and badges and hands each message on to Explorer's. The numbers of the messages are not documented
+either; they were found out by calling every method of `ITaskbarList4` with a window of our own in place, and `platform/tests/band.rs` does so again
+from a second program. Some come with memory that only the owner of the window can read, so it is copied for Explorer. Copying a file reports
+thousands of steps; only those that move the bar by what can be seen reach the interface. Nothing on the bar keeps moving while an app is busy
+for an unknown time, because that alone would keep the graphics card awake.
+
+What an app opened last comes from `IApplicationDocumentLists`, which lets a program ask for the list of another one. An app without a name of its
+own goes by its path there, with the number of a known folder in place of its beginning.
+
 ## Limits and faces
 
 Plan limits are read, never asked for. `core/usage.rs` turns each source into the same accounts: the files T3 Code refreshes in

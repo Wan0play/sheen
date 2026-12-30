@@ -11,6 +11,7 @@ use sheen_core::config::{Ai, Count, Detail, DiskShows, Island};
 use sheen_core::date::{countdown, minutes, span, Date};
 use sheen_core::feeds::Sky;
 use sheen_core::i18n::{plural, tr, weekday_short};
+use sheen_core::marks::{Shown, Stage};
 use sheen_core::rules::RunawayAlert;
 use sheen_core::{rect, Rect};
 
@@ -584,6 +585,21 @@ pub fn level_color(c: &Palette, level: u8) -> Color {
     }
 }
 
+const PROGRESS_W: f32 = 24.0;
+const PROGRESS_H: f32 = 3.6;
+/// What the badge and the progress of an app look like, in words, to come after its name.
+fn says<B>(m: &Shown<B>) -> String {
+    let label = if m.label.is_empty() { String::new() } else { format!(", {}", m.label) };
+    let progress = match m.progress {
+        Some((Stage::Busy, _)) => format!(", {}", tr("At work")),
+        Some((Stage::Going, v)) => format!(", {}%", (v * 100.0).round()),
+        Some((Stage::Paused, _)) => format!(", {}", tr("Paused")),
+        Some((Stage::Failed, _)) => format!(", {}", tr("Stopped by an error")),
+        None => String::new(),
+    };
+    label + &progress
+}
+
 fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     let c = f.c;
     let icon = st.cfg.bar.icon_size;
@@ -604,9 +620,11 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             let on = t.windows.contains(&st.active);
             let alert = st.alert(t);
             let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows", ["okno", "okna", "okien"])) };
-            let s = ui.spot(r.center((slot - 4.0).max(34.0), 34.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
+            let mark = st.marks.shown(&t.windows);
+            let says = says(&mark);
+            let s = ui.spot(r.center((slot - 4.0).max(34.0), 34.0), &format!("{name}{open}{says}"), 11.0, Act::App(t.id.clone()));
             s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
-            s.tip = Some(name.clone());
+            s.tip = Some(format!("{name}{says}"));
             s.drag = Some(t.id.clone());
             s.pic = s.drag.clone();
             let icon = rect(r.cx() - icon / 2.0, r.cy() - icon / 2.0 - 1.0, icon, icon);
@@ -615,8 +633,24 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 Some(b) => Drawn::Icon(b, 1.0),
                 None => Drawn::Letter(name),
             };
+            let draw = match mark.badge {
+                Some(b) => Drawn::Badged(draw.into(), b),
+                None => draw,
+            };
             ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, magnify: true });
-            if !t.windows.is_empty() {
+            if let Some((stage, done)) = mark.progress {
+                let col = match stage {
+                    Stage::Failed => c.bad,
+                    Stage::Paused => c.warn,
+                    Stage::Going | Stage::Busy => c.accent,
+                };
+                // Nobody knows how long it takes: the whole length, and faint. Something that keeps moving would never let the screen rest.
+                let (done, col) = if stage == Stage::Busy { (1.0, col.alpha(0.55)) } else { (done, col) };
+                let all = rect(r.cx() - PROGRESS_W / 2.0, r.bottom() - 6.0, PROGRESS_W, PROGRESS_H);
+                // The dot grows into it.
+                ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(all.x, all.y, (all.w * done).max(PROGRESS_H), all.h), draw: Drawn::Dot(col), magnify: false });
+                ui.out.sprites.push(Sprite { key: format!("way:{}", t.id), r: all, draw: Drawn::Dot(c.track), magnify: false });
+            } else if !t.windows.is_empty() {
                 let (w, h) = if on {
                     (18.0, 3.6)
                 } else if t.windows.len() > 1 {
@@ -1181,6 +1215,13 @@ mod tests {
         .expect("bar test panicked")
     }
 
+    #[test]
+    fn marks_are_also_said_in_words() {
+        let mark = |progress, label: &str| Shown::<()> { progress, badge: None, label: label.into() };
+        assert_eq!(says(&mark(None, "")), "");
+        assert_eq!(says(&mark(Some((Stage::Going, 0.404)), "3 new")), ", 3 new, 40%");
+        assert_eq!(says(&mark(Some((Stage::Paused, 0.4)), "")), format!(", {}", tr("Paused")));
+    }
     #[test]
     fn codes_are_split_in_half() {
         assert_eq!(super::spaced("482913"), "482 913");

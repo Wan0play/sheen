@@ -82,6 +82,7 @@ pub fn run(args: &[String]) -> Result<()> {
 /// What the picture check on GitHub looks at (`.github/workflows/pictures.yml`): every panel, and the windows.
 const VIEWS: &[&str] = &[
     "bar",
+    "bar-marks",
     "home",
     "month",
     "notes",
@@ -106,6 +107,7 @@ const VIEWS: &[&str] = &[
     "power",
     "weather",
     "menu",
+    "menu-recent",
     "menu-start",
     "menu-uninstall",
     "tip",
@@ -171,11 +173,37 @@ fn save(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, out: &std::path::P
     Ok(())
 }
 
+/// Apps with something to say: one of each kind.
+fn marks(st: &mut State) {
+    use sheen_core::marks::Stage;
+    let mut dot = vec![];
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let a = (15.5 - (x as f32 - 15.5).hypot(y as f32 - 15.5)).clamp(0.0, 1.0);
+            dot.extend([60.0 * a, 60.0 * a, 220.0 * a, 255.0 * a].map(|v| v as u8));
+        }
+    }
+    let first = |i: usize| st.tasks.get(i).and_then(|t| t.windows.first().copied()).unwrap_or_default();
+    let (going, stuck, busy, over) = (first(0), first(2), first(4), first(6));
+    st.marks.value(going, 0.62);
+    st.marks.badge(going, Some(Bitmap::new(32, 32, dot)));
+    st.marks.label(going, "3 new");
+    st.marks.value(stuck, 0.4);
+    st.marks.stage(stuck, Some(Stage::Paused));
+    st.marks.stage(busy, Some(Stage::Busy));
+    st.marks.value(over, 0.8);
+    st.marks.stage(over, Some(Stage::Failed));
+}
+
 fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     let page = |s: &str| Page::ALL.into_iter().find(|p| format!("{p:?}").to_lowercase() == s);
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
         "bar" => return Some(vec![]),
+        "bar-marks" => {
+            marks(st);
+            return Some(vec![]);
+        }
         "home" => What::Home,
         "month" => {
             st.month = true;
@@ -290,6 +318,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "power" => What::Quick(Quick::Power),
         "weather" => What::Weather,
         "menu" => What::Menu(Menu::App("Notes".into())),
+        "menu-recent" => {
+            st.recents = [r"E:\Trips\Packing list.txt", r"E:\Home\Recipes.txt", r"E:\Home\Ideas for the garden.txt"].map(String::from).to_vec();
+            What::Menu(Menu::App("Notes".into()))
+        }
         "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
         "menu-uninstall" => What::Menu(Menu::Uninstall("Notes".into())),
         "tip" => What::Tip("Visual Studio Code".into()),

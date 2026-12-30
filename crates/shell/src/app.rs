@@ -337,6 +337,17 @@ pub struct App {
     quit: bool,
 }
 
+/// What an app had open last. A menu that grows under the pointer is worse than one without them, so they have to be there when it
+/// opens: usually that takes a few milliseconds, and if the disk is still asleep they come the next time.
+fn recents(id: &str) -> Vec<String> {
+    let id = if id == crate::apps::files::ID { sheen_core::tasks::EXPLORER.to_string() } else { id.to_string() };
+    let (tell, hear) = std::sync::mpsc::channel();
+    util::thread("recent", move || {
+        let _ = tell.send(sheen_platform::recent::of(&id, 6));
+    });
+    hear.recv_timeout(Duration::from_millis(60)).unwrap_or_default()
+}
+
 pub fn file(name: &str) -> PathBuf {
     util::data_dir().join(name)
 }
@@ -2110,6 +2121,7 @@ impl App {
             self.after(Tick::Cover, 500);
             // Better before there is a tray host of ours in between, but not at any price.
             taskbar::finish(Duration::from_millis(300));
+            tray::listen(self.st.cfg.bar.badges);
             tray::start(self.link.post(Msg::Tray));
         } else if on {
             tray::stop();
@@ -2292,6 +2304,7 @@ impl App {
             self.dirty |= topic::APPS;
         }
         st.attention.retain(|h| owner.contains_key(h));
+        st.marks.retain(|h| owner.contains_key(&h) || wins::exists(h));
         st.pinned_top.retain(|h| owner.contains_key(h));
         if let Some((pip_h, _)) = st.pip_win {
             if !wins::exists(pip_h) {
@@ -2905,6 +2918,10 @@ impl App {
         if matches!(what, What::Menu(Menu::Bar)) {
             self.st.maybe_show_tip("customize_bar", tr("Tip: choose Customize Bar to drag or add islands"));
         }
+        self.st.recents = match &what {
+            What::Menu(Menu::App(id) | Menu::StartApp(id)) if self.st.cfg.search.recent => recents(id),
+            _ => vec![],
+        };
         self.shown.menu = Some(Panel { what, monitor, from: rect(x, y, 0.0, 0.0) });
         self.dirty |= topic::VIEW;
         if !self.run.hands_off {
@@ -3068,6 +3085,18 @@ impl App {
                 drop(icons);
                 self.st.tray = v;
                 self.dirty |= topic::TRAY;
+            }
+            tray::Event::Said(..) if !self.st.cfg.bar.badges => {}
+            tray::Event::Said(h, said) => {
+                use sheen_platform::band::Said;
+                let marks = &mut self.st.marks;
+                match said {
+                    Said::Value(v) => marks.value(h, v),
+                    Said::Stage(s) => marks.stage(h, s),
+                    Said::Badge(p) => marks.badge(h, p.map(|p| Bitmap::new(p.w, p.h, p.bgra.clone()))),
+                    Said::Label(t) => marks.label(h, &t),
+                }
+                self.dirty |= topic::APPS;
             }
             tray::Event::Balloon { hwnd, title, body } => {
                 let exe = self.st.tray.iter().find(|i| i.hwnd == hwnd).and_then(|i| util::process_path(tray::owner_pid(i))).unwrap_or_default();
@@ -3389,6 +3418,11 @@ impl App {
         }
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify || was.bar.icon_size != now.bar.icon_size {
             self.after(Tick::Restyle, 0);
+        }
+        if was.bar.badges != now.bar.badges {
+            tray::listen(now.bar.badges);
+            self.st.marks.clear();
+            self.dirty |= topic::APPS;
         }
         if was.look.adaptive_contrast != now.look.adaptive_contrast {
             for s in &self.screens {
