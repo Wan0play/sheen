@@ -272,7 +272,7 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
                 looks.again();
                 continue;
             }
-            let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join()) else {
+            let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join()).inspect(|_| asked()) else {
                 looks.again();
                 continue;
             };
@@ -341,5 +341,14 @@ mod tests {
         let sql = batch_query(&[10, 42, 7]).unwrap().into_string().unwrap();
         assert!(sql.contains("WHERE n.Id IN (10,42,7)"));
         assert!(sql.contains("ORDER BY n.ArrivalTime DESC"));
+    }
+}
+
+pub static ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static HOOK: Mutex<Option<fn()>> = Mutex::new(None);
+fn asked() {
+    ASKED.fetch_add(1, Relaxed);
+    if let Some(f) = *HOOK.lock().unwrap() {
+        f();
     }
 }
