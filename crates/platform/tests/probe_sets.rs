@@ -43,23 +43,11 @@ fn sets() {
     consent();
     let _c = sheen_platform::util::CoInitGuard::mta();
     let l = UserNotificationListener::Current().unwrap();
-    post("1..3 | % { T \"a$_\" }"); wait(1);
-    for r in Db::open(&path()).unwrap().rows(c"SELECT sql FROM sqlite_master WHERE name IN ('Notification','HandlerSettings','NotificationHandler')", 0).unwrap() { println!("RESULT {}", r[0].replace(['\r', '\n'], " ")); }
-    println!("RESULT handlers {:?}", Db::open(&path()).unwrap().rows(c"SELECT (SELECT count(*) FROM NotificationHandler), (SELECT count(*) FROM HandlerSettings)", 0));
-    println!("RESULT kinds {:?}", Db::open(&path()).unwrap().rows(c"SELECT DISTINCT SettingKey, count(*) FROM HandlerSettings GROUP BY SettingKey", 0));
-    compare("three");
-    post("T 'gone' $null 6"); compare("one that expires"); wait(9); compare("after it expired");
-    post("T 'quiet' $null $null $true"); compare("a quiet one");
-    post("T 'x' 'tag'; T 'y' 'tag'"); compare("one replaced");
-    post("1..25 | % { T \"m$_\" }"); compare("25 more at once"); wait(5); compare("5 s later");
-    let list = l.GetNotificationsAsync(NotificationKinds::Toast).unwrap().join().unwrap();
-    let id = list.GetAt(2).unwrap().Id().unwrap();
-    println!("RESULT remove {:?}", l.RemoveNotification(id)); compare("one removed, at once"); wait(2); compare("2 s later");
-    println!("RESULT one alone {:?}", l.GetNotification(list.GetAt(0).unwrap().Id().unwrap()).map(|n| n.Id()));
-    println!("RESULT clear {:?}", l.ClearNotifications()); wait(3); compare("cleared through the listener");
-    println!("RESULT {}", ps(&format!("{HEAD}[Windows.UI.Notifications.ToastNotificationManager]::History.Clear($id)"))); wait(2); compare("cleared by the app");
-    ps("$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'; New-Item $p -Force >$null; Set-ItemProperty $p ShowInActionCenter 0 -Type DWord"); wait(1);
-    post("T 'hidden'"); compare("not in the action center"); wait(8); compare("8 s later");
-    ps("$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'; Set-ItemProperty $p Enabled 0 -Type DWord"); wait(1);
-    post("T 'off'"); compare("switched off");
+    post("1..4 | % { T \"a$_\" }"); wait(1);
+    println!("RESULT listenerEnabled {:?}", Db::open(&path()).unwrap().rows(c"SELECT Value, count(*) FROM HandlerSettings WHERE SettingKey='s:listenerEnabled' GROUP BY Value", 0));
+    println!("RESULT of those with toasts {:?}", Db::open(&path()).unwrap().rows(c"SELECT DISTINCT h.PrimaryId, s.Value FROM Notification n JOIN NotificationHandler h ON h.RecordId=n.HandlerId JOIN HandlerSettings s ON s.HandlerId=n.HandlerId WHERE s.SettingKey='s:listenerEnabled' AND n.Type='toast'", 0));
+    compare("four");
+    println!("RESULT set {}", exec("UPDATE HandlerSettings SET Value = 0 WHERE SettingKey='s:listenerEnabled'"));
+    println!("RESULT {}", ps("Get-Service WpnUserService_* | Restart-Service -Force; (Get-Service WpnUserService_*).Status"));
+    wait(3); compare("nobody may listen"); println!("RESULT now {:?}", Db::open(&path()).unwrap().rows(c"SELECT Value, count(*) FROM HandlerSettings WHERE SettingKey='s:listenerEnabled' GROUP BY Value", 0));
 }

@@ -5,30 +5,19 @@ on:
 permissions:
   contents: read
 jobs:
-  asks:
-    runs-on: windows-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        v: [v271, v272, pr17]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - shell: pwsh
-        run: |
-          Copy-Item variants/${{ matrix.v }}.rs crates/platform/src/notify.rs -Force
-          cargo test -p sheen-platform --locked --test probe_asks -- --nocapture
-  sets:
+  mine:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, windows-11-arm]
+        t: [probe_asks, probe_wpn, probe_sets]
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: cargo test -p sheen-platform --locked --test probe_sets -- --nocapture
+      - shell: pwsh
+        run: |
+          Copy-Item variants/mine.rs crates/platform/src/notify.rs -Force
+          cargo test -p sheen-platform --locked --test ${{ matrix.t }} -- --nocapture
