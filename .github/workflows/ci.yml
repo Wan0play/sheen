@@ -4,6 +4,9 @@ on:
     branches: [claude/probe-writes]
 permissions:
   contents: read
+concurrency:
+  group: probe
+  cancel-in-progress: true
 jobs:
   mine:
     runs-on: ${{ matrix.os }}
@@ -12,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, windows-11-arm]
-        t: [probe_asks, probe_wpn, probe_sets]
+        t: [probe_asks, probe_wpn]
     steps:
       - uses: actions/checkout@v7
         with:

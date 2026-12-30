@@ -5,7 +5,7 @@ use crate::Post;
 use sheen_core::looks::Looks;
 use sheen_core::toast::{face, lines, link, Face};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -78,14 +78,9 @@ pub fn mark(db: &Path) -> Option<Mark> {
 
 /// Every notification that is there: its number, who sent it, when, and how often it was changed since. These are the same
 /// ones that Windows names when it is asked. But asking makes some builds of Windows 11 write down all the settings of every
-/// app that ever sent one, more than 100 MB each time. Apps whose notifications nobody else may read are left out, as Windows
-/// does. `None` when the list cannot be read or looks different than expected.
+/// app that ever sent one, more than 100 MB each time. `None` when the list cannot be read or looks different than expected.
 pub fn there(db: &Path) -> Option<Vec<Vec<String>>> {
-    const TOASTS: &CStr = c"
-SELECT Id, HandlerId, ArrivalTime, DataVersion FROM Notification
-WHERE Type = 'toast' AND HandlerId NOT IN (SELECT HandlerId FROM HandlerSettings WHERE SettingKey = 's:listenerEnabled' AND Value = 0)
-ORDER BY Id";
-    Db::open(db)?.rows(TOASTS, 0)
+    Db::open(db)?.rows(c"SELECT Id, HandlerId, ArrivalTime, DataVersion FROM Notification WHERE Type = 'toast' ORDER BY Id", 0)
 }
 
 /// Between two questions whether anything was written.
