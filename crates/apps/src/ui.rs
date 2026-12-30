@@ -1,6 +1,7 @@
 //! A small immediate interface: whatever is drawn also says what happens to it. Only what moves is remembered.
 use crate::canvas::{Align, Canvas, Text};
 use sheen_core::edit::{Move, TextBox};
+use sheen_core::i18n::tr;
 use sheen_shapes::color::{Color, Palette};
 use sheen_shapes::{rect, Rect};
 use std::collections::HashMap;
@@ -140,6 +141,41 @@ pub struct Input {
     pub still: bool,
     /// What the preview plays, and how far it is.
     pub film: Option<crate::films::Playing>,
+    /// Somebody hears this window instead of seeing it, so things have to say what they are.
+    pub heard: bool,
+    /// What they want of one of them.
+    pub poke: Option<(u64, Poke)>,
+}
+/// What a thing is to somebody who does not see it, and how it stands.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Part {
+    Button,
+    Toggle(bool),
+    Tab(bool),
+    /// One of a list, and whether it is chosen.
+    Item(bool),
+    Text,
+    /// From 0 to 1.
+    Slider(f32),
+    Field(String),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Said {
+    pub id: u64,
+    pub part: Part,
+    pub name: String,
+    pub r: Rect,
+    /// The keyboard is here.
+    pub focus: bool,
+    /// The how manieth of how many.
+    pub of: Option<(usize, usize)>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Poke {
+    Press,
+    Focus,
+    Value(f32),
+    Text(String),
 }
 impl Input {
     /// What happened once must not happen again in the next frame.
@@ -149,6 +185,7 @@ impl Input {
         self.text.clear();
         self.pasted = None;
         self.ime_commit = None;
+        self.poke = None;
         self.ctrl_z = false;
         self.ctrl_y = false;
     }
@@ -213,6 +250,10 @@ pub struct Out {
     pub ime_rect: Option<Rect>,
     pub tactile: Option<Tactile>,
     pub film: Option<crate::films::Screen>,
+    /// Everything there is to hear, in the order it is drawn. Only if somebody listens.
+    pub said: Vec<Said>,
+    /// Something to be said at once.
+    pub aloud: Option<String>,
     tip: Option<(Rect, String)>,
 }
 
@@ -331,7 +372,7 @@ impl<'a> Ui<'a> {
             self.m.active = Some(id);
         }
         let mine = self.m.active == Some(id);
-        let click = mine && over && self.i.release[0];
+        let click = mine && over && self.i.release[0] || matches!(self.poked(id), Some(Poke::Press));
         if mine && !self.i.down[0] {
             self.m.active = None;
         }
@@ -342,6 +383,25 @@ impl<'a> Ui<'a> {
         }
         self.solid(r, over);
         Hit { over, held: mine && over && self.i.down[0], click, right, middle, double: over && self.i.double }
+    }
+    /// Say what is here to somebody who does not see it. The name is only made if anybody listens.
+    pub fn part(&mut self, id: u64, r: Rect, part: Part, name: impl FnOnce() -> String) {
+        self.part_of(id, r, part, name, false, None);
+    }
+    pub fn part_of(&mut self, id: u64, r: Rect, part: Part, name: impl FnOnce() -> String, focus: bool, of: Option<(usize, usize)>) {
+        if !self.i.heard || !self.live {
+            return;
+        }
+        let s = self.clips.last().copied().unwrap_or(rect(0.0, 0.0, self.size.0, self.size.1));
+        let (x, y) = (s.x.max(r.x), s.y.max(r.y));
+        let r = rect(x, y, s.right().min(r.right()) - x, s.bottom().min(r.bottom()) - y);
+        if r.w > 0.0 && r.h > 0.0 {
+            self.out.said.push(Said { id, part, name: name(), r, focus, of });
+        }
+    }
+    /// What somebody who does not see the window wants of this.
+    pub fn poked(&self, id: u64) -> Option<&Poke> {
+        self.i.poke.as_ref().filter(|p| self.live && p.0 == id).map(|p| &p.1)
     }
     /// The window cannot be dragged by this. What lies in the title bar says so before the pointer is there.
     fn solid(&mut self, r: Rect, over: bool) {
@@ -476,6 +536,7 @@ impl<'a> Ui<'a> {
         let squeeze = self.go(nth(i, 1), if h.held { 0.88 } else { 1.0 }, 30.0);
         self.c.icon(glyph, r, 15.0 * squeeze, if h.over { self.p.text } else { self.p.text.alpha(0.82) });
         self.tip(i, r, h.over, tip);
+        self.part(i, r, Part::Button, || tip.into());
         h.click
     }
     /// A button with a word. The strong one is what Enter does.
@@ -497,6 +558,9 @@ impl<'a> Ui<'a> {
         }
         self.lit(b, 11.0, 0.6);
         self.say_mid(label, b, 13.0, 600, text);
+        if on {
+            self.part(i, r, Part::Button, || label.into());
+        }
         h.click
     }
     /// A button with a sign and a word. Returns how wide it is.
@@ -516,6 +580,7 @@ impl<'a> Ui<'a> {
             self.c.icon(g::DOWN, a.cut_right(12.0), 9.0, self.p.dim);
         }
         self.say(label, a, 12.5, 500, self.p.text);
+        self.part(i, r, Part::Button, || label.into());
         (w, h.click)
     }
     pub fn toggle(&mut self, i: u64, r: Rect, on: bool) -> bool {
@@ -536,6 +601,14 @@ impl<'a> Ui<'a> {
     pub fn field(&mut self, i: u64, r: Rect, hint: &str, size: f32) -> Typed {
         let mut out = Typed::default();
         let mut b = self.m.boxes.remove(&i).unwrap_or_default();
+        match self.poked(i).cloned() {
+            Some(Poke::Press | Poke::Focus) => self.m.focus = Some(i),
+            Some(Poke::Text(s)) => {
+                b = TextBox::new(&s);
+                out.changed = true;
+            }
+            _ => {}
+        }
         let over = self.over(r);
         self.solid(r, over);
         if over {
@@ -645,7 +718,7 @@ impl<'a> Ui<'a> {
             if self.i.plain() && !self.i.text.is_empty() {
                 b.insert(&self.i.text);
             }
-            out.changed = b.text != was;
+            out.changed |= b.text != was;
             if out.changed || !self.i.keys.is_empty() || self.i.press[0] || self.i.ime_commit.is_some() {
                 self.m.typed_at = self.i.now;
             }
@@ -706,6 +779,7 @@ impl<'a> Ui<'a> {
             }
         }
         self.unclip();
+        self.part_of(i, r, Part::Field(b.text.clone()), || hint.into(), mine, None);
         self.m.boxes.insert(i, b);
         out
     }
@@ -721,6 +795,7 @@ impl<'a> Ui<'a> {
             let r = a.cut_right(44.0).center(36.0, 30.0);
             let i = id(n);
             let h = self.hit(i, r);
+            self.part(i, r, Part::Button, || tr(if n == "shut" { "Close" } else if n == "min" { "Minimise" } else { "Maximise" }).into());
             if n == "max" {
                 self.out.maximize = Some(r);
             }
@@ -968,6 +1043,10 @@ impl<A: Clone> Menu<A> {
             ui.c.icon(it.glyph, q.cut_left(17.0), 14.5, c.alpha(c.a * 0.9));
             q.cut_left(12.0);
             ui.say_right(it.keys, q, 11.5, 400, ui.p.faint);
+            if it.on {
+                let name = || if it.keys.is_empty() { it.label.to_string() } else { format!("{}, {}", it.label, it.keys) };
+                ui.part_of(i, row, Part::Button, name, self.pick == Some(n), None);
+            }
             ui.say(&it.label, q, 13.0, 400, c);
             if hit.click || hit.right {
                 if let Some(a) = &it.act {

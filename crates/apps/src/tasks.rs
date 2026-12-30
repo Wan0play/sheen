@@ -1,11 +1,12 @@
 //! The task manager: what runs, what it costs, and what starts by itself. The host measures; this decides and draws.
 use crate::canvas::Picture;
 use crate::text::{bytes, count, natural, rate, span};
-use crate::ui::{g, id, nth, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
+use crate::ui::{g, id, nth, Part, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
 pub use crate::LockInfo;
 use crate::{rect, Canvas, Color, Palette, Rect};
 use serde::{Deserialize, Serialize};
 use sheen_core::edit::TextBox;
+use sheen_core::i18n::tr;
 use sheen_core::rules::{ProcessRule, RuleStore, RunawayAlert, PRIORITY_ABOVE, PRIORITY_BELOW, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_REALTIME};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -1050,6 +1051,7 @@ impl Tasks {
             let i = nth(id("page"), n);
             let on = self.page == p;
             let h = ui.hit(i, r);
+            ui.part(i, r, Part::Tab(on), || name.into());
             ui.glow(i, r, 11.0, h, on);
             let m = ui.go(nth(i, 1), on as u8 as f32, 18.0);
             ui.c.fill(rect(r.x + 3.0, r.cy() - 9.0 * m, 3.0, 18.0 * m), 1.5, ui.p.accent.alpha(m));
@@ -1083,6 +1085,7 @@ impl Tasks {
             let r = a.cut_top(56.0).inset(1.0, 3.0);
             let i = nth(id("mini"), id(&k) as usize);
             let h = ui.hit(i, r);
+            ui.part(i, r, Part::Button, || format!("{name}, {:.0}%", x * 100.0));
             ui.c.fill(r, 12.0, ui.p.card);
             ui.top_sheen(r, 12.0);
             ui.glow(i, r, 12.0, h, false);
@@ -1242,6 +1245,7 @@ impl Tasks {
             let i = nth(id("by"), k);
             let b = c[k].inset(-2.0, 2.0);
             let h = ui.hit(i, b);
+            ui.part(i, b, Part::Button, || if k == 0 { format!("{} {name}", tr("Sort by")) } else { format!("{} {name}, {:.0}%", tr("Sort by"), whole[k] * 100.0) });
             ui.glow(i, b, 9.0, h, false);
             let on = self.by == by;
             if k == 0 {
@@ -1638,6 +1642,13 @@ impl Tasks {
         let b = r.inset(7.0, 1.0);
         let h = ui.hit(i, b);
         let on = self.chosen.as_ref().is_some_and(|c| c.0 == who.0 && c.1 == who.1);
+        let name = || {
+            let (cpu, memory, disk, gpu) = l.load;
+            let hung = if l.hung { format!(", {}", tr("Not responding")) } else { String::new() };
+            let sub = l.sub.map_or(String::new(), |s| format!(", {s}"));
+            format!("{}{sub}{hung}, {} {:.1}%, {} {}, {} {}, GPU {:.1}%", l.name, tr("CPU"), cpu * 100.0, tr("Memory"), bytes(memory), tr("Disk"), rate(disk), gpu * 100.0)
+        };
+        ui.part_of(i, b, Part::Item(on), name, on, None);
         let s = ui.go(nth(i, 1), on as u8 as f32, 26.0);
         if s > 0.004 {
             ui.c.fill(b, 10.0, ui.p.accent.alpha(0.24 * s));
@@ -1770,6 +1781,7 @@ impl Tasks {
                 let i = nth(id("what"), k);
                 let h = ui.hit(i, b);
                 let on = *key == self.what;
+                ui.part(i, b, Part::Tab(on), || format!("{name}, {sub}"));
                 ui.c.fill(b, 13.0, ui.p.card);
                 ui.glow(i, b, 13.0, h, on);
                 if on {
@@ -1943,6 +1955,10 @@ impl Tasks {
             let can_toggle = !(s.admin && !self.now.admin);
             let sw_hit = sw.center(38.0, 21.0).inset(-4.0, -4.0);
             let h = if can_toggle && ui.over(sw_hit) { Hit { over: true, ..Hit::default() } } else { ui.hit(i, c) };
+            ui.part(i, c, Part::Item(false), || s.name.clone());
+            if can_toggle {
+                ui.part(nth(i, 1), sw_hit, Part::Toggle(s.on), || s.name.clone());
+            }
             ui.glow(i, c, 12.0, h, false);
             if !can_toggle {
                 ui.c.icon(g::SHIELD, sw, 15.0, ui.p.faint);
@@ -1987,6 +2003,7 @@ impl Tasks {
             let c = rect(a.x + 8.0, a.y + k as f32 * H - at, a.w - 26.0, H).inset(0.0, 1.0);
             let i = nth(id("service"), id(&s.name) as usize);
             let h = ui.hit(i, c);
+            ui.part(i, c, Part::Item(false), || format!("{}, {}", s.title, if s.running { tr("Running") } else { tr("Stopped") }));
             ui.glow(i, c, 9.0, h, false);
             let mut q = c.inset(12.0, 0.0);
             let dot = q.cut_left(16.0);

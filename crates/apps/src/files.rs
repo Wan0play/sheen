@@ -3,12 +3,13 @@ use crate::canvas::{Align, Picture, Text};
 use crate::films::{self, is_film, is_sound, Film, Screen, Skim};
 use crate::flow::{between, Flow};
 use crate::text::{self as words, bytes, ext_of, items, join, name_of, natural, parent_of, when};
-use crate::ui::{ease, g, id, nth, Cmd, Cursor, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
+use crate::ui::{ease, g, id, nth, Part, Poke, Cmd, Cursor, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
 pub use crate::LockInfo as LockerInfo;
 use crate::{pack, preview, raw, signs, space, tags};
 use crate::{rect, Canvas, Color, Palette, Rect};
 use serde::{Deserialize, Serialize};
 use sheen_core::edit::TextBox;
+use sheen_core::i18n::tr;
 use sheen_core::rename::{has_collisions, preview_batch_with_existing, CaseTransform, RenamePreview, RenameSpec};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -3160,6 +3161,11 @@ impl Files {
             let shut = rect(t.right() - 30.0, t.cy() - 11.0, 22.0, 22.0);
             let sh = if w > 90.0 || on { ui.hit(nth(i, 1), shut) } else { Hit::default() };
             let h = if sh.over { Hit { over: true, ..Hit::default() } } else { ui.hit(i, t) };
+            let name = self.place_name(&self.tabs[k].place);
+            ui.part(i, t, Part::Tab(on), || name.clone());
+            if w > 90.0 || on {
+                ui.part(nth(i, 1), shut, Part::Button, || format!("{} {name}", tr("Close tab")));
+            }
             let v = ui.go(
                 nth(i, 2),
                 if on {
@@ -3371,6 +3377,7 @@ impl Files {
                     let chip_r = rect(chip_slot.x + 2.0, chip_slot.y + 6.0, chip_slot.w - 8.0, chip_slot.h - 12.0);
                     let gid = id("git_chip");
                     let gh = ui.hit(gid, chip_r);
+                    ui.part(gid, chip_r, Part::Button, || format!("Git, {chip_txt}"));
                     git_hit = gh.over;
                     let tone = if git.dirty_count > 0 { ui.p.warn } else { ui.p.accent };
                     ui.c.fill(chip_r, 8.0, tone.alpha(if gh.over { 0.24 } else { 0.16 }));
@@ -3439,6 +3446,8 @@ impl Files {
             let r = rect(x, a.y + 4.0, widths[n], a.h - 8.0);
             let i = nth(id("crumb"), n);
             let h = ui.hit(i, r);
+            let name = self.place_name(p);
+            ui.part(i, r, Part::Button, || name);
             on_one |= h.over;
             ui.glow(i, r, 8.0, h, false);
             let over = p.drop_target().is_some_and(|t| self.over.as_deref() == Some(t.as_str()));
@@ -3523,6 +3532,7 @@ impl Files {
                 let b = rect(r.x + 2.0, r.y + 2.0, r.w - 10.0, r.h - 2.0);
                 let h = ui.hit(i, b);
                 ui.glow(i, b, 8.0, h, false);
+                ui.part(i, b, Part::Toggle(open), || s.into());
                 ui.c.icon(if open { g::DOWN } else { g::RIGHT }, rect(b.x + 8.0, b.y, 12.0, b.h), 8.5, ui.p.faint);
                 ui.say(s, rect(b.x + 24.0, b.y, b.w - 28.0, b.h), 11.5, 600, if h.over { ui.p.dim } else { ui.p.faint });
                 if h.click {
@@ -3536,6 +3546,13 @@ impl Files {
             let b = rect(r.x + 1.0, r.y + 1.0, r.w - 9.0, r.h - 2.0);
             let h = ui.hit(i, b);
             let on = *p == place && !matches!(row, SideRow::Drive(k) if self.drives[*k].foreign);
+            let name = match row {
+                SideRow::Drive(k) => format!("{}, {}", self.drives[*k].name, tr("{} free").replace("{}", &bytes(self.drives[*k].free))),
+                SideRow::Tag(k) => self.kept.tags.defs[*k].name.clone(),
+                SideRow::Item(s, _) => s.clone(),
+                _ => self.place_name(p),
+            };
+            ui.part(i, b, Part::Item(on), || name);
             ui.glow(i, b, 10.0, h, on);
             let mark = ui.go(nth(i, 9), on as u8 as f32, 18.0);
             if mark > 0.01 {
@@ -4087,6 +4104,10 @@ impl Files {
         ui.out.moving |= flow.end(ui.i.now, drawn, arrived);
         self.tab().flow = flow;
         ui.c.unlayer();
+        if ui.i.heard {
+            hits.sort_by_key(|h| h.0);
+            self.hear_items(ui, list, &hits.iter().map(|h| h.0).collect::<Vec<_>>(), pane, active);
+        }
         if n == 0 {
             self.draw_nothing(ui, list, t);
         }
@@ -4138,6 +4159,7 @@ impl Files {
             let i = nth(id("head"), n);
             let b = a.inset(-6.0, 2.0);
             let h = ui.hit(i, rect(b.x, b.y, b.w - if n < 3 { 8.0 } else { 0.0 }, b.h));
+            ui.part(i, b, Part::Button, || format!("{} {name}", tr("Sort by")));
             ui.glow(i, b, 8.0, h, false);
             let col = if v.by == by { ui.p.text } else { ui.p.dim };
             let w = ui.width(name, 12.0, 500);
@@ -4191,6 +4213,32 @@ impl Files {
         }
         out[0] = a;
         out
+    }
+    /// The list for somebody who hears it: what each line says from left to right.
+    fn hear_items(&mut self, ui: &mut Ui, list: Rect, seen: &[usize], pane: u8, active: bool) {
+        let n = self.t().shown.len();
+        for &k in seen {
+            let Some(e) = self.t().entry(k).cloned() else { continue };
+            let i = nth(id(if pane == 0 { "row" } else { "row_r" }), id(&e.path) as usize);
+            match ui.poked(i).cloned() {
+                Some(Poke::Press) => {
+                    self.pick(k, false, false);
+                    self.open(false, ui.i.now, &mut ui.out.cmds);
+                }
+                Some(_) => {
+                    self.pick(k, false, false);
+                    self.bring(k);
+                }
+                None => {}
+            }
+            let film = self.film_of(&e).map(|f| f.line(&ext_of(&e.name)));
+            let kind = film.unwrap_or_else(|| e.kind.clone());
+            let size = if e.dir { String::new() } else { bytes(e.size) };
+            let online = if e.online { tr("Stored online") } else { "" };
+            let name = [e.name.as_str(), &kind, &size, &when(e.modified, self.now), online].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
+            let (on, at) = (self.t().chosen.contains(&e.path), active && self.mem.focus.is_none() && self.t().at == Some(k));
+            ui.part_of(i, self.cell(list, k), Part::Item(on), || name, at, Some((k + 1, n)));
+        }
     }
     /// Where the icon is in the place of a thing.
     fn sign_in(&self, r: Rect) -> Rect {
@@ -4587,6 +4635,7 @@ impl Files {
             let c = rect(a.x + (n % cols) as f32 * w, a.y + (n / cols) as f32 * 118.0, w - 10.0, 108.0);
             let i = nth(id("spot"), n);
             let h = ui.hit(i, c);
+            ui.part(i, c, Part::Button, || s.name.clone());
             let o = ui.go(i, if h.held { 1.6 } else { h.over as u8 as f32 }, 20.0);
             ui.c.fill(c, 16.0, ui.p.card.alpha(ui.p.card.a * (1.0 + 0.9 * o)));
             ui.top_sheen(c, 16.0);
@@ -4613,6 +4662,7 @@ impl Files {
             let b = rect(c.x - 10.0, c.y + 1.0, c.w + 20.0, c.h - 2.0);
             let h = ui.hit(i, b);
             ui.glow(i, b, 11.0, h, false);
+            ui.part(i, b, Part::Button, || e.name.clone());
             let mut q = c;
             self.draw_sign(ui, e, q.cut_left(30.0).center(28.0, 28.0), 1.0);
             q.cut_left(12.0);
@@ -4687,6 +4737,7 @@ impl Files {
             let c = rect(a.x + (n % cols) as f32 * w, a.y + (n / cols) as f32 * 112.0, w - 12.0, 100.0);
             let i = nth(id("disk"), n);
             let h = ui.hit(i, c);
+            ui.part(i, c, Part::Button, || format!("{}, {}", d.name, tr("{} free").replace("{}", &bytes(d.free))));
             let o = ui.go(i, h.over as u8 as f32, 20.0);
             ui.c.fill(c, 18.0, ui.p.card.alpha(ui.p.card.a * (1.0 + 0.8 * o)));
             ui.top_sheen(c, 18.0);
@@ -4810,6 +4861,7 @@ impl Files {
                         let did = nth(id("pane_tag"), idx);
                         let h = ui.hit(did, dot_r);
                         let active = self.kept.tags.has_tag(&e.path, &def.id);
+                        ui.part(did, dot_r, Part::Toggle(active), || def.name.clone());
                         let col = Color::parse(&def.color_hex).unwrap_or(ui.p.accent);
                         if active {
                             ui.c.circle(cx, row.cy(), 8.5, col.alpha(0.28));
@@ -5349,6 +5401,7 @@ impl Files {
         let track = bar.inset(8.0, 0.0);
         let i = id("film_track");
         let hit = ui.hit(i, track);
+        ui.part(i, track, Part::Slider(if len > 0.0 { (at / len) as f32 } else { 0.0 }), || format!("{}, {} / {}", tr("Position"), films::clock(at), films::clock(len)));
         let thick = ui.go(nth(i, 1), if hit.over || hit.held { 6.0 } else { 4.0 }, 18.0);
         let line = rect(track.x, track.cy() - thick / 2.0, track.w, thick);
         ui.c.fill(line, thick / 2.0, ui.p.track);
@@ -5360,6 +5413,9 @@ impl Files {
         self.film_seek = None;
         if (hit.held || hit.over && ui.i.press[0]) && len > 0.0 {
             self.film_seek = Some(((ui.i.mouse.0 - track.x) / track.w).clamp(0.0, 1.0) as f64 * len);
+        }
+        if let (Some(Poke::Value(v)), true) = (ui.poked(i), len > 0.0) {
+            self.film_seek = Some(*v as f64 * len);
         }
         // As editing programs have it: J back, K stop and go, L on.
         for c in ui.i.text.chars() {
@@ -5748,6 +5804,7 @@ impl Files {
                 }
                 let tid = nth(id("tm_tile"), tile.item_idx);
                 let h = ui.hit(tid, tr);
+                ui.part(tid, tr, Part::Button, || format!("{}, {}", item.name, bytes(item.size)));
                 let ov = ui.go(nth(tid, 1), h.over as u8 as f32, 22.0);
                 let base = if item.dir { ui.p.accent } else { bucket_color(item.bucket) };
                 let fill_a = if ui.p.dark { 0.30 + 0.20 * ov } else { 0.24 + 0.20 * ov };
@@ -5797,6 +5854,7 @@ impl Files {
                 }
                 let hit_id = nth(id("sz_row"), idx);
                 let h = ui.hit(hit_id, row);
+                ui.part(hit_id, row, Part::Button, || format!("{name}, {}", bytes(*sz)));
                 ui.glow(hit_id, row, 7.0, h, false);
                 let frac = (*sz as f32 / max_sz as f32).clamp(0.0, 1.0);
                 let pct_share = if list_total > 0 { (*sz as f64 / list_total as f64) * 100.0 } else { 0.0 };
@@ -6140,6 +6198,7 @@ impl Files {
                         let h = ui.hit(hid, row);
                         ui.glow(hid, row, 7.0, h, false);
                         let is_checked = modal.checked.contains(path);
+                        ui.part(hid, row, Part::Toggle(is_checked), || path.clone());
                         let mut q = row.inset(8.0, 0.0);
                         let cb = q.cut_left(18.0).center(16.0, 16.0);
                         ui.c.fill(cb, 4.0, if is_checked { ui.p.accent } else { ui.p.track });
@@ -6335,10 +6394,10 @@ enum SideRow {
     Tag(usize),
     Drive(usize),
 }
-trait Part {
+trait RightPart {
     fn right_part(self, w: f32) -> Rect;
 }
-impl Part for Rect {
+impl RightPart for Rect {
     fn right_part(mut self, w: f32) -> Rect {
         self.cut_right(w).center(w, w)
     }
