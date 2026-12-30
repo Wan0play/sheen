@@ -41,15 +41,18 @@ fn page(p: Page) -> (char, &'static str) {
 /// The line between the page for every day and the rest.
 const MORE_H: f32 = 26.0;
 
-fn nav_metrics(avail_h: f32) -> (f32, f32) {
-    let row_h = ((avail_h - 6.0 - MORE_H) / Page::ALL.len() as f32).clamp(29.0, 38.0);
-    let total = Page::ALL.len() as f32 * row_h + MORE_H;
-    (row_h, (total - avail_h).max(0.0))
+/// How high a page is in the list, the room for "More", and how far the list scrolls.
+fn nav_metrics(avail_h: f32) -> (f32, f32, f32) {
+    let n = Page::ALL.len() as f32;
+    // On a small screen all of them in sight are worth more than the word between them.
+    let more = if avail_h >= 6.0 + MORE_H + n * 29.0 { MORE_H } else { 8.0 };
+    let row_h = ((avail_h - 6.0 - more) / n).clamp(26.0, 38.0);
+    (row_h, more, (n * row_h + more - avail_h).max(0.0))
 }
 
 pub fn nav_max_scroll(panel_h: f32) -> f32 {
     let avail_h = (panel_h - 28.0 - 46.0 - NAV_SEARCH_H - 6.0).max(0.0);
-    nav_metrics(avail_h).1
+    nav_metrics(avail_h).2
 }
 
 pub fn draw(ui: &mut Ui, p: Page) {
@@ -68,14 +71,14 @@ pub fn draw(ui: &mut Ui, p: Page) {
     ui.field(search_r, Field::SettingsSearch, tr("Search settings..."), Some(g::SEARCH), 12.5);
 
     nav.cut_top(6.0);
-    let (row_h, max_nav_scroll) = nav_metrics(nav.h);
+    let (row_h, more, max_nav_scroll) = nav_metrics(nav.h);
     let scroll = ui.st.nav_scroll.get().clamp(0.0, max_nav_scroll);
     ui.st.nav_scroll.set(scroll);
     ui.p.clip(nav);
     for (idx, x) in Page::ALL.iter().copied().enumerate() {
-        let down = if idx == 0 { 0.0 } else { MORE_H };
+        let down = if idx == 0 { 0.0 } else { more };
         let r = rect(nav.x, nav.y + idx as f32 * row_h + down - scroll, nav.w, row_h).inset(0.0, 1.5);
-        if idx == 1 {
+        if idx == 1 && more == MORE_H {
             ui.text(tr("More"), rect(r.x + 11.0, r.y - MORE_H + 4.0, r.w - 22.0, MORE_H - 6.0), 12.0, 600, c.dim);
         }
         let on = x == p;
@@ -99,7 +102,7 @@ pub fn draw(ui: &mut Ui, p: Page) {
         }
     }
     if max_nav_scroll > 0.0 && nav.h > 8.0 {
-        let total = Page::ALL.len() as f32 * row_h + MORE_H;
+        let total = Page::ALL.len() as f32 * row_h + more;
         let thumb_h = (nav.h * nav.h / total).max(20.0).min(nav.h);
         let thumb_y = nav.y + (scroll / max_nav_scroll) * (nav.h - thumb_h);
         ui.p.fill(rect(nav.right() - 3.0, thumb_y, 3.0, thumb_h), 1.5, c.faint);
