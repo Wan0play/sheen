@@ -5,7 +5,7 @@ use crate::flow::{between, Flow};
 use crate::text::{self as words, bytes, ext_of, items, join, name_of, natural, parent_of, when};
 use crate::ui::{ease, g, id, nth, Cmd, Cursor, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
 pub use crate::LockInfo as LockerInfo;
-use crate::{pack, preview, raw, space, tags};
+use crate::{pack, preview, raw, signs, space, tags};
 use crate::{rect, Canvas, Color, Palette, Rect};
 use serde::{Deserialize, Serialize};
 use sheen_core::edit::TextBox;
@@ -531,6 +531,8 @@ pub struct Kept {
     pub reopen: bool,
     /// Films and sounds in a preview play without sound.
     pub muted: bool,
+    /// Icons of ours for files, in place of those of each app.
+    pub own_icons: bool,
 }
 /// The tabs of a window, kept in a file of their own: `Kept` is written by every window, and they would take turns.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -566,6 +568,7 @@ impl Default for Kept {
             tags: tags::TagStore::default(),
             reopen: true,
             muted: false,
+            own_icons: true,
         }
     }
 }
@@ -600,6 +603,7 @@ enum Do {
     Turn,
     Look(Look, f32),
     Hidden,
+    OwnIcons,
     Undo,
     Redo,
     All,
@@ -2321,6 +2325,10 @@ impl Files {
             }
             Do::CloseTab(n) => self.close_tab(n, &mut ui.out.cmds),
             Do::Reopen => self.reopen_tab(now),
+            Do::OwnIcons => {
+                self.kept.own_icons ^= true;
+                self.save();
+            }
             Do::KeepTabs => {
                 self.kept.reopen ^= true;
                 self.save();
@@ -3776,6 +3784,7 @@ impl Files {
                     m.push(Item::new(if on(look, s) { g::CHECK } else { gl }, name, Do::Look(look, s)));
                 }
                 m.push(Item::new(if self.kept.hidden { g::CHECK } else { g::EYE }, "Hidden files", Do::Hidden).keys("Ctrl+H").apart());
+                m.push(Item::new(if self.kept.own_icons { g::CHECK } else { g::FILE }, "Sheen's file icons", Do::OwnIcons));
                 self.menu = Some((Menu::new((at, y + 36.0), m, ui.i.now), "view".into()));
             }
             let sw = 43.0 + ui.width("Sort", 12.5, 500) + 17.0;
@@ -3907,7 +3916,25 @@ impl Files {
             folder(ui, r, gl, k);
             return r;
         }
-        let real = PICTURES.contains(&ext_of(&e.name).as_str());
+        let ext = ext_of(&e.name);
+        let real = PICTURES.contains(&ext.as_str());
+        let own = if self.kept.own_icons { signs::kind_of(&ext) } else { None };
+        if let Some(kind) = own {
+            // What is in a file says more than its kind, as soon as it is large enough to be seen.
+            let inside = SEEN.contains(&ext.as_str()) && (r.w > 30.0 || kind == signs::Kind::Picture);
+            let there = if inside { self.picture(e, r.w) } else { None };
+            // For some, Windows only has the icon of the app, which is no picture of anything.
+            if there.is_none_or(|p| kind != signs::Kind::Picture && p.w == p.h) {
+                signs::sheet(ui, r, kind, &ext, k);
+                if r.w >= 40.0 {
+                    let at = signs::mark(r);
+                    if let Some(p) = self.ask_picture(Pic { of: format!("app:{ext}"), px: if at.w * self.scale <= 32.0 { 32 } else { 64 } }) {
+                        ui.c.picture(&p, at, 0.0, k, true);
+                    }
+                }
+                return r;
+            }
+        }
         match self.picture(e, r.w) {
             Some(p) => {
                 let fit = {
@@ -3922,7 +3949,7 @@ impl Files {
                 fit
             }
             None => {
-                page(ui, r, &ext_of(&e.name), k);
+                page(ui, r, &ext, k);
                 r
             }
         }

@@ -136,6 +136,7 @@ const VIEWS: &[&str] = &[
     "files",
     "files-icons",
     "files-look",
+    "files-film",
     "files-online",
     "tasks",
     "tasks-speed",

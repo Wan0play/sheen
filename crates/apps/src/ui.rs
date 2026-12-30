@@ -55,6 +55,11 @@ pub mod g {
     pub const PLAY: char = '\u{E768}';
     pub const PLAY_ON: char = '\u{F5B0}';
     pub const PAUSE: char = '\u{F8AE}';
+    pub const LAYERS: char = '\u{E81E}';
+    pub const FILE_TEXT: char = '\u{E8A5}';
+    pub const LINES: char = '\u{E8E4}';
+    pub const CODE: char = '\u{E943}';
+    pub const LETTERS: char = '\u{E8D2}';
     pub const MUTE: char = '\u{E74F}';
     pub const SOUND: char = '\u{E767}';
     pub const SHIELD: char = '\u{EA18}';
