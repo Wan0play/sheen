@@ -7,34 +7,15 @@ permissions:
   contents: read
   actions: read
 jobs:
-  sheen:
-    runs-on: windows-latest
-    strategy: { matrix: { v: ['029fb5e', 'b950347'] } }
-    steps:
-      - uses: actions/checkout@v7
-        with: { path: probe }
-      - uses: actions/checkout@v7
-        with: { ref: '${{ matrix.v }}', path: code, fetch-depth: 1 }
-        if: false
-      - run: git clone -q https://github.com/Wan0play/sheen code; git -C code checkout -q ${{ matrix.v }}; New-Item -ItemType Directory code\crates\platform\examples -Force; Copy-Item probe\tools\probe\act.rs code\crates\platform\examples\act.rs
-      - run: rustup update stable --no-self-update && rustup default stable
-      - run: cd code; cargo build --profile fast --locked -p sheen-shell; cargo build --profile fast --locked -p sheen-platform --example act; Copy-Item target\fast\examples\act.exe target\fast\act.exe
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sheen-${{ matrix.v }}
-          path: |
-            code/target/fast/sheen.exe
-            code/target/fast/act.exe
   try:
-    needs: [sheen]
     runs-on: windows-latest
     strategy:
       fail-fast: false
-      matrix: { v: ['029fb5e', 'b950347'], part: [windows, screens, busy] }
+      matrix: { v: ['b950347'], part: [hung-app, hung-explorer, moved] }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
-        with: { name: 'sheen-${{ matrix.v }}', path: sheen-fast }
+        with: { name: 'sheen-${{ matrix.v }}', path: sheen-fast, run-id: 52660093562, github-token: '${{ github.token }}' }
       - uses: actions/download-artifact@v4
         with: { name: driver, path: driver, run-id: 52659281654, github-token: '${{ github.token }}' }
       - name: Install the screen

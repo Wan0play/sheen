@@ -19,7 +19,8 @@ screen
 $s = second
 own 'before' ($s.mon.l + 60) ($s.mon.t + 60)
 [S]::Say('maximised on the second screen, no Sheen yet')
-if ($part -ne 'busy') {
+function halt($on) { Get-Process electron | ForEach-Object { if ($on) { [void][S]::NtSuspendProcess($_.Handle) } else { [void][S]::NtResumeProcess($_.Handle) } } }
+if ($part -notmatch 'hung-app') {
   Start-Process $sheen; Start-Sleep 7
   own 'after' ($s.mon.l + 60) ($s.mon.t + 60)
   own 'main' 60 60
@@ -57,4 +58,34 @@ if ($part -eq 'busy') {
     [S]::Say("Sheen started while Explorer was busy for $seconds seconds")
     Get-Process sheen | Stop-Process -Force; Start-Sleep 5
   }
+}
+
+if ($part -eq 'hung-app') {
+  foreach ($seconds in 3, 12) {
+    halt $true; Start-Process $sheen; Start-Sleep $seconds; halt $false; Start-Sleep 8
+    [S]::Say("Sheen started while the app hung for $seconds seconds")
+    Start-Sleep 5
+    halt $true; Get-Process sheen | Stop-Process -Force; Start-Sleep 4; Start-Process $sheen; Start-Sleep $seconds; halt $false; Start-Sleep 8
+    [S]::Say("Sheen killed and started while it hung")
+    Start-Process $sheen '--quit' -Wait; Start-Sleep 3
+    [S]::Say("Sheen ended")
+  }
+}
+if ($part -eq 'hung-explorer') {
+  $d = (second).dev; $n = 0
+  foreach ($seconds in 2, 4, 7, 12) {
+    $n = 1 - $n; $e = Get-Process explorer | Select-Object -First 1
+    [void][S]::NtSuspendProcess($e.Handle)
+    "scale: $([S]::Scale($d, $n))"; Start-Sleep $seconds
+    [void][S]::NtResumeProcess($e.Handle); Start-Sleep 8
+    [S]::Say("scale changed while Explorer hung for $seconds seconds")
+  }
+}
+if ($part -eq 'moved') {
+  $m = [S]::Find('try-main')
+  $w = $s.mon.l + 900
+  Start-Process "$root\sheen-fast\act.exe" $m -Wait
+  "scale: $([S]::Scale($s.dev, 2))"; Start-Sleep 5
+  [S]::Say('second screen at another scale')
+  foreach ($r in 1..3) { [S]::Keys(0x5B, 0x10, 0x27); Start-Sleep 2; [S]::Say('Win+Shift+Right') }
 }
