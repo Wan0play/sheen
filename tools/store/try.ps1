@@ -16,7 +16,7 @@ $alias = "$env:LOCALAPPDATA\Microsoft\WindowsApps\sheen.exe"; "alias: $(Test-Pat
 function trace { '  -- trace'; Get-Content C:\Users\Public\sheen-trace.txt | Select-Object -Skip $script:seen; $script:seen = @(Get-Content C:\Users\Public\sheen-trace.txt).Count }
 $seen = 0
 function begin { Start-Process explorer.exe $app; Start-Sleep 9 }
-'## inside'; foreach ($a in '--store-check', '--store-check sta') { $q = Start-Process $alias $a -PassThru; $null = $q.Handle; if ($q.WaitForExit(15000)) { "$a ended with $('{0:X}' -f $q.ExitCode)" } else { "$a still there"; shot 'asks' } }
+'## inside'; foreach ($a in '--store-check') { $q = Start-Process $alias $a -PassThru; $null = $q.Handle; if ($q.WaitForExit(15000)) { "$a ended with $('{0:X}' -f $q.ExitCode)" } else { "$a still there"; shot 'asks' } }
 Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error'} -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { $_.Message -split "`n" | Select-Object -First 8 }; Get-Content C:\Users\Public\sheen-trace.txt
 "seen from outside: HKCU value = $((Get-ItemProperty HKCU:\Software\SheenCheck -ErrorAction SilentlyContinue).x)"
 "seen from outside: a child of it wrote = $((Get-ItemProperty HKCU:\Software\SheenChild -ErrorAction SilentlyContinue).x)"

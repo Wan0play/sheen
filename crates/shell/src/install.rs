@@ -13,7 +13,7 @@ use std::time::Duration;
 use windows::core::{w, Error, HSTRING, PCWSTR};
 use windows::ApplicationModel::{StartupTask, StartupTaskState};
 use windows::Win32::Foundation::{CloseHandle, E_FAIL};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoIncrementMTAUsage, CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::Win32::System::Threading::{WaitForSingleObject, CREATE_NO_WINDOW};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
@@ -36,12 +36,10 @@ fn wrong(m: impl std::fmt::Display) -> Error {
 /// The copy from the Store says in its manifest that it can start with Windows, and asks Windows to do so.
 /// Waits for the answer on a thread of its own, since the caller has windows.
 fn store_task<T: Send + 'static>(f: impl FnOnce(&StartupTask) -> windows::core::Result<T> + Send + 'static) -> windows::core::Result<T> {
-    std::thread::spawn(move || {
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-        f(&StartupTask::GetAsync(&HSTRING::from(APP))?.join()?)
-    })
-    .join()
-    .unwrap_or_else(|_| Err(wrong("startup task")))
+    // What Windows hands out here is kept for the next time, and would be gone with the last thread of its kind.
+    static STAYS: std::sync::Once = std::sync::Once::new();
+    STAYS.call_once(|| drop(unsafe { CoIncrementMTAUsage() }));
+    std::thread::spawn(move || f(&StartupTask::GetAsync(&HSTRING::from(APP))?.join()?)).join().unwrap_or_else(|_| Err(wrong("startup task")))
 }
 /// The first start of the copy from the Store takes over what another copy has kept. That one stays as it is.
 pub fn bring_data() {
@@ -70,23 +68,6 @@ pub fn store_check() {
     let child = Command::new(system32("cmd.exe")).raw_arg(format!("/c {line}")).creation_flags(CREATE_NO_WINDOW.0).output();
     say(format!("child: {:?}", child.map(|o| (String::from_utf8_lossy(&o.stdout).trim().replace("\r\n", " "), String::from_utf8_lossy(&o.stderr).trim().to_string()))));
     say(format!("autostart {:?}", store_task(|t| t.State())));
-    if std::env::args().nth(2).as_deref() == Some("sta") {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let ask = StartupTask::GetAsync(&HSTRING::from(APP)).and_then(|o| o.join()).and_then(|t| t.RequestEnableAsync());
-            say(format!("sta asked {:?}", ask.as_ref().map(drop)));
-            if let Ok(o) = ask {
-                for _ in 0..300 {
-                    let mut m = MSG::default();
-                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                        DispatchMessageW(&m);
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                say(format!("sta {:?} {:?}", o.Status(), o.GetResults()));
-            }
-        }
-    }
     say(format!("on: {:?}", set_autostart(true).map_err(|e| e.to_string())));
     say(format!("now {}", autostart()));
     say(format!("off: {:?}", set_autostart(false).map_err(|e| e.to_string())));
