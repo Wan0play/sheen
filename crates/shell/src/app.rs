@@ -63,6 +63,8 @@ pub enum Tick {
     TipHide,
     /// The pointer left a preview.
     Unhover,
+    /// The pointer has rested on the preview of a window, or has left it.
+    Peek,
     /// Nothing has come of what was started.
     Passing,
     /// Put what was chosen where the user was writing.
@@ -233,6 +235,9 @@ pub struct App {
     pub last: (i32, i32),
     /// Cursor position when the switcher opened; hover selection waits until it moves.
     pub switch_cursor: Option<(i32, i32)>,
+    /// The window that is shown in full, and the one whose preview the pointer is on.
+    pub peek: sheen_platform::peek::Peek,
+    pub peek_to: Option<isize>,
     /// Parts of a wheel step not used yet.
     pub turned: i32,
     pub grab: crate::input::Grab,
@@ -420,6 +425,8 @@ impl App {
             pointer: None,
             last: (0, 0),
             switch_cursor: None,
+            peek: Default::default(),
+            peek_to: None,
             turned: 0,
             grab: crate::input::Grab::None,
             focus_tray: false,
@@ -572,6 +579,9 @@ impl App {
     }
 
     pub fn main_loop(&mut self) {
+        if !self.run.hands_off {
+            sheen_platform::peek::clear();
+        }
         while !self.quit {
             let next = self.settle();
             // The compositor sends what was changed from inside `GetMessageW`. Waiting in any
@@ -617,6 +627,7 @@ impl App {
                 self.tick(t);
             }
         }
+        self.stop_peek();
         self.leave();
     }
 
@@ -897,6 +908,7 @@ impl App {
                     }
                 }
             }
+            Tick::Peek => self.peek_now(),
             Tick::Reveal => {
                 if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
                     self.revealed = Some(s.m.id);
@@ -2091,6 +2103,7 @@ impl App {
         self.start_over();
     }
     pub fn start_over(&mut self) {
+        self.stop_peek();
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
         self.tip_warm_until = None;
         self.tip_source = None;
@@ -2327,6 +2340,9 @@ impl App {
         }
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
         self.activated();
+        if self.peek.window().is_some_and(|h| !self.st.wins.iter().any(|w| w.hwnd == h)) {
+            self.stop_peek();
+        }
         // The last window of the app that is being looked at is gone, so there is nothing to look at.
         if matches!(self.panel(), Some(What::Windows(id)) if !self.st.owner.values().any(|o| o == id)) {
             self.close(!self.soft);
@@ -2753,6 +2769,7 @@ impl App {
         self.focus = None;
         self.set_field(None);
         if fresh {
+            self.stop_peek();
             self.switch_cursor = matches!(what, What::Switcher).then(|| self.pointer());
         }
         if fresh || was {
@@ -2871,6 +2888,7 @@ impl App {
         self.shown.tip = None;
         self.tip_source = None;
         self.tip_warm_until = None;
+        self.stop_peek();
         let Some(p) = self.shown.panel.take() else { return };
         if matches!(p.what, What::Switcher) {
             crate::input::clear_switcher_state(&mut self.timers, &mut self.st, &mut self.switch_all);
@@ -2920,6 +2938,7 @@ impl App {
         }
     }
     pub fn open_menu(&mut self, what: What, monitor: isize, x: f32, y: f32) {
+        self.stop_peek();
         self.clear_tray_menu();
         self.cancel(Tick::TipHide);
         self.shown.tip = None;

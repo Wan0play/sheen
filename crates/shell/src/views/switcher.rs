@@ -329,10 +329,10 @@ fn draw_tiles(ui: &mut Ui, a: Rect, slice: &[(usize, isize, &sheen_platform::win
         if shot.w > 0.0 && shot.h > 0.0 {
             ui.p.fill(shot, concentric(16.0, 7.0), c.card);
             if win.minimized {
+                // Its last picture goes on top of that, if Windows has one.
                 ui.picture(&IconRef::App(id), shot.center(48.0, 48.0));
-            } else {
-                ui.out.thumbs.push((hwnd, shot));
             }
+            ui.out.thumbs.push((hwnd, shot));
         }
     }
     // Emit card pin/PiP action spots after tile spots so `out.spots[selected]` stays aligned

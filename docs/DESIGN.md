@@ -208,6 +208,17 @@ can hide a window of another program: Windows answers *access denied*, and what 
 lost if we die on the next line. So the window itself is carried. It gets its new size once, before it starts, because each size makes the program
 paint itself again, while a place is only a number for the compositor. Whoever does not keep up is put there at once.
 
+## Full-size previews
+
+`platform/peek.rs` asks the window manager for what the taskbar of Windows shows when the pointer rests on a preview: export 113 of `dwmapi.dll`,
+which is not documented. It hides the other windows and shows the one, also when that is minimised, and nothing of ours is drawn or runs meanwhile.
+A larger live picture of our own would lie above everything. Our windows are excluded from it
+(`DWMWA_EXCLUDED_FROM_PEEK`), so the bar and the previews stay. The first one comes after 400 ms, the next at once, and it goes 150 ms after the
+pointer has left, so the gap between two previews does not show the desktop for a moment. Whatever closes the preview ends it at once
+(`App::stop_peek`), and the guard ends it when Sheen is gone: Windows does not, and would leave
+the other windows hidden. Windows refuses all of it while *Enable Peek* is off in
+its performance options, as on servers. That choice is left alone, and the settings say so.
+
 ## Notification-area icons
 
 Programs send their icons to the window of class `Shell_TrayWnd`. Sheen has one of the same name in front of Explorer's, reads each request, and

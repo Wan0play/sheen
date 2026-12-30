@@ -215,6 +215,24 @@ pub(crate) fn is_tip_warm(tip_source: Option<(isize, Slot)>, warm_until: Option<
     tip_source.is_some_and(|(m, s)| m == mon && s == slot) || warm_until.is_some_and(|(m, s, u)| m == mon && s == slot && u > now)
 }
 
+/// The window whose preview this place belongs to, its buttons included.
+fn preview_of(panel: Option<&What>, slot: Slot, act: &Act) -> Option<isize> {
+    let there = matches!((panel, slot), (Some(What::Windows(_)), Slot::Pop) | (Some(What::Switcher), Slot::Sheet));
+    match act {
+        Act::Window(h) | Act::CloseWindow(h) | Act::PinTopToggle(h) | Act::PipToggle(h) if there => Some(*h),
+        _ => None,
+    }
+}
+/// How long until the window under the pointer is shown in full, or no longer is. The first one takes a moment, so that
+/// passing by does nothing. From there to the next it is immediate, and the gap between two previews does not count.
+fn peek_wait(shown: Option<isize>, wanted: Option<isize>) -> Option<u64> {
+    match (shown, wanted) {
+        (a, b) if a == b => None,
+        (Some(_), Some(_)) => Some(0),
+        (Some(_), None) => Some(150),
+        (None, _) => Some(400),
+    }
+}
 /// 0 ms warm instant tooltips are only allowed when warm, not freshly calling an auto-hidden bar,
 /// no soft preview (`What::Windows` / `What::Shot`) is open, and not gliding through a safe corridor.
 pub(crate) fn allow_instant_tip(warm: bool, calling: bool, soft: bool, gliding: bool) -> bool {
@@ -569,7 +587,44 @@ impl App {
                 }
             }
         }
+        let of = match (hit, spot.as_ref().map(|s| &s.act)) {
+            (Some((_, slot, _)), Some(act)) => preview_of(self.panel(), slot, act).filter(|_| self.switch_cursor.is_none()),
+            _ => None,
+        };
         self.previews(hit, spot.map(|s| (s.act, s.tip)));
+        self.peek_at(of);
+    }
+
+    /// The pointer has come to the preview of a window, or to none.
+    fn peek_at(&mut self, window: Option<isize>) {
+        if std::mem::replace(&mut self.peek_to, window) == window {
+            return;
+        }
+        match peek_wait(self.peek.window(), window) {
+            Some(ms) => self.later(Tick::Peek, ms),
+            None => self.cancel(Tick::Peek),
+        }
+    }
+    /// It has rested there, or stayed away, for long enough.
+    pub fn peek_now(&mut self) {
+        let free = !self.run.hands_off && self.st.cfg.bar.peek && matches!(self.grab, Grab::None) && self.shown.menu.is_none();
+        let above = self.shown.panel.as_ref().and_then(|p| self.screens.iter().find(|s| s.m.id == p.monitor)).map(|s| s.show);
+        if let (Some(h), Some(above)) = (self.peek_to.filter(|_| free), above) {
+            if self.peek.show(h, above) {
+                return;
+            }
+        }
+        if !self.peek.end() {
+            self.after(Tick::Peek, 100);
+        }
+    }
+    /// At once: what the preview belongs to goes away.
+    pub fn stop_peek(&mut self) {
+        self.peek_to = None;
+        self.cancel(Tick::Peek);
+        if !self.peek.end() {
+            self.after(Tick::Peek, 100);
+        }
     }
 
     /// Tooltips, and pictures of an app's windows when pointing at it.
@@ -2203,6 +2258,22 @@ mod tests {
         assert_eq!(first_tray(controls.into_iter().chain(icons)), Some(Place::Chrome(1)));
     }
 
+    #[test]
+    fn a_preview_is_shown_in_full_after_a_rest_and_the_next_one_at_once() {
+        assert_eq!(peek_wait(None, Some(1)), Some(400));
+        assert_eq!(peek_wait(Some(1), Some(2)), Some(0));
+        assert_eq!(peek_wait(Some(1), None), Some(150), "a gap between two previews");
+        assert_eq!(peek_wait(Some(1), Some(1)), None, "back before anyone noticed");
+        assert_eq!(peek_wait(None, None), None);
+
+        let app = What::Windows("Notes".into());
+        assert_eq!(preview_of(Some(&app), Slot::Pop, &Act::Window(7)), Some(7));
+        assert_eq!(preview_of(Some(&app), Slot::Pop, &Act::CloseWindow(7)), Some(7), "its button is part of it");
+        assert_eq!(preview_of(Some(&What::Switcher), Slot::Sheet, &Act::PipToggle(7)), Some(7));
+        assert_eq!(preview_of(Some(&app), Slot::Bar(Island::Apps), &Act::Window(7)), None, "not from the bar itself");
+        assert_eq!(preview_of(Some(&What::Start), Slot::Pop, &Act::Window(7)), None);
+        assert_eq!(preview_of(Some(&app), Slot::Pop, &Act::NewDesktop), None);
+    }
     #[test]
     fn switcher_ignores_still_cursor_until_it_moves() {
         let mut origin = Some((500, 300));

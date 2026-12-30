@@ -23,6 +23,7 @@ pub mod netproc;
 pub mod notify;
 pub mod ocr;
 pub mod pdf;
+pub mod peek;
 pub mod pip;
 pub mod power;
 pub mod privacy;

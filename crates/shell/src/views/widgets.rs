@@ -746,9 +746,7 @@ fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool, player: Option<&Player>)
         return;
     }
     ui.p.fill(shot, 9.0, ui.c.card);
-    if !w.minimized {
-        ui.out.thumbs.push((w.hwnd, shot));
-    } else {
+    if w.minimized {
         let id = ui.st.owner.get(&w.hwnd);
         if let (Some(p), Some(t), Some(cover)) = (player, &ui.st.track, &ui.st.cover) {
             if shot.h > 24.0 && p.app.eq_ignore_ascii_case(&t.app) {
@@ -768,6 +766,8 @@ fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool, player: Option<&Player>)
             ui.p.icon(g::WINDOW, shot.center(icon_size, icon_size), icon_size * 0.6, ui.c.dim);
         }
     }
+    // Of a minimised one Windows keeps the last picture, which goes on top of the icon.
+    ui.out.thumbs.push((w.hwnd, shot));
 }
 
 pub fn body(ui: &mut Ui, w: &What) {

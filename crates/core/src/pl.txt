@@ -1248,3 +1248,6 @@ Disk {} busy for {} = Dysk {} zajęty przez {}
 Nothing was full = Nic nie było pełne
 Processor, memory and disks had room all the time = Procesor, pamięć i dyski cały czas miały zapas
 What slowed my PC?|page = Co spowalniało?
+Full-size previews = Podglądy w pełnym rozmiarze
+Rest on the preview of a window to see it in its place, also in Alt+Tab = Zatrzymaj wskaźnik na podglądzie okna, aby zobaczyć je na jego miejscu, także w Alt+Tab
+Switched off in Windows: turn on Enable Peek in its performance options = Wyłączone w systemie Windows: włącz podgląd w opcjach wydajności systemu
