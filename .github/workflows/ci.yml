@@ -4,18 +4,18 @@ on:
     branches: [claude/probe-writes]
 permissions:
   contents: read
+  actions: read
 jobs:
-  probe:
+  late:
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        v: [v1.0.4, v2.7.1]
+        v: [old, new]
     steps:
       - uses: actions/checkout@v7
       - shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download ${{ matrix.v }} -p sheen.exe -D sheen
-          powershell -NoProfile -ExecutionPolicy Bypass -File probe.ps1
+          foreach($r in 'HKCU:','HKLM:'){ foreach($k in 'userNotificationListener','userNotificationListener\NonPackaged'){ $p="$r\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\$k"; if(!(Test-Path $p)){New-Item $p -Force >$null}; Set-ItemProperty $p Value Allow } }
+          if('${{ matrix.v }}' -eq 'old'){ Copy-Item old_notify.rs crates/platform/src/notify.rs -Force }
+          cargo test -p sheen-platform --locked --test probe_late -- --nocapture
