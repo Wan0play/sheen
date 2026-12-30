@@ -112,7 +112,7 @@ fn only_a_notification_changes_what_is_there() {
     let mut was = there(&path);
     for _ in 0..8 {
         let before = mark(&path);
-        run("UPDATE HandlerSettings SET Value = Value");
+        run("UPDATE HandlerSettings SET Value = Value + 1");
         assert_ne!(mark(&path), before);
         assert_eq!(there(&path), was);
     }
