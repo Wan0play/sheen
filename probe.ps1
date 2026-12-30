@@ -19,15 +19,19 @@ function Spell($name,$secs,$gap,$tag){
   $top=($b.Keys | % { [pscustomobject]@{n=$_;d=($b[$_]-[int64]$a[$_])} } | sort d -desc | select -first 6 | % { "$($_.n)=$([math]::Round($_.d/1KB))KB" }) -join ', '
   "RESULT $name ($secs s, $i toasts): disk $([math]::Round(($w1-$w0)/1MB,1)) MB, paged out $(($m1-$m0)*4) KB; $top"
   $f=($log.ToArray() | group | sort Count -desc | select -first 8 | % { "$($_.Name) x$($_.Count)" }) -join ', '
+  "RESULT   sheen itself: $(($b.Keys | ? { $_ -like 'sheen*' } | % { "$([math]::Round(($b[$_]-[int64]$a[$_])/1KB))KB" }) -join ' + ')"
   "RESULT   files: $f"
 }
-Spell 'without Sheen' 20 0
-Spell 'without Sheen, toasts' 20 500
+$was=(Get-FileHash sheen\sheen.exe).Hash
+$now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+$items=1..200 | % { @{id=900000+$_;app='Chat';title="Somebody $_";body=('Some words that a message may well have in it. ' * 5);at_unix=$now-$_*60} }
+[IO.File]::WriteAllText("$h\notify_history.json", (@{items=$items} | ConvertTo-Json -Depth 4))
+Spell 'without Sheen, toasts' 30 1300
 $p=Start-Process sheen\sheen.exe -PassThru; Start-Sleep 12
 "RESULT running $(!$p.HasExited) $((Get-Process sheen -ErrorAction SilentlyContinue).Id)"
-Spell 'Sheen idle' 40 0
-Spell 'Sheen, toasts' 60 500
-Spell 'Sheen, same toast again and again' 40 500 'same'
-Spell 'Sheen idle after' 30 0
+Spell 'Sheen idle' 30 0
+Spell 'Sheen, toasts' 40 1300
+Spell 'Sheen, same toast' 25 1300 'same'
 Get-ChildItem $h -Recurse -File | % { "RESULT size $($_.Name) $($_.Length)" }
+"RESULT same exe $($was -eq (Get-FileHash sheen\sheen.exe).Hash)"
 Get-Process sheen -ErrorAction SilentlyContinue | Stop-Process -Force
