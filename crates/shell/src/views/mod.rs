@@ -289,6 +289,7 @@ mod tests {
     }
 
     fn with_ui<T: Send + 'static>(ctx: Ctx, st_fn: impl FnOnce(&mut State) + Send + 'static, draw_fn: impl FnOnce(&State, &mut Ui) -> T + Send + 'static) -> T {
+        let _lang = settings::tests::SETTINGS_I18N_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::thread::spawn(move || {
             use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
             let opts = DispatcherQueueOptions { dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
