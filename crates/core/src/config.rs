@@ -462,6 +462,18 @@ pub struct Config {
     pub workspaces: Vec<WorkspaceSessionCfg>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub trying: Trying,
+}
+
+/// Not finished, and off until somebody wants to try it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Trying {
+    /// Windows are carried to where they are snapped.
+    pub glide: bool,
+    /// Remember when something was full, and which programs were behind it.
+    pub slow: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -957,6 +969,7 @@ impl Config {
             notify_rules: array(&t, "notify_rules", &mut warnings),
             workspaces: array(&t, "workspaces", &mut warnings),
             profiles: array(&t, "profiles", &mut warnings),
+            trying: section(&t, "trying", &mut warnings),
         };
         c.repair();
         (c, warnings)

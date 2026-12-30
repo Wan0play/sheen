@@ -3,6 +3,15 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.6.0
+
+### To try out
+
+Both are off. *Settings → General → Still being tried out* turns them on.
+
+- **Windows glide into place** when you snap them with keys or a menu, or drag them out of the bar. They take their new size at once and are then carried there in about a fifth of a second.
+- **What slowed my PC?** Sheen looks every 30 seconds whether the processor, the memory or a disk was full, and by which programs. Task Manager gets a page with the last three days. It all stays on your PC.
+
 ## 2.5.0
 
 ### New

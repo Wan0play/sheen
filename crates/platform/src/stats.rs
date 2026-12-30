@@ -242,6 +242,68 @@ impl Sampler {
     }
 }
 
+/// For a look at everything once in a while: what each program took since the last one, its processes added together.
+#[derive(Default)]
+pub struct Census {
+    cpu: (u64, u64),
+    /// Start, processor time and bytes to and from disks of each process.
+    was: HashMap<u32, (u64, u64, u64)>,
+    drives: HashMap<u32, (i64, i64)>,
+}
+impl Census {
+    pub fn look(&mut self, at: i64) -> sheen_core::slow::Look {
+        let (idle, total) = cpu_times();
+        let (di, dt) = (idle.saturating_sub(self.cpu.0), total.saturating_sub(self.cpu.1).max(1));
+        let first = self.cpu.1 == 0;
+        self.cpu = (idle, total);
+        let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        let memory = if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() { 1.0 - m.ullAvailPhys as f32 / m.ullTotalPhys.max(1) as f32 } else { 0.0 };
+        let (mut drives, mut disks) = (HashMap::new(), vec![]);
+        for l in fixed() {
+            // Of several letters on one drive the first stands for all.
+            let Some(n) = drive(l).filter(|n| !drives.contains_key(n)) else { continue };
+            let Some(now) = drive_times(n) else { continue };
+            if let Some(was) = self.drives.get(&n) {
+                disks.push((l, busy(*was, now)));
+            }
+            drives.insert(n, now);
+        }
+        self.drives = drives;
+        let mut by_exe: HashMap<String, (f64, f64, f64)> = HashMap::new();
+        let mut seen = HashMap::with_capacity(self.was.len());
+        unsafe {
+            if let Ok(s) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+                let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+                let mut more = Process32FirstW(s, &mut e).is_ok();
+                while more {
+                    let pid = e.th32ProcessID;
+                    if let Some(p) = (pid > 4).then(|| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()).flatten() {
+                        let (mut c, mut io) = (PROCESS_MEMORY_COUNTERS_EX::default(), IO_COUNTERS::default());
+                        let (mut a, mut b, mut k, mut u) = Default::default();
+                        let _ = GetProcessMemoryInfo(p, &mut c as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32);
+                        let _ = GetProcessIoCounters(p, &mut io);
+                        if GetProcessTimes(p, &mut a, &mut b, &mut k, &mut u).is_ok() {
+                            let now = (ft(a), ft(k) + ft(u), io.ReadTransferCount.saturating_add(io.WriteTransferCount));
+                            let was = self.was.get(&pid).filter(|w| w.0 == now.0);
+                            let entry = by_exe.entry(crate::util::text(&e.szExeFile)).or_default();
+                            entry.0 += was.map_or(0.0, |w| now.1.saturating_sub(w.1) as f64 / dt as f64);
+                            entry.1 += c.PrivateUsage as f64;
+                            entry.2 += was.map_or(0.0, |w| now.2.saturating_sub(w.2) as f64);
+                            seen.insert(pid, now);
+                        }
+                        let _ = CloseHandle(p);
+                    }
+                    more = Process32NextW(s, &mut e).is_ok();
+                }
+                let _ = CloseHandle(s);
+            }
+        }
+        self.was = seen;
+        let programs = by_exe.into_iter().map(|(n, (c, m, d))| (n, c, m, d)).collect();
+        sheen_core::slow::Look { at, cpu: if first { 0.0 } else { 1.0 - di as f32 / dt as f32 }, memory, disks, programs }
+    }
+}
+
 const EXE_CACHE_CAP: usize = 2048;
 fn cached_exe(cache: &mut HashMap<(u32, u64), String>, pid: u32, created: u64, resolve: impl FnOnce() -> String) -> String {
     if let Some(hit) = cache.get(&(pid, created)) {

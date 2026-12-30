@@ -380,6 +380,40 @@ pub fn stats(link: &Link) -> Sender<StatsAsk> {
     tx
 }
 
+/// Where the slow moments are kept. Task Manager reads them.
+pub const SLOW: &str = "slow.json";
+/// Look at everything each half minute and keep the times when something was full, or stop doing so.
+pub fn slow(on: bool) {
+    static AT_WORK: Mutex<Option<(Sender<()>, std::thread::JoinHandle<()>)>> = Mutex::new(None);
+    let mut now = AT_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    if on == now.is_some() {
+        return;
+    }
+    if let Some((bell, work)) = now.take() {
+        // Without its bell it writes down what it has and is gone.
+        drop(bell);
+        let _ = work.join();
+        return;
+    }
+    let (bell, stop) = channel::<()>();
+    let work = std::thread::Builder::new().name("slow".into()).spawn(move || {
+        use sheen_core::slow::{Watch, EVERY};
+        let file = data_dir().join(SLOW);
+        let mut census = os::stats::Census::default();
+        let mut watch = Watch::load(&file, os::util::now());
+        census.look(os::util::now());
+        while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(Duration::from_secs(EVERY)) {
+            if watch.look(&census.look(os::util::now())) {
+                watch.save(&file);
+            }
+        }
+        if watch.close() {
+            watch.save(&file);
+        }
+    });
+    *now = work.ok().map(|w| (bell, w));
+}
+
 static APPS: AtomicU64 = AtomicU64::new(0);
 pub fn apps(link: &Link) {
     let link = link.clone();

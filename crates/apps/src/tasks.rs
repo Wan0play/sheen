@@ -1,6 +1,6 @@
 //! The task manager: what runs, what it costs, and what starts by itself. The host measures; this decides and draws.
 use crate::canvas::Picture;
-use crate::text::{bytes, count, natural, rate, span};
+use crate::text::{bytes, count, natural, rate, span, when};
 use crate::ui::{g, id, nth, Hit, Input, Item, Key, Memory, Menu, Out, Part, Picked, Poke, Scroll, Ui};
 pub use crate::LockInfo;
 use crate::{rect, Canvas, Color, Palette, Rect};
@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sheen_core::edit::TextBox;
 use sheen_core::i18n::{plural, tr, tr_ctx};
 use sheen_core::rules::{ProcessRule, RuleStore, RunawayAlert, PRIORITY_ABOVE, PRIORITY_BELOW, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_REALTIME};
+use sheen_core::slow::{Full, Slow};
 use sheen_core::trf;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -154,6 +155,7 @@ pub enum Ask {
     Starts,
     SetStart(Start, bool),
     Services,
+    Slow,
     SetService(String, bool),
     SetServiceMode(String, ServiceMode),
     Gpu(usize),
@@ -170,8 +172,17 @@ pub enum Msg {
     Picture(String, Option<Arc<Picture>>),
     Starts(Vec<Start>),
     Services(Vec<Service>),
-    Affinity { pid: u32, proc_mask: usize, sys_mask: usize },
-    Dumped { pid: u32, result: Result<String, String> },
+    /// What was full, in local time, and the time now. Nothing where that is not remembered.
+    Slow(Option<(Vec<Slow>, i64)>),
+    Affinity {
+        pid: u32,
+        proc_mask: usize,
+        sys_mask: usize,
+    },
+    Dumped {
+        pid: u32,
+        result: Result<String, String>,
+    },
     Connections(u32, Vec<ProcConn>),
     Locks(String, Vec<LockInfo>),
     FindLock(String),
@@ -189,6 +200,8 @@ pub enum Page {
     Starts,
     Services,
     Locks,
+    /// Only while that is remembered.
+    Slow,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum By {
@@ -303,7 +316,7 @@ pub struct Tasks {
     bring_chosen: bool,
     by: By,
     down: bool,
-    scroll: [Scroll; 5],
+    scroll: [Scroll; 6],
     history: HashMap<String, VecDeque<f32>>,
     history_use: VecDeque<String>,
     what: String,
@@ -314,6 +327,7 @@ pub struct Tasks {
     pic_use: VecDeque<String>,
     starts: Option<Vec<Start>>,
     services: Option<Vec<Service>>,
+    slow: Option<(Vec<Slow>, i64)>,
     conns_open: Option<u32>,
     conns: HashMap<u32, Vec<ProcConn>>,
     conns_use: VecDeque<u32>,
@@ -349,6 +363,7 @@ impl Tasks {
         match kept.page {
             Page::Starts => asks.push(Ask::Starts),
             Page::Services => asks.push(Ask::Services),
+            Page::Slow => asks.push(Ask::Slow),
             _ => {}
         }
         if kept.gpu_index > 0 {
@@ -381,6 +396,7 @@ impl Tasks {
             pic_use: VecDeque::new(),
             starts: None,
             services: None,
+            slow: None,
             conns_open: None,
             conns: HashMap::new(),
             conns_use: VecDeque::new(),
@@ -474,6 +490,12 @@ impl Tasks {
             }
             Msg::Starts(v) => self.starts = Some(v),
             Msg::Services(v) => self.services = Some(v),
+            Msg::Slow(v) => {
+                self.slow = v;
+                if self.slow.is_none() && self.page == Page::Slow {
+                    self.page = Page::Procs;
+                }
+            }
             Msg::Affinity { pid, proc_mask, sys_mask } => {
                 let name = self.now.procs.iter().find(|p| p.pid == pid).map_or_else(|| format!("PID {pid}"), |p| p.name.clone());
                 let pids = {
@@ -845,12 +867,18 @@ impl Tasks {
             _ => {}
         }
     }
+    fn pages(&self) -> Vec<Page> {
+        let mut v = vec![Page::Procs, Page::Speed, Page::Starts, Page::Services, Page::Locks];
+        v.extend(self.slow.is_some().then_some(Page::Slow));
+        v
+    }
     fn turn(&mut self, p: Page, now: f64) {
         if self.page != p {
             (self.page, self.came) = (p, now);
             match p {
                 Page::Starts => self.asks.push(Ask::Starts),
                 Page::Services => self.asks.push(Ask::Services),
+                Page::Slow => self.asks.push(Ask::Slow),
                 _ => {}
             }
             self.save();
@@ -886,6 +914,7 @@ impl Tasks {
             Page::Starts => self.draw_starts(&mut ui, b),
             Page::Services => self.draw_services(&mut ui, b),
             Page::Locks => self.draw_locks(&mut ui, b),
+            Page::Slow => self.draw_slow(&mut ui, b),
         }
         ui.c.unlayer();
         ui.unclip();
@@ -947,9 +976,13 @@ impl Tasks {
         for k in ui.i.keys.clone() {
             match k {
                 Key::Char('F') if ctrl => ui.m.focus = Some(id(FIND)),
-                Key::Char(c @ '1'..='5') if ctrl => self.turn([Page::Procs, Page::Speed, Page::Starts, Page::Services, Page::Locks][c as usize - '1' as usize], ui.i.now),
+                Key::Char(c @ '1'..='6') if ctrl => {
+                    if let Some(p) = self.pages().get(c as usize - '1' as usize) {
+                        self.turn(*p, ui.i.now);
+                    }
+                }
                 Key::Tab if ctrl => {
-                    let all = [Page::Procs, Page::Speed, Page::Starts, Page::Services, Page::Locks];
+                    let all = self.pages();
                     let n = all.iter().position(|p| *p == self.page).unwrap_or(0);
                     self.turn(all[(n + if ui.i.shift { all.len() - 1 } else { 1 }) % all.len()], ui.i.now);
                 }
@@ -1043,14 +1076,17 @@ impl Tasks {
     }
     fn draw_side(&mut self, ui: &mut Ui, side: Rect) {
         let mut a = rect(side.x, side.y + 2.0, side.w, side.h);
+        let remembered = self.slow.is_some();
         for (n, (p, gl, name)) in [
             (Page::Procs, g::APPS, tr("Processes")),
             (Page::Speed, g::SPEED, tr_ctx("Performance|page", "Performance")),
             (Page::Starts, g::POWER, tr("Startup apps")),
             (Page::Services, g::SERVICE, tr("Services")),
             (Page::Locks, g::LINK, tr("File locks")),
+            (Page::Slow, g::CLOCK, tr_ctx("What slowed my PC?|page", "What slowed my PC?")),
         ]
         .into_iter()
+        .filter(|p| p.0 != Page::Slow || remembered)
         .enumerate()
         {
             let r = a.cut_top(40.0).inset(1.0, 2.0);
@@ -1995,6 +2031,60 @@ impl Tasks {
         let mut s = self.scroll[2];
         s.run(ui, "starts", a, v.len() as f32 * 58.0 + 14.0);
         self.scroll[2] = s;
+        ui.unclip();
+    }
+    /// The times when something was full, the last one first.
+    fn draw_slow(&mut self, ui: &mut Ui, r: Rect) {
+        let mut a = r;
+        let head = a.cut_top(54.0).inset(18.0, 0.0);
+        ui.say(tr("What slowed my PC?"), head, 15.0, 600, ui.p.text);
+        ui.say_right(tr("The last 3 days"), head, 12.0, 400, ui.p.faint);
+        let Some((v, now)) = self.slow.clone() else { return };
+        let q = ui.typed(id(FIND)).to_lowercase();
+        let v: Vec<_> = v.iter().rev().filter(|s| q.is_empty() || s.who.iter().any(|w| w.exe.to_lowercase().contains(&q))).collect();
+        ui.clip(a);
+        let mut b = rect(a.x + 10.0, a.y - self.scroll[5].at, a.w - 28.0, 1e5);
+        for (n, s) in v.iter().enumerate() {
+            let c = b.cut_top(62.0).inset(0.0, 2.0);
+            if c.bottom() < a.y || c.y > a.bottom() {
+                continue;
+            }
+            let i = nth(id("slow"), n);
+            let long = if s.secs() < 90 { trf!("{} seconds", s.secs()) } else { trf!("{} minutes", (s.secs() + 30) / 60) };
+            let (glyph, what) = match s.what {
+                Full::Cpu => (g::CPU, trf!("Processor full for {}", long)),
+                Full::Memory => (g::MEMORY, trf!("Memory full for {}", long)),
+                Full::Disk(l) => (g::DRIVE, trf!("Disk {} busy for {}", l, long)),
+            };
+            let who: Vec<String> =
+                s.who.iter().map(|w| format!("{} {}", w.exe.trim_end_matches(".exe"), if s.what == Full::Cpu { format!("{:.0}%", w.part * 100.0) } else { bytes(w.part as u64) })).collect();
+            let (who, at) = (who.join("   "), when(s.from, now));
+            ui.part(i, c, Part::Text, || format!("{at}: {what}. {who}"));
+            let h = ui.hit(i, c);
+            ui.glow(i, c, 12.0, h, false);
+            let mut q = c.inset(12.0, 0.0);
+            // The longer it took, the more it matters.
+            let col = if s.secs() >= 600 {
+                ui.p.bad
+            } else if s.secs() >= 120 {
+                ui.p.warn
+            } else {
+                ui.p.dim
+            };
+            ui.c.icon(glyph, q.cut_left(28.0), 17.0, col);
+            q.cut_left(14.0);
+            let right = q.cut_right(140.0);
+            ui.say_right(&at, right, 12.0, 400, ui.p.dim);
+            ui.say(&what, rect(q.x, c.y + 9.0, q.w, 20.0), 13.5, 500, ui.p.text);
+            ui.say(&who, rect(q.x, c.y + 30.0, q.w, 18.0), 12.0, 400, ui.p.dim);
+        }
+        if v.is_empty() {
+            ui.say_mid(tr("Nothing was full"), rect(a.x, a.y + 60.0, a.w, 24.0), 14.0, 500, ui.p.dim);
+            ui.say_mid(tr("Processor, memory and disks had room all the time"), rect(a.x, a.y + 84.0, a.w, 22.0), 12.5, 400, ui.p.faint);
+        }
+        let mut s = self.scroll[5];
+        s.run(ui, "slow", a, v.len() as f32 * 62.0 + 14.0);
+        self.scroll[5] = s;
         ui.unclip();
     }
     fn draw_services(&mut self, ui: &mut Ui, r: Rect) {

@@ -820,3 +820,23 @@ fn altgr_does_not_trigger_ctrl_shortcuts_while_real_ctrl_f_focuses_find() {
     frame(&mut t, &mut i);
     assert!(t.typing(), "Ctrl+F must focus FIND");
 }
+
+#[test]
+fn what_slowed_the_pc_has_a_page_only_while_it_is_remembered() {
+    use sheen_core::slow::{Full, Slow, Who};
+    let mut t = Tasks::new(r#"{"page":"Slow"}"#);
+    assert!(matches!(t.asks()[..], [Ask::Slow]), "it was open the last time");
+    t.hear(Msg::Slow(None), 1.0);
+    assert_eq!(t.page, Page::Procs);
+    assert_eq!(t.pages().len(), 5);
+    let s = Slow { what: Full::Cpu, from: 1_000_000, to: 1_000_400, most: 1.0, who: vec![Who { exe: "render.exe".into(), part: 0.8 }] };
+    t.hear(Msg::Slow(Some((vec![s], 1_003_600))), 1.1);
+    let mut i = Input { heard: true, ctrl: true, keys: vec![Key::Char('6')], now: 2.0, ..Default::default() };
+    let pal = Palette::new(true, Color::WHITE, 0.2);
+    t.frame(&mut Nothing, &i, &pal, (1000.0, 700.0));
+    assert_eq!(t.page, Page::Slow);
+    i.settle();
+    i.now = 3.0;
+    let out = t.frame(&mut Nothing, &i, &pal, (1000.0, 700.0));
+    assert!(out.said.iter().any(|s| s.name.ends_with("Processor full for 7 minutes. render 80%")), "{:?}", out.said);
+}

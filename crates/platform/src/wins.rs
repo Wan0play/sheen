@@ -5,7 +5,8 @@ use sheen_core::layout::{land, snap_rect, SnapZone};
 use sheen_core::{rect, Rect};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -385,9 +386,80 @@ pub fn move_to(h: isize, l: &Landing) -> bool {
     }
 }
 
+/// The same as [`move_to`], but the window is carried there within a fifth of a second. It gets its new size first and once,
+/// because a program has to paint itself again for each size, while carrying it is work for the compositor alone.
+/// Where that is not possible it is just there: from another screen, out of a maximised window, with a program that hangs.
+pub fn glide_to(h: isize, l: &Landing) -> bool {
+    static TURNS: Mutex<Vec<(isize, u64)>> = Mutex::new(vec![]);
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    use sheen_core::glide;
+    unsafe {
+        let w = hwnd(h);
+        let m = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut was = RECT::default();
+        let alone = l.maximized || IsIconic(w).as_bool() || IsZoomed(w).as_bool() || IsHungAppWindow(w).as_bool() || id_of(m) != l.monitor;
+        if alone || !GetMonitorInfoW(m, &mut info).as_bool() || GetWindowRect(w, &mut was).is_err() {
+            return move_to(h, l);
+        }
+        let (work, to) = (from(info.rcWork), (l.place.x, l.place.y));
+        let (x, y) = glide::start(from(was), l.seen, work);
+        let start = (x + l.place.x - l.seen.x, y + l.place.y - l.seen.y);
+        if (start.0 - to.0).hypot(start.1 - to.1) < 8.0 {
+            return move_to(h, l);
+        }
+        let carry = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        if SetWindowPos(w, None, start.0 as i32, start.1 as i32, l.place.w as i32, l.place.h as i32, carry).is_err() {
+            return false;
+        }
+        let turn = NEXT.fetch_add(1, Relaxed);
+        let mine = move |last: bool| {
+            let mut v = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+            let i = v.iter().position(|t| *t == (h, turn));
+            if let (true, Some(i)) = (last, i) {
+                v.remove(i);
+            }
+            i.is_some()
+        };
+        {
+            let mut v = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+            v.retain(|t| t.0 != h);
+            v.push((h, turn));
+        }
+        let (l, secs) = (*l, glide::secs(start, to, work));
+        crate::util::thread("glide", move || {
+            let (w, began) = (hwnd(h), std::time::Instant::now());
+            for step in 0u32.. {
+                if DwmFlush().is_err() {
+                    break;
+                }
+                // Somebody wants it elsewhere by now.
+                if !mine(false) {
+                    return;
+                }
+                let t = began.elapsed().as_secs_f32() / secs;
+                if t >= 1.0 {
+                    break;
+                }
+                let mut r = RECT::default();
+                let still = step == 6 && GetWindowRect(w, &mut r).is_ok() && (r.left, r.top) == (was.left, was.top);
+                let p = glide::at(start, to, t);
+                // A program that does not keep up gets no more to do.
+                if still || SetWindowPos(w, None, p.0 as i32, p.1 as i32, 0, 0, carry | SWP_NOSIZE).is_err() {
+                    break;
+                }
+            }
+            if mine(true) {
+                move_to(h, &l);
+            }
+        });
+        true
+    }
+}
+
 /// Snap window `h` cleanly into `zone` on its current monitor's work area (`rcWork`),
 /// restoring minimized/maximized state first if needed.
-pub fn snap_window(h: isize, zone: SnapZone) -> bool {
+pub fn snap_window(h: isize, zone: SnapZone, glide: bool) -> bool {
     if h == 0 || !exists(h) {
         return false;
     }
@@ -409,7 +481,12 @@ pub fn snap_window(h: isize, zone: SnapZone) -> bool {
         }
         let [l, t, r, b] = edges;
         let place = rect(seen.x - l, seen.y - t, seen.w + l + r, seen.h + t + b);
-        move_to(h, &Landing { monitor: id_of(m), seen, place, maximized: false })
+        let to = Landing { monitor: id_of(m), seen, place, maximized: false };
+        if glide {
+            glide_to(h, &to)
+        } else {
+            move_to(h, &to)
+        }
     }
 }
 

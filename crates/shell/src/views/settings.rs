@@ -272,6 +272,8 @@ fn search_index() -> Vec<(Page, &'static str, &'static str, &'static str)> {
         (Page::Feeds, tr("Calendars"), "", "ics calendar url feed"),
         (Page::Feeds, "GitHub", "", "github contributions username"),
         (Page::Privacy, tr("Remember what I copy"), "", "clipboard privacy history"),
+        (Page::General, tr("Windows glide into place"), "", "snap animation glide motion experiment"),
+        (Page::General, tr("Remember what slowed my PC"), "", "slow lag cpu memory disk history experiment"),
         (Page::Privacy, tr("Your data"), "", "data folder local"),
         (Page::About, tr("Look for new versions"), "", "updates github version"),
         (Page::About, tr("Install updates by itself"), "", "automatic auto update install version"),
@@ -646,6 +648,10 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.toggle(tr("Open all folders in Files"), tr("Also from other programs, as long as this runs"), cfg.general.folders, |c| c.general.folders ^= true);
             l.toggle(tr("Choose files in Files"), tr("When a browser or another program asks for a file"), cfg.general.uploads, |c| c.general.uploads ^= true);
             l.toggle(tr("Step aside for games"), tr("Hides everything while a game is full screen; the Windows key brings it back"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
+
+            l.section(tr("Still being tried out"));
+            l.toggle(tr("Windows glide into place"), tr("When you snap them with keys or a menu, or drag them out of the bar"), cfg.trying.glide, |c| c.trying.glide ^= true);
+            l.toggle(tr("Remember what slowed my PC"), tr("Looks every 30 seconds and keeps 3 days on this PC. Task Manager shows it"), cfg.trying.slow, |c| c.trying.slow ^= true);
 
             l.section(tr("Profiles"));
             let prof_ctl = 280.0f32.min((inner_w * 0.58).max(176.0)).min(inner_w);

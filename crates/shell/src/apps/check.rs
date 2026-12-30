@@ -47,6 +47,7 @@ pub fn run() {
         engine(&mut r, &root);
         looking(&mut r, &root);
         measuring(&mut r);
+        census(&mut r);
         drawing(&mut r, &root)?;
         windows_too(&mut r, &root);
         film_too(&mut r, &root);
@@ -301,7 +302,7 @@ fn windows_too(r: &mut Report, root: &Path) {
             let p = front.then(|| shot(util::id(h))).flatten();
             let size = p.as_ref().map(|p| (p.w, p.h));
             let saved = p.is_some_and(|p| sheen_platform::image::save_png(&at, &p).is_ok());
-            let hand = if name.contains("files") { format!("{}{}", hear(h), handle(h, &at)) } else { hear(h) };
+            let hand = if name.contains("files") { format!("{}{}{}", hear(h), handle(h, &at), glide(h)) } else { hear(h) };
             *told.lock().unwrap() = format!("{hand}there after {} ms, in front {front}, {size:?}, saved {saved}", there.as_millis());
             unsafe {
                 let _ = PostMessageW(Some(h), WM_CLOSE, Default::default(), Default::default());
@@ -368,6 +369,76 @@ fn hear(h: windows::Win32::Foundation::HWND) -> String {
         }
     };
     look().unwrap_or_else(|e| format!("NOT heard: {e}; "))
+}
+/// Snap the window with and without being carried, and follow it on its way. And whether somebody else's window could be hidden
+/// while a picture of it travels.
+fn glide(h: windows::Win32::Foundation::HWND) -> String {
+    use sheen_core::layout::SnapZone;
+    use sheen_platform::wins::snap_window;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Dwm::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let wait = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+    let place = |h| {
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(h, &mut r) };
+        (r.left, r.top, r.right, r.bottom)
+    };
+    let win = util::id(h);
+    snap_window(win, SnapZone::HalfRight, false);
+    wait(400);
+    let right = place(h);
+    snap_window(win, SnapZone::HalfLeft, false);
+    wait(400);
+    let left = place(h);
+    let (before, began) = (super::window::FRAMES.lock().unwrap().len(), Instant::now());
+    snap_window(win, SnapZone::HalfRight, true);
+    let mut way = vec![];
+    while began.elapsed() < Duration::from_millis(500) {
+        let p = place(h);
+        if way.last().is_none_or(|w: &(u128, i32)| w.1 != p.0) {
+            way.push((began.elapsed().as_millis(), p.0));
+        }
+        wait(2);
+    }
+    let there = place(h);
+    let painted = super::window::FRAMES.lock().unwrap().len() - before;
+    let onward = way.windows(2).all(|w| w[1].1 >= w[0].1);
+    let mut out = format!("glided from {left:?} to {there:?}, meant {right:?}, {} steps {way:?}, onward {onward}, painted {painted} times; ", way.len());
+    if let Ok(mut other) = std::process::Command::new("notepad.exe").spawn() {
+        wait(2500);
+        if let Ok(o) = unsafe { FindWindowW(windows::core::w!("Notepad"), None) } {
+            let on = windows::core::BOOL(1);
+            let r = unsafe { DwmSetWindowAttribute(o, DWMWA_CLOAK, &on as *const _ as _, 4) };
+            out += &format!("hiding the window of another program: {r:?}; ");
+        }
+        let _ = other.kill();
+    }
+    out
+}
+/// What a look at everything costs, for remembering what was full.
+fn census(r: &mut Report) {
+    let mut c = sheen_platform::stats::Census::default();
+    let began = Instant::now();
+    c.look(0);
+    let first = began.elapsed();
+    let busy = std::thread::spawn(|| {
+        let t = Instant::now();
+        let mut x = 0u64;
+        while t.elapsed() < Duration::from_secs(2) {
+            x = x.wrapping_mul(31).wrapping_add(7);
+        }
+        x
+    });
+    let _ = busy.join();
+    let began = Instant::now();
+    let l = c.look(30);
+    let then = began.elapsed();
+    let mut v = l.programs.clone();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    v.truncate(3);
+    let us = v.iter().any(|p| p.0.to_lowercase().starts_with("sheen"));
+    r.say("a look at everything", us && l.cpu > 0.0, format!("{first:?}, then {then:?}; processor {:.2}, memory {:.2}, disks {:?}, {v:?}", l.cpu, l.memory, l.disks));
 }
 /// A film from outside (`SHEEN_FILM`), opened and played the way somebody would.
 fn film_too(r: &mut Report, root: &Path) {

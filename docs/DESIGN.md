@@ -203,6 +203,11 @@ Windows keeps it on its screen otherwise. Everything is posted, never sent, so a
 
 The live picture is moved, not registered again, or it would blink with every step of the mouse.
 
+`wins::glide_to` is an experiment (`trying.glide`). A live picture of the window that travels while the window waits would look the same, but nobody
+can hide a window of another program: Windows answers *access denied*, and what is left (making it transparent, or parking it off the screen) leaves it
+lost if we die on the next line. So the window itself is carried. It gets its new size once, before it starts, because each size makes the program
+paint itself again, while a place is only a number for the compositor. Whoever does not keep up is put there at once.
+
 ## Notification-area icons
 
 Programs send their icons to the window of class `Shell_TrayWnd`. Sheen has one of the same name in front of Explorer's, reads each request, and
@@ -235,6 +240,13 @@ nothing of ours is drawn for a frame of film; only its time line is, as often as
 `apps/flow.rs` remembers where each row was drawn. When the order changes, rows go from there to their new place, what is gone fades where it was, and
 what is new fades in. It takes a fifth of a second and not a frame when nothing moved. Where most of a list is gone at once, as with a filter, it just
 switches, and so do the results of a search, which would never come to rest.
+
+## What slowed the PC
+
+An experiment (`trying.slow`). A thread of its own looks every 30 seconds (`stats::Census`). Windows counts processor time and bytes by itself, so each
+look covers all of the time since the last one and nothing in between is missed, only thinned out. `core/slow.rs` keeps nothing of it but the stretches
+when something was full, with the three programs that took most of it, in `slow.json`. Bytes to and from disks include what came out of the cache, so
+for disks the names are a hint and not a proof.
 
 ## For everyone
 
@@ -333,6 +345,7 @@ In `%LOCALAPPDATA%\Sheen` (or the folder in `SHEEN_HOME`):
 | `config.toml` | settings; a wrong value falls back alone, an unreadable file is kept as `config.broken.toml` |
 | `todos.json`, `events.json`, `stash.json`, `screen.json` | your data |
 | `habits.json` | what you open from Start, and the letters you type for it |
+| `slow.json` | only if you switched it on: when something was full in the last three days, and by which programs |
 | `files.json`, `tabs.json` | how Files looks, and the tabs it was closed with |
 | `stash` | the pictures that were copied |
 | `taskbar.txt` | there only while the taskbar is hidden |
