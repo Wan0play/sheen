@@ -1462,7 +1462,7 @@ mod tests {
             let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
             let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dispatcher queue");
             let gfx = sheen_compose::Gfx::new().expect("gfx");
-            let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+            let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None, text: 1.0, contrast: None };
             let mut st = State::new(Default::default(), look);
             st.cfg.workspaces.push(WorkspaceSessionCfg { name: "Focus".into(), ..Default::default() });
             st.snippets.items.push(sheen_core::snippets::Snippet { trigger: ";sig".into(), title: "Sig".into(), body: "Best".into(), enabled: true });
@@ -1569,7 +1569,7 @@ mod tests {
             let gfx = sheen_compose::Gfx::new().expect("gfx");
 
             let check_layout = |panel_w: f32| {
-                let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: false, h24: true, polish: false, accent: None };
+                let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: false, h24: true, polish: false, accent: None, text: 1.0, contrast: None };
                 let mut st = State::new(Default::default(), look);
                 st.cfg.bar.all_screens = true;
                 st.cfg.bar.order.push(Island::Disk);
@@ -1677,7 +1677,7 @@ mod tests {
 
             for polish in [false, true] {
                 let _lang = PolishGuard::set(polish);
-                let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish, accent: None };
+                let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish, accent: None, text: 1.0, contrast: None };
                 let st = State::new(Default::default(), look);
                 let widths: &[f32] = if polish { &[W, 720.0] } else { &[W, 720.0, 620.0] };
 

@@ -1883,7 +1883,7 @@ mod tests {
     #[test]
     fn act_window_clears_switcher_state() {
         let _guard = SWITCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None, text: 1.0, contrast: None };
         let mut st = State::new(Config::default(), look);
         st.switch = vec![101, 102];
         let mut switch_all = vec![101, 102];

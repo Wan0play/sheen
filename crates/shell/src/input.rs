@@ -2182,7 +2182,7 @@ mod tests {
     #[test]
     fn empty_switch_all_clears_switching() {
         let _guard = SWITCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let look = util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let look = util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None, text: 1.0, contrast: None };
         let mut st = State::new(sheen_core::config::Config::default(), look);
         let mut switch_all = vec![];
         let mut timers = vec![(Tick::Switcher, Instant::now())];

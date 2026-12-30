@@ -423,6 +423,8 @@ pub struct Palette {
     pub good: Color,
     pub warn: Color,
     pub bad: Color,
+    /// The colours are those of a contrast theme of Windows. Nothing may soften them.
+    pub contrast: bool,
 }
 
 impl Palette {
@@ -433,7 +435,9 @@ impl Palette {
     /// The cut edge of the glass at rest, from top to bottom: the sky in the upper edge, the ground in the lower one.
     pub fn edge(&self) -> [(f32, Color); 4] {
         let w = Color::WHITE;
-        if self.dark {
+        if self.contrast {
+            [(0.0, self.rim), (0.30, self.rim), (0.72, self.rim), (1.0, self.rim)]
+        } else if self.dark {
             [(0.0, w.alpha(0.44)), (0.30, w.alpha(0.15)), (0.72, w.alpha(0.07)), (1.0, w.alpha(0.22))]
         } else {
             [(0.0, w.alpha(0.95)), (0.30, w.alpha(0.70)), (0.72, w.alpha(0.45)), (1.0, w.alpha(0.75))]
@@ -454,6 +458,30 @@ impl Palette {
     /// The light at the pointer: white, with a breath of the accent.
     pub fn spark(&self) -> Color {
         Color::WHITE.mix_oklab(self.accent.alpha(1.0), 0.14)
+    }
+    /// The colours somebody chose in Windows because they can tell them apart: what is written on, what is written, what
+    /// marks the chosen thing, and what is written on that.
+    pub fn of_contrast([back, text, pick, on_pick]: [Color; 4]) -> Self {
+        let dark = back.luminance() < 0.25;
+        Self {
+            dark,
+            text,
+            dim: text,
+            faint: text,
+            card: text.alpha(0.07),
+            track: text.alpha(0.24),
+            well: text.alpha(0.07),
+            raised: text.alpha(0.26),
+            glow: text.alpha(0.16),
+            line: text.alpha(0.70),
+            accent: pick,
+            on_accent: on_pick,
+            tint: (back, back),
+            solid: back,
+            rim: text,
+            contrast: true,
+            ..Self::new(dark, pick, 0.95)
+        }
     }
     pub fn new(dark: bool, accent: Color, strength: f32) -> Self {
         let lch = accent.to_oklch();
@@ -485,6 +513,7 @@ impl Palette {
                 good: rgb(0x4ade80),
                 warn: rgb(0xfbbf24),
                 bad: rgb(0xf87171),
+                contrast: false,
             }
         } else {
             // White glass needs more body than black, or a dark wallpaper makes it look dirty.
@@ -521,6 +550,7 @@ impl Palette {
                 good: rgb(0x16a34a),
                 warn: rgb(0xb45309),
                 bad: rgb(0xdc2626),
+                contrast: false,
             }
         }
     }
@@ -534,6 +564,9 @@ impl Palette {
     /// - Light mode boosts scrim opacity over dark backdrops to keep body `Lc >= 75` and `dim`
     ///   `Lc >= 60`, and subtly strengthens card/track separation over bright white backdrops.
     pub fn for_backdrop_luminance(self, bg_luma: f32) -> Palette {
+        if self.contrast {
+            return self;
+        }
         let bg_luma = if bg_luma.is_finite() {
             bg_luma.clamp(0.0, 1.0)
         } else if self.dark {
@@ -675,6 +708,18 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_contrast_theme_keeps_its_colours() {
+        // The four that come with Windows 11.
+        for theme in [[0x202020, 0xffffff, 0x8ee3f0, 0x263b50], [0xfffaef, 0x3d3d3d, 0x903909, 0xfff5e3], [0x000000, 0xffffff, 0xd6b4fd, 0x2b2b2b], [0x2d3236, 0xffffff, 0xabcfe2, 0x212d3b]] {
+            let p = Palette::of_contrast(theme.map(rgb));
+            assert_eq!((p.text, p.dim, p.faint, p.solid, p.tint.0), (rgb(theme[1]), rgb(theme[1]), rgb(theme[1]), rgb(theme[0]), rgb(theme[0])));
+            assert_eq!(p.dark, theme[0] != 0xfffaef);
+            assert_eq!(p.for_backdrop_luminance(1.0), p, "nothing softens them");
+            assert!(p.text.contrast(p.solid) >= 7.0 && p.on_accent.contrast(p.accent) >= 4.5, "{theme:06x?}");
+            assert!(p.edge().iter().all(|(_, c)| *c == p.text));
+        }
+    }
     #[test]
     fn hsl_round_trip() {
         for c in [0x336699, 0xffcc00, 0x10ff80, 0x7f7f7f, 0xd76689] {

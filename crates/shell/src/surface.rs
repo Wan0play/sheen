@@ -2009,7 +2009,7 @@ mod tests {
             let gfx = Gfx::new().expect("gfx");
             let lens = Lens::new(&gfx).expect("lens");
             let style = GlassStyle::new(&gfx, sheen_compose::Backdrop::Solid, 1.0, 0.5).expect("style");
-            let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+            let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None, text: 1.0, contrast: None };
             let mut st = State::new(Default::default(), look);
             st.stats.cpu = 0.48;
             let ctx = Ctx { apps: 4, monitor: 1, w: 1280.0, h: 800.0 };

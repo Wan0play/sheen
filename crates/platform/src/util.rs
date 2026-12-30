@@ -159,6 +159,22 @@ pub struct SystemLook {
     pub polish: bool,
     /// The accent colour of Windows as `0xrrggbb`. Programs with moving wallpapers can keep it in step with the picture.
     pub accent: Option<u32>,
+    /// How large text shall be, from the accessibility settings: 1.0 to 2.25.
+    pub text: f32,
+    /// The colours of a contrast theme as `0xrrggbb`: background, text, what is chosen, and text on that.
+    pub contrast: Option<[u32; 4]>,
+}
+fn contrast() -> Option<[u32; 4]> {
+    unsafe {
+        let mut c = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+        SystemParametersInfoW(SPI_GETHIGHCONTRAST, c.cbSize, Some(&mut c as *mut _ as _), Default::default()).ok()?;
+        // Kept as 0x00bbggrr.
+        c.dwFlags.contains(HCF_HIGHCONTRASTON).then(|| [COLOR_WINDOW, COLOR_WINDOWTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT].map(|i| GetSysColor(i).swap_bytes() >> 8))
+    }
+}
+/// Percent, as the accessibility settings keep it.
+fn text_size(percent: Option<u32>) -> f32 {
+    percent.unwrap_or(100).clamp(100, 225) as f32 / 100.0
 }
 pub fn system_look() -> SystemLook {
     const P: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
@@ -176,6 +192,8 @@ pub fn system_look() -> SystemLook {
             polish: windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x15 || text(&lang).starts_with("pl"),
             // Kept as 0xaabbggrr.
             accent: reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM", "AccentColor").map(|c| c.swap_bytes() >> 8),
+            text: text_size(reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Accessibility", "TextScaleFactor")),
+            contrast: contrast(),
         }
     }
 }

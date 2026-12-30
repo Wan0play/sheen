@@ -1139,8 +1139,12 @@ impl App {
                 }
                 let look = util::system_look();
                 if look != self.st.look {
+                    let grown = look.text != self.st.look.text;
                     self.st.look = look;
                     self.look();
+                    if grown {
+                        self.start_over();
+                    }
                     self.restyle();
                     self.wallpaper();
                 }
@@ -1926,7 +1930,10 @@ impl App {
             c => Color::parse(c),
         };
         let accent = accent.unwrap_or(self.st.accent);
-        self.st.pal = Palette::new(dark, accent, cfg.look.tint).lit(cfg.look.light);
+        self.st.pal = match sys.contrast {
+            Some(c) => Palette::of_contrast(c.map(sheen_core::color::rgb)),
+            None => Palette::new(dark, accent, cfg.look.tint).lit(cfg.look.light),
+        };
         self.apply_motion();
     }
     /// Recomputes `self.motion` and applies the Adaptive GPU/Battery Motion Governor to every overlay.
@@ -1961,11 +1968,11 @@ impl App {
     }
     /// Without transparency in Windows there is nothing to blur.
     fn solid(&self) -> bool {
-        self.st.cfg.look.glass == Glass::Solid || !self.st.look.transparency && !self.clear_glass()
+        self.st.pal.contrast || self.st.cfg.look.glass == Glass::Solid || !self.st.look.transparency && !self.clear_glass()
     }
     /// With its transparency switched off, Windows gives us nothing blurred. Who asks for live glass here still gets glass.
     fn clear_glass(&self) -> bool {
-        !self.st.look.transparency && matches!(self.st.cfg.look.glass, Glass::Live | Glass::Mixed) && util::win11()
+        !self.st.pal.contrast && !self.st.look.transparency && matches!(self.st.cfg.look.glass, Glass::Live | Glass::Mixed) && util::win11()
     }
     fn wallpaper_glass(&self) -> bool {
         self.st.cfg.look.glass == Glass::Wallpaper || (matches!(self.st.cfg.look.glass, Glass::Live | Glass::Mixed) && !util::win11())
