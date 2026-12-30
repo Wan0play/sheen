@@ -395,14 +395,15 @@ fn film_too(r: &mut Report, root: &Path) {
         key(0x28);
         key(0x20);
         wait(1500);
-        let one = shot(util::id(h));
+        let frames = || super::window::FRAMES.lock().unwrap().len();
+        let (one, was) = (shot(util::id(h)), frames());
         wait(1200);
-        let two = shot(util::id(h));
+        let (two, ran) = (shot(util::id(h)), frames() - was);
         key(b'K' as usize);
         wait(400);
-        let three = shot(util::id(h));
+        let (three, was) = (shot(util::id(h)), frames());
         wait(600);
-        let four = shot(util::id(h));
+        let (four, rest) = (shot(util::id(h)), frames() - was);
         let middle = |p: &Option<Pixels>| p.as_ref().map(|p| p.bgra[((p.h / 2 * p.w + p.w / 2) * 4) as usize..][..3].to_vec());
         let all = [&one, &two, &three, &four].map(middle);
         for (n, p) in [&one, &two].into_iter().enumerate() {
@@ -410,8 +411,14 @@ fn film_too(r: &mut Report, root: &Path) {
                 let _ = sheen_platform::image::save_png(&root.join(format!("film-{n}.png")), p);
             }
         }
-        *SAID.lock().unwrap() =
-            format!("{} its middle while playing {:?} > {:?}, stopped {:?} > {:?}", if all[0] != all[1] && all[2] == all[3] { "ok" } else { "CHECK" }, all[0], all[1], all[2], all[3]);
+        *SAID.lock().unwrap() = format!(
+            "{} its middle while playing {:?} > {:?}, stopped {:?} > {:?}, its time drawn {ran} times, stopped {rest}",
+            if all[0] != all[1] && all[2] == all[3] && ran > 5 && rest < 3 { "ok" } else { "CHECK" },
+            all[0],
+            all[1],
+            all[2],
+            all[3]
+        );
         let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
     });
     let done = files::run(&dir.to_string_lossy(), None);
