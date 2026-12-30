@@ -3556,7 +3556,7 @@ impl Files {
                 SideRow::Item(s, _) => s.clone(),
                 _ => self.place_name(p),
             };
-            ui.part(i, b, Part::Item(on), || name);
+            ui.part(i, b, Part::Tab(on), || name);
             ui.glow(i, b, 10.0, h, on);
             let mark = ui.go(nth(i, 9), on as u8 as f32, 18.0);
             if mark > 0.01 {

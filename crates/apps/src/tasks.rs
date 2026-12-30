@@ -1,7 +1,7 @@
 //! The task manager: what runs, what it costs, and what starts by itself. The host measures; this decides and draws.
 use crate::canvas::Picture;
 use crate::text::{bytes, count, natural, rate, span};
-use crate::ui::{g, id, nth, Hit, Input, Item, Key, Memory, Menu, Out, Part, Picked, Scroll, Ui};
+use crate::ui::{g, id, nth, Hit, Input, Item, Key, Memory, Menu, Out, Part, Picked, Poke, Scroll, Ui};
 pub use crate::LockInfo;
 use crate::{rect, Canvas, Color, Palette, Rect};
 use serde::{Deserialize, Serialize};
@@ -1646,7 +1646,8 @@ impl Tasks {
     fn draw_row(&mut self, ui: &mut Ui, r: Rect, who: (&str, u32), l: Line) -> Hit {
         let i = nth(id(who.0), who.1 as usize);
         let b = r.inset(7.0, 1.0);
-        let h = ui.hit(i, b);
+        let mut h = ui.hit(i, b);
+        h.click |= matches!(ui.poked(i), Some(Poke::Focus));
         let on = self.chosen.as_ref().is_some_and(|c| c.0 == who.0 && c.1 == who.1);
         let name = || {
             let (cpu, memory, disk, gpu) = l.load;
@@ -1963,7 +1964,7 @@ impl Tasks {
             let can_toggle = !(s.admin && !self.now.admin);
             let sw_hit = sw.center(38.0, 21.0).inset(-4.0, -4.0);
             let h = if can_toggle && ui.over(sw_hit) { Hit { over: true, ..Hit::default() } } else { ui.hit(i, c) };
-            ui.part(i, c, Part::Item(false), || s.name.clone());
+            ui.part(i, c, Part::Text, || s.name.clone());
             if can_toggle {
                 ui.part(nth(i, 1), sw_hit, Part::Toggle(s.on), || s.name.clone());
             }
@@ -2011,7 +2012,7 @@ impl Tasks {
             let c = rect(a.x + 8.0, a.y + k as f32 * H - at, a.w - 26.0, H).inset(0.0, 1.0);
             let i = nth(id("service"), id(&s.name) as usize);
             let h = ui.hit(i, c);
-            ui.part(i, c, Part::Item(false), || format!("{}, {}", s.title, if s.running { tr("Running") } else { tr("Stopped") }));
+            ui.part(i, c, Part::Text, || format!("{}, {}", s.title, if s.running { tr("Running") } else { tr("Stopped") }));
             ui.glow(i, c, 9.0, h, false);
             let mut q = c.inset(12.0, 0.0);
             let dot = q.cut_left(16.0);

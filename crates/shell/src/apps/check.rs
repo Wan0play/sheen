@@ -347,6 +347,9 @@ fn hear(h: windows::Win32::Foundation::HWND) -> String {
                 of(&v, UIA_EditControlTypeId).len(),
                 v.iter().filter(|e| e.CurrentName().is_ok_and(|n| n.is_empty())).count()
             );
+            for e in v.iter().filter(|e| e.CurrentName().is_ok_and(|n| n.is_empty())) {
+                out += &format!("nameless {:?} at {:?}; ", e.CurrentControlType(), e.CurrentBoundingRectangle());
+            }
             if let Some(row) = rows.get(2) {
                 let name = row.CurrentName()?.to_string();
                 let r = row.CurrentBoundingRectangle()?;
@@ -373,7 +376,7 @@ fn film_too(r: &mut Report, root: &Path) {
     static SAID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
     let Some(dir) = std::env::var_os("SHEEN_FILM") else { return };
     let root = root.to_path_buf();
-    std::thread::spawn(move || unsafe {
+    let hand = std::thread::spawn(move || unsafe {
         let wait = |ms| std::thread::sleep(Duration::from_millis(ms));
         let mut h = None;
         for _ in 0..500 {
@@ -383,7 +386,7 @@ fn film_too(r: &mut Report, root: &Path) {
             }
             wait(10);
         }
-        let Some(h) = h else { return };
+        let Some(h) = h else { return *SAID.lock().unwrap() = "no window".into() };
         let key = |v: usize| {
             let _ = PostMessageW(Some(h), WM_KEYDOWN, WPARAM(v), LPARAM(0));
             wait(80);
@@ -412,8 +415,9 @@ fn film_too(r: &mut Report, root: &Path) {
         let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
     });
     let done = files::run(&dir.to_string_lossy(), None);
+    let whole = hand.join().is_ok();
     let said = SAID.lock().unwrap().clone();
-    r.say("a film plays", done.is_ok() && said.starts_with("ok"), said);
+    r.say("a film plays", done.is_ok() && said.starts_with("ok"), format!("{said} {done:?} {whole}"));
 }
 /// Do to the window what a hand would, by sending it what Windows would send. The real pointer stays where it is.
 fn handle(h: windows::Win32::Foundation::HWND, at: &Path) -> String {
