@@ -3904,7 +3904,8 @@ impl Files {
         if secs > 0.0 {
             let s = films::clock(at.unwrap_or(secs));
             let w = ui.width(&s, 10.5, 600) + 10.0;
-            let b = rect(r.right() - w - 5.0, r.bottom() - 23.0, w, 16.0);
+            let gap = if r.h < 70.0 { 3.0 } else { 6.0 };
+            let b = rect(r.right() - w - gap, r.bottom() - 16.0 - gap, w, 16.0);
             ui.c.fill(b, 5.0, Color::BLACK.alpha(0.66));
             ui.say_mid(&s, b, 10.5, 600, Color::WHITE);
         }
@@ -3926,7 +3927,8 @@ impl Files {
             // For some, Windows only has the icon of the app, which is no picture of anything.
             if there.is_none_or(|p| kind != signs::Kind::Picture && p.w == p.h) {
                 signs::sheet(ui, r, kind, &ext, k);
-                if r.w >= 40.0 {
+                // The cloud of a file that is not here has that corner.
+                if r.w >= 40.0 && !e.online {
                     let at = signs::mark(r);
                     if let Some(p) = self.ask_picture(Pic { of: format!("app:{ext}"), px: if at.w * self.scale <= 32.0 { 32 } else { 64 } }) {
                         ui.c.picture(&p, at, 0.0, k, true);

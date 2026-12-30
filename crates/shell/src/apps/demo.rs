@@ -39,7 +39,8 @@ pub fn picture(gfx: &Rc<Gfx>, pal: &Palette, name: &str, now: i64, scale: f32) -
                     ("files-look", 2) => i.text = "notes".into(),
                     ("files-film", 2) => i.text = "boat".into(),
                     ("files-online", 2) => i.text = "interview".into(),
-                    ("files-look" | "files-film" | "files-online", 6) => i.keys.push(Key::Space),
+                    // Once a space no longer belongs to the name that was typed.
+                    ("files-look" | "files-film" | "files-online", 45) => i.keys.push(Key::Space),
                     _ => (i.mouse, i.ctrl) = ((1.0, 1.0), false),
                 }
                 f.frame(c, &i, pal, SIZE, scale, now);
