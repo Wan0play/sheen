@@ -4984,7 +4984,7 @@ impl Files {
                 (_, []) if w.many => (tr("Choose one or more files").to_string(), ui.p.dim),
                 (_, []) => (tr("Choose a file").to_string(), ui.p.dim),
                 (_, [one]) => (name_of(one).to_string(), ui.p.text),
-                (_, v) => (format!("{} files, {}", v.len(), bytes(self.t().chosen().iter().filter(|e| !e.dir).map(|e| e.size).sum())), ui.p.text),
+                (_, v) => (trf!("{} files, {}", v.len(), bytes(self.t().chosen().iter().filter(|e| !e.dir).map(|e| e.size).sum())), ui.p.text),
             };
             ui.say(&s, a, 13.0, 500, col);
             files
@@ -5027,16 +5027,16 @@ impl Files {
         let v = t.chosen();
         if !v.is_empty() {
             let size: u64 = v.iter().filter(|e| !e.dir).map(|e| e.size).sum();
-            s += &format!("    {} selected", v.len());
+            s += &format!("    {}", trf!("{} selected", v.len()));
             if size > 0 {
                 s += &format!(", {}", bytes(size));
             }
         }
         ui.say(&s, a, 12.0, 400, ui.p.dim);
         if let Some(d) = t.place.path().and_then(|p| self.drives.iter().filter(|d| d.total > 0).find(|d| p.to_lowercase().starts_with(&d.path.to_lowercase()))) {
-            ui.say_right(&format!("{} free", bytes(d.free)), a, 12.0, 400, ui.p.faint);
+            ui.say_right(&trf!("{} free", bytes(d.free)), a, 12.0, 400, ui.p.faint);
         } else if t.place.is_writable_archive() {
-            ui.say_right("ZIP archive", a, 12.0, 400, ui.p.faint);
+            ui.say_right(tr("ZIP archive"), a, 12.0, 400, ui.p.faint);
         } else if t.place.is_archive() {
             ui.say_right(tr("Archive (read-only)"), a, 12.0, 400, ui.p.faint);
         } else if t.place.is_smart() {

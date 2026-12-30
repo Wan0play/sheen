@@ -6,7 +6,7 @@ pub use crate::LockInfo;
 use crate::{rect, Canvas, Color, Palette, Rect};
 use serde::{Deserialize, Serialize};
 use sheen_core::edit::TextBox;
-use sheen_core::i18n::{tr, tr_ctx};
+use sheen_core::i18n::{plural, tr, tr_ctx};
 use sheen_core::rules::{ProcessRule, RuleStore, RunawayAlert, PRIORITY_ABOVE, PRIORITY_BELOW, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_REALTIME};
 use sheen_core::trf;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1229,7 +1229,7 @@ impl Tasks {
             }
         }
         bar.cut_right(18.0);
-        let proc_count_text = format!("{} processes", count(self.now.procs.len() as u64));
+        let proc_count_text = plural(self.now.procs.len() as u64, "process", "processes", ["proces", "procesy", "procesów"]);
         if x + ui.width(&proc_count_text, 12.0, 400) + 12.0 <= bar.right() {
             ui.say_right(&proc_count_text, bar, 12.0, 400, ui.p.faint);
         }
@@ -1477,7 +1477,7 @@ impl Tasks {
         if q.w > 40.0 {
             ui.say(&trf!("Runaway process: {}", alert.name), rect(q.x, banner.y + 5.0, q.w, 18.0), 12.5, 600, ui.p.text);
             let cpu_pct = if alert.cpu_pct.is_finite() { alert.cpu_pct.max(0.0) } else { 0.0 };
-            let detail = format!("{} RAM · {:.0}% CPU for {}s (PID {})", bytes(alert.ram_bytes), cpu_pct, alert.sustained_secs, alert.pid);
+            let detail = trf!("{} RAM · {}% CPU for {}s (PID {})", bytes(alert.ram_bytes), format!("{cpu_pct:.0}"), alert.sustained_secs, alert.pid);
             ui.say(&detail, rect(q.x, banner.y + 23.0, q.w, 17.0), 11.5, 400, ui.p.dim);
         }
         if ui.button("runaway_eco", eco_r, eco_label, false, !is_vital) {
@@ -1502,7 +1502,7 @@ impl Tasks {
         let head = a.cut_top(28.0);
         let proc_name = self.now.procs.iter().find(|p| p.pid == pid).map_or_else(|| format!("PID {pid}"), |p| format!("{} (PID {pid})", p.name));
         let conns = self.conns.get(&pid).cloned();
-        let count_str = conns.as_ref().map_or_else(|| tr("Loading…").into(), |v| format!("{} connections", v.len()));
+        let count_str = conns.as_ref().map_or_else(|| tr("Loading…").into(), |v| plural(v.len() as u64, "connection", "connections", ["połączenie", "połączenia", "połączeń"]));
         ui.say(&trf!("Network ports — {}", proc_name), rect(head.x, head.y, head.w - 180.0, head.h), 13.0, 600, ui.p.text);
         let mut right = head;
         if ui.icon_button("conns_close", right.cut_right(26.0), g::CLOSE, tr("Close"), true) {
@@ -1763,11 +1763,11 @@ impl Tasks {
         let part = |a: u64, b: u64| if b > 0 { a as f32 / b as f32 } else { 0.0 };
         // A list of everything that is measured, then one of them in full.
         let mut list =
-            vec![("cpu".to_string(), tr("CPU").to_string(), pct(n.cpu), g::CPU), ("memory".into(), tr("Memory").into(), format!("{} of {}", bytes(n.memory), bytes(n.memory_total)), g::MEMORY)];
+            vec![("cpu".to_string(), tr("CPU").to_string(), pct(n.cpu), g::CPU), ("memory".into(), tr("Memory").into(), trf!("{} of {}", bytes(n.memory), bytes(n.memory_total)), g::MEMORY)];
         if !n.gpu_name.is_empty() {
             list.push(("gpu".into(), tr("GPU").into(), format!("{}{}", pct(n.gpu.first().map_or(0.0, |g| g.1)), n.gpu_heat.map_or(String::new(), |t| format!(", {t} °C"))), g::DESKTOP));
         }
-        list.extend(n.disks.iter().map(|d| (format!("disk {}", d.name), d.name.clone(), format!("{} busy", pct(d.busy)), g::DRIVE)));
+        list.extend(n.disks.iter().map(|d| (format!("disk {}", d.name), d.name.clone(), trf!("{} busy", pct(d.busy)), g::DRIVE)));
         list.extend(n.nets.iter().enumerate().map(|(idx, w)| {
             let k = net_key(&n.nets, idx);
             let label = if k == w.name { w.name.clone() } else { k.clone() };
@@ -1840,13 +1840,13 @@ impl Tasks {
                     (tr("In use"), bytes(n.memory)),
                     (tr("Available"), bytes(n.memory_total.saturating_sub(n.memory))),
                     (tr("Cached"), bytes(n.cached)),
-                    (tr("Committed"), format!("{} of {}", bytes(n.committed), bytes(n.commit_limit))),
+                    (tr("Committed"), trf!("{} of {}", bytes(n.committed), bytes(n.commit_limit))),
                 ]);
                 (tr("Memory").into(), bytes(n.memory_total), part(n.memory, n.memory_total))
             }
             "gpu" => {
                 facts.extend(n.gpu.iter().take(4).map(|g| (engine(&g.0), pct(g.1))));
-                facts.push((tr("Video memory"), if n.gpu_total > 0 { format!("{} of {}", bytes(n.gpu_memory), bytes(n.gpu_total)) } else { bytes(n.gpu_memory) }));
+                facts.push((tr("Video memory"), if n.gpu_total > 0 { trf!("{} of {}", bytes(n.gpu_memory), bytes(n.gpu_total)) } else { bytes(n.gpu_memory) }));
                 if let Some(t) = n.gpu_heat {
                     facts.push((tr("Temperature"), format!("{t} °C")));
                 }
@@ -1854,7 +1854,7 @@ impl Tasks {
             }
             k if k.starts_with("disk ") => {
                 let d = n.disks.iter().find(|d| k == format!("disk {}", d.name)).cloned().unwrap_or_default();
-                facts.extend([(tr("Active time"), pct(d.busy)), (tr("Read"), rate(d.read)), (tr("Write"), rate(d.write)), (tr("Free"), format!("{} of {}", bytes(d.free), bytes(d.total)))]);
+                facts.extend([(tr("Active time"), pct(d.busy)), (tr("Read"), rate(d.read)), (tr("Write"), rate(d.write)), (tr("Free"), trf!("{} of {}", bytes(d.free), bytes(d.total)))]);
                 (d.name.clone(), String::new(), d.busy)
             }
             k => {
@@ -1863,8 +1863,10 @@ impl Tasks {
                 (w.name.clone(), String::new(), -1.0)
             }
         };
+        let cores = if self.cores { tr("One graph") } else { tr("All cores") };
+        let cores_w = (20.0 + ui.width(cores, 12.5, 500)).max(92.0);
         let right_pad = if key == "cpu" {
-            98.0
+            cores_w + 6.0
         } else if key == "gpu" && n.gpu_adapters.len() > 1 {
             136.0
         } else {
@@ -1874,8 +1876,7 @@ impl Tasks {
         ui.say(&title, rect(head.x, head.y, title_w, head.h), 23.0, 600, ui.p.text);
         ui.say_right(&sub, rect(head.x + title_w, head.y, (head.w - title_w - right_pad).max(0.0), head.h), 13.0, 400, ui.p.dim);
         if key == "cpu" {
-            let w = 92.0;
-            let (_, c) = ui.chip("cores", head.right() - w + 4.0, head.y + 4.0, None, if self.cores { tr("One graph") } else { tr("All cores") }, false, self.cores);
+            let (_, c) = ui.chip("cores", head.right() - cores_w + 4.0, head.y + 4.0, None, cores, false, self.cores);
             if c {
                 self.cores ^= true;
                 self.save();
@@ -1914,7 +1915,7 @@ impl Tasks {
             ui.c.stroke(a, 14.0, 1.0, Color::WHITE.alpha(0.06));
             ui.lit(a, 14.0, 0.7);
             ui.say_right(&if big < 0.0 { rate(most as f64) } else { "100%".into() }, rect(a.x, a.y + 5.0, a.w - 12.0, 18.0), 11.0, 400, ui.p.faint);
-            ui.say("60 seconds", rect(a.x + 12.0, a.bottom() - 23.0, 120.0, 18.0), 11.0, 400, ui.p.faint);
+            ui.say(tr("60 seconds"), rect(a.x + 12.0, a.bottom() - 23.0, 120.0, 18.0), 11.0, 400, ui.p.faint);
             if big >= 0.0 {
                 let v = ui.go(id("big"), big, 5.0);
                 ui.say(&pct(v), rect(a.x + 16.0, a.y + 10.0, 180.0, 50.0), 38.0, 600, ui.p.text);
@@ -1948,7 +1949,7 @@ impl Tasks {
         ui.say(tr("What starts with Windows"), head, 15.0, 600, ui.p.text);
         let q = ui.typed(id(FIND)).to_lowercase();
         let v: Vec<Start> = self.starts.iter().flatten().filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q)).cloned().collect();
-        ui.say_right(&format!("{} on, {} off", v.iter().filter(|s| s.on).count(), v.iter().filter(|s| !s.on).count()), head, 12.0, 400, ui.p.faint);
+        ui.say_right(&trf!("{} on, {} off", v.iter().filter(|s| s.on).count(), v.iter().filter(|s| !s.on).count()), head, 12.0, 400, ui.p.faint);
         ui.clip(a);
         let mut b = rect(a.x + 10.0, a.y - self.scroll[2].at, a.w - 28.0, 1e5);
         for s in &v {
@@ -2001,7 +2002,7 @@ impl Tasks {
         ui.say(tr("Services"), head, 15.0, 600, ui.p.text);
         let q = ui.typed(id(FIND)).to_lowercase();
         let v: Vec<Service> = self.services.iter().flatten().filter(|s| q.is_empty() || s.title.to_lowercase().contains(&q) || s.name.to_lowercase().contains(&q)).cloned().collect();
-        ui.say_right(&format!("{} of {} running", v.iter().filter(|s| s.running).count(), v.len()), head, 12.0, 400, ui.p.faint);
+        ui.say_right(&trf!("{} of {} running", v.iter().filter(|s| s.running).count(), v.len()), head, 12.0, 400, ui.p.faint);
         ui.clip(a);
         const H: f32 = 36.0;
         let at = self.scroll[3].at;
