@@ -1,5 +1,6 @@
 //! The file manager. It asks for things (`Ask`) and is told about them (`Msg`); it never touches a file itself.
 use crate::canvas::{Align, Picture, Text};
+use crate::films::{self, is_film, is_sound, Film, Screen, Skim};
 use crate::flow::{between, Flow};
 use crate::text::{self as words, bytes, ext_of, items, join, name_of, natural, parent_of, when};
 use crate::ui::{ease, g, id, nth, Cmd, Cursor, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
@@ -342,6 +343,13 @@ pub enum Ask {
     EndLocker(u32),
     Save(String),
     Tabs(String),
+    /// How long a film or a sound is, and how large.
+    Film(String),
+    /// Pictures from all over a film, beginning with this one. Whichever was asked for before is no longer wanted.
+    Frames {
+        path: String,
+        first: usize,
+    },
     /// Bring a file here that is stored online.
     Fetch(String),
     ClearClip,
@@ -444,6 +452,12 @@ pub enum Msg {
         /// Files that were left out because they are stored online.
         online: u64,
     },
+    Film(String, Option<Film>),
+    Frame {
+        path: String,
+        n: usize,
+        picture: Arc<Picture>,
+    },
     /// A file that was stored online is on this PC now, or could not be fetched.
     Fetched(String, Result<(), String>),
     Checksums {
@@ -515,6 +529,8 @@ pub struct Kept {
     pub tags: tags::TagStore,
     /// Files opens with the tabs it was closed with.
     pub reopen: bool,
+    /// Films and sounds in a preview play without sound.
+    pub muted: bool,
 }
 /// The tabs of a window, kept in a file of their own: `Kept` is written by every window, and they would take turns.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -549,6 +565,7 @@ impl Default for Kept {
             asked: String::new(),
             tags: tags::TagStore::default(),
             reopen: true,
+            muted: false,
         }
     }
 }
@@ -768,6 +785,14 @@ pub struct Files {
     recent: Vec<Entry>,
     user: String,
     pics: HashMap<Pic, (Option<Arc<Picture>>, bool)>,
+    /// What is known about films and sounds, `None` until it is, or if nothing is to be known.
+    films: HashMap<String, Option<Film>>,
+    skims: Vec<Skim>,
+    /// The film the pointer rests on, and since when.
+    on_film: Option<(String, f64)>,
+    /// The film in the preview goes on, and is to go somewhere.
+    film_on: bool,
+    film_seek: Option<f64>,
     pic_use: VecDeque<Pic>,
     mem: Memory,
     menu: Option<(Menu<Do>, String)>,
@@ -844,6 +869,7 @@ const BR_PREFIX: &str = "br_prefix";
 const BR_SUFFIX: &str = "br_suffix";
 const BR_PATTERN: &str = "br_pattern";
 const MAX_PICS: usize = 512;
+const MAX_FILMS: usize = 4000;
 const MAX_TEXTS: usize = 64;
 const MAX_CHECKSUMS: usize = 32;
 const MAX_FOLDER_SIZES: usize = 16;
@@ -949,6 +975,11 @@ impl Files {
             slow: None,
             glance: None,
             glance_from: None,
+            films: HashMap::new(),
+            skims: vec![],
+            on_film: None,
+            film_on: true,
+            film_seek: None,
             unglanced: None,
             glance_scroll: Scroll::default(),
             glance_code: None,
@@ -1322,6 +1353,10 @@ impl Files {
         };
         self.mem.boxes.insert(id(SEARCH), TextBox::default());
         self.pics.retain(|_, p| p.1);
+        self.films.retain(|_, f| f.is_some());
+        if self.films.len() > MAX_FILMS {
+            self.films.clear();
+        }
         self.asks.push(Ask::Forget);
         self.asks.push(Ask::Watch(place.watch_dir()));
         match &place {
@@ -1623,6 +1658,8 @@ impl Files {
                 };
                 if !other.is_empty() {
                     self.pics.retain(|k, _| !other.contains(&k.of));
+                    self.films.retain(|k, _| !other.contains(k));
+                    self.skims.retain(|s| !other.contains(&s.path));
                 }
                 self.arrange();
                 self.choose_wanted(now, active_tab);
@@ -1648,6 +1685,14 @@ impl Files {
                 self.arrange();
                 self.on = prev_on.min(self.tabs.len() - 1);
                 self.active_pane = if self.right.is_some() { prev_pane } else { 0 };
+            }
+            Msg::Film(path, film) => {
+                self.films.insert(path, film);
+            }
+            Msg::Frame { path, n, picture } => {
+                if let Some(p) = self.skims.iter_mut().find(|s| s.path == path).and_then(|s| s.pictures.get_mut(n)) {
+                    *p = Some(picture);
+                }
             }
             Msg::Picture(k, p) => {
                 self.pics.insert(k, (p, true));
@@ -2689,6 +2734,10 @@ impl Files {
         (self.now, self.scale) = (now, scale);
         let mut mem = std::mem::take(&mut self.mem);
         let mut ui = Ui::new(c, i, &mut mem, p, size).with_scale(scale);
+        if let Some(first) = self.skims.iter().map(|s| s.last + films::KEPT).reduce(f64::min) {
+            self.skims.retain(|s| i.now - s.last < films::KEPT);
+            ui.again(first.max(i.now + 0.5));
+        }
         let above = self.menu.is_some() || self.glance.is_some() || self.conflict.is_some() || self.batch_rename.is_some() || self.locker_modal.is_some() || self.dup_modal.is_some();
         // Fields are part of `mem`, which is away while we draw; what starts a rename puts it back by hand.
         ui.live = !above;
@@ -3058,6 +3107,7 @@ impl Files {
         self.unglanced = None;
         self.glance = Some((GlanceTarget::Single(path.into()), now));
         self.glance_scroll = Scroll::default();
+        (self.film_on, self.film_seek) = (true, None);
         // Looking at it would fetch all of it, so that is left to a button.
         if self.is_online(path) {
             self.pdf_glance = None;
@@ -3782,11 +3832,80 @@ impl Files {
         // Another size is better than none.
         [256, 128, 64, 32, 1024].into_iter().filter(|px| *px != k.px).find_map(|px| self.pics.get(&Pic { of: k.of.clone(), px })?.0.clone())
     }
-    /// The sign of a thing: a folder of ours, or the picture Windows has for it.
-    fn draw_sign(&mut self, ui: &mut Ui, e: &Entry, r: Rect, k: f32) {
+    /// What can be played, and is here.
+    fn plays(&self, e: &Entry) -> bool {
+        let x = ext_of(&e.name);
+        !e.dir && !e.online && (is_film(&x) || is_sound(&x)) && pack::parse_entry_path(&e.path).is_none() && self.t().place != Place::Bin
+    }
+    /// Asked for only when it is about to be seen.
+    fn film_of(&mut self, e: &Entry) -> Option<Film> {
+        if !self.plays(e) {
+            return None;
+        }
+        if let Some(f) = self.films.get(&e.path) {
+            return *f;
+        }
+        self.films.insert(e.path.clone(), None);
+        self.asks.push(Ask::Film(e.path.clone()));
+        None
+    }
+    /// How long a film is, in its corner. The pointer goes through it from left to right.
+    fn draw_skim(&mut self, ui: &mut Ui, e: &Entry, r: Rect) {
+        if !is_film(&ext_of(&e.name)) || r.w < 60.0 || !self.plays(e) {
+            return;
+        }
+        let secs = self.film_of(e).map_or(0.0, |f| f.secs);
+        let mut at = None;
+        if ui.over(r) && !ui.i.down[0] && matches!(self.held, Held::No) {
+            let now = ui.i.now;
+            if self.on_film.as_ref().is_none_or(|f| f.0 != e.path) {
+                self.on_film = Some((e.path.clone(), now));
+            }
+            let since = self.on_film.as_ref().map_or(now, |f| f.1);
+            // Not for a pointer that only passes by.
+            if now - since < 0.12 {
+                ui.again(since + 0.12);
+            } else {
+                let k = ((ui.i.mouse.0 - r.x) / r.w).clamp(0.0, 0.999);
+                let n = (k * films::PICTURES as f32) as usize;
+                if !self.skims.iter().any(|s| s.path == e.path) {
+                    if self.skims.len() >= 3 {
+                        self.skims.remove(0);
+                    }
+                    self.skims.push(Skim::new(&e.path, now));
+                    self.asks.push(Ask::Frames { path: e.path.clone(), first: n });
+                }
+                let s = self.skims.iter_mut().find(|s| s.path == e.path);
+                if let Some(p) = s.and_then(|s| {
+                    s.last = now;
+                    s.near(n)
+                }) {
+                    let q = (r.w * 0.07).clamp(2.0, 10.0);
+                    ui.c.picture(p, r, q, 1.0, true);
+                    ui.clip(r);
+                    ui.c.fill(rect(r.x, r.bottom() - 3.0, r.w, 3.0), 0.0, Color::BLACK.alpha(0.45));
+                    ui.c.fill(rect(r.x, r.bottom() - 3.0, r.w * k, 3.0), 0.0, ui.p.accent);
+                    ui.unclip();
+                    at = Some(k as f64 * secs);
+                }
+            }
+        } else if self.on_film.as_ref().is_some_and(|f| f.0 == e.path) {
+            self.on_film = None;
+        }
+        if secs > 0.0 {
+            let s = films::clock(at.unwrap_or(secs));
+            let w = ui.width(&s, 10.5, 600) + 10.0;
+            let b = rect(r.right() - w - 5.0, r.bottom() - 23.0, w, 16.0);
+            ui.c.fill(b, 5.0, Color::BLACK.alpha(0.66));
+            ui.say_mid(&s, b, 10.5, 600, Color::WHITE);
+        }
+    }
+    /// The sign of a thing: a folder of ours, or the picture Windows has for it. Returns where it is.
+    fn draw_sign(&mut self, ui: &mut Ui, e: &Entry, r: Rect, k: f32) -> Rect {
         if e.dir {
             let gl = self.spots.iter().find(|s| s.path.eq_ignore_ascii_case(&e.path)).map(|s| s.glyph);
-            return folder(ui, r, gl, k);
+            folder(ui, r, gl, k);
+            return r;
         }
         let real = PICTURES.contains(&ext_of(&e.name).as_str());
         match self.picture(e, r.w) {
@@ -3800,8 +3919,12 @@ impl Files {
                 if real && r.w > 40.0 {
                     ui.c.stroke(fit, q, 1.0, Color::WHITE.alpha(0.12 * k));
                 }
+                fit
             }
-            None => page(ui, r, &ext_of(&e.name), k),
+            None => {
+                page(ui, r, &ext_of(&e.name), k);
+                r
+            }
         }
     }
 
@@ -4166,7 +4289,7 @@ impl Files {
                 } else if found {
                     parent_of(&e.path).unwrap_or_default()
                 } else {
-                    e.kind.clone()
+                    self.film_of(e).map_or_else(|| e.kind.clone(), |f| f.line(&ext_of(&e.name)))
                 };
                 ui.say(&third, c[2], 12.5, 400, dim);
                 if !e.dir || bin {
@@ -4195,7 +4318,11 @@ impl Files {
                 } else {
                     ui.say(&e.name, top, 13.0, 500, text);
                 }
-                let sub = if e.dir { when(e.modified, self.now) } else { format!("{} · {}", bytes(e.size), e.kind) };
+                let sub = match self.film_of(e) {
+                    _ if e.dir => when(e.modified, self.now),
+                    Some(f) => format!("{} · {}", bytes(e.size), f.line(&ext_of(&e.name))),
+                    None => format!("{} · {}", bytes(e.size), e.kind),
+                };
                 let mut under = rect(a.x, a.y + 24.0, a.w, 18.0);
                 if e.online {
                     ui.c.icon(g::CLOUD, under.cut_left(15.0), 11.0, dim);
@@ -4206,7 +4333,8 @@ impl Files {
             Look::Icons => {
                 let pic = self.sign_in(r);
                 let grow = 1.0 + 0.035 * o;
-                self.draw_sign(ui, e, pic.center(v.icon * grow, v.icon * grow), k);
+                let shown = self.draw_sign(ui, e, pic.center(v.icon * grow, v.icon * grow), k);
+                self.draw_skim(ui, e, shown);
                 if let Some(col) = git_dot_col {
                     ui.c.circle(b.right() - 10.0, b.y + 10.0, 3.8, col);
                 }
@@ -4604,13 +4732,22 @@ impl Files {
             }
             [e] => {
                 let pic = a.cut_top(a.w.min(a.h * 0.45));
-                self.draw_sign(ui, e, if e.dir { pic.center(110.0, 110.0) } else { pic }, 1.0);
+                let shown = self.draw_sign(ui, e, if e.dir { pic.center(110.0, 110.0) } else { pic }, 1.0);
+                self.draw_skim(ui, e, shown);
                 a.cut_top(16.0);
                 ui.c.paragraph(&e.name, a.cut_top(44.0), Text { size: 15.0, weight: 600, color: ui.p.text, align: Align::Left });
                 a.cut_top(8.0);
                 let mut rows = vec![("Type", if e.kind.is_empty() { "Folder".into() } else { e.kind.clone() })];
                 if !e.dir {
                     rows.push(("Size", format!("{} ({})", bytes(e.size), words::count(e.size))));
+                }
+                if let Some(f) = self.film_of(e) {
+                    if f.secs > 0.0 {
+                        rows.push(("Length", films::clock(f.secs)));
+                    }
+                    if f.w > 0 {
+                        rows.push(("Picture", f.long()));
+                    }
                 }
                 rows.push(("Modified", words::long_date(e.modified)));
                 rows.push(("Created", words::long_date(e.created)));
@@ -5080,7 +5217,8 @@ impl Files {
                     ui.c.layer(((t - 0.4) / 0.6).max(0.0));
                 }
                 let r = if from.is_some() { whole } else { r };
-                let (head, a, checksum_bar) = glance_parts(r, &e);
+                let plays = self.plays(&e);
+                let (head, a, checksum_bar) = glance_parts(r, &e, plays);
                 ui.say(&e.name, rect(head.x, head.y, head.w - 230.0, head.h), 14.5, 600, ui.p.text);
                 ui.say_right(&if e.dir { e.kind.clone() } else { format!("{} · {}", bytes(e.size), when(e.modified, self.now)) }, rect(head.x, head.y, head.w - 40.0, head.h), 12.5, 400, ui.p.dim);
                 if ui.icon_button("unglance", head.right_part(32.0), g::CLOSE, "", true) {
@@ -5123,6 +5261,9 @@ impl Files {
                 } else if from.is_none() {
                     self.draw_sign(ui, &e, glance_sign(a, &e), 1.0);
                 }
+                if plays {
+                    self.draw_player(ui, a, &e, from.is_none() && t >= 1.0);
+                }
                 if let Some(cb) = checksum_bar {
                     self.draw_glance_checksums(ui, cb, &path);
                 }
@@ -5138,6 +5279,80 @@ impl Files {
                     self.unglance(ui.i.now);
                 }
             }
+        }
+    }
+    /// The film itself is put on top of its picture by the window. Here are the buttons below it.
+    fn draw_player(&mut self, ui: &mut Ui, a: Rect, e: &Entry, here: bool) {
+        let film = self.film_of(e).unwrap_or_default();
+        let now = ui.i.film.clone().filter(|f| f.path == e.path).unwrap_or_default();
+        let (w, h) = if now.size.0 > 0 { (now.size.0, now.size.1) } else { (film.w, film.h) };
+        let r = if is_film(&ext_of(&e.name)) { films::fit(glance_sign(a, e), w as f32, h as f32) } else { rect(a.cx(), a.cy(), 0.0, 0.0) };
+        let len = if now.len > 0.0 { now.len } else { film.secs };
+        let ended = now.ready && !now.playing && len > 0.0 && now.at >= len - 0.05;
+        if ended && self.film_on && self.film_seek.is_none() {
+            self.film_on = false;
+        }
+        let mut bar = rect(a.x + 6.0, a.bottom() + 8.0, a.w - 12.0, 36.0);
+        if now.failed {
+            ui.say_mid("Windows can't play this file. Press Enter to open it in its app", bar, 12.5, 400, ui.p.dim);
+            return;
+        }
+        let toggle = |f: &mut Files| {
+            f.film_on = !f.film_on;
+            if ended && f.film_on {
+                f.film_seek = Some(0.0);
+            }
+        };
+        let (gl, tip) = if self.film_on { (g::PAUSE, "Pause (K)") } else { (g::PLAY_ON, "Play (K)") };
+        if ui.icon_button("film_play", bar.cut_left(36.0).center(32.0, 32.0), gl, tip, true) {
+            toggle(self);
+        }
+        let muted = self.kept.muted;
+        if ui.icon_button("film_mute", bar.cut_right(36.0).center(32.0, 32.0), if muted { g::MUTE } else { g::SOUND }, if muted { "Sound on (M)" } else { "Sound off (M)" }, true) {
+            self.kept.muted = !muted;
+            self.save();
+        }
+        let at = self.film_seek.unwrap_or(now.at).min(len.max(0.0));
+        bar.cut_left(4.0);
+        ui.say(&films::clock(at), bar.cut_left(52.0), 12.0, 500, ui.p.text);
+        ui.say_right(&films::clock(len), bar.cut_right(52.0), 12.0, 400, ui.p.dim);
+        let track = bar.inset(8.0, 0.0);
+        let i = id("film_track");
+        let hit = ui.hit(i, track);
+        let thick = ui.go(nth(i, 1), if hit.over || hit.held { 6.0 } else { 4.0 }, 18.0);
+        let line = rect(track.x, track.cy() - thick / 2.0, track.w, thick);
+        ui.c.fill(line, thick / 2.0, ui.p.track);
+        let k = if len > 0.0 { (at / len).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        ui.c.fill(rect(line.x, line.y, (line.w * k).max(thick), thick), thick / 2.0, ui.p.accent);
+        if hit.over || hit.held {
+            ui.c.circle(line.x + line.w * k, line.cy(), 6.5, ui.p.text);
+        }
+        self.film_seek = None;
+        if (hit.held || hit.over && ui.i.press[0]) && len > 0.0 {
+            self.film_seek = Some(((ui.i.mouse.0 - track.x) / track.w).clamp(0.0, 1.0) as f64 * len);
+        }
+        // As editing programs have it: J back, K stop and go, L on.
+        for c in ui.i.text.chars() {
+            match c.to_ascii_lowercase() {
+                'k' => toggle(self),
+                'j' => self.film_seek = Some((at - 5.0).max(0.0)),
+                'l' if len > 0.0 => self.film_seek = Some((at + 5.0).min(len)),
+                'm' => {
+                    self.kept.muted ^= true;
+                    self.save();
+                }
+                _ => {}
+            }
+        }
+        if r.w > 0.0 && ui.hit(id("film"), r).click {
+            toggle(self);
+        }
+        if here || now.ready {
+            ui.out.film = Some(Screen { path: e.path.clone(), r, on: self.film_on, muted: self.kept.muted, seek: self.film_seek, seen: ui.live });
+        }
+        if now.playing && len > 0.0 {
+            // As often as the line gets longer by a pixel, and not more often than anybody could see.
+            ui.again(ui.i.now + (len / track.w.max(1.0) as f64).clamp(0.05, 0.5));
         }
     }
     /// Close the preview: it shrinks back into the file it belongs to, wherever that is by now.
@@ -5163,7 +5378,7 @@ impl Files {
         ui.float(r, 22.0_f32.min(r.h * 0.2));
         if let Some(to) = to {
             let words = ext_of(&e.name) == "pdf" || self.texts.get(&path).is_some_and(Option::is_some);
-            let (_, a, _) = glance_parts(whole, &e);
+            let (_, a, _) = glance_parts(whole, &e, self.plays(&e));
             self.draw_sign(ui, &e, between(glance_sign(a, &e), to, t), if words { t } else { 1.0 });
         }
         ui.c.unlayer();
@@ -6137,13 +6352,13 @@ fn glance_box(size: (f32, f32)) -> Rect {
     let (w, h) = ((size.0 - 90.0).min(1180.0), size.1 - 90.0);
     rect((size.0 - w) / 2.0, (size.1 - h) / 2.0, w, h)
 }
-/// Its head, the part that shows something, and the one for checksums.
-fn glance_parts(r: Rect, e: &Entry) -> (Rect, Rect, Option<Rect>) {
+/// Its head, the part that shows something, and the one for checksums. Something that plays has its buttons below it.
+fn glance_parts(r: Rect, e: &Entry, plays: bool) -> (Rect, Rect, Option<Rect>) {
     let mut a = r.inset(20.0, 14.0);
     let head = a.cut_top(34.0);
     a.cut_top(8.0);
     let sums = (!e.dir && !e.online && pack::parse_entry_path(&e.path).is_none() && a.h > 220.0).then(|| a.cut_bottom(76.0));
-    a.cut_bottom(6.0);
+    a.cut_bottom(if plays { 48.0 } else { 6.0 });
     (head, a, sums)
 }
 /// How large the picture or the icon is in it.

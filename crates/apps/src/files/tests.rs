@@ -1985,3 +1985,96 @@ fn a_preview_grows_out_of_its_file_and_shrinks_back() {
     }
     assert!(r.f.unglanced.is_none() && !r.out.moving);
 }
+
+fn films() -> Rig {
+    let mut r = Rig { f: Files::new("", Place::Folder("E:\\a".into()), None), i: Input { now: 1.0, dt: 0.016, inside: true, focused: true, ..Default::default() }, out: Out::default() };
+    r.list(&[("boat.mp4", false, 5), ("tide.wav", false, 9), ("z.txt", false, 1)]);
+    for _ in 0..30 {
+        r.frame();
+    }
+    r
+}
+#[test]
+fn films_and_sounds_say_how_long_they_are() {
+    let mut r = films();
+    let mut asked: Vec<String> = r.f.asks().into_iter().filter_map(|a| if let Ask::Film(p) = a { Some(name_of(&p).to_string()) } else { None }).collect();
+    asked.sort();
+    assert_eq!(asked, ["boat.mp4", "tide.wav"], "once each, and nothing else");
+    r.f.hear(Msg::Film(join("E:\\a", "boat.mp4"), Some(Film { secs: 192.0, w: 3840, h: 2160, fps: 24.0 })), r.i.now);
+    r.frame();
+    assert!(!r.f.asks().iter().any(|a| matches!(a, Ask::Film(_))));
+    let e = r.f.t().all[0].clone();
+    assert_eq!(r.f.film_of(&e).unwrap().line("mp4"), "MP4 · 3:12 · 4K");
+    // Not for a film that would have to be fetched for it.
+    assert_eq!(r.f.film_of(&Entry { online: true, path: "E:\\a\\far.mp4".into(), name: "far.mp4".into(), ..e }), None);
+    assert!(!r.f.asks().iter().any(|a| matches!(a, Ask::Film(_))));
+}
+#[test]
+fn moving_across_a_film_looks_through_it() {
+    let mut r = films();
+    r.f.set_view(|v| (v.look, v.icon) = (Look::Icons, 144.0));
+    r.i.mouse = (2.0, 2.0);
+    for _ in 0..30 {
+        r.frame();
+    }
+    r.f.asks();
+    let s = r.f.t().flow.sign(&join("E:\\a", "boat.mp4")).unwrap();
+    r.mouse(s.x + s.w * 0.8, s.cy());
+    assert!(!r.f.asks().iter().any(|a| matches!(a, Ask::Frames { .. })), "not for a pointer that passes by");
+    for _ in 0..10 {
+        r.frame();
+    }
+    let first = r.f.asks().into_iter().find_map(|a| if let Ask::Frames { first, .. } = a { Some(first) } else { None });
+    assert_eq!(first, Some(12), "the place under the pointer first");
+    r.f.hear(Msg::Frame { path: join("E:\\a", "boat.mp4"), n: 12, picture: Picture::new(1, 1, vec![0; 4]) }, r.i.now);
+    r.mouse(s.x + 5.0, s.cy());
+    assert!(r.f.skims[0].near(0).is_some());
+    // And they go when nobody looks any more.
+    r.mouse(2.0, 2.0);
+    r.i.now += films::KEPT + 1.0;
+    r.frame();
+    assert!(r.f.skims.is_empty());
+}
+#[test]
+fn a_preview_plays() {
+    let mut r = films();
+    let (x, y) = r.row(0);
+    r.click(x, y);
+    r.key(Key::Space);
+    assert!(r.out.film.is_none(), "not while it still grows");
+    for _ in 0..30 {
+        r.frame();
+    }
+    let s = r.out.film.clone().unwrap();
+    assert!(s.on && !s.muted && s.seen && s.r.w > 100.0 && s.path.ends_with("boat.mp4"));
+    let playing = |at: f64, on: bool| crate::films::Playing { path: join("E:\\a", "boat.mp4"), at, len: 60.0, playing: on, ready: true, failed: false, size: (1920, 1080) };
+    r.i.film = Some(playing(10.0, true));
+    r.i.text = "l".into();
+    r.frame();
+    assert_eq!(r.out.film.as_ref().unwrap().seek, Some(15.0));
+    let shape = r.out.film.as_ref().unwrap().r;
+    assert!((shape.w / shape.h - 16.0 / 9.0).abs() < 0.01);
+    r.i.text = "k".into();
+    r.frame();
+    r.frame();
+    let s = r.out.film.clone().unwrap();
+    assert!(!s.on && s.seek.is_none());
+    // At its end it stops by itself, and starts over when it is told to go on.
+    r.i.text = "k".into();
+    r.frame();
+    r.i.film = Some(playing(60.0, false));
+    r.frame();
+    assert!(!r.f.film_on);
+    r.i.text = "k".into();
+    r.frame();
+    assert_eq!(r.out.film.as_ref().map(|s| (s.on, s.seek)), Some((true, Some(0.0))));
+    // On to a sound, which has no picture, and away.
+    r.key(Key::Down);
+    r.i.film = None;
+    r.frame();
+    let s = r.out.film.clone().unwrap();
+    assert!(s.path.ends_with("tide.wav") && s.r.w == 0.0 && s.on);
+    r.key(Key::Space);
+    r.frame();
+    assert!(r.out.film.is_none());
+}

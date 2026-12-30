@@ -53,6 +53,10 @@ pub mod g {
     pub const NETWORK: char = '\u{E968}';
     pub const STOP: char = '\u{E71A}';
     pub const PLAY: char = '\u{E768}';
+    pub const PLAY_ON: char = '\u{F5B0}';
+    pub const PAUSE: char = '\u{F8AE}';
+    pub const MUTE: char = '\u{E74F}';
+    pub const SOUND: char = '\u{E767}';
     pub const SHIELD: char = '\u{EA18}';
     pub const SPEED: char = '\u{EC4A}';
     pub const CPU: char = '\u{E950}';
@@ -129,6 +133,8 @@ pub struct Input {
     pub ctrl_y: bool,
     /// Windows, or the settings, say that nothing should move.
     pub still: bool,
+    /// What the preview plays, and how far it is.
+    pub film: Option<crate::films::Playing>,
 }
 impl Input {
     /// What happened once must not happen again in the next frame.
@@ -201,6 +207,7 @@ pub struct Out {
     pub cmds: Vec<Cmd>,
     pub ime_rect: Option<Rect>,
     pub tactile: Option<Tactile>,
+    pub film: Option<crate::films::Screen>,
     tip: Option<(Rect, String)>,
 }
 
