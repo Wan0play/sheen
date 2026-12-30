@@ -222,6 +222,20 @@ for an unknown time, because that alone would keep the graphics card awake.
 What an app opened last comes from `IApplicationDocumentLists`, which lets a program ask for the list of another one. An app without a name of its
 own goes by its path there, with the number of a known folder in place of its beginning.
 
+## Films in Files
+
+`platform/film.rs` uses what Windows has: the property system for length and size, Media Foundation for a few pictures out of a film, and
+`MediaPlayer` for the preview. Editions without media parts have no `mfplat.dll`, so its functions are looked up when they are needed and Sheen starts
+without them. Sixteen small pictures are taken out of a film once the pointer has rested on it, the place under the pointer first, on the graphics card
+where it can. At most three films are kept, for twenty seconds. The player shows its picture through the compositor, on a layer above the window, so
+nothing of ours is drawn for a frame of film; only its time line is, as often as it gets longer by a pixel. Nothing of it exists while no preview is open.
+
+## Things that change places
+
+`apps/flow.rs` remembers where each row was drawn. When the order changes, rows go from there to their new place, what is gone fades where it was, and
+what is new fades in. It takes a fifth of a second and not a frame when nothing moved. Where most of a list is gone at once, as with a filter, it just
+switches, and so do the results of a search, which would never come to rest.
+
 ## Limits and faces
 
 Plan limits are read, never asked for. `core/usage.rs` turns each source into the same accounts: the files T3 Code refreshes in

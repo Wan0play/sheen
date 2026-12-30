@@ -3,6 +3,22 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.4.0
+
+### New
+
+- **Look through a film by moving across it.** In the icon view and in the details pane, the pointer goes through a clip from left to right, with the time in the corner.
+- **Films and sounds play in the preview.** `Space` on a file opens it and plays it. `K` stops and goes on, `J` and `L` go five seconds back and on, `M` turns the sound off, and the arrow keys go to the next file. That is handy for going through a folder of sound effects.
+- **Length and size of films** are in the list, such as `MP4 · 3:12 · 4K`. The details pane adds the frame rate.
+- **File icons that belong together.** Films, sounds, projects, documents, code and archives have icons in the look of Sheen, and in larger views a small mark of the app that opens them. *View → Sheen's file icons* brings back those of each app.
+
+### Changed
+
+- **Previews grow out of the file** they belong to and shrink back into it when you close them.
+- **Files glide to their new places** when you sort, delete, rename or add something, in about a fifth of a second.
+- **Files and Task Manager keep still when Windows does:** with *Animation effects* turned off in the settings of Windows, nothing in them glides or fades any more.
+- **Large films open faster in the detailed list,** because their small icons are no longer made out of the film itself.
+
 ## 2.3.0
 
 ### New
