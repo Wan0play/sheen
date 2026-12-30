@@ -2,7 +2,7 @@
 use super::topic;
 use crate::state::*;
 use crate::ui::*;
-use sheen_core::config::{Edge, Theme};
+use sheen_core::config::{Edge, General, Theme};
 use sheen_core::i18n::tr;
 use sheen_core::{rect, Rect};
 use std::rc::Rc;
@@ -11,6 +11,22 @@ pub const SIZE: (f32, f32) = (520.0, 400.0);
 
 pub fn size(ctx: Ctx) -> (f32, f32) {
     (SIZE.0.min(ctx.w - 24.0), SIZE.1.min(ctx.h - 24.0))
+}
+
+/// Whether the last question still waits for a yes. Only in the Store version: there nothing is replaced before it.
+fn asks(g: &General) -> bool {
+    sheen_core::in_store() && !g.replace_taskbar && !g.takes_keys()
+}
+/// What the button on the right does, and Enter with it.
+pub fn onward(step: u8, g: &General) -> Act {
+    match step {
+        0 | 1 => Act::Open(What::Welcome(step + 1)),
+        _ if asks(g) => Act::Set(Rc::new(|c| {
+            c.general.replace_taskbar = true;
+            c.general.take_keys(true);
+        })),
+        _ => Act::Close,
+    }
 }
 
 pub fn draw(ui: &mut Ui, step: u8) {
@@ -44,7 +60,7 @@ pub fn draw(ui: &mut Ui, step: u8) {
                 r.cut_left(12.0);
                 ui.text(t, r, 13.5, 400, c.text);
             }
-            ui.button(next, None, tr("Continue"), Kind::Primary, Act::Open(What::Welcome(1)));
+            ui.button(next, None, tr("Continue"), Kind::Primary, onward(0, &st.cfg.general));
         }
         1 => {
             head(ui, &mut a, tr("How should it look?"), tr("You can change all of this later in settings."));
@@ -61,18 +77,27 @@ pub fn draw(ui: &mut Ui, step: u8) {
             let set = |e: Edge| Act::Set(Rc::new(move |c| c.bar.edge = e));
             ui.segments(a.cut_top(42.0), &[(tr("Bottom").into(), e == Edge::Bottom, set(Edge::Bottom)), (tr("Top").into(), e == Edge::Top, set(Edge::Top))]);
             ui.button(foot.cut_right(110.0).inset(6.0, 0.0), None, tr("Back"), Kind::Quiet, Act::Open(What::Welcome(0)));
-            ui.button(next, None, tr("Continue"), Kind::Primary, Act::Open(What::Welcome(2)));
+            ui.button(next, None, tr("Continue"), Kind::Primary, onward(1, &st.cfg.general));
         }
         _ => {
             head(ui, &mut a, tr("How deep should it go?"), tr("Everything here can be undone with one click."));
             let g = &st.cfg.general;
             type Row<'a> = (&'a str, &'a str, bool, Act);
+            let store = sheen_core::in_store();
+            let keys = if store {
+                (tr("Keys, Files and Task Manager"), tr("Their shortcuts open the ones from here"), g.takes_keys(), {
+                    let on = !g.takes_keys();
+                    Act::Set(Rc::new(move |c| c.general.take_keys(on)))
+                })
+            } else {
+                (tr("Windows key and Alt+Tab"), tr("Open Start and the window switcher from here"), g.takes_keys(), {
+                    let on = !g.takes_keys();
+                    Act::Set(Rc::new(move |c| (c.general.win_key, c.general.alt_tab) = (on, on)))
+                })
+            };
             let rows: [Row; 3] = [
                 (tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), g.replace_taskbar, Act::Set(Rc::new(|c| c.general.replace_taskbar ^= true))),
-                (tr("Windows key and Alt+Tab"), tr("Open Start and the window switcher from here"), g.win_key && g.alt_tab, {
-                    let on = !(g.win_key && g.alt_tab);
-                    Act::Set(Rc::new(move |c| (c.general.win_key, c.general.alt_tab) = (on, on)))
-                }),
+                keys,
                 (tr("Start with Windows"), tr("Be there right after signing in"), st.autostart, Act::Autostart(!st.autostart)),
             ];
             for (t, s, on, act) in rows {
@@ -85,7 +110,12 @@ pub fn draw(ui: &mut Ui, step: u8) {
                 ui.toggle(r, pad, 16.0, on, t, act);
             }
             ui.button(foot.cut_right(110.0).inset(6.0, 0.0), None, tr("Back"), Kind::Quiet, Act::Open(What::Welcome(1)));
-            ui.button(next, None, tr("Start"), Kind::Primary, Act::Close);
+            if asks(g) {
+                ui.button(foot.cut_right(110.0).inset(6.0, 0.0), None, tr("Not now"), Kind::Quiet, Act::Close);
+                ui.button(next, None, tr("Switch both on"), Kind::Primary, onward(2, g));
+            } else {
+                ui.button(next, None, tr("Start"), Kind::Primary, onward(2, g));
+            }
         }
     }
 }
