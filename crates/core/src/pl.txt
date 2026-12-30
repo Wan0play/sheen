@@ -1257,5 +1257,5 @@ The version from the Store cannot change this. Windows can, under Settings > App
 The Microsoft Store keeps it up to date = Aktualizuje go Microsoft Store
 Keys, Files and Task Manager = Klawisze, Pliki i Menedżer zadań
 Their shortcuts open the ones from here = Ich skróty otwierają te stąd
-Switch both on = Włącz oba
+Use Sheen = Użyj Sheen
 Not now = Nie teraz
