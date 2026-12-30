@@ -63,18 +63,24 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Throwaway: what Windows allows from inside the package.
 pub fn store_check() {
     bring_data();
-    let mut t = format!("package {:?}\ndata {}\ninstance {}\n", util::package(), util::data_dir().display(), util::instance_dir().display());
-    t += &format!("autostart {}", autostart());
-    t += &format!(", on: {:?} -> {}", set_autostart(true).map_err(|e| e.to_string()), autostart());
-    t += &format!(", off: {:?} -> {}\n", set_autostart(false).map_err(|e| e.to_string()), autostart());
-    t += &format!("HKCU write {:?}, read back {:?}\n", util::reg_set_text(HKEY_CURRENT_USER, r"Software\SheenCheck", "x", "1").is_ok(), util::reg_text(HKEY_CURRENT_USER, r"Software\SheenCheck", "x"));
-    let own = Command::new(exe()).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    t += &format!("own file runs: {own:?}\n");
+    let say = |t: String| trace(&t);
+    say(format!("package {:?} data {} instance {}", util::package(), util::data_dir().display(), util::instance_dir().display()));
+    say(format!("HKCU write {:?}, read back {:?}", util::reg_set_text(HKEY_CURRENT_USER, r"Software\SheenCheck", "x", "1").is_ok(), util::reg_text(HKEY_CURRENT_USER, r"Software\SheenCheck", "x")));
     let line = "reg add HKCU\\Software\\SheenChild /v x /d 1 /f & reg query HKCU\\Software\\SheenCheck /v x";
     let child = Command::new(system32("cmd.exe")).raw_arg(format!("/c {line}")).creation_flags(CREATE_NO_WINDOW.0).output();
-    t += &format!("child: {:?}\n", child.map(|o| String::from_utf8_lossy(&o.stdout).trim().replace("\r\n", " ")));
-    let _ = std::fs::create_dir_all(util::data_dir());
-    let _ = std::fs::write(util::data_dir().join("check.txt"), t);
+    say(format!("child: {:?}", child.map(|o| (String::from_utf8_lossy(&o.stdout).trim().replace("\r\n", " "), String::from_utf8_lossy(&o.stderr).trim().to_string()))));
+    say(format!("autostart {:?}", store_task(|t| t.State())));
+    say(format!("on: {:?}", set_autostart(true).map_err(|e| e.to_string())));
+    say(format!("now {}", autostart()));
+    say(format!("off: {:?}", set_autostart(false).map_err(|e| e.to_string())));
+    say(format!("now {}", autostart()));
+}
+/// Throwaway.
+pub fn trace(t: &str) {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() % 10_000_000);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(r"C:\Users\Public\sheen-trace.txt") {
+        let _ = writeln!(f, "{ms} {} {t}", std::process::id());
+    }
 }
 
 pub fn autostart() -> bool {

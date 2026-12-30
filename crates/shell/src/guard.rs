@@ -27,8 +27,38 @@ pub fn detach(pid: u32) {
     spawn("--watch", pid);
 }
 
+/// Windows closes a copy from the Store to update it. This asks it to start the new one.
+pub fn return_after_update() {
+    use windows::Win32::System::Recovery::*;
+    let _ = unsafe { RegisterApplicationRestart(None, RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT) };
+}
+/// Before it updates or removes a copy from the Store, Windows ends all its processes, this one too. It says so a moment
+/// earlier, and that is when the taskbar has to come back.
+fn package_goes() -> windows::core::Result<windows::ApplicationModel::PackageCatalog> {
+    use windows::ApplicationModel::*;
+    use windows::Foundation::TypedEventHandler;
+    let c = PackageCatalog::OpenForCurrentPackage()?;
+    c.PackageUninstalling(&TypedEventHandler::new(|_, a: windows::core::Ref<PackageUninstallingEventArgs>| {
+        crate::install::trace(&format!("uninstalling {:?}", a.as_ref().and_then(|a| a.Progress().ok())));
+        taskbar::restore();
+        crate::install::trace("restored");
+        Ok(())
+    }))?;
+    c.PackageUpdating(&TypedEventHandler::new(|_, a: windows::core::Ref<PackageUpdatingEventArgs>| {
+        crate::install::trace(&format!("updating {:?}", a.as_ref().and_then(|a| a.Progress().ok())));
+        Ok(())
+    }))?;
+    Ok(c)
+}
+
 /// The guard itself.
 pub fn watch(pid: u32) {
+    let _catalog = sheen_core::in_store().then(|| {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let c = package_goes();
+        crate::install::trace(&format!("catalog {:?}", c.as_ref().map(drop)));
+        c
+    });
     let code = unsafe {
         let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return taskbar::restore();

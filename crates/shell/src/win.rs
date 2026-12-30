@@ -255,10 +255,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 _ => {}
             },
             WM_QUERYENDSESSION => {
+                crate::install::trace(&format!("query end {:x}", l.0));
                 push(Ev::Ending);
                 return LRESULT(1);
             }
-            WM_ENDSESSION if w.0 != 0 => sheen_platform::taskbar::give_back(std::time::Duration::from_secs(2)),
+            WM_ENDSESSION if w.0 != 0 => {
+                crate::install::trace(&format!("end {:x}", l.0));
+                sheen_platform::taskbar::give_back(std::time::Duration::from_secs(2));
+                crate::install::trace("given back");
+            }
             WM_GETOBJECT => {
                 if let Some(r) = crate::uia::answer(h, w, l) {
                     return r;
