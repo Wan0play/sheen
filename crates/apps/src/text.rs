@@ -1,4 +1,5 @@
 //! Sizes, times and names the way people read them.
+use sheen_core::i18n::{plural, tr};
 use std::cmp::Ordering;
 
 pub fn bytes(n: u64) -> String {
@@ -34,10 +35,11 @@ pub fn count(n: u64) -> String {
     out
 }
 pub fn items(n: usize) -> String {
-    if n == 1 {
-        "1 item".into()
-    } else {
-        format!("{} items", count(n as u64))
+    let word = plural(n as u64, "item", "items", ["element", "elementy", "elementów"]);
+    // Large numbers are easier to read in groups.
+    match word.split_once(' ') {
+        Some((_, w)) => format!("{} {w}", count(n as u64)),
+        None => word,
     }
 }
 
@@ -62,10 +64,10 @@ pub fn when(at: i64, now: i64) -> String {
     let (y, m, d, h, min) = civil(at);
     let days = now.div_euclid(86400) - at.div_euclid(86400);
     match days {
-        0 => format!("Today {h:02}:{min:02}"),
-        1 => format!("Yesterday {h:02}:{min:02}"),
-        _ if civil(now).0 == y => format!("{d} {} {h:02}:{min:02}", MONTHS[m as usize - 1]),
-        _ => format!("{d} {} {y}", MONTHS[m as usize - 1]),
+        0 => format!("{} {h:02}:{min:02}", tr("Today")),
+        1 => format!("{} {h:02}:{min:02}", tr("Yesterday")),
+        _ if civil(now).0 == y => format!("{d} {} {h:02}:{min:02}", tr(MONTHS[m as usize - 1])),
+        _ => format!("{d} {} {y}", tr(MONTHS[m as usize - 1])),
     }
 }
 pub fn long_date(at: i64) -> String {
@@ -73,7 +75,7 @@ pub fn long_date(at: i64) -> String {
         return "–".into();
     }
     let (y, m, d, h, min) = civil(at);
-    format!("{d} {} {y}, {h:02}:{min:02}", MONTHS[m as usize - 1])
+    format!("{d} {} {y}, {h:02}:{min:02}", tr(MONTHS[m as usize - 1]))
 }
 pub fn span(secs: u64) -> String {
     let (d, h, m, s) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60, secs % 60);
@@ -169,22 +171,48 @@ pub fn crumbs(path: &str) -> Vec<(String, String)> {
 /// What Windows does not allow in names.
 pub fn bad_name(n: &str) -> Option<&'static str> {
     if n.trim().is_empty() {
-        return Some("A name cannot be empty");
+        return Some(tr("A name cannot be empty"));
     }
     if n == "." || n == ".." || n.ends_with(['.', ' ']) {
-        return Some("A name cannot end with a dot or space");
+        return Some(tr("A name cannot end with a dot or space"));
     }
     if n.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) || n.chars().any(char::is_control) {
-        return Some("A name cannot contain \\ / : * ? \" < > |");
+        return Some(tr("A name cannot contain \\ / : * ? \" < > |"));
     }
     let stem = n.split('.').next().unwrap_or("").trim().to_uppercase();
     let kept = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) || stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.ends_with(|c: char| ('1'..='9').contains(&c));
-    kept.then_some("Windows keeps that name for itself")
+    kept.then_some(tr("Windows keeps that name for itself"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Everything in here and in the windows of the shell that goes through the translation has one.
+    #[test]
+    fn every_text_is_known_in_polish() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+        let mut missing = vec![];
+        for dir in ["apps/src", "shell/src/apps"] {
+            for f in std::fs::read_dir(format!("{root}/{dir}")).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "rs")) {
+                let s = std::fs::read_to_string(f.path()).unwrap();
+                for call in ["tr(\"", "trf!(\"", "tr_ctx(\""] {
+                    for (at, _) in s.match_indices(call) {
+                        let rest = &s[at + call.len()..];
+                        let mut end = 0;
+                        while !rest[end..].starts_with('"') {
+                            end += if rest[end..].starts_with('\\') { 2 } else { rest[end..].chars().next().unwrap().len_utf8() };
+                        }
+                        let key = rest[..end].replace("\\\"", "\"").replace("\\\\", "\\");
+                        if !sheen_core::i18n::known(&key) {
+                            missing.push(key);
+                        }
+                    }
+                }
+            }
+        }
+        missing.extend(MONTHS.iter().filter(|m| !sheen_core::i18n::known(m)).map(|m| m.to_string()));
+        assert!(missing.is_empty(), "no Polish for {missing:#?}");
+    }
     #[test]
     fn names_in_natural_order() {
         let mut v = ["shot 10.png", "Shot 2.png", "shot 1.png", "_a", "b", "A", "shot 02b"];

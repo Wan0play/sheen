@@ -3,6 +3,16 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.5.0
+
+### New
+
+- **Settings open on the choices of every day.** Fifteen of them on one page, in plain words. Everything else is one click further, under *More*.
+- **Files and Task Manager can be used with a screen reader.** Narrator and others say what is there, which file is chosen and what went wrong, and can press, choose and type.
+- **Larger text.** The *Text size* in the accessibility settings of Windows now counts for the bar, the panels, Files and Task Manager. Everything grows with the text, so nothing is cut off.
+- **Contrast themes.** With one of those of Windows switched on, Sheen takes its colours, and the glass becomes solid.
+- **Files and Task Manager speak Polish** when the rest of Sheen does.
+
 ## 2.4.0
 
 ### New

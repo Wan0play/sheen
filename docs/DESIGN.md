@@ -236,6 +236,20 @@ nothing of ours is drawn for a frame of film; only its time line is, as often as
 what is new fades in. It takes a fifth of a second and not a frame when nothing moved. Where most of a list is gone at once, as with a filter, it just
 switches, and so do the results of a search, which would never come to rest.
 
+## For everyone
+
+`uia.rs` answers screen readers from a copy of what is on screen. For the bar and its panels it is made after every repaint. Files and Task Manager
+only make one once somebody has asked for it (`WM_GETOBJECT`) and is still listening: `Ui::part` gets a closure for the name, which is not called
+otherwise, so for everyone else it costs a comparison. What such a program wants comes back as `Input::poke` and goes the same way as a click. Choosing
+a file and opening it are different wishes there: `Select` puts the keyboard on it, `Invoke` opens it.
+
+The text size of Windows makes everything larger and not only the letters, since what surrounds them was measured for them. On the bar and in panels
+it stops where the largest panel would no longer fit on the screen. A contrast theme gives four colours, and `Palette::of_contrast` makes the rest
+out of them; nothing softens them for what is behind the glass, because there is no glass.
+
+Texts are written in English in the code and go through `tr`, or `trf!` when something is put into them. A test looks for texts of the two apps
+that are missing in `pl.txt`.
+
 ## Limits and faces
 
 Plan limits are read, never asked for. `core/usage.rs` turns each source into the same accounts: the files T3 Code refreshes in

@@ -284,7 +284,7 @@ mod tests {
     use crate::ui::Role;
 
     fn test_state() -> State {
-        let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None, text: 1.0, contrast: None };
         State::new(Default::default(), look)
     }
 

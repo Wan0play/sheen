@@ -6,6 +6,7 @@ use sheen_apps::films::{self, Film};
 use sheen_apps::ui::{Input, Out};
 use sheen_apps::{pack, preview, raw, space, tags};
 use sheen_apps::{Canvas, Palette, Picture};
+use sheen_core::i18n::tr;
 use sheen_platform::{asking, film, locker, pdf, util, wins};
 use std::collections::HashMap;
 use std::os::windows::fs::MetadataExt;
@@ -14,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::UNIX_EPOCH;
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -272,7 +273,7 @@ impl FilesApp {
             Ask::Diff(left, right) => util::thread("diff", move || {
                 let lines = match (disk::read_text_for_diff(&left), disk::read_text_for_diff(&right)) {
                     (Some(a), Some(b)) => preview::diff_texts(&a, &b, 2000),
-                    _ => vec![preview::DiffLine { kind: preview::DiffKind::Removed, left_no: None, right_no: None, text: "Cannot diff binary or unreadable files".into() }],
+                    _ => vec![preview::DiffLine { kind: preview::DiffKind::Removed, left_no: None, right_no: None, text: tr("Cannot diff binary or unreadable files").into() }],
                 };
                 link.send(Msg::Diff(lines));
             }),
@@ -316,7 +317,7 @@ impl FilesApp {
                 util::thread("find-dups", move || {
                     let clean = raw::long_path(&dir);
                     if disk::streams(&dir) {
-                        let e = "Google Drive keeps these files online, and comparing them would download them all".to_string();
+                        let e = tr("Google Drive keeps these files online, and comparing them would download them all").to_string();
                         link.send(Msg::Done { id: next_op_id(), made: vec![], undo: None, error: Some(e) });
                         return link.send(Msg::Duplicates { dir, groups: vec![], online: 0 });
                     }
@@ -370,7 +371,7 @@ impl FilesApp {
                 link.send(Msg::Lockers(p, list));
             }),
             Ask::OpenTasksLock(p) => util::thread("open-tasks-lock", move || {
-                if let Ok(h) = unsafe { FindWindowW(w!("SheenTasks"), &HSTRING::from("Task Manager")) } {
+                if let Ok(h) = unsafe { FindWindowW(w!("SheenTasks"), None) } {
                     let bytes = p.as_bytes();
                     let cds = COPYDATASTRUCT { dwData: super::tasks::LOCK_COPYDATA, cbData: bytes.len() as u32, lpData: bytes.as_ptr() as _ };
                     unsafe {
@@ -384,7 +385,7 @@ impl FilesApp {
             }),
             Ask::EndLocker(pid) => {
                 if procs::is_vital(pid) {
-                    link.send(Msg::Done { id: next_op_id(), made: vec![], undo: None, error: Some("Cannot end a vital system process".into()) });
+                    link.send(Msg::Done { id: next_op_id(), made: vec![], undo: None, error: Some(tr("Cannot end a vital system process").into()) });
                 } else {
                     util::thread("end-locker", move || {
                         if let Err(e) = procs::end(pid) {
@@ -591,13 +592,13 @@ pub fn ask(dialog: isize) -> windows::core::Result<()> {
     let initial_folder = asked.folder;
     let wish = Wish { many: asked.many, kinds: asked.kinds, kind: asked.kind, mode, name: asked.name };
     let title = match mode {
-        WishKind::Save => "Save file",
-        WishKind::Folder => "Choose a folder",
+        WishKind::Save => tr("Save file"),
+        WishKind::Folder => tr("Choose a folder"),
         WishKind::Open => {
             if wish.many {
-                "Choose files"
+                tr("Choose files")
             } else {
-                "Choose a file"
+                tr("Choose a file")
             }
         }
     };

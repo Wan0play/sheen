@@ -5,14 +5,16 @@ use sheen_apps::raw;
 use sheen_apps::tasks::{Ask, LockInfo, Msg, Priority, ProcConn, Tasks};
 use sheen_apps::ui::{Input, Out};
 use sheen_apps::{Canvas, Palette, Picture};
+use sheen_core::i18n::tr;
 use sheen_core::rules::{BalanceTracker, ProcSample, RuleStore, RunawayAlert, RunawayTracker};
+use sheen_core::trf;
 use sheen_platform::{live_ops, locker, netproc, util, wins};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::{w, HSTRING};
+use windows::core::w;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -175,15 +177,15 @@ impl TasksApp {
         // Something was done to processes: say what did not work, and measure again at once.
         let after = move |bad: usize, what: &str| {
             if bad > 0 {
-                ask.send(Msg::Failed(format!("{what} needs administrator rights")));
+                ask.send(Msg::Failed(trf!("{} needs administrator rights", what)));
             }
             let _ = now.send(());
         };
         match a {
-            Ask::End(v) => util::thread("end", move || after(v.iter().filter(|p| procs::end(**p).is_err()).count(), "Ending this")),
-            Ask::EndTree(p) => util::thread("end", move || after(procs::tree(p).into_iter().filter(|p| procs::end(*p).is_err()).count(), "Ending all of this")),
-            Ask::Priority(v, to) => after(v.iter().filter(|p| procs::set_priority(**p, to).is_err()).count(), "Changing this"),
-            Ask::Eco(v, on) => after(v.iter().filter(|p| procs::set_eco(**p, on).is_err()).count(), "Changing this"),
+            Ask::End(v) => util::thread("end", move || after(v.iter().filter(|p| procs::end(**p).is_err()).count(), tr("Ending this"))),
+            Ask::EndTree(p) => util::thread("end", move || after(procs::tree(p).into_iter().filter(|p| procs::end(*p).is_err()).count(), tr("Ending all of this"))),
+            Ask::Priority(v, to) => after(v.iter().filter(|p| procs::set_priority(**p, to).is_err()).count(), tr("Changing this")),
+            Ask::Eco(v, on) => after(v.iter().filter(|p| procs::set_eco(**p, on).is_err()).count(), tr("Changing this")),
             Ask::Suspend(pid) => {
                 let now = self.now.clone();
                 util::thread("suspend", move || match procs::suspend(pid, true) {
@@ -204,9 +206,9 @@ impl TasksApp {
             }
             Ask::GetAffinity(pid) => util::thread("affinity", move || match procs::get_affinity(pid) {
                 Ok((proc_mask, sys_mask)) => link.send(Msg::Affinity { pid, proc_mask, sys_mask }),
-                Err(_) => link.send(Msg::Failed("Reading affinity needs administrator rights".into())),
+                Err(_) => link.send(Msg::Failed(tr("Reading affinity needs administrator rights").into())),
             }),
-            Ask::SetAffinity(v, mask) => util::thread("affinity", move || after(v.iter().filter(|p| procs::set_affinity(**p, mask).is_err()).count(), "Changing affinity")),
+            Ask::SetAffinity(v, mask) => util::thread("affinity", move || after(v.iter().filter(|p| procs::set_affinity(**p, mask).is_err()).count(), tr("Changing affinity"))),
             Ask::Connections(pid) => util::thread("connections", move || {
                 let conns = netproc::connections()
                     .into_iter()
@@ -260,14 +262,14 @@ impl TasksApp {
             Ask::Starts => util::thread("starts", move || link.send(Msg::Starts(procs::starts()))),
             Ask::SetStart(s, on) => util::thread("starts", move || {
                 if !procs::set_start(&s, on) {
-                    link.send(Msg::Failed("This could not be changed".into()));
+                    link.send(Msg::Failed(tr("This could not be changed").into()));
                 }
                 link.send(Msg::Starts(procs::starts()));
             }),
             Ask::Services => util::thread("services", move || link.send(Msg::Services(procs::services()))),
             Ask::SetService(n, on) => util::thread("services", move || {
                 if !procs::set_service(&n, on) {
-                    link.send(Msg::Failed("Windows did not allow this".into()));
+                    link.send(Msg::Failed(tr("Windows did not allow this").into()));
                 }
                 // It takes a moment, longer if somebody has to say yes first.
                 for _ in 0..3 {
@@ -277,7 +279,7 @@ impl TasksApp {
             }),
             Ask::SetServiceMode(n, mode) => util::thread("services", move || {
                 if !procs::set_service_mode(&n, mode) {
-                    link.send(Msg::Failed("Changing service startup type needs administrator rights".into()));
+                    link.send(Msg::Failed(tr("Changing service startup type needs administrator rights").into()));
                 }
                 link.send(Msg::Services(procs::services()));
             }),
@@ -291,7 +293,7 @@ impl TasksApp {
             Ask::Run(line, admin) => util::thread("run", move || {
                 let (exe, args) = raw::command(&line, |p| std::path::Path::new(p).exists());
                 if !util::run(&exe, &args, admin) {
-                    link.send(Msg::Failed(format!("Windows cannot find {exe}")));
+                    link.send(Msg::Failed(trf!("Windows cannot find {}", exe)));
                 }
             }),
             Ask::Admin => {
@@ -316,7 +318,7 @@ impl TasksApp {
                         g.clone()
                     };
                     if let Err(e) = procs::save_rules(&store) {
-                        link.send(Msg::Failed(format!("Could not save process rule: {e}")));
+                        link.send(Msg::Failed(trf!("Could not save process rule: {}", e)));
                     } else {
                         gen.fetch_add(1, Release);
                         link.send(Msg::Rules(store));
@@ -335,7 +337,7 @@ impl TasksApp {
                         g.clone()
                     };
                     if let Err(e) = procs::save_rules(&store) {
-                        link.send(Msg::Failed(format!("Could not save process rules: {e}")));
+                        link.send(Msg::Failed(trf!("Could not save process rules: {}", e)));
                     } else {
                         gen.fetch_add(1, Release);
                         link.send(Msg::Rules(store));
@@ -354,7 +356,7 @@ impl TasksApp {
 
 impl App for TasksApp {
     fn title(&self) -> String {
-        "Task Manager".into()
+        tr("Task Manager").into()
     }
     fn frame(&mut self, c: &mut dyn Canvas, i: &Input, p: &Palette, size: (f32, f32), scale: f32) -> Out {
         self.t.frame_scaled(c, i, p, size, scale)
@@ -398,7 +400,7 @@ pub fn run() -> windows::core::Result<()> {
     }
     // One is enough. The one that was just started as administrator takes the place of the other.
     if !again {
-        if let Ok(h) = unsafe { FindWindowW(CLASS, &HSTRING::from("Task Manager")) } {
+        if let Ok(h) = unsafe { FindWindowW(CLASS, None) } {
             if let Some(ref p) = lock_path {
                 let bytes = p.as_bytes();
                 let cds = COPYDATASTRUCT { dwData: LOCK_COPYDATA, cbData: bytes.len() as u32, lpData: bytes.as_ptr() as _ };

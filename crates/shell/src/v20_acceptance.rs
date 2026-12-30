@@ -38,7 +38,7 @@ use sheen_platform::util::SystemLook;
 use std::time::{Duration, Instant};
 
 fn test_look() -> SystemLook {
-    SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None }
+    SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None, text: 1.0, contrast: None }
 }
 
 fn with_ui<T: Send + 'static>(ctx: Ctx, st_fn: impl FnOnce(&mut State) + Send + 'static, draw_fn: impl FnOnce(&State, &mut Ui) -> T + Send + 'static) -> T {

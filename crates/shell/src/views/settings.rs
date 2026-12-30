@@ -23,6 +23,7 @@ const NAV_SEARCH_H: f32 = 40.0;
 
 fn page(p: Page) -> (char, &'static str) {
     match p {
+        Page::Everyday => (g::STAR, tr("Everyday")),
         Page::General => (g::SETTINGS, tr("General")),
         Page::Look => (g::BRUSH, tr("Appearance")),
         Page::Bar => (g::APPS, tr("Bar")),
@@ -37,15 +38,21 @@ fn page(p: Page) -> (char, &'static str) {
     }
 }
 
-fn nav_metrics(avail_h: f32) -> (f32, f32) {
-    let row_h = ((avail_h - 6.0) / Page::ALL.len() as f32).clamp(29.0, 38.0);
-    let total = Page::ALL.len() as f32 * row_h;
-    (row_h, (total - avail_h).max(0.0))
+/// The line between the page for every day and the rest.
+const MORE_H: f32 = 26.0;
+
+/// How high a page is in the list, the room for "More", and how far the list scrolls.
+fn nav_metrics(avail_h: f32) -> (f32, f32, f32) {
+    let n = Page::ALL.len() as f32;
+    // On a small screen all of them in sight are worth more than the word between them.
+    let more = if avail_h >= 6.0 + MORE_H + n * 29.0 { MORE_H } else { 8.0 };
+    let row_h = ((avail_h - 6.0 - more) / n).clamp(26.0, 38.0);
+    (row_h, more, (n * row_h + more - avail_h).max(0.0))
 }
 
 pub fn nav_max_scroll(panel_h: f32) -> f32 {
     let avail_h = (panel_h - 28.0 - 46.0 - NAV_SEARCH_H - 6.0).max(0.0);
-    nav_metrics(avail_h).1
+    nav_metrics(avail_h).2
 }
 
 pub fn draw(ui: &mut Ui, p: Page) {
@@ -64,12 +71,16 @@ pub fn draw(ui: &mut Ui, p: Page) {
     ui.field(search_r, Field::SettingsSearch, tr("Search settings..."), Some(g::SEARCH), 12.5);
 
     nav.cut_top(6.0);
-    let (row_h, max_nav_scroll) = nav_metrics(nav.h);
+    let (row_h, more, max_nav_scroll) = nav_metrics(nav.h);
     let scroll = ui.st.nav_scroll.get().clamp(0.0, max_nav_scroll);
     ui.st.nav_scroll.set(scroll);
     ui.p.clip(nav);
     for (idx, x) in Page::ALL.iter().copied().enumerate() {
-        let r = rect(nav.x, nav.y + idx as f32 * row_h - scroll, nav.w, row_h).inset(0.0, 1.5);
+        let down = if idx == 0 { 0.0 } else { more };
+        let r = rect(nav.x, nav.y + idx as f32 * row_h + down - scroll, nav.w, row_h).inset(0.0, 1.5);
+        if idx == 1 && more == MORE_H {
+            ui.text(tr("More"), rect(r.x + 11.0, r.y - MORE_H + 4.0, r.w - 22.0, MORE_H - 6.0), 12.0, 600, c.dim);
+        }
         let on = x == p;
         let (gl, name) = page(x);
         if r.bottom() > nav.y && r.y < nav.bottom() {
@@ -91,7 +102,7 @@ pub fn draw(ui: &mut Ui, p: Page) {
         }
     }
     if max_nav_scroll > 0.0 && nav.h > 8.0 {
-        let total = Page::ALL.len() as f32 * row_h;
+        let total = Page::ALL.len() as f32 * row_h + more;
         let thumb_h = (nav.h * nav.h / total).max(20.0).min(nav.h);
         let thumb_y = nav.y + (scroll / max_nav_scroll) * (nav.h - thumb_h);
         ui.p.fill(rect(nav.right() - 3.0, thumb_y, 3.0, thumb_h), 1.5, c.faint);
@@ -592,6 +603,32 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
     let cfg = l.st().cfg.clone();
     let inner_w = (l.w() - 2.0 * row_pad(l.st())).max(0.0);
     match p {
+        Page::Everyday => {
+            let autostart = l.st().autostart || l.st().elevated_task;
+            l.section(tr("How it looks"));
+            l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
+            l.pick(tr("Size"), "", picks!(cfg.general.size, general.size; tr("Small") => Size::Small, tr("Normal") => Size::Normal, tr("Large") => Size::Large, tr("Larger") => Size::Larger));
+            l.pick(tr("Language"), "", picks!(cfg.general.language, general.language; tr("Automatic") => Lang::Auto, "English" => Lang::En, "Polski" => Lang::Pl));
+            l.section(tr("The bar"));
+            l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top));
+            l.pick(
+                tr("Hide by itself"),
+                tr("Touch the edge of the screen to bring it back"),
+                picks!(cfg.bar.hide, bar.hide; tr("Never") => Hide::Never, tr("When in the way") => Hide::Covered, tr("Always") => Hide::Always),
+            );
+            l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
+            l.toggle(tr("Badges and progress"), tr("What apps report: unread messages, how far a download is"), cfg.bar.badges, |c| c.bar.badges ^= true);
+            l.section(tr("Every day"));
+            l.toggle(tr("Windows key opens Start"), tr("Off gives the key back to Windows"), cfg.general.win_key, |c| c.general.win_key ^= true);
+            l.toggle(tr("Use Files instead of File Explorer"), "", cfg.general.files_app, |c| c.general.files_app ^= true);
+            l.toggle(tr("Do not disturb"), tr("New ones wait quietly in the home panel"), cfg.alerts.do_not_disturb, |c| c.alerts.do_not_disturb ^= true);
+            l.toggle(tr("Step aside for games"), "", cfg.games.step_aside, |c| c.games.step_aside ^= true);
+            l.toggle(tr("Remember what I copy"), tr("Passwords from password managers are always skipped"), cfg.feeds.clipboard, |c| c.feeds.clipboard ^= true);
+            l.button(tr("Weather for my town"), &cfg.weather.town.as_ref().map(|t| t.name.clone()).unwrap_or_default(), tr("Choose"), || Act::Open(What::Settings(Page::Feeds)));
+            l.section(tr("In the background"));
+            l.switch(tr("Start with Windows"), "", autostart, || Act::Autostart(!autostart));
+            l.toggle(tr("Install updates by itself"), tr("Waits until you have left mouse and keyboard alone for a minute"), cfg.general.install_updates, |c| c.general.install_updates ^= true);
+        }
         Page::General => {
             l.ui().read(topic::EDIT);
             l.section(tr("Basics"));
@@ -1343,7 +1380,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), || Act::Quit);
         }
     }
-    if p != Page::About {
+    if !matches!(p, Page::Everyday | Page::About) {
         l.section("");
         l.button(tr("Reset this page"), "", tr("Reset this page"), move || Act::ResetSettingsPage(p));
     }
@@ -1428,7 +1465,7 @@ mod tests {
             let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
             let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dispatcher queue");
             let gfx = sheen_compose::Gfx::new().expect("gfx");
-            let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+            let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None, text: 1.0, contrast: None };
             let mut st = State::new(Default::default(), look);
             st.cfg.workspaces.push(WorkspaceSessionCfg { name: "Focus".into(), ..Default::default() });
             st.snippets.items.push(sheen_core::snippets::Snippet { trigger: ";sig".into(), title: "Sig".into(), body: "Best".into(), enabled: true });
@@ -1535,7 +1572,7 @@ mod tests {
             let gfx = sheen_compose::Gfx::new().expect("gfx");
 
             let check_layout = |panel_w: f32| {
-                let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: false, h24: true, polish: false, accent: None };
+                let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: false, h24: true, polish: false, accent: None, text: 1.0, contrast: None };
                 let mut st = State::new(Default::default(), look);
                 st.cfg.bar.all_screens = true;
                 st.cfg.bar.order.push(Island::Disk);
@@ -1643,7 +1680,7 @@ mod tests {
 
             for polish in [false, true] {
                 let _lang = PolishGuard::set(polish);
-                let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish, accent: None };
+                let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish, accent: None, text: 1.0, contrast: None };
                 let st = State::new(Default::default(), look);
                 let widths: &[f32] = if polish { &[W, 720.0] } else { &[W, 720.0, 620.0] };
 

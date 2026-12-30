@@ -1,6 +1,7 @@
 //! Measuring: processes, processor, memory, disks, network, graphics; what starts with Windows; services.
 use sheen_apps::raw::{self, Raw};
 use sheen_apps::tasks::{DiskNow, NetNow, Now, Priority, Proc, Service, ServiceMode, Start};
+use sheen_core::i18n::tr;
 use sheen_core::rules::{RuleStore, PRIORITY_ABOVE, PRIORITY_BELOW, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_REALTIME};
 use sheen_platform::stats;
 use sheen_platform::util::{self, reg_bytes, reg_keys, reg_text, reg_u32};
@@ -622,7 +623,7 @@ pub fn dump(pid: u32) -> std::result::Result<String, String> {
         Ok(()) => Ok(out_path.to_string_lossy().into_owned()),
         Err(e) => {
             let _ = std::fs::remove_file(&out_path);
-            Err(if e.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) { "Creating this dump needs administrator rights".into() } else { e.message() })
+            Err(if e.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) { tr("Creating this dump needs administrator rights").into() } else { e.message() })
         }
     }
 }
@@ -720,10 +721,10 @@ pub fn is_vital(pid: u32) -> bool {
 
 pub fn suspend(pid: u32, on: bool) -> std::result::Result<(), String> {
     if on && is_vital(pid) {
-        return Err("Cannot suspend a vital system process".into());
+        return Err(tr("Cannot suspend a vital system process").into());
     }
     if !sheen_platform::locker::suspend_process(pid, on) {
-        return Err("Suspending this needs administrator rights".into());
+        return Err(tr("Suspending this needs administrator rights").into());
     }
     if let Some(created) = processes().into_iter().find(|r| r.pid == pid).map(|r| r.created) {
         let mut g = SUSPENDED.lock().unwrap_or_else(|e| e.into_inner());
@@ -835,7 +836,7 @@ pub fn starts() -> Vec<Start> {
                 continue;
             }
             let name = p.split('_').next().unwrap_or(&p).rsplit('.').next().unwrap_or(&p).to_string();
-            out.push(Start { name, command: "Store app".into(), exe: String::new(), key: format!("app|{p}|{t}"), on: matches!(state, 2 | 4), admin: matches!(state, 3 | 4) });
+            out.push(Start { name, command: tr("Store app").into(), exe: String::new(), key: format!("app|{p}|{t}"), on: matches!(state, 2 | 4), admin: matches!(state, 3 | 4) });
         }
     }
     out.sort_by_key(|s| s.name.to_lowercase());
@@ -905,10 +906,10 @@ fn mode(m: SC_HANDLE, name: PWSTR) -> String {
             return String::new();
         }
         match start_type {
-            SERVICE_AUTO_START if is_delayed => "Automatic (Delayed)",
-            SERVICE_AUTO_START => "Automatic",
-            SERVICE_DEMAND_START => "Manual",
-            SERVICE_DISABLED => "Disabled",
+            SERVICE_AUTO_START if is_delayed => tr("Automatic (Delayed)"),
+            SERVICE_AUTO_START => tr("Automatic"),
+            SERVICE_DEMAND_START => tr("Manual"),
+            SERVICE_DISABLED => tr("Disabled"),
             _ => "",
         }
         .into()

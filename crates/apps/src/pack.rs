@@ -1,4 +1,5 @@
 //! ZIP files, made and taken apart here: the one tool Windows brings along stumbles over names it has no letters for.
+use sheen_core::i18n::tr;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
@@ -175,7 +176,7 @@ pub fn list_dir(archive: &Path, inner: &str) -> Result<Vec<ZipItem>, String> {
     let from_w = win_path(archive);
     let mut z = ZipArchive::new(BufReader::new(File::open(&from_w).map_err(text)?)).map_err(text)?;
     if z.len() > MAX_ENTRIES {
-        return Err("Archive has too many items".into());
+        return Err(tr("Archive has too many items").into());
     }
     let prefix = norm_inner(inner);
     let prefix_slash = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
@@ -230,7 +231,7 @@ pub fn search(archive: &Path, inner: &str, query: &str) -> Result<Vec<ZipItem>, 
     let from_w = win_path(archive);
     let mut z = ZipArchive::new(BufReader::new(File::open(&from_w).map_err(text)?)).map_err(text)?;
     if z.len() > MAX_ENTRIES {
-        return Err("Archive has too many items".into());
+        return Err(tr("Archive has too many items").into());
     }
     let prefix = norm_inner(inner);
     let prefix_slash = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
@@ -282,10 +283,10 @@ pub fn read_preview(archive: &Path, inner: &str, max_bytes: usize) -> Result<Vec
     let target = norm_inner(inner);
     let from_w = win_path(archive);
     let mut z = ZipArchive::new(BufReader::new(File::open(&from_w).map_err(text)?)).map_err(text)?;
-    let idx = find_entry_index(&mut z, &target)?.ok_or_else(|| "Item not found in archive".to_string())?;
+    let idx = find_entry_index(&mut z, &target)?.ok_or_else(|| tr("Item not found in archive").to_string())?;
     let entry = z.by_index(idx).map_err(text)?;
     if entry.is_dir() || entry.is_symlink() {
-        return Err("Cannot preview this entry".into());
+        return Err(tr("Cannot preview this entry").into());
     }
     let mut buf = Vec::new();
     entry.take(max_bytes as u64).read_to_end(&mut buf).map_err(text)?;
@@ -314,16 +315,16 @@ pub fn extract_one(archive: &Path, inner: &str, into_dir: &Path) -> Result<PathB
     let target = norm_inner(inner);
     let from_w = win_path(archive);
     let mut z = ZipArchive::new(BufReader::new(File::open(&from_w).map_err(text)?)).map_err(text)?;
-    let idx = find_entry_index(&mut z, &target)?.ok_or_else(|| "Item not found in archive".to_string())?;
+    let idx = find_entry_index(&mut z, &target)?.ok_or_else(|| tr("Item not found in archive").to_string())?;
     let mut entry = z.by_index(idx).map_err(text)?;
     let Some(rel) = entry.enclosed_name() else {
-        return Err("Archive contains an unsafe path".into());
+        return Err(tr("Archive contains an unsafe path").into());
     };
     if entry.is_dir() || entry.is_symlink() {
-        return Err("Cannot open this entry".into());
+        return Err(tr("Cannot open this entry").into());
     }
     if entry.size() > MAX_BYTES {
-        return Err("Archive is too large".into());
+        return Err(tr("Archive is too large").into());
     }
     let into_w = win_path(into_dir);
     std::fs::create_dir_all(&into_w).map_err(text)?;
@@ -335,14 +336,14 @@ pub fn extract_one(archive: &Path, inner: &str, into_dir: &Path) -> Result<PathB
         std::fs::create_dir_all(&parent_w).map_err(text)?;
         let canon = std::fs::canonicalize(&parent_w).map_err(text)?;
         if !canon.starts_with(&root) {
-            return Err("Archive contains an unsafe path".into());
+            return Err(tr("Archive contains an unsafe path").into());
         }
     }
     let mut out = BufWriter::new(File::create(&out_w).map_err(text)?);
     let copied = std::io::copy(&mut (&mut entry).take(MAX_BYTES + 1), &mut out).map_err(text)?;
     if copied > MAX_BYTES {
         let _ = std::fs::remove_file(&out_w);
-        return Err("Archive is too large".into());
+        return Err(tr("Archive is too large").into());
     }
     Ok(out_path)
 }
@@ -358,7 +359,7 @@ pub fn extract_selected_with(archive: &Path, selected: &[String], into: &Path, m
     let into_w = win_path(into);
     let mut z = ZipArchive::new(BufReader::new(File::open(&from_w).map_err(text)?)).map_err(text)?;
     if z.len() > MAX_ENTRIES {
-        return Err("Archive has too many items".into());
+        return Err(tr("Archive has too many items").into());
     }
     std::fs::create_dir_all(&into_w).map_err(text)?;
     let root = std::fs::canonicalize(&into_w).map_err(text)?;
@@ -366,10 +367,10 @@ pub fn extract_selected_with(archive: &Path, selected: &[String], into: &Path, m
     for i in 0..z.len() {
         let entry = z.by_index(i).map_err(text)?;
         if entry.is_symlink() {
-            return Err("Archive contains an unsafe link".into());
+            return Err(tr("Archive contains an unsafe link").into());
         }
         let Some(rel_path) = entry.enclosed_name() else {
-            return Err("Archive contains an unsafe path".into());
+            return Err(tr("Archive contains an unsafe path").into());
         };
         let Some(rel) = entry_rel_norm(&rel_path.to_string_lossy()) else { continue };
         for t in &targets {
@@ -400,25 +401,25 @@ pub fn extract_selected_with(archive: &Path, selected: &[String], into: &Path, m
             std::fs::create_dir_all(&out_w).map_err(text)?;
             let canon = std::fs::canonicalize(&out_w).map_err(text)?;
             if !canon.starts_with(&root) {
-                return Err("Archive contains an unsafe path".into());
+                return Err(tr("Archive contains an unsafe path").into());
             }
         } else {
             let left = MAX_BYTES.saturating_sub(total_bytes);
             if entry.size() > left {
-                return Err("Archive is too large".into());
+                return Err(tr("Archive is too large").into());
             }
             if let Some(parent) = out_path.parent() {
                 let parent_w = win_path(parent);
                 std::fs::create_dir_all(&parent_w).map_err(text)?;
                 let canon = std::fs::canonicalize(&parent_w).map_err(text)?;
                 if !canon.starts_with(&root) {
-                    return Err("Archive contains an unsafe path".into());
+                    return Err(tr("Archive contains an unsafe path").into());
                 }
             }
             let mut out = BufWriter::new(File::create(&out_w).map_err(text)?);
             let copied = std::io::copy(&mut (&mut entry).take(left + 1), &mut out).map_err(text)?;
             if copied > left {
-                return Err("Archive is too large".into());
+                return Err(tr("Archive is too large").into());
             }
             total_bytes += copied;
         }
@@ -438,7 +439,7 @@ fn rewrite_archive(archive: &Path, build: impl FnOnce(&mut ZipArchive<BufReader<
     let res = (|| {
         let mut src = ZipArchive::new(BufReader::new(File::open(&arch_w).map_err(text)?)).map_err(text)?;
         if src.len() > MAX_ENTRIES {
-            return Err("Archive has too many items".into());
+            return Err(tr("Archive has too many items").into());
         }
         let out_file = File::create_new(&tmp_w).map_err(text)?;
         let mut dst = ZipWriter::new(BufWriter::with_capacity(1 << 20, out_file));
@@ -468,7 +469,7 @@ pub fn add_entries_with(archive: &Path, inner_dir: &str, sources: &[PathBuf], mu
         if same_path(p, &arch_w, arch_canon.as_deref()) {
             continue;
         }
-        let name = p.file_name().ok_or("This cannot be compressed")?.to_string_lossy().into_owned();
+        let name = p.file_name().ok_or(tr("This cannot be compressed"))?.to_string_lossy().into_owned();
         let dest = inner_join(&prefix, &name);
         replace_prefixes.push(dest.to_lowercase());
         added_top.push(dest);
@@ -498,7 +499,7 @@ pub fn add_entries_with(archive: &Path, inner_dir: &str, sources: &[PathBuf], mu
             if same_path(p, &arch_w, arch_canon.as_deref()) {
                 continue;
             }
-            let name = p.file_name().ok_or("This cannot be compressed")?.to_string_lossy().into_owned();
+            let name = p.file_name().ok_or(tr("This cannot be compressed"))?.to_string_lossy().into_owned();
             progress(idx as u64, total, &name);
             let dest = inner_join(&prefix, &name);
             add(dst, p, &dest, &arch_w, arch_canon.as_deref(), &cancel)?;
@@ -542,7 +543,7 @@ pub fn delete_entries_with(archive: &Path, targets: &[String], mut progress: imp
 pub fn rename_entry_with(archive: &Path, old_inner: &str, new_name: &str) -> Result<String, String> {
     let old = norm_inner(old_inner);
     if old.is_empty() {
-        return Err("Nothing to rename".into());
+        return Err(tr("Nothing to rename").into());
     }
     if let Some(e) = crate::text::bad_name(new_name) {
         return Err(e.into());
@@ -564,7 +565,7 @@ pub fn rename_entry_with(archive: &Path, old_inner: &str, new_name: &str) -> Res
             let rl = rel.to_lowercase();
             let is_self = rl == old_low || rl.starts_with(&old_slash_low);
             if !is_self && (rl == new_low || rl.starts_with(&new_slash_low)) {
-                return Err("An item with that name already exists".into());
+                return Err(tr("An item with that name already exists").into());
             }
         }
         for i in 0..src.len() {
@@ -664,7 +665,7 @@ pub fn pack_with(what: &[PathBuf], to: &Path, mut progress: impl FnMut(u64, u64,
             if cancel() {
                 return Err("Cancelled".into());
             }
-            let name = p.file_name().ok_or("This cannot be compressed")?.to_string_lossy().into_owned();
+            let name = p.file_name().ok_or(tr("This cannot be compressed"))?.to_string_lossy().into_owned();
             progress(done, total, &name);
             add(&mut z, p, &name, &to_w, to_canon.as_deref(), &cancel)?;
             done += 1;
@@ -730,7 +731,7 @@ fn unpack_limited(from: &Path, into: &Path, max_entries: usize, max_bytes: u64, 
     let into_w = win_path(into);
     let mut archive = ZipArchive::new(BufReader::new(File::open(&from_w).map_err(text)?)).map_err(text)?;
     if archive.len() > max_entries {
-        return Err("Archive has too many items".into());
+        return Err(tr("Archive has too many items").into());
     }
     std::fs::create_dir_all(&into_w).map_err(text)?;
     let root = std::fs::canonicalize(&into_w).map_err(text)?;
@@ -742,10 +743,10 @@ fn unpack_limited(from: &Path, into: &Path, max_entries: usize, max_bytes: u64, 
         }
         let mut entry = archive.by_index(i).map_err(text)?;
         let Some(rel) = entry.enclosed_name() else {
-            return Err("Archive contains an unsafe path".into());
+            return Err(tr("Archive contains an unsafe path").into());
         };
         if entry.is_symlink() {
-            return Err("Archive contains an unsafe link".into());
+            return Err(tr("Archive contains an unsafe link").into());
         }
         let rel_str = rel.to_string_lossy().into_owned();
         progress(i as u64, count, &rel_str);
@@ -754,25 +755,25 @@ fn unpack_limited(from: &Path, into: &Path, max_entries: usize, max_bytes: u64, 
             std::fs::create_dir_all(&out_path).map_err(text)?;
             let canon = std::fs::canonicalize(&out_path).map_err(text)?;
             if !canon.starts_with(&root) {
-                return Err("Archive contains an unsafe path".into());
+                return Err(tr("Archive contains an unsafe path").into());
             }
         } else {
             let left = max_bytes.saturating_sub(total);
             if entry.size() > left {
-                return Err("Archive is too large".into());
+                return Err(tr("Archive is too large").into());
             }
             if let Some(parent) = out_path.parent() {
                 let parent_w = win_path(parent);
                 std::fs::create_dir_all(&parent_w).map_err(text)?;
                 let canon = std::fs::canonicalize(&parent_w).map_err(text)?;
                 if !canon.starts_with(&root) {
-                    return Err("Archive contains an unsafe path".into());
+                    return Err(tr("Archive contains an unsafe path").into());
                 }
             }
             let mut out = BufWriter::new(File::create(&out_path).map_err(text)?);
             let copied = std::io::copy(&mut (&mut entry).take(left + 1), &mut out).map_err(text)?;
             if copied > left {
-                return Err("Archive is too large".into());
+                return Err(tr("Archive is too large").into());
             }
             total += copied;
         }
@@ -1085,7 +1086,7 @@ fn run_tar_lines(archive: &Path, args: &[&str]) -> Result<(bool, Vec<String>, St
         let _ = child.kill();
         let _ = child.wait();
         let _ = stderr_thread.join();
-        return Err("Archive has too many items".into());
+        return Err(tr("Archive has too many items").into());
     }
     let status = child.wait().map_err(text)?;
     let stderr = stderr_thread.join().unwrap_or_default();
@@ -1109,7 +1110,7 @@ fn list_tar_entries(archive: &Path) -> Result<(Vec<TarEntry>, bool), String> {
     // Fallback to plain `tar -tf -` if verbose formatting was unrecognized.
     let (ok, lines, stderr) = run_tar_lines(archive, &["-tf", "-"])?;
     if !ok {
-        return Err(if stderr.is_empty() { "Failed to read archive".into() } else { stderr });
+        return Err(if stderr.is_empty() { tr("Failed to read archive").into() } else { stderr });
     }
     Ok((lines.into_iter().map(|raw_name| TarEntry { dir: raw_name.ends_with('/'), raw_name, symlink: false, size: 0, modified: 0 }).collect(), false))
 }
@@ -1195,7 +1196,7 @@ fn verify_stage_has_no_symlinks(stage: &Path) -> Result<(), String> {
             let p = entry.path();
             let meta = std::fs::symlink_metadata(win_path(&p)).map_err(text)?;
             if meta.file_type().is_symlink() {
-                return Err("Archive contains an unsafe link".into());
+                return Err(tr("Archive contains an unsafe link").into());
             }
             if meta.is_dir() {
                 stack.push(p);
@@ -1229,7 +1230,7 @@ pub fn extract_foreign_selected(archive: &Path, entries: &[String], into: &Path)
                     None => raw_falls_under_target(&entry.raw_name, t),
                 };
                 if under_target {
-                    return Err(if entry.symlink { "Archive contains an unsafe link" } else { "Archive contains an unsafe path" }.into());
+                    return Err(if entry.symlink { tr("Archive contains an unsafe link") } else { tr("Archive contains an unsafe path") }.into());
                 }
             }
             continue;
@@ -1240,7 +1241,7 @@ pub fn extract_foreign_selected(archive: &Path, entries: &[String], into: &Path)
             if hit {
                 total_bytes = total_bytes.saturating_add(entry.size);
                 if total_bytes > MAX_BYTES {
-                    return Err("Archive is too large".into());
+                    return Err(tr("Archive is too large").into());
                 }
                 let strip = inner_parent(t).unwrap_or_default();
                 let sub = if strip.is_empty() { rel.clone() } else { rel.strip_prefix(&format!("{strip}/")).unwrap_or(&rel).to_string() };
@@ -1251,7 +1252,7 @@ pub fn extract_foreign_selected(archive: &Path, entries: &[String], into: &Path)
         }
     }
     if matched.is_empty() {
-        return Err("Item not found in archive".into());
+        return Err(tr("Item not found in archive").into());
     }
 
     // `bsdtar -T` treats `*`, `?`, `[` as glob wildcards; refuse extraction if any selected file
@@ -1259,7 +1260,7 @@ pub fn extract_foreign_selected(archive: &Path, entries: &[String], into: &Path)
     let file_entries: Vec<&(String, String, String, String, bool)> = matched.iter().filter(|m| !m.4).collect();
     let has_glob_file = file_entries.iter().any(|(raw, _, _, _, _)| raw.contains(['*', '?', '[']));
     if has_glob_file && (archive_has_unsafe || !verbose_ok) {
-        return Err("Archive contains an unsafe path".into());
+        return Err(tr("Archive contains an unsafe path").into());
     }
 
     let into_w = win_path(into);
@@ -1280,7 +1281,7 @@ pub fn extract_foreign_selected(archive: &Path, entries: &[String], into: &Path)
         let mut list_bytes = Vec::new();
         for (raw_name, _, _, _, _) in &file_entries {
             if raw_name.contains('\0') {
-                return Err("Archive contains an unsafe path".into());
+                return Err(tr("Archive contains an unsafe path").into());
             }
             list_bytes.extend_from_slice(raw_name.as_bytes());
             list_bytes.push(0);
@@ -1294,7 +1295,7 @@ pub fn extract_foreign_selected(archive: &Path, entries: &[String], into: &Path)
             tar_command().args(["-xf", "-", "-C"]).arg(&stage).args(["--null", "-T"]).arg(&list_path).stdin(Stdio::from(file)).stdout(Stdio::piped()).stderr(Stdio::piped()).output().map_err(text)?;
         if !out.status.success() {
             let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if msg.is_empty() { "Failed to extract archive".into() } else { msg });
+            return Err(if msg.is_empty() { tr("Failed to extract archive").into() } else { msg });
         }
         verify_stage_has_no_symlinks(&stage)?;
     }
@@ -1311,41 +1312,41 @@ pub fn extract_foreign_selected(archive: &Path, entries: &[String], into: &Path)
             std::fs::create_dir_all(&dst_w).map_err(text)?;
             let canon = std::fs::canonicalize(&dst_w).map_err(text)?;
             if !canon.starts_with(&root) {
-                return Err("Archive contains an unsafe path".into());
+                return Err(tr("Archive contains an unsafe path").into());
             }
         } else {
             let src_path = stage.join(rel);
             let src_w = win_path(&src_path);
             let Ok(meta) = std::fs::symlink_metadata(&src_w) else { continue };
             if meta.file_type().is_symlink() {
-                return Err("Archive contains an unsafe link".into());
+                return Err(tr("Archive contains an unsafe link").into());
             }
             let src_canon = std::fs::canonicalize(&src_w).map_err(text)?;
             if !src_canon.starts_with(&stage_canon) {
-                return Err("Archive contains an unsafe path".into());
+                return Err(tr("Archive contains an unsafe path").into());
             }
             if meta.is_dir() {
                 std::fs::create_dir_all(&dst_w).map_err(text)?;
                 let canon = std::fs::canonicalize(&dst_w).map_err(text)?;
                 if !canon.starts_with(&root) {
-                    return Err("Archive contains an unsafe path".into());
+                    return Err(tr("Archive contains an unsafe path").into());
                 }
             } else {
                 copied_bytes = copied_bytes.saturating_add(meta.len());
                 if copied_bytes > MAX_BYTES {
-                    return Err("Archive is too large".into());
+                    return Err(tr("Archive is too large").into());
                 }
                 if let Some(parent) = dst_path.parent() {
                     let parent_w = win_path(parent);
                     std::fs::create_dir_all(&parent_w).map_err(text)?;
                     let canon = std::fs::canonicalize(&parent_w).map_err(text)?;
                     if !canon.starts_with(&root) {
-                        return Err("Archive contains an unsafe path".into());
+                        return Err(tr("Archive contains an unsafe path").into());
                     }
                 }
                 if let Ok(dst_meta) = std::fs::symlink_metadata(&dst_w) {
                     if dst_meta.file_type().is_symlink() {
-                        return Err("Destination path is an unsafe link".into());
+                        return Err(tr("Destination path is an unsafe link").into());
                     }
                     if dst_meta.is_file() {
                         let _ = std::fs::remove_file(&dst_w);

@@ -7,7 +7,7 @@ use sheen_apps::{Canvas, Color, Palette, Rect};
 use sheen_compose::gfx::{Gfx, Layer};
 use sheen_compose::glass::{fade, quiet, ui_color};
 use sheen_compose::painter::Bitmap;
-use sheen_core::config::{Config, Glass, Theme};
+use sheen_core::config::{Config, Glass, Lang, Theme};
 use sheen_platform::image::Pixels;
 use sheen_platform::util::{self, hwnd, id};
 use std::cell::{Cell, RefCell};
@@ -235,6 +235,8 @@ thread_local! {
     static CLOSING: Cell<bool> = const { Cell::new(false) };
     static LAST_PRESENT: Cell<Option<Instant>> = const { Cell::new(None) };
     static LAST_DRAG: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// How large text shall be, from the settings of Windows.
+    static TEXT: Cell<f32> = const { Cell::new(1.0) };
     static LEAST: Cell<(f32, f32)> = const { Cell::new((400.0, 300.0)) };
     /// The menu of Windows that is open just now and wants to hear about its own drawing.
     pub static MENU: RefCell<Option<windows::Win32::UI::Shell::IContextMenu2>> = const { RefCell::new(None) };
@@ -252,6 +254,19 @@ pub fn wake(h: isize) {
     unsafe {
         let _ = PostMessageW(Some(hwnd(h)), WAKE, WPARAM(0), LPARAM(0));
     }
+}
+/// What somebody who does not see the window wants of a thing in it.
+pub fn poked(h: isize, id: u64, a: crate::uia::Ask) {
+    use crate::uia::Ask;
+    use sheen_apps::ui::Poke;
+    let poke = match a {
+        Ask::Press => Poke::Press,
+        Ask::Focus => Poke::Focus,
+        Ask::Value(v) => Poke::Value(v),
+        Ask::Text(s) => Poke::Text(s),
+    };
+    input(|i| i.poke = Some((id, poke)));
+    wake(h);
 }
 /// Close a window of ours from any thread.
 pub fn shut(h: isize) {
@@ -271,8 +286,10 @@ fn seconds(h: &Host) -> f64 {
     h.start.elapsed().as_secs_f64()
 }
 
-fn read_look(cfg: &Config, accent: Color) -> Palette {
-    let sys = util::system_look();
+fn read_look(cfg: &Config, accent: Color, sys: &util::SystemLook) -> Palette {
+    if let Some(c) = sys.contrast {
+        return Palette::of_contrast(c.map(sheen_core::color::rgb));
+    }
     let dark = match cfg.look.theme {
         Theme::Dark => true,
         Theme::Light => false,
@@ -308,8 +325,8 @@ impl Host {
         }
         let accent = std::fs::read_to_string(crate::app::file(ACCENT)).ok().and_then(|s| Color::parse(&s)).unwrap_or(sheen_core::color::rgb(0x7aa2f7));
         let (tell, news) = channel();
-        let scale = unsafe { GetDpiForWindow(hwnd(win)) } as f32 / 96.0;
-        let scale = if scale > 0.0 { scale } else { 1.0 };
+        TEXT.set(util::system_look().text);
+        let scale = scale_of(unsafe { GetDpiForWindow(hwnd(win)) });
         HITS.with_borrow_mut(|x| x.scale = scale);
         let mut h = Host {
             app,
@@ -326,7 +343,7 @@ impl Host {
             haze: vec![],
             news,
             tell,
-            pal: read_look(&cfg, accent),
+            pal: read_look(&cfg, accent, &util::system_look()),
             accent,
             cfg,
             cfg_at: cfg_time(),
@@ -348,11 +365,21 @@ impl Host {
     /// Does Windows blur what is behind the window? It would do so again with every frame of the screen, over as much of it as the
     /// window covers. So that is only for those who ask for it, and the others get a picture that is blurred once.
     fn live(&self) -> bool {
-        self.cfg.look.live_windows && util::system_look().transparency && util::win11() && matches!(self.cfg.look.glass, Glass::Live | Glass::Mixed)
+        !self.solid() && self.cfg.look.live_windows && util::system_look().transparency && util::win11() && matches!(self.cfg.look.glass, Glass::Live | Glass::Mixed)
+    }
+    fn solid(&self) -> bool {
+        self.pal.contrast || self.cfg.look.glass == Glass::Solid
     }
     fn restyle(&mut self) -> Result<()> {
-        self.pal = read_look(&self.cfg, self.accent);
-        self.still = !util::system_look().animations;
+        let sys = util::system_look();
+        sheen_core::i18n::set_polish(match self.cfg.general.language {
+            Lang::Auto => sys.polish,
+            Lang::En => false,
+            Lang::Pl => true,
+        });
+        self.pal = read_look(&self.cfg, self.accent, &sys);
+        self.still = !sys.animations;
+        TEXT.set(sys.text);
         let c = self.gfx.compositor.clone();
         self.base.SetBrush(&c.CreateColorBrushWithColor(ui_color(self.pal.solid.alpha(1.0)))?)?;
         let tint = c.CreateLinearGradientBrush()?;
@@ -363,7 +390,7 @@ impl Host {
         }
         self.tint.SetBrush(&tint)?;
         self.behind.Children()?.RemoveAll()?;
-        if self.cfg.look.glass == Glass::Solid {
+        if self.solid() {
             self.haze.clear();
         } else if self.live() {
             self.haze.clear();
@@ -389,7 +416,7 @@ impl Host {
     }
     /// The colour of the wallpaper and, unless what is behind the window shows through, a picture of it.
     fn ask_walls(&self) {
-        let pictures = !self.live() && self.cfg.look.glass != Glass::Solid;
+        let pictures = !self.live() && !self.solid();
         let (tell, win) = (self.tell.clone(), self.win);
         util::thread("wallpaper", move || {
             use sheen_platform::wallpaper::{current, pixels};
@@ -448,7 +475,7 @@ impl Host {
         let mut r = RECT::default();
         unsafe {
             GetClientRect(hwnd(self.win), &mut r)?;
-            self.scale = GetDpiForWindow(hwnd(self.win)).max(48) as f32 / 96.0;
+            self.scale = scale_of(GetDpiForWindow(hwnd(self.win)));
         }
         HITS.with_borrow_mut(|h| h.scale = self.scale);
         let size = (r.right.max(1) as u32, r.bottom.max(1) as u32);
@@ -474,7 +501,7 @@ impl Host {
             self.cfg = Config::load(&crate::app::file("config.toml"));
             self.gfx.shared.set_family(&self.cfg.look.font);
             let _ = self.restyle();
-            if self.haze.is_empty() && !self.live() && self.cfg.look.glass != Glass::Solid {
+            if self.haze.is_empty() && !self.live() && !self.solid() {
                 self.ask_walls();
             }
         }
@@ -496,6 +523,7 @@ impl Host {
         let i = INPUT.with_borrow_mut(|i| {
             (i.now, i.dt, i.still) = (now, dt, self.still);
             i.film = self.reel.as_ref().map(Reel::tell);
+            i.heard = crate::uia::heard(self.win);
             unsafe {
                 i.maximized = IsZoomed(win).as_bool();
                 (i.ctrl, i.shift, i.alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));
@@ -539,6 +567,17 @@ impl Host {
             }
         }
         (self.moving, self.at) = (out.moving, out.at);
+        if i.heard {
+            let (mut w, mut c) = (RECT::default(), POINT::default());
+            unsafe {
+                let _ = GetWindowRect(win, &mut w);
+                let _ = ClientToScreen(win, &mut c);
+            }
+            crate::uia::publish_app(self.win, &self.app.title(), &out.said, scale, ((c.x - w.left) as f32, (c.y - w.top) as f32));
+            if let Some(s) = &out.aloud {
+                crate::uia::announce_app(self.win, s);
+            }
+        }
         if self.reel.is_some() || out.film.is_some() {
             self.reel = Reel::follow(self.reel.take(), out.film, self.win, &self.gfx, &self.root, self.scale);
         }
@@ -695,6 +734,10 @@ pub fn dragged(screen: Option<(i32, i32)>) -> Option<String> {
     to
 }
 
+/// Pixels for one unit: as large as the screen wants it, times as large as the text shall be.
+fn scale_of(dpi: u32) -> f32 {
+    (if dpi == 0 { 96 } else { dpi.max(48) }) as f32 / 96.0 * TEXT.get()
+}
 fn frame_width(h: HWND) -> i32 {
     unsafe {
         let dpi = GetDpiForWindow(h);
@@ -800,7 +843,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_GETMINMAXINFO => {
                 let r = default();
                 let i = &mut *(l.0 as *mut MINMAXINFO);
-                let k = GetDpiForWindow(h).max(96) as f32 / 96.0;
+                let k = scale_of(GetDpiForWindow(h).max(96));
                 let (a, b) = LEAST.get();
                 i.ptMinTrackSize = POINT { x: (a * k) as i32, y: (b * k) as i32 };
                 return r;
@@ -852,7 +895,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_DPICHANGED => {
                 let dpi = (w.0 & 0xffff) as u32;
                 if dpi > 0 {
-                    let s = dpi.max(48) as f32 / 96.0;
+                    let s = scale_of(dpi);
                     HITS.with_borrow_mut(|h| h.scale = s);
                     with(|x| x.scale = s);
                 }
@@ -862,9 +905,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_DISPLAYCHANGE => {
                 with(|x| x.ask_walls());
             }
+            WM_GETOBJECT => {
+                if let Some(r) = crate::uia::answer_app(h, w, l) {
+                    return r;
+                }
+                return default();
+            }
             WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
                 with(|x| {
                     let _ = x.restyle();
+                    let _ = x.resize();
                     x.ask_walls();
                 });
                 return default();
@@ -1105,6 +1155,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_DESTROY => {
                 CLOSING.set(true);
+                crate::uia::forget_app(id(h));
                 let _ = KillTimer(Some(h), TIMER);
                 let _ = KillTimer(Some(h), DRAG_TIMER);
                 PostQuitMessage(0);
@@ -1138,7 +1189,9 @@ fn place_for(k: &Kind) -> (i32, i32, i32, i32, bool) {
         let n = |i: usize| v.get(i)?.as_i64().map(|n| n as i32);
         Some((n(0)?, n(1)?, n(2)? - n(0)?, n(3)? - n(1)?, v.get(4)?.as_bool()?))
     });
-    let all = util::monitors();
+    let mut all = util::monitors();
+    let text = util::system_look().text;
+    all.iter_mut().for_each(|m| m.scale *= text);
     let mut at = RECT::default();
     let over = k.over.filter(|o| unsafe { !IsIconic(hwnd(*o)).as_bool() && GetWindowRect(hwnd(*o), &mut at).is_ok() });
     let (cx, cy) = if over.is_some() { ((at.left + at.right) / 2, (at.top + at.bottom) / 2) } else { util::cursor() };
@@ -1220,7 +1273,8 @@ pub fn run(kind: Kind, app: impl FnOnce(isize) -> Box<dyn App>) -> Result<()> {
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };
-        if RegisterClassExW(&wc) == 0 {
+        // The check opens more than one after the other.
+        if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
             return Err(Error::from_thread());
         }
         CLOSING.set(false);

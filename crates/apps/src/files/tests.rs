@@ -2078,3 +2078,36 @@ fn a_preview_plays() {
     r.frame();
     assert!(r.out.film.is_none());
 }
+
+#[test]
+fn it_can_be_heard_and_used_without_seeing_it() {
+    let mut r = Rig::new();
+    r.frame();
+    assert!(r.out.said.is_empty(), "nothing is made for nobody");
+    r.i.heard = true;
+    r.frame();
+    let find = |r: &Rig, name: &str| r.out.said.iter().find(|s| s.name.starts_with(name)).cloned().unwrap_or_else(|| panic!("{name}: {:?}", r.out.said));
+    let row = find(&r, "b2.txt");
+    assert_eq!((row.part.clone(), row.of, row.focus), (Part::Item(false), Some((3, 4)), false));
+    assert!(row.name.contains("9 B"), "{}", row.name);
+    assert_eq!(find(&r, "Close").part, Part::Button);
+    assert!(r.out.said.iter().any(|s| matches!(s.part, Part::Field(_))));
+    let mut ids: Vec<u64> = r.out.said.iter().map(|s| s.id).collect();
+    let n = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), n, "every thing has a number of its own");
+    // Choose it, then open the folder above.
+    r.i.poke = Some((row.id, Poke::Focus));
+    r.frame();
+    r.frame();
+    assert_eq!(r.chosen(), ["b2.txt"]);
+    assert!(find(&r, "b2.txt").focus);
+    r.key(Key::Up);
+    r.frame();
+    assert!(find(&r, "a.png").focus, "the keyboard is followed");
+    let sub = find(&r, "sub");
+    r.i.poke = Some((sub.id, Poke::Press));
+    r.frame();
+    assert_eq!(r.f.t().place.path(), Some("E:\\a\\sub"));
+}

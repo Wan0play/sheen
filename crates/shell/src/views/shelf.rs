@@ -127,7 +127,7 @@ mod tests {
             let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
             let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dq");
             let gfx = sheen_compose::Gfx::new().expect("gfx");
-            let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+            let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None, text: 1.0, contrast: None };
             let ctx = Ctx { apps: 0, monitor: 1, w: 1280.0, h: 900.0 };
 
             let mut st = State::new(Default::default(), look);

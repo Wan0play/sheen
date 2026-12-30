@@ -115,6 +115,7 @@ const VIEWS: &[&str] = &[
     "welcome1",
     "welcome2",
     "about",
+    "settings-everyday",
     "settings-general",
     "settings-look",
     "settings-bar",
@@ -144,13 +145,18 @@ const VIEWS: &[&str] = &[
 /// All of them into a folder: dark, light, and the panels in Polish too, since its texts are longer.
 fn every(gfx: &Rc<Gfx>, dir: &std::path::Path, scale: f32) -> Result<()> {
     let _ = std::fs::create_dir_all(dir);
-    for (kind, dark, polish) in [("dark", true, false), ("light", false, false), ("pl", true, true)] {
+    for (kind, dark, polish) in [("dark", true, false), ("light", false, false), ("pl", true, true), ("contrast", true, false)] {
         sheen_core::i18n::set_polish(polish);
-        for name in VIEWS {
+        let views = if kind == "contrast" { &["bar", "home", "quick", "settings-everyday", "menu-recent", "files", "tasks"][..] } else { VIEWS };
+        for name in views {
             let at = dir.join(format!("{name}.{kind}.png"));
             let mut st = demo(dark, None, None);
+            if kind == "contrast" {
+                // "Aquatic", as it comes with Windows 11.
+                st.pal = Palette::of_contrast([0x202020, 0xffffff, 0x8ee3f0, 0x263b50].map(rgb));
+            }
             if crate::apps::demo::known(name) {
-                if let (false, Some(p)) = (polish, crate::apps::demo::picture(gfx, &st.pal, name, st.now, scale)?) {
+                if let Some(p) = crate::apps::demo::picture(gfx, &st.pal, name, st.now, scale)? {
                     os::image::save_png(&at, &p)?;
                 }
             } else if let Some(list) = pick(&mut st, name) {
@@ -610,7 +616,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), lat: 50.0, lon: 20.0 });
     cfg.feeds.github = "ada".into();
     cfg.bar.hidden_apps = vec!["Hidden".into()];
-    let mut st = State::new(cfg, os::util::SystemLook { dark, transparency: true, animations: true, h24: true, polish: false, accent: None });
+    let mut st = State::new(cfg, os::util::SystemLook { dark, transparency: true, animations: true, h24: true, polish: false, accent: None, text: 1.0, contrast: None });
     let day = Date::new(2026, 5, 14);
     (st.now, st.day) = (day.at(16 * 60 + 29), day);
     st.user = "Ada Nowak".into();

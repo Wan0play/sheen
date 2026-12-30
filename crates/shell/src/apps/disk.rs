@@ -5,6 +5,8 @@ use sheen_apps::raw::{self, Binned};
 use sheen_apps::tags;
 use sheen_apps::text::{ext_of, join, name_of};
 use sheen_apps::ui::g;
+use sheen_core::i18n::tr;
+use sheen_core::trf;
 use sheen_platform::mft::MftIndex;
 use sheen_platform::util::{self, take};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -178,8 +180,8 @@ fn find_pattern(dir: &str) -> String {
 
 fn why_win32(err: WIN32_ERROR) -> String {
     match err {
-        ERROR_ACCESS_DENIED => "You need permission to open this folder".into(),
-        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => "It is not there any more".into(),
+        ERROR_ACCESS_DENIED => tr("You need permission to open this folder").into(),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => tr("It is not there any more").into(),
         _ => Error::from_hresult(HRESULT::from_win32(err.0)).message(),
     }
 }
@@ -244,7 +246,7 @@ fn archive_item_to_entry(archive: &str, item: pack::ZipItem, is_zip: bool) -> En
         if is_zip {
             "ZIP folder".into()
         } else {
-            "Archive folder".into()
+            tr("Archive folder").into()
         }
     } else {
         kind(&ext_of(&item.name), false)
@@ -270,7 +272,7 @@ pub fn extract_archive_entry(archive: &str, inner: &str) -> std::result::Result<
     if pack::is_zip_ext(&clean) {
         pack::extract_one(arch_path, inner, &zip_temp_dir(&clean)).map_err(|e| {
             if pack::is_encrypted_zip(arch_path) || is_encrypted_msg(&e) {
-                "Password-protected archive: encrypted entries cannot be opened yet.".into()
+                tr("Password-protected archive: encrypted entries cannot be opened yet.").into()
             } else {
                 e
             }
@@ -285,12 +287,12 @@ pub fn extract_archive_entry(archive: &str, inner: &str) -> std::result::Result<
         let target_dir = zip_temp_dir(&clean).join(format!("{h:016x}"));
         let made = pack::extract_foreign_selected(arch_path, &[norm], &target_dir).map_err(|e| {
             if is_encrypted_msg(&e) {
-                "Password-protected archive: encrypted entries cannot be opened yet.".into()
+                tr("Password-protected archive: encrypted entries cannot be opened yet.").into()
             } else {
                 e
             }
         })?;
-        made.into_iter().next().ok_or_else(|| "Item not found in archive".into())
+        made.into_iter().next().ok_or_else(|| tr("Item not found in archive").into())
     }
 }
 
@@ -311,7 +313,7 @@ pub fn list(p: &Place) -> std::result::Result<Vec<Entry>, String> {
                     Ok(v) => v,
                     Err(e) => {
                         if pack::is_encrypted_zip(arch_path) || is_encrypted_msg(&e) {
-                            return Err("Password-protected archive: encrypted entries cannot be opened yet.".into());
+                            return Err(tr("Password-protected archive: encrypted entries cannot be opened yet.").into());
                         }
                         return Err(e);
                     }
@@ -321,7 +323,7 @@ pub fn list(p: &Place) -> std::result::Result<Vec<Entry>, String> {
                     Ok(v) => v,
                     Err(e) => {
                         if is_encrypted_msg(&e) {
-                            return Err("Password-protected archive: encrypted entries cannot be opened yet.".into());
+                            return Err(tr("Password-protected archive: encrypted entries cannot be opened yet.").into());
                         }
                         return Err(e);
                     }
@@ -335,7 +337,7 @@ pub fn list(p: &Place) -> std::result::Result<Vec<Entry>, String> {
             let server = clean.strip_prefix("\\\\").is_some_and(|r| !r.trim_end_matches('\\').contains('\\'));
             if server {
                 return shell_list(&clean)
-                    .map(|v| v.into_iter().map(|(name, path, dir)| Entry { name, path, dir, kind: "Shared folder".into(), ..Default::default() }).collect())
+                    .map(|v| v.into_iter().map(|(name, path, dir)| Entry { name, path, dir, kind: tr("Shared folder").into(), ..Default::default() }).collect())
                     .map_err(|e| e.message());
             }
             let mut out = Vec::new();
@@ -516,12 +518,12 @@ fn known(id: &GUID) -> Option<String> {
 pub fn spots() -> Vec<Spot> {
     let s = |n: &str, id: &GUID, glyph: char| known(id).map(|path| Spot { name: n.into(), path, glyph });
     let mut v: Vec<Spot> = [
-        s("Desktop", &FOLDERID_Desktop, g::DESKTOP),
-        s("Downloads", &FOLDERID_Downloads, g::DOWNLOAD),
-        s("Documents", &FOLDERID_Documents, g::FILE),
-        s("Pictures", &FOLDERID_Pictures, g::PICTURES),
-        s("Music", &FOLDERID_Music, g::MUSIC),
-        s("Videos", &FOLDERID_Videos, g::VIDEO),
+        s(tr("Desktop"), &FOLDERID_Desktop, g::DESKTOP),
+        s(tr("Downloads"), &FOLDERID_Downloads, g::DOWNLOAD),
+        s(tr("Documents"), &FOLDERID_Documents, g::FILE),
+        s(tr("Pictures"), &FOLDERID_Pictures, g::PICTURES),
+        s(tr("Music"), &FOLDERID_Music, g::MUSIC),
+        s(tr("Videos"), &FOLDERID_Videos, g::VIDEO),
     ]
     .into_iter()
     .flatten()
@@ -543,9 +545,9 @@ pub fn drives() -> Vec<Drive> {
             let label = util::text(&b);
             let plain = match t {
                 DRIVE_REMOVABLE => "USB drive",
-                DRIVE_REMOTE => "Network drive",
-                DRIVE_CDROM => "Disc drive",
-                _ => "Local Disk",
+                DRIVE_REMOTE => tr("Network drive"),
+                DRIVE_CDROM => tr("Disc drive"),
+                _ => tr("Local Disk"),
             };
             Drive { name: format!("{} ({l}:)", if label.is_empty() { plain } else { &label }), path, free, total, removable: t == DRIVE_REMOVABLE, foreign: false }
         })
@@ -784,7 +786,7 @@ pub fn fetch(path: &str) -> std::result::Result<(), String> {
             Ok(0) => return Ok(()),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(format!("It could not be downloaded: {e}")),
+            Err(e) => return Err(trf!("It could not be downloaded: {}", e)),
         }
     }
 }

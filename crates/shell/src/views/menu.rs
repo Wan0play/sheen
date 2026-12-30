@@ -155,7 +155,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             }
             v.extend([
                 i(g::EDIT, tr("Customize Bar"), Act::Open(What::Customize)),
-                i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))),
+                i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Everyday))),
                 i(g::APPS, tr("What is on the bar"), Act::Open(What::Settings(Page::Bar))),
             ]);
             if !st.cfg.profiles.is_empty() {
@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn what_was_open_last_comes_first() {
-        let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None, text: 1.0, contrast: None };
         let mut st = State::new(Default::default(), look);
         let menu = Menu::App("Editor".into());
         let lines = items(&st, 1, &menu).len();
@@ -344,7 +344,7 @@ mod tests {
     }
     #[test]
     fn menus_expose_ocr_action_palette_and_runaway_entries() {
-        let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None, text: 1.0, contrast: None };
         let mut st = State::new(Default::default(), look);
         st.stash.push(StashKind::Image(r"C:\tmp\img.png".into()), 100, None);
         let img_id = st.stash.items[0].id;

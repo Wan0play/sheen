@@ -173,7 +173,7 @@ pub fn draw(ui: &mut Ui) {
     let mut head = a.cut_top(50.0);
     a.cut_top(12.0);
     let set = head.cut_right(36.0);
-    ui.icon_button(set.center(34.0, 34.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
+    ui.icon_button(set.center(34.0, 34.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Everyday)));
     if let Some(r) = st.update.newer() {
         let b = head.cut_right(36.0).center(30.0, 30.0);
         ui.p.fill(b, 15.0, c.accent.alpha(0.18));
@@ -812,7 +812,7 @@ mod tests {
             let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
             let _dq = unsafe { CreateDispatcherQueueController(opts) }.expect("dq");
             let gfx = sheen_compose::Gfx::new().expect("gfx");
-            let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+            let look = SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None, text: 1.0, contrast: None };
             let mut st = State::new(Default::default(), look);
             st.tab = Tab::Notes;
             st_fn(&mut st);

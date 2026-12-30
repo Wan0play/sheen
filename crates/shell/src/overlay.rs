@@ -202,6 +202,12 @@ pub struct Overlay {
     hide_at: Option<Instant>,
 }
 
+/// Everything grows with the text, so that nothing is cut off, but only as far as the largest panel still fits.
+fn scale_for(screen: (f32, f32), dpi: f32, size: f32) -> f32 {
+    const ROOM: (f32, f32) = (1180.0, 690.0);
+    let most = (screen.0 / ROOM.0).min(screen.1 / ROOM.1);
+    (dpi * size).min(most.max(dpi))
+}
 impl Overlay {
     pub fn new(gfx: &Rc<Gfx>, st: &State, m: &Monitor) -> Result<Overlay> {
         let (show, input) = win::pair(m.x, m.y, m.w, m.h)?;
@@ -211,7 +217,7 @@ impl Overlay {
         })
     }
     fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, input: isize) -> Result<Overlay> {
-        let scale = m.scale * st.cfg.general.size.factor();
+        let scale = scale_for((m.w as f32, m.h as f32), m.scale, st.cfg.general.size.factor() * st.look.text);
         let c = &gfx.compositor;
         // Not the topmost layer: live pictures of windows go above it.
         let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(sheen_platform::util::hwnd(show), false)? };
@@ -1228,7 +1234,7 @@ mod tests {
     }
     #[test]
     fn floating_panels_leave_their_islands_in_place() {
-        let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None, text: 1.0, contrast: None };
         let mut st = State::new(Default::default(), look);
         for floating in [false, true, false] {
             st.cfg.bar.floating_panels = floating;
@@ -1252,7 +1258,7 @@ mod tests {
     }
     #[test]
     fn adaptive_contrast_guard_and_dark_shadow_tint_invariants() {
-        let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let look = sheen_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None, text: 1.0, contrast: None };
         let mut st = State::new(Default::default(), look);
         assert_eq!(Overlay::shadow_tint(&st), Color::BLACK, "dark shadow tint must remain pure Color::BLACK");
 
