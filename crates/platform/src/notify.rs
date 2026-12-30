@@ -207,10 +207,15 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
     let stopped_w = stopped.clone();
     let Ok(handle) = std::thread::Builder::new().name("notifications".into()).stack_size(512 * 1024).spawn(move || {
         let _com = crate::util::CoInitGuard::mta();
-        let Ok(l) = UserNotificationListener::Current() else {
-            post(Event::Denied);
-            return;
+        let l = match UserNotificationListener::Current() {
+            Ok(l) => l,
+            Err(e) => {
+                println!("RESULT listener {e:?}");
+                post(Event::Denied);
+                return;
+            }
         };
+        println!("RESULT access {:?} asked {:?}", l.GetAccessStatus(), l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join()).map(|v| v.Size()));
         let allowed = |s: Result<UserNotificationListenerAccessStatus>| s.is_ok_and(|s| s == UserNotificationListenerAccessStatus::Allowed);
         if !allowed(l.GetAccessStatus()) && !allowed(l.RequestAccessAsync().and_then(|a| a.join())) {
             post(Event::Denied);

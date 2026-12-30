@@ -28,6 +28,10 @@ fn spell(name: &str, secs: u64) {
 }
 #[test]
 fn probe() {
+    println!("RESULT user services {}", ps("(Get-CimInstance Win32_Service | ? Name -match 'wpn|cbdhsvc|CDPUserSvc' | % { \"$($_.Name) $($_.State) $($_.StartMode) $($_.ProcessId)\" }) -join ' | '"));
+    println!("RESULT template {}", ps("Get-ItemProperty HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WpnUserService | % { \"start $($_.Start) type $($_.Type) flags $($_.UserServiceFlags)\" }"));
+    println!("RESULT who {}", ps("(Get-Process | ? { $_.Modules.ModuleName -match 'wpncore|wpnuserservice|wpnapps' } | % { \"$($_.Name) $($_.Id)\" }) -join ' | '"));
+    println!("RESULT start {}", ps("Get-Service WpnUserService* | Start-Service; (Get-Service WpnUserService* | % { \"$($_.Name) $($_.Status)\" }) -join ' | '"));
     println!("RESULT service {}", ps("Get-Service Wpn* | % { \"$($_.Name) $($_.Status)\" }"));
     println!("RESULT files {}", files());
     toasts(3, 100);
