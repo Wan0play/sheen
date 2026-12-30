@@ -3,6 +3,12 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.7.0
+
+### New
+
+- **Previews at full size.** Rest on the preview of a window, on the bar or in `Alt+Tab`, and the window shows in its place while the others step back, as on the taskbar of Windows. Move to the next preview to see that one, or move away and everything is as it was. *Settings → Bar → Full-size previews* turns it off.
+
 ## 2.6.0
 
 ### To try out

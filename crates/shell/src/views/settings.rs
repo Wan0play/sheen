@@ -224,6 +224,7 @@ fn search_index() -> Vec<(Page, &'static str, &'static str, &'static str)> {
         (Page::Bar, tr("Scroll & middle-click gestures on the bar"), "", "scroll wheel middle click gestures volume brightness"),
         (Page::Bar, tr("App icon size"), "", "icon size pixels"),
         (Page::Bar, tr("Magnify icons"), "", "magnify zoom dock"),
+        (Page::Bar, tr("Full-size previews"), "", "peek preview thumbnail window alt tab hover podgląd okna"),
         (Page::Bar, tr("Drag-to-snap glass zones"), "", "snap drag zones glass tiling"),
         (Page::Bar, tr("Default tiling mode"), "", "tiling floating master stack scroll strip"),
         (Page::Bar, tr("Focus spotlight dim"), "", "focus dim spotlight backdrop"),
@@ -861,6 +862,7 @@ fn rows<'a, 'p: 'a>(l: &mut impl Sink<'a, 'p>, p: Page) {
             });
             l.toggle(tr("Magnify icons"), "", cfg.bar.magnify, |c| c.bar.magnify ^= true);
             l.toggle(tr("Show names while pointing"), "", cfg.bar.labels, |c| c.bar.labels ^= true);
+            l.toggle(tr("Full-size previews"), tr("Rest on the preview of a window to see it in its place, also in Alt+Tab"), cfg.bar.peek, |c| c.bar.peek ^= true);
             l.toggle(tr("Badges and progress"), tr("What apps report: unread messages, how far a download is"), cfg.bar.badges, |c| c.bar.badges ^= true);
             for id in &cfg.bar.hidden_apps {
                 let name = l.st().app_name(id);

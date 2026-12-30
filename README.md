@@ -16,7 +16,7 @@ The two pictures above are drawn by the program's own code over a made-up deskto
 
 ## The bar
 
-The bar floats at the bottom or top of every screen and is made of separate islands: your apps, date and weather, memory, processor, graphics card, disks, network. Drag them into the order you want, or switch off the ones you don't need. Hovering over an app shows its windows live.
+The bar floats at the bottom or top of every screen and is made of separate islands: your apps, date and weather, memory, processor, graphics card, disks, network. Drag them into the order you want, or switch off the ones you don't need. Hovering over an app shows its windows live. Rest on one of them and it shows at full size, in its place.
 
 One island, the pill, shows whatever matters at the moment: music, a running timer, a notification, the volume. Click it for the player, a to-do list, your calendar and the things you copied last.
 
