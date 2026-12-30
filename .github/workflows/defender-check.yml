@@ -22,7 +22,13 @@ jobs:
           if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
           if ($p.ExclusionProcess) { Remove-MpPreference -ExclusionProcess $p.ExclusionProcess }
           Set-MpPreference -SubmitSamplesConsent 2 -MAPSReporting Advanced -DisableRealtimeMonitoring $false -DisableBlockAtFirstSeen $false -CloudBlockLevel High
-          Update-MpSignature
+          Update-MpSignature -ErrorAction SilentlyContinue
+          # The engine restarts after an update. Wait until it answers again, and set everything once more.
+          foreach ($i in 1..40) { Start-Sleep 5; if ((Get-MpComputerStatus -ErrorAction SilentlyContinue).AMServiceEnabled) { "answers after $($i*5) s"; break }; Start-Service WinDefend -ErrorAction SilentlyContinue }
+          $p = Get-MpPreference
+          if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
+          Set-MpPreference -SubmitSamplesConsent 2 -MAPSReporting Advanced -DisableRealtimeMonitoring $false -DisableBlockAtFirstSeen $false -CloudBlockLevel High
+          Start-Sleep 10
           Get-MpComputerStatus | Format-List AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, BehaviorMonitorEnabled, AntivirusSignatureVersion, AntivirusSignatureLastUpdated, AMEngineVersion
           Get-MpPreference | Format-List ExclusionPath, SubmitSamplesConsent, MAPSReporting, CloudBlockLevel, DisableRealtimeMonitoring
           $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
@@ -44,6 +50,7 @@ jobs:
               Start-Sleep 5; "still there: $(Test-Path $d\sheen.exe)"
             }
           }
+          & $mp -Scan -ScanType 3 -File C:\look\control.txt -DisableRemediation; "control again, exit $LASTEXITCODE"
           Start-Sleep 60
           '=== everything Defender found'
           Get-MpThreat | Format-List ThreatName, SeverityID, Resources, DidThreatExecute
