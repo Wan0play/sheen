@@ -9,6 +9,7 @@ mod hand;
 mod ink;
 mod ops;
 pub(crate) mod procs;
+mod reel;
 pub mod tasks;
 mod window;
 

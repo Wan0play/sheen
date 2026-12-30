@@ -53,6 +53,15 @@ pub mod g {
     pub const NETWORK: char = '\u{E968}';
     pub const STOP: char = '\u{E71A}';
     pub const PLAY: char = '\u{E768}';
+    pub const PLAY_ON: char = '\u{F5B0}';
+    pub const PAUSE: char = '\u{F8AE}';
+    pub const LAYERS: char = '\u{E81E}';
+    pub const FILE_TEXT: char = '\u{E8A5}';
+    pub const LINES: char = '\u{E8E4}';
+    pub const CODE: char = '\u{E943}';
+    pub const LETTERS: char = '\u{E8D2}';
+    pub const MUTE: char = '\u{E74F}';
+    pub const SOUND: char = '\u{E767}';
     pub const SHIELD: char = '\u{EA18}';
     pub const SPEED: char = '\u{EC4A}';
     pub const CPU: char = '\u{E950}';
@@ -127,6 +136,10 @@ pub struct Input {
     pub ime_commit: Option<String>,
     pub ctrl_z: bool,
     pub ctrl_y: bool,
+    /// Windows, or the settings, say that nothing should move.
+    pub still: bool,
+    /// What the preview plays, and how far it is.
+    pub film: Option<crate::films::Playing>,
 }
 impl Input {
     /// What happened once must not happen again in the next frame.
@@ -199,6 +212,7 @@ pub struct Out {
     pub cmds: Vec<Cmd>,
     pub ime_rect: Option<Rect>,
     pub tactile: Option<Tactile>,
+    pub film: Option<crate::films::Screen>,
     tip: Option<(Rect, String)>,
 }
 
@@ -259,6 +273,10 @@ impl<'a> Ui<'a> {
     pub fn go(&mut self, id: u64, to: f32, speed: f32) -> f32 {
         let now = self.i.now;
         let e = self.m.moving.entry(id).or_insert((to, now));
+        if self.i.still {
+            *e = (to, now);
+            return to;
+        }
         let dt = (now - e.1).clamp(0.0, 0.05) as f32;
         e.0 += (to - e.0) * (1.0 - (-dt * speed).exp());
         e.1 = now;
@@ -274,7 +292,7 @@ impl<'a> Ui<'a> {
     }
     /// 0 to 1 in `secs` since `from`, eased.
     pub fn since(&mut self, from: f64, secs: f64) -> f32 {
-        let t = ((self.i.now - from) / secs) as f32;
+        let t = if self.i.still { 1.0 } else { ((self.i.now - from) / secs) as f32 };
         if t < 1.0 {
             self.out.moving = true;
         }

@@ -795,9 +795,12 @@ pub fn streams(path: &str) -> bool {
     unsafe { GetVolumeInformationW(&root, Some(&mut b), None, None, None, None) }.is_ok() && util::text(&b).starts_with("Google Drive")
 }
 
-/// A picture of a file, or the sign of all files of a kind.
+/// A picture of a file, the sign of all files of a kind (`*.txt`), or of the app that opens them (`app:txt`).
 pub fn picture(of: &str, px: u32) -> Option<sheen_platform::image::Pixels> {
     use sheen_platform::image;
+    if let Some(ext) = of.strip_prefix("app:") {
+        return sheen_platform::apps::opener_icon(ext, px as i32);
+    }
     match of.strip_prefix("*.") {
         Some(ext) => unsafe {
             let mut i = SHFILEINFOW::default();

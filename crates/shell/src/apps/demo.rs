@@ -1,7 +1,8 @@
-//! Files and Task Manager with a made-up PC, for `--render`: `files`, `files-icons`, `files-look`, `files-online`, `tasks`, `tasks-speed`.
+//! Files and Task Manager with a made-up PC, for `--render`: `files`, `files-icons`, `files-look`, `files-film`, `files-online`, `tasks`, `tasks-speed`.
 use super::disk;
 use super::ink::Ink;
 use sheen_apps::files::{Ask, Drive, Entry, Files, Msg, Place, Spot};
+use sheen_apps::films::Film;
 use sheen_apps::tasks as t;
 use sheen_apps::ui::{g, Input, Key};
 use sheen_apps::{Canvas, Palette, Picture};
@@ -26,7 +27,7 @@ pub fn known(name: &str) -> bool {
 pub fn picture(gfx: &Rc<Gfx>, pal: &Palette, name: &str, now: i64, scale: f32) -> Result<Option<Pixels>> {
     let mut i = Input { now: 1.0, dt: 0.016, inside: true, focused: true, mouse: (1.0, 1.0), ..Default::default() };
     let mut paint: Paint = match name {
-        "files" | "files-icons" | "files-look" | "files-online" => {
+        "files" | "files-icons" | "files-look" | "files-film" | "files-online" => {
             let mut f = files(now);
             let name = name.to_string();
             Box::new(move |c, n| {
@@ -35,8 +36,11 @@ pub fn picture(gfx: &Rc<Gfx>, pal: &Palette, name: &str, now: i64, scale: f32) -
                     ("files-icons", 2..=4) => {
                         (i.mouse, i.ctrl, i.wheel) = ((600.0, 400.0), true, 1.0);
                     }
-                    ("files-look", 2) | ("files-online", 2..=4) => i.keys.push(Key::Down),
-                    ("files-look" | "files-online", 6) => i.keys.push(Key::Space),
+                    ("files-look", 2) => i.text = "notes".into(),
+                    ("files-film", 2) => i.text = "boat".into(),
+                    ("files-online", 2) => i.text = "interview".into(),
+                    // Once a space no longer belongs to the name that was typed.
+                    ("files-look" | "files-film" | "files-online", 45) => i.keys.push(Key::Space),
                     _ => (i.mouse, i.ctrl) = ((1.0, 1.0), false),
                 }
                 f.frame(c, &i, pal, SIZE, scale, now);
@@ -107,15 +111,39 @@ fn answer(f: &mut Files, now: i64) {
                 f.hear(Msg::Listed { tab, gen, result: Ok(v) }, 1.0);
             }
             Ask::Picture(p) => {
+                if p.of.ends_with(".mp4") || p.of.ends_with(".png") {
+                    let h = p.px * 9 / 16;
+                    f.hear(Msg::Picture(p.clone(), Some(Picture::new(p.px, h, dawn(p.px, h)))), 1.0);
+                    continue;
+                }
                 // Nothing here is a real file, but Windows has a sign for each kind.
-                let kind = if p.of.starts_with("*.") { p.of.clone() } else { format!("*.{}", sheen_apps::text::ext_of(&p.of)) };
+                let kind = if p.of.starts_with("*.") || p.of.starts_with("app:") { p.of.clone() } else { format!("*.{}", sheen_apps::text::ext_of(&p.of)) };
                 let made = disk::picture(&kind, p.px).map(|p| Picture::new(p.w, p.h, p.bgra));
                 f.hear(Msg::Picture(p, made), 1.0);
             }
             Ask::Glance(p) => f.hear(Msg::Glance(p, Some("The harbour office opens at eight.\nBring the blue folder and both sets of keys.\n".into())), 1.0),
+            Ask::Film(p) => {
+                let film = if p.ends_with("mp4") { Film { secs: 192.4, w: 3840, h: 2160, fps: 23.976 } } else { Film { secs: 64.0, ..Film::default() } };
+                f.hear(Msg::Film(p, Some(film)), 1.0);
+            }
             _ => {}
         }
     }
+}
+/// A sun over water.
+fn dawn(w: u32, h: u32) -> Vec<u8> {
+    let mut v = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let (x, y) = (x as f32 / w as f32 - 0.62, y as f32 / h as f32);
+            let sun = (1.0 - (x * 1.78).hypot(y - 0.55) * 3.2).clamp(0.0, 1.0);
+            let sea = if y > 0.62 { 0.55 } else { 1.0 };
+            let c = [120.0 - 40.0 * y + 60.0 * sun, 90.0 + 60.0 * y + 90.0 * sun, 110.0 + 110.0 * y + 60.0 * sun];
+            v.extend(c.map(|c| (c * sea).clamp(0.0, 255.0) as u8));
+            v.push(255);
+        }
+    }
+    v
 }
 /// Names, sizes (0 for a folder), and whether they are stored online.
 const LIST: &[(&str, u64, bool)] = &[

@@ -289,6 +289,18 @@ pub fn preview(path: &str, px: i32) -> Option<Pixels> {
         p
     }
 }
+/// The icon of the app that opens files of a kind, if somebody chose one.
+pub fn opener_icon(ext: &str, px: i32) -> Option<Pixels> {
+    let ask = |what: ASSOCSTR| unsafe {
+        let (mut buf, mut n) = ([0u16; 512], 512u32);
+        let r = AssocQueryStringW(ASSOCF_NOTRUNCATE, what, &HSTRING::from(format!(".{ext}")), None, Some(PWSTR(buf.as_mut_ptr())), &mut n);
+        (r == S_OK).then(|| crate::util::text(&buf)).filter(|s| !s.is_empty())
+    };
+    let app = ask(ASSOCSTR_APPID).filter(|a| a.contains('!')).and_then(|a| preview(&a, px));
+    // This one only asks which app it should be.
+    let program = || ask(ASSOCSTR_EXECUTABLE).filter(|p| !p.to_ascii_lowercase().ends_with("\\openwith.exe")).and_then(|p| preview(&p, px));
+    app.or_else(program).map(image::trim)
+}
 /// Only what Windows has made already, so that nothing is read from the file.
 pub fn preview_at_hand(path: &str, px: i32) -> Option<Pixels> {
     unsafe {

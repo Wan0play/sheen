@@ -2,10 +2,11 @@
 use super::window::{self, App, Errand, Kind};
 use super::{disk, hand, ops, procs, Link};
 use sheen_apps::files::{Answer, Ask, Files, Kept, LockerInfo, Msg, Op, OpId, Pic, Place, Session, Wish, WishKind};
+use sheen_apps::films::{self, Film};
 use sheen_apps::ui::{Input, Out};
 use sheen_apps::{pack, preview, raw, space, tags};
 use sheen_apps::{Canvas, Palette, Picture};
-use sheen_platform::{asking, locker, pdf, util, wins};
+use sheen_platform::{asking, film, locker, pdf, util, wins};
 use std::collections::HashMap;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
@@ -49,6 +50,9 @@ struct FilesApp {
     dup_seq: Arc<AtomicU64>,
     last_folder: Option<String>,
     wanted: Arc<Wanted>,
+    films: Arc<Films>,
+    /// The film whose pictures are wanted; any other one is over.
+    frames: Arc<AtomicU64>,
     ops: OpMap,
 }
 /// What was chosen for another program. It gets it once the window is closed.
@@ -83,6 +87,33 @@ fn painters(wanted: &Arc<Wanted>, link: &Link<Msg>) {
             link.send(Msg::Picture(p, made));
         });
     }
+}
+
+/// Films and sounds that are to be looked into.
+#[derive(Default)]
+struct Films {
+    list: Mutex<Vec<String>>,
+    busy: Mutex<bool>,
+}
+/// The longer side of the pictures out of a film.
+const SKIM: u32 = 384;
+/// Goes through the list, the last one asked for first, and ends with it.
+fn look_into(films: &Arc<Films>, link: &Link<Msg>) {
+    let (films, link) = (films.clone(), link.clone());
+    apart("films", move || loop {
+        let p = {
+            let mut l = films.list.lock().unwrap_or_else(|e| e.into_inner());
+            match l.pop() {
+                Some(p) => p,
+                None => {
+                    *films.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                    return;
+                }
+            }
+        };
+        let known = if disk::streams(&p) { None } else { film::info(&p).map(|i| Film { secs: i.secs, w: i.w, h: i.h, fps: i.fps }) };
+        link.send(Msg::Film(p, known));
+    });
 }
 
 impl FilesApp {
@@ -134,6 +165,8 @@ impl FilesApp {
             Ask::Forget => {
                 // And whoever was still searching can stop.
                 self.search.store(0, Relaxed);
+                self.frames.fetch_add(1, Relaxed);
+                self.films.list.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 self.wanted.list.lock().unwrap_or_else(|e| e.into_inner()).clear();
             }
             Ask::Sides => {
@@ -368,6 +401,26 @@ impl FilesApp {
                 let r = disk::fetch(&p);
                 link.send(Msg::Fetched(p, r));
             }),
+            Ask::Film(p) => {
+                // One after the other: a folder can hold hundreds, and each is a look into a file.
+                let mut l = self.films.list.lock().unwrap_or_else(|e| e.into_inner());
+                l.push(p);
+                if !std::mem::replace(&mut *self.films.busy.lock().unwrap_or_else(|e| e.into_inner()), true) {
+                    drop(l);
+                    look_into(&self.films, &self.link);
+                }
+            }
+            Ask::Frames { path, first } => {
+                let mine = self.frames.fetch_add(1, Relaxed) + 1;
+                let now = self.frames.clone();
+                apart("skim", move || {
+                    if disk::streams(&path) {
+                        return;
+                    }
+                    let give = |n, p: sheen_platform::image::Pixels| link.send(Msg::Frame { path: path.clone(), n, picture: Picture::new(p.w, p.h, p.bgra) });
+                    film::frames(&path, films::PICTURES, first, SKIM, || now.load(Relaxed) == mine, give);
+                });
+            }
             Ask::Tabs(s) => {
                 let _ = sheen_core::store::write_atomic(&crate::app::file(TABS), s.as_bytes());
             }
@@ -482,6 +535,8 @@ fn app(win: isize, make: impl FnOnce(&str) -> Files, ready: impl FnOnce(&Link<Ms
         search: Default::default(),
         pdf_seq: Default::default(),
         dup_seq: Default::default(),
+        films: Default::default(),
+        frames: Default::default(),
         last_folder: None,
         wanted,
         ops,

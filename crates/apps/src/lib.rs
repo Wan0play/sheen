@@ -2,9 +2,12 @@
 //! provides a canvas and answers its questions, so everything here can run, and be looked at, without Windows.
 pub mod canvas;
 pub mod files;
+pub mod films;
+pub mod flow;
 pub mod pack;
 pub mod preview;
 pub mod raw;
+pub mod signs;
 pub mod space;
 pub mod tags;
 pub mod tasks;

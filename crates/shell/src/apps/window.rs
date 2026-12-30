@@ -1,6 +1,7 @@
 //! An ordinary window of Windows, made of the same glass as the bar: it can be moved, snapped, maximised and closed like
 //! any other. Only its frame is ours.
 use super::ink::Ink;
+use super::reel::Reel;
 use sheen_apps::ui::{Cmd, Cursor, Input, Key, Out, Tactile};
 use sheen_apps::{Canvas, Color, Palette, Rect};
 use sheen_compose::gfx::{Gfx, Layer};
@@ -199,6 +200,10 @@ struct Host {
     last: f64,
     moving: bool,
     closing: bool,
+    /// Windows has its animations off, so nothing glides here either.
+    still: bool,
+    /// What the preview plays.
+    reel: Option<Reel>,
     at: Option<f64>,
     title: String,
 }
@@ -331,6 +336,8 @@ impl Host {
             last: 0.0,
             moving: true,
             closing: false,
+            still: false,
+            reel: None,
             at: None,
             title: String::new(),
         };
@@ -345,6 +352,7 @@ impl Host {
     }
     fn restyle(&mut self) -> Result<()> {
         self.pal = read_look(&self.cfg, self.accent);
+        self.still = !util::system_look().animations;
         let c = self.gfx.compositor.clone();
         self.base.SetBrush(&c.CreateColorBrushWithColor(ui_color(self.pal.solid.alpha(1.0)))?)?;
         let tint = c.CreateLinearGradientBrush()?;
@@ -486,7 +494,8 @@ impl Host {
         // Avoid a large first-frame jump in `Scroll::run` when waking out of idle.
         let dt = if !self.moving && raw_dt > 0.04 { 1.0 / 60.0 } else { raw_dt };
         let i = INPUT.with_borrow_mut(|i| {
-            (i.now, i.dt) = (now, dt);
+            (i.now, i.dt, i.still) = (now, dt, self.still);
+            i.film = self.reel.as_ref().map(Reel::tell);
             unsafe {
                 i.maximized = IsZoomed(win).as_bool();
                 (i.ctrl, i.shift, i.alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));
@@ -530,6 +539,9 @@ impl Host {
             }
         }
         (self.moving, self.at) = (out.moving, out.at);
+        if self.reel.is_some() || out.film.is_some() {
+            self.reel = Reel::follow(self.reel.take(), out.film, self.win, &self.gfx, &self.root, self.scale);
+        }
         let ime_rect = out.ime_rect;
         HITS.with_borrow_mut(|h| {
             let turned = h.cursor != out.cursor;
