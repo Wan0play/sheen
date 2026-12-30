@@ -9,6 +9,7 @@ say 'before'
 # What a copy from GitHub would have left behind.
 New-Item -ItemType Directory "$env:LOCALAPPDATA\Sheen\deep" -Force | Out-Null
 Set-Content "$env:LOCALAPPDATA\Sheen\deep\marker.txt" 'from the other copy'
+Set-Content "$env:LOCALAPPDATA\Sheen\config.toml" "[general]`nwelcomed = true"
 '## install'; Add-AppxPackage "$root\one.msix"; $p = Get-AppxPackage UBDStudio.SheenDesktop; "$($p.PackageFullName) $($p.Status)"
 $app = "shell:AppsFolder\$($p.PackageFamilyName)!Sheen"
 $data = "$env:LOCALAPPDATA\Packages\$($p.PackageFamilyName)\LocalCache\Local\Sheen"

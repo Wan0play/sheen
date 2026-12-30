@@ -9,7 +9,14 @@ public static class S {
   [DllImport("user32", CharSet=CharSet.Unicode)] static extern bool SystemParametersInfoW(uint a, uint b, string s, uint c);
   [DllImport("user32")] static extern bool ShowWindow(IntPtr h, int n);
   public static bool Wall(string f) { return SystemParametersInfoW(20, 0, f, 3); }
+  [DllImport("user32")] static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32")] static extern void mouse_event(uint f, uint a, uint b, uint c, UIntPtr e);
+  public static void Move(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(60); mouse_event(1, 1, 0, 0, UIntPtr.Zero); }
+  public static void Click(int x, int y) { Move(x, y); System.Threading.Thread.Sleep(120); mouse_event(2, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(60); mouse_event(4, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(150); }
+  public static void ClickIn(IntPtr h, int x, int y) { R r; GetWindowRect(h, out r); Click(r.l + x, r.t + y); }
+  public static string Picture() { var s = System.Windows.Forms.Screen.PrimaryScreen.Bounds; using (var b = new Bitmap(s.Width, s.Height, PixelFormat.Format24bppRgb)) { using (var g = Graphics.FromImage(b)) g.CopyFromScreen(0, 0, 0, 0, s.Size); using (var m = new MemoryStream()) { b.Save(m, ImageFormat.Png); return Convert.ToBase64String(m.ToArray()); } } }
   public static void HideConsoles() { EnumWindows((h, l) => { var c = Cls(h); if (IsWindowVisible(h) && (c == "CASCADIA_HOSTING_WINDOW_CLASS" || c == "ConsoleWindowClass")) ShowWindow(h, 0); return true; }, IntPtr.Zero); }
+  public static void Keys(int[] k) { foreach (var x in k) { keybd_event((byte)x, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(40); } for (int i = k.Length - 1; i >= 0; i--) keybd_event((byte)k[i], 0, 2, UIntPtr.Zero); System.Threading.Thread.Sleep(80); }
   public static void Chord(byte a, byte b) { keybd_event(a, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(40); Key(b); keybd_event(a, 0, 2, UIntPtr.Zero); System.Threading.Thread.Sleep(60); }
   delegate bool E(IntPtr h, IntPtr l);
   [DllImport("user32")] static extern bool EnumWindows(E e, IntPtr l);
