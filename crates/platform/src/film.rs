@@ -266,6 +266,12 @@ impl Player {
             t();
             Ok(())
         }))?;
+        // It is open before it runs, and only now does its time begin to count.
+        let t = tell.clone();
+        p.PlaybackSession()?.PlaybackStateChanged(&windows::Foundation::TypedEventHandler::new(move |_, _| {
+            t();
+            Ok(())
+        }))?;
         let t = tell.clone();
         p.MediaEnded(&windows::Foundation::TypedEventHandler::new(move |_, _| {
             t();
