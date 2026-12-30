@@ -3,7 +3,7 @@ use crate::canvas::{Align, Picture, Text};
 use crate::films::{self, is_film, is_sound, Film, Screen, Skim};
 use crate::flow::{between, Flow};
 use crate::text::{self as words, bytes, ext_of, items, join, name_of, natural, parent_of, when};
-use crate::ui::{ease, g, id, nth, Part, Poke, Cmd, Cursor, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
+use crate::ui::{ease, g, id, nth, Cmd, Cursor, Hit, Input, Item, Key, Memory, Menu, Out, Part, Picked, Poke, Scroll, Ui};
 pub use crate::LockInfo as LockerInfo;
 use crate::{pack, preview, raw, signs, space, tags};
 use crate::{rect, Canvas, Color, Palette, Rect};
@@ -841,6 +841,8 @@ pub struct Files {
     conflict: Option<ConflictPrompt>,
     cut_paste: bool,
     say: Option<(String, f64, bool)>,
+    /// When the last of these was read out.
+    heard_at: f64,
     typed: (String, f64),
     can_paste: bool,
     cut: HashSet<String>,
@@ -1014,6 +1016,7 @@ impl Files {
             conflict: None,
             cut_paste: false,
             say: None,
+            heard_at: 0.0,
             typed: (String::new(), 0.0),
             can_paste: false,
             cut: HashSet::new(),
@@ -3446,8 +3449,8 @@ impl Files {
             let r = rect(x, a.y + 4.0, widths[n], a.h - 8.0);
             let i = nth(id("crumb"), n);
             let h = ui.hit(i, r);
-            let name = self.place_name(p);
-            ui.part(i, r, Part::Button, || name);
+            let said = self.place_name(p);
+            ui.part(i, r, Part::Button, || said);
             on_one |= h.over;
             ui.glow(i, r, 8.0, h, false);
             let over = p.drop_target().is_some_and(|t| self.over.as_deref() == Some(t.as_str()));
@@ -5041,6 +5044,10 @@ impl Files {
     }
     /// What is being done, and what came of it.
     fn draw_news(&mut self, ui: &mut Ui, r: Rect) {
+        if let Some((s, at, _)) = self.say.as_ref().filter(|s| s.1 > self.heard_at) {
+            ui.out.aloud = Some(s.clone());
+            self.heard_at = *at;
+        }
         if let Some(op) = self.active_ops.last().cloned() {
             let show = op.total > 0 || ui.i.now - op.started >= 0.25;
             if !show {

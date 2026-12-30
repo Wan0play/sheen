@@ -1,7 +1,7 @@
 //! The task manager: what runs, what it costs, and what starts by itself. The host measures; this decides and draws.
 use crate::canvas::Picture;
 use crate::text::{bytes, count, natural, rate, span};
-use crate::ui::{g, id, nth, Part, Hit, Input, Item, Key, Memory, Menu, Out, Picked, Scroll, Ui};
+use crate::ui::{g, id, nth, Hit, Input, Item, Key, Memory, Menu, Out, Part, Picked, Scroll, Ui};
 pub use crate::LockInfo;
 use crate::{rect, Canvas, Color, Palette, Rect};
 use serde::{Deserialize, Serialize};

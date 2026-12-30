@@ -795,7 +795,16 @@ impl<'a> Ui<'a> {
             let r = a.cut_right(44.0).center(36.0, 30.0);
             let i = id(n);
             let h = self.hit(i, r);
-            self.part(i, r, Part::Button, || tr(if n == "shut" { "Close" } else if n == "min" { "Minimise" } else { "Maximise" }).into());
+            self.part(i, r, Part::Button, || {
+                tr(if n == "shut" {
+                    "Close"
+                } else if n == "min" {
+                    "Minimise"
+                } else {
+                    "Maximise"
+                })
+                .into()
+            });
             if n == "max" {
                 self.out.maximize = Some(r);
             }

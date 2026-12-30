@@ -11,6 +11,7 @@ use crate::state::{Act, Field, What};
 use crate::surface::Place;
 use crate::ui::Role;
 use crate::win::{self, Ev};
+use sheen_apps::ui::{Part, Said};
 use sheen_core::config::Island;
 use sheen_core::Rect;
 use sheen_platform::util::{hwnd, id as handle};
@@ -48,6 +49,10 @@ struct Node {
     secret: bool,
     hidden: bool,
     scrollable: bool,
+    /// One of a list, or a tab: a kind of its own that is chosen and pressed.
+    kind: Option<UIA_CONTROLTYPE_ID>,
+    /// The how manieth of how many.
+    of: Option<(i32, i32)>,
 }
 
 #[derive(Default)]
@@ -113,7 +118,20 @@ pub fn publish(a: &App) {
             let Some(f) = s.surface(slot).filter(|_| !matches!(slot, Slot::Bar(i) if !s.side.shows(i))) else { continue };
             let group = surface_no(slot) << 20 | GROUP;
             let px = |r: Rect| crate::surface::px(r, s.scale);
-            let node = Node { id: group, parent: 0, name: crate::views::title(&a.st, &f.what), role: None, r: px(f.rect), value: 0.0, text: None, secret: false, hidden: false, scrollable: false };
+            let node = Node {
+                id: group,
+                parent: 0,
+                name: crate::views::title(&a.st, &f.what),
+                role: None,
+                r: px(f.rect),
+                value: 0.0,
+                text: None,
+                secret: false,
+                hidden: false,
+                scrollable: false,
+                kind: None,
+                of: None,
+            };
             out.nodes.push(node.clone());
             for p in f.page.order() {
                 let (Some(spot), Some(r)) = (f.page.spot(p), f.page.place(p)) else { continue };
@@ -138,6 +156,8 @@ pub fn publish(a: &App) {
                     secret: field == Some(Field::WifiPassword),
                     hidden,
                     scrollable: in_body,
+                    kind: None,
+                    of: None,
                 });
             }
         }
@@ -172,6 +192,87 @@ pub fn announce(a: &App, text: &str) {
             let _ = UiaRaiseNotificationEvent(&root, NotificationKind_Other, NotificationProcessing_ImportantMostRecent, &BSTR::from(text), &BSTR::from("sheen"));
         }
     }
+}
+thread_local! {
+    /// Files and Task Manager, and what has the keyboard in each.
+    static WINDOWS: RefCell<HashMap<isize, usize>> = RefCell::default();
+}
+/// Whether a window of an app has to say what is in it.
+pub fn heard(win: isize) -> bool {
+    listening() && WINDOWS.with_borrow(|w| w.contains_key(&win))
+}
+/// Copy what an app shows now. `corner` is how far its inside is from the corner of the window.
+pub fn publish_app(win: isize, title: &str, said: &[Said], scale: f32, corner: (f32, f32)) {
+    const ALL: usize = 1;
+    let px = |r: Rect| {
+        let r = crate::surface::px(r, scale);
+        r.offset(corner.0, corner.1)
+    };
+    let whole = said.iter().map(|s| px(s.r)).reduce(|a, b| {
+        let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+        Rect { x, y, w: a.right().max(b.right()) - x, h: a.bottom().max(b.bottom()) - y }
+    });
+    let node = |id, parent, name: &str, r| Node { id, parent, name: name.into(), role: None, r, value: 0.0, text: None, secret: false, hidden: false, scrollable: false, kind: None, of: None };
+    let mut out = Snap::default();
+    out.nodes.push(node(ALL, 0, title, whole.unwrap_or_default()));
+    for s in said {
+        let id = s.id as usize;
+        let mut n = node(id, ALL, &s.name, px(s.r));
+        n.of = s.of.map(|(k, n)| (k as i32, n as i32));
+        match &s.part {
+            Part::Button => n.role = Some(Role::Button),
+            Part::Toggle(on) => n.role = Some(Role::Toggle(*on)),
+            Part::Tab(on) => (n.role, n.kind) = (Some(Role::Radio(*on)), Some(UIA_TabItemControlTypeId)),
+            Part::Item(on) => (n.role, n.kind) = (Some(Role::Radio(*on)), Some(UIA_ListItemControlTypeId)),
+            Part::Text => n.kind = Some(UIA_TextControlTypeId),
+            Part::Slider(v) => (n.role, n.value) = (Some(Role::Slider), *v),
+            Part::Field(t) => (n.role, n.text) = (Some(Role::Field), Some(t.clone())),
+        }
+        if s.focus {
+            out.focus = id;
+        }
+        out.nodes.push(n);
+    }
+    let focus = out.focus;
+    SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(out)));
+    let was = WINDOWS.with_borrow_mut(|w| w.insert(win, focus));
+    if focus != 0 && was != Some(focus) {
+        let it: IRawElementProviderSimple = Item { win, id: focus }.into();
+        unsafe {
+            let _ = UiaRaiseAutomationEvent(&it, UIA_AutomationFocusChangedEventId);
+        }
+    }
+}
+/// Say something in a window of an app that has no place there.
+pub fn announce_app(win: isize, text: &str) {
+    if !text.is_empty() && heard(win) {
+        let root: IRawElementProviderSimple = Root { win }.into();
+        unsafe {
+            let _ = UiaRaiseNotificationEvent(&root, NotificationKind_Other, NotificationProcessing_ImportantMostRecent, &BSTR::from(text), &BSTR::from("sheen"));
+        }
+    }
+}
+/// The first question about a window of an app. What is in it is there after the next frame.
+pub fn answer_app(h: HWND, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+    if l.0 as i32 != UiaRootObjectId {
+        return None;
+    }
+    let win = handle(h);
+    WINDOWS.with_borrow_mut(|w| {
+        w.entry(win).or_insert_with(|| {
+            crate::apps::look_again();
+            0
+        });
+    });
+    SNAPS.with_borrow_mut(|s| {
+        s.entry(win).or_default();
+    });
+    answer(h, w, l)
+}
+/// A window of an app is about to go.
+pub fn forget_app(win: isize) {
+    WINDOWS.with_borrow_mut(|w| w.remove(&win));
+    forget(win);
 }
 fn listening() -> bool {
     unsafe { UiaClientsAreListening().as_bool() }
@@ -220,6 +321,9 @@ fn on_screen(win: isize, r: Rect) -> UiaRect {
     UiaRect { left: (w.left as f32 + r.x) as f64, top: (w.top as f32 + r.y) as f64, width: r.w as f64, height: r.h as f64 }
 }
 fn ask(win: isize, id: usize, a: Ask) {
+    if WINDOWS.with_borrow(|w| w.contains_key(&win)) {
+        return crate::apps::poked(win, id as u64, a);
+    }
     win::push(Ev::Ask(win, id, a));
     // The question may have come in the middle of waiting; look at the list again.
     win::nudge(win);
@@ -332,6 +436,7 @@ impl IRawElementProviderSimple_Impl for Item_Impl {
             UIA_NamePropertyId => VARIANT::from(n.name.as_str()),
             UIA_ControlTypePropertyId => VARIANT::from(
                 match n.role {
+                    _ if n.kind.is_some() => n.kind.unwrap_or(UIA_CustomControlTypeId),
                     None => UIA_GroupControlTypeId,
                     Some(Role::Button) => UIA_ButtonControlTypeId,
                     Some(Role::Toggle(_)) => UIA_CheckBoxControlTypeId,
@@ -345,6 +450,8 @@ impl IRawElementProviderSimple_Impl for Item_Impl {
             UIA_HasKeyboardFocusPropertyId => VARIANT::from(focus),
             UIA_IsEnabledPropertyId | UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => VARIANT::from(true),
             UIA_IsOffscreenPropertyId => VARIANT::from(n.hidden),
+            UIA_PositionInSetPropertyId if n.of.is_some() => VARIANT::from(n.of.map_or(0, |o| o.0)),
+            UIA_SizeOfSetPropertyId if n.of.is_some() => VARIANT::from(n.of.map_or(0, |o| o.1)),
             UIA_IsPasswordPropertyId => VARIANT::from(n.secret),
             UIA_AutomationIdPropertyId => VARIANT::from(format!("{:x}", n.id).as_str()),
             _ => VARIANT::default(),
@@ -376,11 +483,11 @@ impl IRawElementProviderFragment_Impl for Item_Impl {
     }
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
         unsafe {
-            let a = SafeArrayCreateVector(VT_I4, 0, 2);
+            let a = SafeArrayCreateVector(VT_I4, 0, 3);
             if a.is_null() {
                 return Err(E_OUTOFMEMORY.into());
             }
-            for (i, v) in [UiaAppendRuntimeId as i32, self.id as i32].iter().enumerate() {
+            for (i, v) in [UiaAppendRuntimeId as i32, self.id as i32, (self.id as u64 >> 32) as i32].iter().enumerate() {
                 if let Err(e) = SafeArrayPutElement(a, &(i as i32), v as *const i32 as _) {
                     let _ = SafeArrayDestroy(a);
                     return Err(e);
@@ -418,6 +525,11 @@ impl IToggleProvider_Impl for Item_Impl {
 }
 impl ISelectionItemProvider_Impl for Item_Impl {
     fn Select(&self) -> Result<()> {
+        // Choosing a file is not opening it.
+        if self.get(|n| n.kind == Some(UIA_ListItemControlTypeId))? {
+            ask(self.win, self.id, Ask::Focus);
+            return Ok(());
+        }
         self.press()
     }
     fn AddToSelection(&self) -> Result<()> {

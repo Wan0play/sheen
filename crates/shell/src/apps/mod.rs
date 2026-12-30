@@ -12,6 +12,7 @@ pub(crate) mod procs;
 mod reel;
 pub mod tasks;
 mod window;
+pub use window::{dirty as look_again, poked};
 
 use sheen_platform::util;
 use std::process::Command;

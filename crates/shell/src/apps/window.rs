@@ -253,6 +253,19 @@ pub fn wake(h: isize) {
         let _ = PostMessageW(Some(hwnd(h)), WAKE, WPARAM(0), LPARAM(0));
     }
 }
+/// What somebody who does not see the window wants of a thing in it.
+pub fn poked(h: isize, id: u64, a: crate::uia::Ask) {
+    use crate::uia::Ask;
+    use sheen_apps::ui::Poke;
+    let poke = match a {
+        Ask::Press => Poke::Press,
+        Ask::Focus => Poke::Focus,
+        Ask::Value(v) => Poke::Value(v),
+        Ask::Text(s) => Poke::Text(s),
+    };
+    input(|i| i.poke = Some((id, poke)));
+    wake(h);
+}
 /// Close a window of ours from any thread.
 pub fn shut(h: isize) {
     unsafe {
@@ -496,6 +509,7 @@ impl Host {
         let i = INPUT.with_borrow_mut(|i| {
             (i.now, i.dt, i.still) = (now, dt, self.still);
             i.film = self.reel.as_ref().map(Reel::tell);
+            i.heard = crate::uia::heard(self.win);
             unsafe {
                 i.maximized = IsZoomed(win).as_bool();
                 (i.ctrl, i.shift, i.alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));
@@ -539,6 +553,17 @@ impl Host {
             }
         }
         (self.moving, self.at) = (out.moving, out.at);
+        if i.heard {
+            let (mut w, mut c) = (RECT::default(), POINT::default());
+            unsafe {
+                let _ = GetWindowRect(win, &mut w);
+                let _ = ClientToScreen(win, &mut c);
+            }
+            crate::uia::publish_app(self.win, &self.app.title(), &out.said, scale, ((c.x - w.left) as f32, (c.y - w.top) as f32));
+            if let Some(s) = &out.aloud {
+                crate::uia::announce_app(self.win, s);
+            }
+        }
         if self.reel.is_some() || out.film.is_some() {
             self.reel = Reel::follow(self.reel.take(), out.film, self.win, &self.gfx, &self.root, self.scale);
         }
@@ -862,6 +887,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_DISPLAYCHANGE => {
                 with(|x| x.ask_walls());
             }
+            WM_GETOBJECT => {
+                if let Some(r) = crate::uia::answer_app(h, w, l) {
+                    return r;
+                }
+                return default();
+            }
             WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
                 with(|x| {
                     let _ = x.restyle();
@@ -1105,6 +1136,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_DESTROY => {
                 CLOSING.set(true);
+                crate::uia::forget_app(id(h));
                 let _ = KillTimer(Some(h), TIMER);
                 let _ = KillTimer(Some(h), DRAG_TIMER);
                 PostQuitMessage(0);
