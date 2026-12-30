@@ -41,7 +41,12 @@ cargo test --workspace
 
 [The workflow](.github/workflows/release.yml) sees that this version has no release yet, compares the numbers, tests, builds and publishes. A push that
 doesn't change the version publishes nothing. Every copy of Sheen finds the new version within two hours and says so. Copies with *Install updates by itself*
-on put it in place once their PC is idle, so try the build before you push. To take a release back, delete it on GitHub and publish a higher number: nobody goes back to a lower one.
+on put it in place once their PC is idle, so try the build before you push.
+
+Gather changes and publish about once a week, sooner only for something that is broken. Windows knows an unsigned file by its sum alone, so every release
+starts as a file nobody has seen, and several in one day look odd to a virus scanner. Builds to try are under *Actions*, in each run of `ci`.
+
+To take a release back, delete it on GitHub and publish a higher number: nobody goes back to a lower one.
 
 ## Reporting a problem
 

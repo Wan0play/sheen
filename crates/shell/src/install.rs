@@ -4,7 +4,7 @@ use crate::win::{call, Call};
 use sheen_core::i18n::tr;
 use sheen_core::store::write_atomic;
 use sheen_core::APP;
-use sheen_platform::{apps, taskbar, util};
+use sheen_platform::{apps, logon, taskbar, util};
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -161,8 +161,7 @@ pub(crate) fn build_elevated_task_xml(exe_path: &Path, user_id: &str) -> String 
     let work = exe_path.parent().map(|p| xml_escape(&p.to_string_lossy())).unwrap_or_default();
     let user_xml = if user_id.is_empty() { String::new() } else { format!("<UserId>{}</UserId>", xml_escape(user_id)) };
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
-         <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+        "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
            <Triggers>\r\n\
              <LogonTrigger>\r\n\
                <Enabled>true</Enabled>\r\n\
@@ -197,14 +196,7 @@ pub(crate) fn build_elevated_task_xml(exe_path: &Path, user_id: &str) -> String 
 
 /// Whether the elevated logon scheduled task (`Sheen`) is registered.
 pub fn elevated_task() -> bool {
-    Command::new(system32("schtasks.exe"))
-        .args(["/Query", "/TN", ELEVATED_TASK])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .status()
-        .is_ok_and(|s| s.success())
+    logon::exists(ELEVATED_TASK)
 }
 
 /// Register or remove the elevated logon scheduled task (`HighestAvailable`) and optionally
@@ -212,28 +204,7 @@ pub fn elevated_task() -> bool {
 pub fn set_elevated_task(on: bool, relaunch: bool) -> Done {
     let exe_path = exe();
     if on {
-        let xml = build_elevated_task_xml(&exe_path, &current_user_id());
-        let mut bytes = Vec::with_capacity(2 + xml.len() * 2);
-        bytes.extend_from_slice(&[0xFF, 0xFE]);
-        for u in xml.encode_utf16() {
-            bytes.extend_from_slice(&u.to_le_bytes());
-        }
-        let tmp = std::env::temp_dir().join(format!("sheen-task-{}.xml", std::process::id()));
-        std::fs::write(&tmp, &bytes).map_err(wrong)?;
-        let out = Command::new(system32("schtasks.exe"))
-            .args(["/Create", "/F", "/TN", ELEVATED_TASK, "/XML"])
-            .arg(&tmp)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .output();
-        let _ = std::fs::remove_file(&tmp);
-        let out = out.map_err(wrong)?;
-        if !out.status.success() {
-            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(wrong(if msg.is_empty() { "schtasks /Create failed".into() } else { msg }));
-        }
+        logon::register(ELEVATED_TASK, &build_elevated_task_xml(&exe_path, &current_user_id()))?;
         // Avoid launching a second non-elevated copy at login.
         util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
         util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
@@ -245,13 +216,7 @@ pub fn set_elevated_task(on: bool, relaunch: bool) -> Done {
         }
         return Ok(());
     }
-    let _ = Command::new(system32("schtasks.exe"))
-        .args(["/Delete", "/F", "/TN", ELEVATED_TASK])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .status();
+    let _ = logon::remove(ELEVATED_TASK);
     if relaunch {
         if let Some(pid) = call(Call::Quit) {
             crate::guard::ended(pid, Duration::from_secs(5));
@@ -301,7 +266,7 @@ pub fn install() -> Done {
     for (k, v) in [
         ("DisplayName", APP),
         ("DisplayVersion", env!("CARGO_PKG_VERSION")),
-        ("Publisher", env!("CARGO_PKG_AUTHORS")),
+        ("Publisher", "Wan0play"),
         ("DisplayIcon", &path),
         ("InstallLocation", &home().to_string_lossy()),
         ("UninstallString", &format!("\"{path}\" --uninstall")),
@@ -338,6 +303,11 @@ pub fn refresh() {
     let _ = util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, "EstimatedSize", size);
 }
 
+/// A running program cannot delete its own file, but it can move it. Among the temporary files Windows clears it away.
+fn put_away(file: &Path, temp: &Path) -> std::io::Result<()> {
+    std::fs::rename(file, temp.join(format!("sheen-removed-{}.exe", std::process::id())))
+}
+
 /// Undo all of it. Settings and lists are deleted only when the user says so.
 pub fn uninstall() -> Done {
     let ask = |text: &str, kind| unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(APP), kind | MB_SETFOREGROUND) };
@@ -369,15 +339,15 @@ pub fn uninstall() -> Done {
     if ours && ask(tr("Delete your settings, notes and lists too?"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
         let _ = std::fs::remove_dir_all(util::data_dir());
     }
-    ask(tr("Sheen has been removed."), MB_OK | MB_ICONINFORMATION);
-    if exe() == to {
-        // A running program cannot delete itself, so a command does it a moment later:
-        // this one file, and its folder if nothing else is in it.
-        let line = format!("/C ping -n 4 127.0.0.1 >nul & del /q \"{}\" & rmdir \"{}\"", to.display(), home().display());
-        Command::new(system32("cmd.exe")).raw_arg(line).current_dir(std::env::temp_dir()).creation_flags(CREATE_NO_WINDOW.0).spawn().map_err(wrong)?;
+    // The folder this runs in cannot be removed either.
+    let temp = std::env::temp_dir();
+    let _ = std::env::set_current_dir(&temp);
+    let left = if exe() == to { put_away(&to, &temp) } else { std::fs::remove_file(&to) };
+    let _ = std::fs::remove_dir(home());
+    if left.is_err() && to.exists() {
+        ask(&format!("{}\n\n{}", tr("Sheen has been removed. This one file is still in use, and you can delete it later:"), to.display()), MB_OK | MB_ICONINFORMATION);
     } else {
-        let _ = std::fs::remove_file(&to);
-        let _ = std::fs::remove_dir(home());
+        ask(tr("Sheen has been removed."), MB_OK | MB_ICONINFORMATION);
     }
     Ok(())
 }
@@ -546,6 +516,19 @@ pub fn claude_line() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_file_of_a_removed_copy_ends_up_among_the_temporary_ones() {
+        let dir = std::env::temp_dir().join(format!("sheen-put-away-{}", std::process::id()));
+        let temp = dir.join("temp");
+        std::fs::create_dir_all(&temp).unwrap();
+        let file = dir.join("sheen.exe");
+        std::fs::write(&file, b"x").unwrap();
+        put_away(&file, &temp).unwrap();
+        assert!(!file.exists());
+        assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn elevated_task_xml_escapes_and_allows_unlimited_battery_runtime() {

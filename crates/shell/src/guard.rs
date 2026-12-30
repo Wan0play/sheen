@@ -1,5 +1,6 @@
 //! A second, tiny process that waits for the first one to end. However that happens, the
 //! Windows taskbar comes back.
+use sheen_core::i18n::tr;
 use sheen_platform::{taskbar, util};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
@@ -50,11 +51,11 @@ pub fn watch(pid: u32) {
     let second = Duration::from_secs(1);
     std::thread::sleep(second * 2);
     taskbar::settle();
-    // If the running binary vanished from disk (e.g. quarantined by antivirus shortly after an update),
-    // automatically restore `sheen.old.exe -> sheen.exe` and relaunch the previous working version.
+    // If the program's file is gone, an antivirus may have taken it away. That is for the person to judge, so the version
+    // before it comes back only when they say so. Their taskbar is there already.
     if !taskbar_running() {
         if let Ok(exe) = std::env::current_exe() {
-            if !exe.is_file() {
+            if !exe.is_file() && crate::update::has_backup(&exe) && wanted_back() {
                 if let Some(restored) = crate::update::recover_from_backup(&exe, env!("CARGO_PKG_VERSION")) {
                     let _ = Command::new(&restored).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
                     return;
@@ -87,6 +88,17 @@ pub fn watch(pid: u32) {
             taskbar::settle();
         }
     }
+}
+
+fn wanted_back() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let text = [
+        tr("The file of Sheen is no longer on this PC. An antivirus program may have removed it."),
+        tr("If it named a threat, look at that first."),
+        tr("The version before it is still here. Do you want to go back to it?"),
+    ]
+    .join("\n\n");
+    unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(sheen_core::APP), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES }
 }
 
 /// Each data folder has its own instance.

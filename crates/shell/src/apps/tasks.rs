@@ -235,10 +235,6 @@ impl TasksApp {
                 }
                 Err(e) => link.send(Msg::Failed(e)),
             }),
-            Ask::Dump(pid) => util::thread("dump", move || {
-                let result = procs::dump(pid);
-                link.send(Msg::Dumped { pid, result });
-            }),
             Ask::Show(pid) => {
                 if let Some(x) = wins::Lister::default().list().into_iter().find(|x| x.pid == pid) {
                     wins::activate(x.hwnd);

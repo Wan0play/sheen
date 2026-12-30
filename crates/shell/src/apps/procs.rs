@@ -7,7 +7,6 @@ use sheen_platform::stats;
 use sheen_platform::util::{self, reg_bytes, reg_keys, reg_text, reg_u32};
 use sheen_platform::wins;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -20,7 +19,6 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows::Win32::System::Diagnostics::Debug::*;
 use windows::Win32::System::Performance::*;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::Registry::*;
@@ -607,25 +605,6 @@ pub fn get_affinity(pid: u32) -> Result<(usize, usize)> {
 }
 pub fn set_affinity(pid: u32, mask: usize) -> Result<()> {
     open(pid, PROCESS_SET_INFORMATION, |p| unsafe { SetProcessAffinityMask(p, mask) })
-}
-pub fn dump(pid: u32) -> std::result::Result<String, String> {
-    let exe_name = util::process_path(pid).map(|p| util::file_stem(&p)).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("pid-{pid}"));
-    let dumps_dir = util::data_dir().join("dumps");
-    std::fs::create_dir_all(&dumps_dir).map_err(|e| e.to_string())?;
-    let out_path = dumps_dir.join(format!("{exe_name}-{pid}-{}.dmp", util::now()));
-    let file = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
-    let res = open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, |p| unsafe {
-        let kind = MiniDumpWithFullMemoryInfo | MiniDumpWithHandleData | MiniDumpWithUnloadedModules | MiniDumpNormal;
-        MiniDumpWriteDump(p, pid, HANDLE(file.as_raw_handle() as _), kind, None, None, None)
-    });
-    drop(file);
-    match res {
-        Ok(()) => Ok(out_path.to_string_lossy().into_owned()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&out_path);
-            Err(if e.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) { tr("Creating this dump needs administrator rights").into() } else { e.message() })
-        }
-    }
 }
 fn open<T>(pid: u32, rights: PROCESS_ACCESS_RIGHTS, f: impl FnOnce(HANDLE) -> Result<T>) -> Result<T> {
     unsafe {

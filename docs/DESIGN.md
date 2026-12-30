@@ -340,7 +340,8 @@ A running program cannot be overwritten, but it can be renamed. So:
 2. The program is renamed to `sheen.old.exe`, the new one to `sheen.exe`.
 3. `sheen.old.exe --handover` waits for the running copy to end, starts the new one and watches it for 20 seconds. If it ends badly or has no
    windows by then, the names are changed back, the old version starts, and says what happened.
-4. `sheen.old.exe` stays until the next update. Should a virus scanner take `sheen.exe` away later, the guard process puts the old one back.
+4. `sheen.old.exe` stays until the next update. Should a virus scanner take `sheen.exe` away later, the guard process brings the
+   taskbar back and asks whether the old one should return. It never does that by itself: the scanner may be right.
 
 So two things have to stay as they are, because older versions rely on them: the name of the file in a release, and the answer to `--version`.
 

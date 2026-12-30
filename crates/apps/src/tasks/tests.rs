@@ -282,19 +282,17 @@ fn power_user_suite_cmdline_affinity_dump_service_mode_gpu_and_persistence() {
     i.keys = vec![Key::Escape];
     frame(&mut t, &mut i);
 
-    // Toggle Cmd column + Affinity + Dump + ServiceMode + Gpu + Persistence
+    // Toggle Cmd column + Affinity + ServiceMode + Gpu + Persistence
     let pal = Palette::new(true, Color::from_hsl(210.0, 0.7, 0.6), 0.2).lit(1.0);
     let (mut c, mut mem) = (Nothing, Memory::default());
     let ui = Ui::new(&mut c, &i, &mut mem, &pal, SIZE);
     t.asks();
     t.act(Do::ToggleCmd, &ui);
     t.act(Do::Affinity(42), &ui);
-    t.act(Do::Dump(42), &ui);
     t.act(Do::ServiceMode("Spooler".into(), ServiceMode::Delayed), &ui);
     t.act(Do::Gpu(1), &ui);
     let asks = t.asks();
     assert!(asks.contains(&Ask::GetAffinity(42)));
-    assert!(asks.contains(&Ask::Dump(42)));
     assert!(asks.contains(&Ask::SetServiceMode("Spooler".into(), ServiceMode::Delayed)));
     assert!(asks.contains(&Ask::Gpu(1)));
     let saved_json = asks.iter().rev().find_map(|a| if let Ask::Save(s) = a { Some(s.clone()) } else { None }).unwrap();

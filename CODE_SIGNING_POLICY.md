@@ -1,6 +1,6 @@
 # Code Signing Policy
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+**The releases are not signed yet.** SignPath Foundation, which signs open source for free, turned Sheen down in December 2026 because few people know it so far. This page says how releases are made today, and what will hold once there is a certificate.
 
 ## Project & License
 
@@ -9,16 +9,17 @@ Sheen is an open-source Windows 11 desktop shell written in Rust and licensed un
 ## Roles
 
 - **Committers & Reviewers:** Project maintainers (`@Wan0play`).
-- **Approvers:** Project maintainer (`@Wan0play`), responsible for reviewing release commits and approving SignPath release signing requests.
+- **Approvers:** Project maintainer (`@Wan0play`), responsible for reviewing release commits and approving each signature.
 
 ## Build & Signing Process
 
-- Only binaries compiled directly from source in this repository on **GitHub-hosted Actions runners** ([`.github/workflows/release.yml`](.github/workflows/release.yml)) are submitted for signing.
+- Only binaries compiled directly from source in this repository on **GitHub-hosted Actions runners** ([`.github/workflows/release.yml`](.github/workflows/release.yml)) are published, and only those will be signed.
 - Every release build runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked` with `-Dwarnings`, and `cargo test --workspace --locked` before building `sheen.exe`.
-- Unsigned release artifacts are uploaded via `actions/upload-artifact` and submitted to SignPath via `signpath/github-action-submit-signing-request` so SignPath can cryptographically verify build provenance directly from GitHub Actions metadata.
-- Signed binaries are verified with `Get-AuthenticodeSignature` before publication and released alongside `SHA256SUMS.txt` (and optional RFC 8032 Ed25519 signature `sheen.exe.sig`). See [docs/RELEASE_SIGNING.md](docs/RELEASE_SIGNING.md) for CI configuration details.
+- Before it is published, `sheen.exe` is scanned with Microsoft Defender ([`tools/defender.ps1`](tools/defender.ps1)). A release in which Defender names a threat is not published.
+- GitHub records which commit and workflow built the file. `gh attestation verify sheen.exe -R Wan0play/sheen` checks it.
+- Signed binaries will be verified with `Get-AuthenticodeSignature` before publication. Every release comes with `SHA256SUMS.txt` (and optional RFC 8032 Ed25519 signature `sheen.exe.sig`). See [docs/RELEASE_SIGNING.md](docs/RELEASE_SIGNING.md) for CI configuration details.
 
 ## Privacy Policy
 
 - **Application runtime:** Sheen collects **no telemetry, analytics, or personal data**, and requires no account. Network requests are only made to GitHub for update checks (which can be disabled in *Settings → About*) and to optional external services the user explicitly configures (weather, calendar feeds, GitHub activity, or local AI plan limits).
-- **Build & signing pipeline:** During CI release signing, GitHub Actions transmits standard build metadata (commit SHA, workflow provenance, and artifact hash) to SignPath.io. No end-user data is ever transmitted to SignPath. See the [SignPath Privacy Policy](https://signpath.io/privacy-policy).
+- **Build pipeline:** It handles the source and the finished program only, never anything of the people who use Sheen.

@@ -55,7 +55,12 @@ You need Windows 11 on x64.
 2. Run `sheen.exe --try`. It appears next to your normal taskbar and takes none of your keys.
 3. If you like it, close it from its settings and run `sheen.exe` without `--try`.
 
-While SignPath Foundation code-signing onboarding is in progress, releases may trigger a first-run Windows SmartScreen warning. Every release includes `SHA256SUMS.txt` so you can verify the download.
+Sheen isn't signed with a certificate yet. That is why Windows may say *Windows protected your PC* the first time: it hasn't seen this file often enough to know it. Before you go on, you can check that the file is the one built here:
+
+- `Get-FileHash sheen.exe` in PowerShell has to show the sum in the `SHA256SUMS.txt` of the same release.
+- From 2.7.1 on, `gh attestation verify sheen.exe -R Wan0play/sheen` says that GitHub built it from this source.
+
+If your antivirus names a threat, leave the file alone and please [open an issue](https://github.com/Wan0play/sheen/issues) with the exact name it gives and the version of Sheen. With Microsoft Defender the name is under *Windows Security → Virus & threat protection → Protection history*. Only with that name can a false alarm be reported to those who make the antivirus.
 
 ## Uninstalling
 
@@ -112,7 +117,7 @@ What you copy, your settings and your to-dos stay in a folder on your computer. 
 
 ## Code signing
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) and [docs/RELEASE_SIGNING.md](docs/RELEASE_SIGNING.md) for our signing policy, build provenance, and privacy details.
+The releases are not signed yet. [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) says how they are built and who approves them, and [docs/RELEASE_SIGNING.md](docs/RELEASE_SIGNING.md) what is ready for the day there is a certificate.
 
 ## Building it
 
