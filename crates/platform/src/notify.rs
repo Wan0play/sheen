@@ -7,6 +7,7 @@ use sheen_core::toast::{face, lines, link, Face};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Sender};
@@ -14,10 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Storage::FileSystem::{
-    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-};
-use windows::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
+use windows::Win32::System::Threading::WaitForMultipleObjects;
 use windows::UI::Notifications::Management::*;
 use windows::UI::Notifications::*;
 
@@ -51,40 +49,39 @@ pub enum Cmd {
 
 static WATCH_GUARD: Mutex<Option<WatchGuard>> = Mutex::new(None);
 
-struct DirWatch(HANDLE);
-unsafe impl Send for DirWatch {}
-impl DirWatch {
-    fn open(dir: &Path) -> Option<Self> {
-        let h = unsafe { FindFirstChangeNotificationW(&HSTRING::from(dir.as_os_str()), false, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE) }.ok()?;
-        (!h.is_invalid()).then_some(Self(h))
-    }
-    fn next(&self) -> bool {
-        unsafe { FindNextChangeNotification(self.0).is_ok() }
-    }
-}
-impl Drop for DirWatch {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = FindCloseChangeNotification(self.0);
-            }
-        }
-    }
-}
-
 /// The list that Windows itself keeps.
 fn database() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\Windows\Notifications\wpndatabase.db"))
 }
 type Stamp = (u64, SystemTime);
-fn stamp() -> Option<(Stamp, Option<Stamp>)> {
-    let of = |p: PathBuf| {
+/// Something that changes with every write to a database.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mark {
+    /// The first bytes of the index that readers and writers share. They change with every write and with no read.
+    Index([u8; 48]),
+    /// Without such an index: size and time of the database and of the file that new entries go to first.
+    Files(Stamp, Option<Stamp>),
+}
+/// The time of a file that somebody keeps open is not to be trusted, and Windows does not tell those who watch the
+/// folder about it for minutes. The index is always up to date.
+pub fn mark(db: &Path) -> Option<Mark> {
+    let mut index = [0u8; 48];
+    if File::open(db.with_extension("db-shm")).and_then(|mut f| f.read_exact(&mut index)).is_ok() && index != [0; 48] {
+        return Some(Mark::Index(index));
+    }
+    let of = |p: &Path| {
         let m = File::open(p).ok()?.metadata().ok()?;
         Some((m.len(), m.modified().ok()?))
     };
-    let db = database()?;
-    // New entries go to a second file first, which is not always there.
-    Some((of(db.clone())?, of(db.with_extension("db-wal"))))
+    Some(Mark::Files(of(db)?, of(&db.with_extension("db-wal"))))
+}
+
+/// Between two questions whether anything was written.
+const TURN: u32 = 1500;
+/// Asking Windows for the list may itself make Windows write something down. Whoever then looks again at once never
+/// stops, so every look in a row that finds nothing new makes the next one wait longer.
+fn pause(vain: u32) -> u32 {
+    TURN << vain.saturating_sub(3).min(2)
 }
 
 fn filetime_to_unix(s: &str) -> Option<i64> {
@@ -212,30 +209,20 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
         if !allowed(l.GetAccessStatus()) && !allowed(l.RequestAccessAsync().and_then(|a| a.join())) {
             post(Event::Denied);
         }
-        let mut dir_watch = database().and_then(|p| p.parent().and_then(DirWatch::open));
+        let db = database();
         let mut last: Vec<Note> = vec![];
         let (mut looked, mut late): (Vec<u32>, u32) = (vec![], 0);
         let mut seen: Option<HashSet<u32>> = None;
         let mut looks = Looks::default();
         let mut first = true;
+        // Looks in a row that found nothing new.
+        let mut vain = 0;
         while !stopped_w.load(Relaxed) {
             if !first {
-                let mut handles = vec![stop_w.handle(), wake_w.handle()];
-                if let Some(dw) = &dir_watch {
-                    handles.push(dw.0);
-                }
-                let timeout = if late > 0 { 150 } else { INFINITE };
-                let r = unsafe { WaitForMultipleObjects(&handles, false, timeout) };
+                // Windows tells only packaged apps that there is a new one.
+                let r = unsafe { WaitForMultipleObjects(&[stop_w.handle(), wake_w.handle()], false, if late > 0 { 150 } else { pause(vain) }) };
                 if r == WAIT_OBJECT_0 || stopped_w.load(Relaxed) {
                     break;
-                }
-                if r.0 == WAIT_OBJECT_0.0 + 2 {
-                    if let Some(dw) = &dir_watch {
-                        if !dw.next() {
-                            dir_watch = None;
-                        }
-                    }
-                    looks.again();
                 }
             }
             first = false;
@@ -262,18 +249,15 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
             if disconnected || stopped_w.load(Relaxed) {
                 break;
             }
-            if dir_watch.is_some() && late == 0 && !looks.due(stamp()) {
+            if !looks.due(db.as_deref().and_then(mark)) {
+                vain = 0;
                 continue;
             }
-            if dir_watch.is_none() && !looks.due(stamp()) {
-                continue;
-            }
+            vain += 1;
             if !allowed(l.GetAccessStatus()) {
-                looks.again();
                 continue;
             }
             let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join()) else {
-                looks.again();
                 continue;
             };
             let ids: Vec<u32> = (&list).into_iter().filter_map(|n| n.Id().ok()).collect();
@@ -302,6 +286,7 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
             let new = seen.as_ref().map_or(vec![], |s| ids.difference(s).copied().collect());
             seen = Some(ids);
             if now != last {
+                vain = 0;
                 last = now.clone();
                 post(Event::All(now, new));
             }
@@ -326,6 +311,13 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looks_that_find_nothing_get_rarer_but_never_stop() {
+        assert_eq!((0..=3).map(pause).collect::<Vec<_>>(), [TURN; 4], "the looks that follow every change cost no time");
+        assert!(pause(4) > pause(3) && pause(5) > pause(4));
+        assert_eq!(pause(u32::MAX), 6000, "a new one is never more than a few seconds late");
+    }
 
     #[test]
     fn invalid_arrival_times_never_produce_year_1601() {

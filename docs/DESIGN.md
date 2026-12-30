@@ -286,9 +286,11 @@ titles and states, never for messages. `core/agents.rs` decides what they mean, 
 understand is the same as none.
 
 Windows gives other programs the words of a notification but not its picture. That is in the original text, which Windows keeps in
-`wpndatabase.db`; it is opened read-only, with the SQLite that comes with Windows, and only when there is a new notification. That there is one shows in the size and
-the time of that file and its write-ahead log: asking Windows for the list takes several calls into another process for every notification in it, which with
-50 of them was all the work an idle Sheen did (`core/looks.rs`). If reading ever stops working, the icon of the app
+`wpndatabase.db`; it is opened read-only, with the SQLite that comes with Windows, and only when there is a new notification. That there is one shows in the first
+bytes of the index of its write-ahead log, read every 1.5 seconds. Watching the folder instead does not work: Windows says that a file changed
+when the writes reach the disk, which for this one can take dozens of notifications. Asking Windows for the list takes several calls into another process for every notification in it, which with
+50 of them was all the work an idle Sheen did (`core/looks.rs`). Asking may make Windows write something itself, so looks
+that find nothing new get rarer, up to 6 seconds apart (`platform/notify.rs`). If reading ever stops working, the icon of the app
 is shown instead.
 
 The same text can say where a click leads. An address that anybody can open is opened; what only the sender understands is not guessed at, and the app

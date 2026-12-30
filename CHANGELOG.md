@@ -3,6 +3,13 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.7.2
+
+### Fixed
+
+- **Notifications show within a few seconds.** Sheen could miss them until Windows had written dozens to the disk, since 1.1.0.
+- **Fewer writes to the disk.** The list of past notifications is saved at most once a minute instead of after every one, and Sheen asks Windows less often when there is nothing new.
+
 ## 2.7.1
 
 ### Fewer false virus warnings
