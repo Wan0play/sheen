@@ -249,16 +249,17 @@ pub fn activate(h: isize) {
         }
         // Release any cursor confinement held by a fullscreen game before switching windows.
         let _ = ClipCursor(None);
-        let iconic = IsIconic(w).as_bool();
-        if iconic {
-            let _ = ShowWindowAsync(w, SW_RESTORE);
-        }
         let target = GetLastActivePopup(w);
         let target = if target.is_invalid() || !IsWindow(Some(target)).as_bool() { w } else { target };
         crate::util::earn_foreground();
+        if IsIconic(w).as_bool() {
+            // This brings it back as well, also when it runs as administrator. Restoring it here too would be one time
+            // too many: the second takes it out of being maximised or snapped.
+            SwitchToThisWindow(w, true);
+        }
         let _ = SetForegroundWindow(target);
         let fg = GetForegroundWindow();
-        if (fg != target && fg != w) || iconic {
+        if fg != target && fg != w && !IsIconic(w).as_bool() {
             // Windows' native Alt+Tab activation path cleanly deactivates fullscreen/DirectX
             // games (releasing raw mouse lock / ClipCursor) and handles elevated targets.
             SwitchToThisWindow(target, true);
