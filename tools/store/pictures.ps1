@@ -21,6 +21,6 @@ function away { Get-Process sheen | Where-Object { $_.MainWindowTitle } | ForEac
 Start-Process $alias '--quit' -Wait; Start-Sleep 2; Get-AppxPackage UBDStudio.SheenDesktop | Remove-AppxPackage; Remove-Item "$env:LOCALAPPDATA\Sheen" -Recurse -Force
 "## a first start"; "taskbar before: $([S]::Taskbar())"; Add-AppxPackage "$root\one.msix"; Start-Process explorer.exe $app; Start-Sleep 9; "taskbar at the welcome: $([S]::Taskbar())"; shot 'first'
 [S]::Key(13); Start-Sleep 1; [S]::Key(13); Start-Sleep 1; shot 'welcome'; "taskbar at the question: $([S]::Taskbar())"
-[S]::Key(13); Start-Sleep 3; "taskbar after yes: $([S]::Taskbar())"; [S]::Key(13); Start-Sleep 2; shot 'chosen'
+[S]::Key(13); Start-Sleep 3; "taskbar after yes: $([S]::Taskbar())"; [S]::Key(13); Start-Sleep 2; shot 'chosen'; Start-Sleep 12; "taskbar 14 s later: $([S]::Taskbar())"
 Start-Process $alias '--quit' -Wait; Start-Sleep 3; "taskbar after quit: $([S]::Taskbar())"
 Get-AppxPackage UBDStudio.SheenDesktop | Remove-AppxPackage; Remove-Item "$env:LOCALAPPDATA\Sheen" -Recurse -Force -ErrorAction SilentlyContinue
