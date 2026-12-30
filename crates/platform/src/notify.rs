@@ -49,9 +49,6 @@ pub enum Cmd {
     Clear,
 }
 
-pub static TURNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub static ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub static READS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static WATCH_GUARD: Mutex<Option<WatchGuard>> = Mutex::new(None);
 
 struct DirWatch(HANDLE);
@@ -207,15 +204,10 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
     let stopped_w = stopped.clone();
     let Ok(handle) = std::thread::Builder::new().name("notifications".into()).stack_size(512 * 1024).spawn(move || {
         let _com = crate::util::CoInitGuard::mta();
-        let l = match UserNotificationListener::Current() {
-            Ok(l) => l,
-            Err(e) => {
-                println!("RESULT listener {e:?}");
-                post(Event::Denied);
-                return;
-            }
+        let Ok(l) = UserNotificationListener::Current() else {
+            post(Event::Denied);
+            return;
         };
-        println!("RESULT access {:?} asked {:?}", l.GetAccessStatus(), l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join()).map(|v| v.Size()));
         let allowed = |s: Result<UserNotificationListenerAccessStatus>| s.is_ok_and(|s| s == UserNotificationListenerAccessStatus::Allowed);
         if !allowed(l.GetAccessStatus()) && !allowed(l.RequestAccessAsync().and_then(|a| a.join())) {
             post(Event::Denied);
@@ -247,7 +239,6 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
                 }
             }
             first = false;
-            TURNS.fetch_add(1, Relaxed);
             let mut disconnected = false;
             loop {
                 let cmd = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
@@ -281,7 +272,6 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
                 looks.again();
                 continue;
             }
-            ASKED.fetch_add(1, Relaxed);
             let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join()) else {
                 looks.again();
                 continue;
@@ -290,7 +280,6 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
             if seen.is_some() && ids.len() == looked.len() && ids.iter().all(|i| looked.contains(i)) {
                 continue;
             }
-            READS.fetch_add(1, Relaxed);
             let mut now = match read(&ids, &last) {
                 Some(v) => v,
                 None if late < 5 => {

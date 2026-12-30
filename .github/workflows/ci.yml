@@ -4,12 +4,16 @@ on:
     branches: [claude/probe-writes]
 permissions:
   contents: read
+  actions: read
 jobs:
   probe:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - run: rustup update stable --no-self-update && rustup default stable
-      - run: cargo test -p sheen-platform --locked --test probe_writes -- --nocapture
+      - shell: pwsh
         env:
-          SHEEN_PROBE: 1
+          GH_TOKEN: ${{ github.token }}
+          RUN: "52661270662"
+        run: |
+          gh run download $env:RUN -n sheen-x64 -D sheen
+          powershell -NoProfile -ExecutionPolicy Bypass -File probe.ps1
