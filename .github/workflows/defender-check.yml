@@ -1,0 +1,51 @@
+# Scratch: what does Microsoft Defender say about the published files? Reads only; publishes nothing.
+name: defender-check
+on:
+  push:
+    branches: [claude/defender-check]
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Get-Service WinDefend, WdNisSvc -ErrorAction SilentlyContinue | Format-Table Name, Status, StartType
+          Set-Service WinDefend -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service WinDefend -ErrorAction SilentlyContinue
+          # The runner leaves whole drives out of scans. A person's PC does not. No sample may leave this machine.
+          $p = Get-MpPreference
+          if ($p.ExclusionPath) { Remove-MpPreference -ExclusionPath $p.ExclusionPath }
+          if ($p.ExclusionProcess) { Remove-MpPreference -ExclusionProcess $p.ExclusionProcess }
+          Set-MpPreference -SubmitSamplesConsent 2 -MAPSReporting Advanced -DisableRealtimeMonitoring $false -DisableBlockAtFirstSeen $false -CloudBlockLevel High
+          Update-MpSignature
+          Get-MpComputerStatus | Format-List AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, BehaviorMonitorEnabled, AntivirusSignatureVersion, AntivirusSignatureLastUpdated, AMEngineVersion
+          Get-MpPreference | Format-List ExclusionPath, SubmitSamplesConsent, MAPSReporting, CloudBlockLevel, DisableRealtimeMonitoring
+          $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+          & $mp -ValidateMapsConnection
+          New-Item -ItemType Directory C:\look -Force | Out-Null
+          # Does the scanner work at all? The harmless test text every scanner knows.
+          $t = 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR' + '-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'
+          try { [IO.File]::WriteAllText('C:\look\control.txt', $t) } catch { "control: $_" }
+          & $mp -Scan -ScanType 3 -File C:\look\control.txt -DisableRemediation; "control exit $LASTEXITCODE"
+          foreach ($v in 'v1.0.4','v1.2.1','v2.0.0','v2.0.3','v2.0.4','v2.0.5','v2.0.6','v2.0.7','v2.1.1','v2.2.0','v2.3.0') {
+            $d = "C:\look\$v"; New-Item -ItemType Directory $d -Force | Out-Null
+            gh release download $v -R $env:GITHUB_REPOSITORY -p sheen.exe -D $d
+            "=== $v present after download: $(Test-Path $d\sheen.exe)"
+            if (Test-Path $d\sheen.exe) {
+              Set-Content "$d\sheen.exe" -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3"
+              & $mp -Scan -ScanType 3 -File "$d\sheen.exe" -DisableRemediation; "scan exit $LASTEXITCODE"
+              Unblock-File "$d\sheen.exe"
+              try { $o = & "$d\sheen.exe" --version | Out-String; "ran: $o" } catch { "blocked when started: $_" }
+              Start-Sleep 5; "still there: $(Test-Path $d\sheen.exe)"
+            }
+          }
+          Start-Sleep 60
+          '=== everything Defender found'
+          Get-MpThreat | Format-List ThreatName, SeverityID, Resources, DidThreatExecute
+          Get-MpThreatDetection | Format-List ThreatID, InitialDetectionTime, Resources, DetectionSourceTypeID
+          exit 0
