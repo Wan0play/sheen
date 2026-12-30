@@ -9,6 +9,7 @@ pub mod audio;
 pub mod band;
 pub mod clipboard;
 pub mod files;
+pub mod film;
 pub mod foldered;
 pub mod gpu;
 pub mod image;
