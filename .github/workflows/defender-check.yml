@@ -38,7 +38,7 @@ jobs:
           $t = 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR' + '-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'
           try { [IO.File]::WriteAllText('C:\look\control.txt', $t) } catch { "control: $_" }
           & $mp -Scan -ScanType 3 -File C:\look\control.txt -DisableRemediation; "control exit $LASTEXITCODE"
-          foreach ($v in 'v1.0.4','v1.2.1','v2.0.0','v2.0.3','v2.0.4','v2.0.5','v2.0.6','v2.0.7','v2.1.1','v2.2.0','v2.3.0') {
+          foreach ($v in 'v2.0.4','v2.4.0','v2.5.0','v2.6.0') {
             $d = "C:\look\$v"; New-Item -ItemType Directory $d -Force | Out-Null
             gh release download $v -R $env:GITHUB_REPOSITORY -p sheen.exe -D $d
             "=== $v present after download: $(Test-Path $d\sheen.exe)"
