@@ -45,17 +45,45 @@ pub fn take(p: PWSTR) -> String {
 }
 
 /// `%LOCALAPPDATA%\Sheen`, a folder `data` next to the program if there is one, or `SHEEN_HOME` for tests.
+/// The name of the package this runs in, as a copy from the Microsoft Store does.
+pub fn package() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| unsafe {
+        let mut b = [0u16; 256];
+        let mut n = b.len() as u32;
+        let ok = windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFamilyName(&mut n, Some(PWSTR(b.as_mut_ptr()))).is_ok();
+        ok.then(|| String::from_utf16_lossy(&b[..(n as usize).saturating_sub(1)]))
+    })
+    .as_deref()
+}
+fn local() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+}
+/// Where the data is unless something else was chosen.
+pub fn usual_dir() -> PathBuf {
+    local().join(sheen_core::APP)
+}
 pub fn data_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("SHEEN_HOME") {
         return p.into();
+    }
+    // Windows would move it there anyway, but then no other program finds it under the name that Sheen knows.
+    if let Some(name) = package() {
+        return local().join("Packages").join(name).join(r"LocalCache\Local").join(sheen_core::APP);
     }
     // A folder `data` next to the program keeps everything together, on whatever drive that is.
     static BESIDE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     if let Some(p) = BESIDE.get_or_init(|| Some(std::env::current_exe().ok()?.parent()?.join("data")).filter(|d| d.is_dir())) {
         return p.clone();
     }
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join(sheen_core::APP)
+    usual_dir()
+}
+/// Copies with this in common are the same Sheen, and only one of them runs. The one from the Store and the other are, too.
+pub fn instance_dir() -> PathBuf {
+    if package().is_some() && std::env::var_os("SHEEN_HOME").is_none() {
+        return usual_dir();
+    }
+    data_dir()
 }
 
 pub fn now() -> i64 {

@@ -299,7 +299,7 @@ pub fn register() -> Result<()> {
 
 /// Instances with different data are different programs.
 fn home() -> HSTRING {
-    sheen_platform::util::data_dir().as_os_str().into()
+    sheen_platform::util::instance_dir().as_os_str().into()
 }
 /// The window that hears about the system. Never shown.
 pub fn host() -> Result<isize> {

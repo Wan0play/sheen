@@ -39,3 +39,14 @@ pub use sheen_shapes::{color, geom, rect, Rect};
 
 /// The one place the product name lives.
 pub const APP: &str = "Sheen";
+
+static STORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether this copy came from the Microsoft Store. That one is updated by Windows, cannot run as administrator, and what it
+/// writes to the registry stays its own.
+pub fn in_store() -> bool {
+    STORE.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// Said once, at the start.
+pub fn set_in_store(on: bool) {
+    STORE.store(on, std::sync::atomic::Ordering::Relaxed);
+}

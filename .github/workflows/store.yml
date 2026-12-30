@@ -1,0 +1,29 @@
+# Makes the package for the Microsoft Store. Publishes nothing: somebody uploads it in Partner Center.
+name: store
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/store]
+permissions:
+  contents: read
+jobs:
+  pack:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo build --release --locked -p sheen-shell
+      - name: Microsoft Defender finds nothing in it
+        shell: pwsh
+        run: ./tools/defender.ps1 -File target/release/sheen.exe
+      - name: Pack
+        shell: powershell
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
+          .\packaging\store\make.ps1 -Exe target\release\sheen.exe -Out "$pwd\SheenDesktop-$v.msix" -Version "$v.0"
+          Get-FileHash *.msix | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: store-package
+          path: '*.msix'
+          if-no-files-found: error

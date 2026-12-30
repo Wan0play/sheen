@@ -136,6 +136,10 @@ fn recover_from_backup_at(exe_path: &Path, failed_version: &str, mem_path: &Path
 }
 
 pub fn look(link: &Link) {
+    // Windows updates that one.
+    if sheen_core::in_store() {
+        return link.send(Msg::Release(Answer::Nothing));
+    }
     let link = link.clone();
     thread("update", move || {
         let url = format!("https://api.github.com/repos/{REPO}/releases/latest");

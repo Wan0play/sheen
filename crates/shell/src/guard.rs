@@ -27,8 +27,47 @@ pub fn detach(pid: u32) {
     spawn("--watch", pid);
 }
 
+/// Windows closes a copy from the Store to update it. This asks it to start the new one.
+pub fn return_after_update() {
+    use windows::Win32::System::Recovery::*;
+    let _ = unsafe { RegisterApplicationRestart(None, RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT) };
+}
+/// Before it updates or removes a copy from the Store, Windows ends all its processes, this one too. It says so a moment
+/// earlier, and that is when the taskbar has to come back.
+fn package_goes(main: u32) -> windows::core::Result<windows::ApplicationModel::PackageCatalog> {
+    use windows::ApplicationModel::*;
+    use windows::Foundation::TypedEventHandler;
+    let c = PackageCatalog::OpenForCurrentPackage()?;
+    c.PackageUninstalling(&TypedEventHandler::new(|_, _: windows::core::Ref<PackageUninstallingEventArgs>| {
+        taskbar::restore();
+        Ok(())
+    }))?;
+    // An update may also wait until Sheen ends by itself. If it still runs a moment later, all is as it was.
+    let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    c.PackageUpdating(&TypedEventHandler::new(move |_, _: windows::core::Ref<PackageUpdatingEventArgs>| {
+        use std::sync::atomic::Ordering::SeqCst;
+        if taskbar::hidden() && !busy.swap(true, SeqCst) {
+            taskbar::restore();
+            let busy = busy.clone();
+            util::thread("update", move || {
+                if !ended(main, Duration::from_secs(4)) {
+                    taskbar::hide();
+                    taskbar::finish(Duration::from_secs(2));
+                }
+                busy.store(false, SeqCst);
+            });
+        }
+        Ok(())
+    }))?;
+    Ok(c)
+}
+
 /// The guard itself.
 pub fn watch(pid: u32) {
+    let _catalog = sheen_core::in_store().then(|| {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        package_goes(pid)
+    });
     let code = unsafe {
         let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return taskbar::restore();
@@ -107,10 +146,10 @@ fn mutex_name(prefix: &str, dir: &std::path::Path) -> String {
     format!("Local\\{prefix}-{id:016x}")
 }
 fn name() -> HSTRING {
-    HSTRING::from(mutex_name("SheenShell", &util::data_dir()))
+    HSTRING::from(mutex_name("SheenShell", &util::instance_dir()))
 }
 fn taskbar_name() -> HSTRING {
-    HSTRING::from(mutex_name("SheenTaskbar", &util::data_dir()))
+    HSTRING::from(mutex_name("SheenTaskbar", &util::instance_dir()))
 }
 fn taskbar_running() -> bool {
     unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &taskbar_name()).map(|m| CloseHandle(m)).is_ok() }

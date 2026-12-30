@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use windows::core::{w, Error, HSTRING, PCWSTR};
+use windows::ApplicationModel::{StartupTask, StartupTaskState};
 use windows::Win32::Foundation::{CloseHandle, E_FAIL};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoIncrementMTAUsage, CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::Win32::System::Threading::{WaitForSingleObject, CREATE_NO_WINDOW};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
@@ -32,11 +33,51 @@ fn wrong(m: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, m.to_string())
 }
 
+/// The copy from the Store says in its manifest that it can start with Windows, and asks Windows to do so.
+/// Waits for the answer on a thread of its own, since the caller has windows.
+fn store_task<T: Send + 'static>(f: impl FnOnce(&StartupTask) -> windows::core::Result<T> + Send + 'static) -> windows::core::Result<T> {
+    // What Windows hands out here is kept for the next time, and would be gone with the last thread of its kind.
+    static STAYS: std::sync::Once = std::sync::Once::new();
+    STAYS.call_once(|| drop(unsafe { CoIncrementMTAUsage() }));
+    std::thread::spawn(move || f(&StartupTask::GetAsync(&HSTRING::from(APP))?.join()?)).join().unwrap_or_else(|_| Err(wrong("startup task")))
+}
+/// The first start of the copy from the Store takes over what another copy has kept. That one stays as it is.
+pub fn bring_data() {
+    let (from, to) = (util::usual_dir(), util::data_dir());
+    if sheen_core::in_store() && from != to && from.is_dir() && !to.exists() {
+        let _ = copy_tree(&from, &to);
+    }
+}
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)?.flatten() {
+        let (a, b) = (e.path(), to.join(e.file_name()));
+        // One file in use is no reason to leave out the rest.
+        let _ = if e.file_type()?.is_dir() { copy_tree(&a, &b) } else { std::fs::copy(&a, &b).map(drop) };
+    }
+    Ok(())
+}
+
 pub fn autostart() -> bool {
+    if sheen_core::in_store() {
+        return store_task(|t| t.State()).is_ok_and(|s| matches!(s, StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy));
+    }
     let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
     !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()
 }
 pub fn set_autostart(on: bool) -> Done {
+    if sheen_core::in_store() {
+        return store_task(move |t| {
+            if !on {
+                return t.Disable();
+            }
+            match t.RequestEnableAsync()?.join()? {
+                StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy => Ok(()),
+                // Somebody switched it off in Windows, and only there can it be switched on again.
+                _ => Err(wrong(tr("Windows has it switched off, under Settings > Apps > Startup"))),
+            }
+        });
+    }
     util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
     if on {
         util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
@@ -252,6 +293,9 @@ fn stop(file: &Path) -> Done {
 
 /// Copy this program to the user's programs, with a shortcut and an entry in Installed apps.
 pub fn install() -> Done {
+    if sheen_core::in_store() {
+        return Ok(());
+    }
     // Shortcuts are written by a COM object.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let (from, to) = (exe(), home().join("sheen.exe"));
@@ -310,6 +354,9 @@ fn put_away(file: &Path, temp: &Path) -> std::io::Result<()> {
 
 /// Undo all of it. Settings and lists are deleted only when the user says so.
 pub fn uninstall() -> Done {
+    if sheen_core::in_store() {
+        return Ok(());
+    }
     let ask = |text: &str, kind| unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(APP), kind | MB_SETFOREGROUND) };
     if ask(tr("Remove Sheen from this computer?"), MB_YESNO | MB_ICONQUESTION) != IDYES {
         return Ok(());
@@ -448,7 +495,9 @@ pub fn claude_setup() -> Result<(), String> {
         std::fs::copy(&p, &copy).map_err(|e| e.to_string())?;
     }
     // Runs in whatever shell Claude Code uses: forward slashes work in all of them.
-    let path = util::short_path(&exe()).replace('\\', "/");
+    // The folder of a copy from the Store has the version in its name. Windows keeps a name for it that stays.
+    let me = if sheen_core::in_store() { folder("LOCALAPPDATA", r"Microsoft\WindowsApps\sheen.exe") } else { exe() };
+    let path = util::short_path(&me).replace('\\', "/");
     let path = if path.contains(' ') { format!("\"{path}\"") } else { path };
     let mut line = m.get("statusLine").and_then(|l| l.as_object()).cloned().unwrap_or_default();
     line.insert("type".into(), "command".into());
