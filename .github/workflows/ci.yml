@@ -6,7 +6,7 @@ permissions:
   contents: read
   actions: read
 jobs:
-  late:
+  writes:
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -15,7 +15,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          foreach($r in 'HKCU:','HKLM:'){ foreach($k in 'userNotificationListener','userNotificationListener\NonPackaged'){ $p="$r\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\$k"; if(!(Test-Path $p)){New-Item $p -Force >$null}; Set-ItemProperty $p Value Allow } }
-          if('${{ matrix.v }}' -eq 'old'){ Copy-Item old_notify.rs crates/platform/src/notify.rs -Force }
-          cargo test -p sheen-platform --locked --test probe_late -- --nocapture
+          if('${{ matrix.v }}' -eq 'old'){ gh release download v2.7.1 -p sheen.exe -D sheen } else { gh run download 52722290168 -n sheen-x64 -D sheen }
+          powershell -NoProfile -ExecutionPolicy Bypass -File probe.ps1
