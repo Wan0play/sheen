@@ -292,6 +292,10 @@ pub struct Tasks {
     at: f64,
     came: f64,
     groups: Vec<Rc<Group>>,
+    /// The pointer is on the list, or a menu belongs to one of its rows: rows stay where they are, whatever their numbers do.
+    held: bool,
+    /// Processes that ended meanwhile. Their rows stay too, or the ones below would move up under the pointer.
+    ended: HashSet<u32>,
     open: HashSet<String>,
     chosen: Option<(String, u32)>,
     bring_chosen: bool,
@@ -357,6 +361,8 @@ impl Tasks {
             at: 0.0,
             came: 0.0,
             groups: vec![],
+            held: false,
+            ended: HashSet::new(),
             open: kept.open.into_iter().collect(),
             chosen: None,
             bring_chosen: false,
@@ -454,7 +460,11 @@ impl Tasks {
                 self.now = Rc::new(*n);
                 self.at = t;
                 self.remember();
+                let was = std::mem::take(&mut self.groups);
                 self.group();
+                if self.held {
+                    self.hold(was);
+                }
             }
             Msg::Picture(k, p) => {
                 self.touch_pic(&k);
@@ -557,6 +567,7 @@ impl Tasks {
         }
     }
     fn group(&mut self) {
+        self.ended.clear();
         let mut v: Vec<Group> = vec![];
         let mut at: HashMap<String, usize> = HashMap::new();
         let q = self.mem.boxes.get(&id(FIND)).map_or(String::new(), |b| b.text.trim().to_lowercase());
@@ -601,6 +612,39 @@ impl Tasks {
         v.sort_by(|a, b| b.app.cmp(&a.app).then_with(|| order((&a.name, a.cpu, a.memory, a.disk, a.gpu), (&b.name, b.cpu, b.memory, b.disk, b.gpu))));
         self.groups = v.into_iter().map(Rc::new).collect();
     }
+    /// The rows of before, in their old order and with the new numbers. What is new goes to the very end.
+    fn hold(&mut self, was: Vec<Rc<Group>>) {
+        let mut new: HashMap<String, Group> = std::mem::take(&mut self.groups).into_iter().map(|g| (g.key.clone(), Rc::unwrap_or_clone(g))).collect();
+        let fresh: Vec<String> = {
+            let mut v: Vec<_> = new.values().filter(|g| was.iter().all(|w| w.key != g.key)).map(|g| (g.name.clone(), g.key.clone())).collect();
+            v.sort();
+            v.into_iter().map(|x| x.1).collect()
+        };
+        let mut out = vec![];
+        for old in was {
+            let mut g = new.remove(&old.key).unwrap_or_else(|| Group { key: old.key.clone(), name: old.name.clone(), exe: old.exe.clone(), ..Default::default() });
+            g.app = old.app;
+            let mut procs = std::mem::take(&mut g.procs);
+            for p in &old.procs {
+                match procs.iter().position(|q| q.pid == p.pid) {
+                    Some(i) => g.procs.push(procs.remove(i)),
+                    None => {
+                        self.ended.insert(p.pid);
+                        g.procs.push(Proc { pid: p.pid, name: p.name.clone(), exe: p.exe.clone(), ..Default::default() });
+                    }
+                }
+            }
+            g.procs.append(&mut procs);
+            out.push(Rc::new(g));
+        }
+        for k in fresh {
+            if let Some(mut g) = new.remove(&k) {
+                g.app = false;
+                out.push(Rc::new(g));
+            }
+        }
+        self.groups = out;
+    }
     fn rows(&self) -> Vec<Row> {
         let apps = self.groups.iter().filter(|g| g.app).count();
         let mut out = vec![];
@@ -622,7 +666,7 @@ impl Tasks {
     fn pids(&self) -> Vec<u32> {
         let Some((key, pid)) = &self.chosen else { return vec![] };
         let Some(g) = self.groups.iter().find(|g| g.key == *key) else { return vec![] };
-        g.procs.iter().filter(|p| *pid == 0 || p.pid == *pid).map(|p| p.pid).collect()
+        g.procs.iter().filter(|p| (*pid == 0 || p.pid == *pid) && !self.ended.contains(&p.pid)).map(|p| p.pid).collect()
     }
     fn vital(&self) -> bool {
         let v = self.pids();
@@ -1248,6 +1292,7 @@ impl Tasks {
                 ry += rh;
             }
         }
+        self.held = self.menu.is_some() || ui.i.inside && a.contains(ui.i.mouse.0, ui.i.mouse.1);
         ui.clip(a);
         let at = self.scroll[0].at;
         let mut y = a.y + 4.0 - at;
@@ -1272,7 +1317,8 @@ impl Tasks {
                 Row::Group(n) => {
                     let g = self.groups[*n].clone();
                     let many = g.procs.len() > 1;
-                    let title = g.procs.iter().find_map(|p| p.windows.first().cloned());
+                    let alive = g.procs.iter().filter(|p| !self.ended.contains(&p.pid)).count();
+                    let title = if alive == 0 { Some("Ended".into()) } else { g.procs.iter().find_map(|p| p.windows.first().cloned()) };
                     let cmd = g.procs.iter().find(|p| !p.cmd.is_empty()).map_or("", |p| p.cmd.as_str());
                     let hung = g.procs.iter().any(|p| p.hung);
                     let eco = g.procs.iter().all(|p| p.eco);
@@ -1288,7 +1334,7 @@ impl Tasks {
                             exe: &g.exe,
                             cmd,
                             rule: badge.as_deref(),
-                            count: if many { g.procs.len() } else { 0 },
+                            count: if alive > 1 { alive } else { 0 },
                             load: (g.cpu, g.memory, g.disk, g.gpu),
                             hung,
                             eco,
@@ -1313,13 +1359,15 @@ impl Tasks {
                     }
                     if h.right {
                         self.chosen = Some((g.key.clone(), 0));
-                        menu = g.procs.iter().find(|p| !p.windows.is_empty()).or(g.procs.first()).cloned();
+                        let live = || g.procs.iter().filter(|p| !self.ended.contains(&p.pid));
+                        menu = live().find(|p| !p.windows.is_empty()).or(live().next()).cloned();
                     }
                 }
                 Row::Proc(n, k) => {
                     let (key, p) = (self.groups[*n].key.clone(), self.groups[*n].procs[*k].clone());
                     let name = p.windows.first().cloned().unwrap_or_else(|| p.name.clone());
-                    let sub = format!("{}", p.pid);
+                    let ended = self.ended.contains(&p.pid);
+                    let sub = if ended { "Ended".to_string() } else { format!("{}", p.pid) };
                     let h = self.draw_row(
                         ui,
                         r,
@@ -1343,7 +1391,7 @@ impl Tasks {
                     }
                     if h.right {
                         self.chosen = Some((key, p.pid));
-                        menu = Some(p);
+                        menu = (!ended).then_some(p);
                     }
                 }
             }

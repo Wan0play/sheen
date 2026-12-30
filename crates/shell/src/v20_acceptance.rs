@@ -707,8 +707,8 @@ fn stage3_app_runtime_handlers_and_prior_invariants() {
             assert!(app.st.toast.is_none(), "auto-trim must not spam user-facing toast notifications");
             app.st.cfg.look.sound_fx = false;
 
-            // Issue #3: silent auto-update is opt-in by default, and opening release notes cancels any in-flight quiet fetch.
-            assert!(!Config::default().general.install_updates, "silent background updates must be opt-in by default");
+            // Issue #3: updates go in by themselves, but opening the release notes cancels any quiet fetch that is on its way.
+            assert!(Config::default().general.install_updates, "updates go in by themselves unless somebody turns that off");
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             app.auto_update_cancel = Some(cancel.clone());
             app.open(What::Update, Some(mon), None);
@@ -776,8 +776,9 @@ fn stage3_app_runtime_handlers_and_prior_invariants() {
 
 #[test]
 fn version_is_2_0_0_and_changelog_documents_release() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "2.1.1");
     let changelog = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../CHANGELOG.md")).expect("CHANGELOG.md");
+    // The release takes its text from there, so this version has to be in it.
+    assert!(changelog.contains(concat!("## ", env!("CARGO_PKG_VERSION"), "\n")), "CHANGELOG.md must have a section for this version");
     assert!(changelog.contains("## 2.1.1"), "CHANGELOG.md must contain ## 2.1.1 section");
     assert!(changelog.contains("## 2.1.0"), "CHANGELOG.md must contain ## 2.1.0 section");
     assert!(changelog.contains("## 2.0.7"), "CHANGELOG.md must contain ## 2.0.7 section");

@@ -1,5 +1,13 @@
 //! What Windows writes down in its own way, taken apart. No calls are made here, so all of it can be tested anywhere.
 
+/// Do these attributes of a file say that its content is not on this PC? OneDrive and others leave a stand-in, and Windows fetches
+/// the whole file as soon as somebody reads from it.
+pub fn online(attributes: u32) -> bool {
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_OPEN: u32 = 0x4_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    attributes & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
+}
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
 }

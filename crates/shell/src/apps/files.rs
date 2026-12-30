@@ -1,18 +1,19 @@
 //! The file manager as a window: it passes the questions of `sheen_apps::files` on to whoever can answer them.
 use super::window::{self, App, Errand, Kind};
 use super::{disk, hand, ops, procs, Link};
-use sheen_apps::files::{Answer, Ask, Files, Kept, LockerInfo, Msg, Op, OpId, Pic, Place, Wish, WishKind};
+use sheen_apps::files::{Answer, Ask, Files, Kept, LockerInfo, Msg, Op, OpId, Pic, Place, Session, Wish, WishKind};
 use sheen_apps::ui::{Input, Out};
 use sheen_apps::{pack, preview, raw, space, tags};
 use sheen_apps::{Canvas, Palette, Picture};
 use sheen_platform::{asking, locker, pdf, util, wins};
 use std::collections::HashMap;
+use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::UNIX_EPOCH;
-use windows::core::{w, HSTRING};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -21,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageW, WM_COPY
 
 pub const ID: &str = "Sheen.Files";
 const KEPT: &str = "files.json";
+const TABS: &str = "tabs.json";
 type OpMap = Arc<Mutex<HashMap<OpId, Arc<ops::OpControl>>>>;
 static NEXT_OP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -280,7 +282,18 @@ impl FilesApp {
                 let seq = self.dup_seq.clone();
                 util::thread("find-dups", move || {
                     let clean = raw::long_path(&dir);
-                    match space::find_duplicates_with(Path::new(&clean), |_, _, _| {}, || seq.load(Relaxed) != mine) {
+                    if disk::streams(&dir) {
+                        let e = "Google Drive keeps these files online, and comparing them would download them all".to_string();
+                        link.send(Msg::Done { id: next_op_id(), made: vec![], undo: None, error: Some(e) });
+                        return link.send(Msg::Duplicates { dir, groups: vec![], online: 0 });
+                    }
+                    let online = std::cell::Cell::new(0);
+                    let away = |m: &std::fs::Metadata| {
+                        let away = raw::online(m.file_attributes());
+                        online.set(online.get() + away as u64);
+                        away
+                    };
+                    match space::find_duplicates_with(Path::new(&clean), |_, _, _| {}, || seq.load(Relaxed) != mine, away) {
                         Ok(mut groups) => {
                             // Keep newest file first (index 0) so the modal leaves the newest copy unchecked by default.
                             for g in &mut groups {
@@ -292,14 +305,14 @@ impl FilesApp {
                                 });
                             }
                             if seq.load(Relaxed) == mine {
-                                link.send(Msg::Duplicates { dir, groups });
+                                link.send(Msg::Duplicates { dir, groups, online: online.get() });
                             }
                         }
                         Err(e) if e == "Cancelled" => {}
                         Err(e) => {
                             if seq.load(Relaxed) == mine {
                                 link.send(Msg::Done { id: next_op_id(), made: vec![], undo: None, error: Some(e) });
-                                link.send(Msg::Duplicates { dir, groups: vec![] });
+                                link.send(Msg::Duplicates { dir, groups: vec![], online: 0 });
                             }
                         }
                     }
@@ -350,6 +363,13 @@ impl FilesApp {
             Ask::Answer(a) => *ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(a),
             Ask::Save(s) => {
                 let _ = std::fs::write(crate::app::file(KEPT), s);
+            }
+            Ask::Fetch(p) => util::thread("fetch", move || {
+                let r = disk::fetch(&p);
+                link.send(Msg::Fetched(p, r));
+            }),
+            Ask::Tabs(s) => {
+                let _ = sheen_core::store::write_atomic(&crate::app::file(TABS), s.as_bytes());
             }
             Ask::ClearClip => return Some(Box::new(|_| hand::clear_clip())),
         }
@@ -431,7 +451,15 @@ pub fn run(what: &str, mut choose: Option<String>) -> windows::core::Result<()> 
         }
     }
     let kind = Kind { class: w!("SheenFiles"), app_id: ID, icon: 2, name: "Files", size: (1180.0, 760.0), least: (460.0, 320.0), over: None };
-    window::run(kind, move |win| app(win, |kept| Files::new(kept, place, choose), |_| {}))
+    // The first window goes on where the last one stopped, unless it was opened for a certain folder.
+    let alone = unsafe { FindWindowW(kind.class, PCWSTR::null()) }.is_err();
+    let session = match (alone, what) {
+        (false, _) => Session::No,
+        (true, "" | "home") if choose.is_none() => Session::Yes,
+        _ => Session::Several,
+    };
+    let tabs = std::fs::read_to_string(crate::app::file(TABS)).unwrap_or_default();
+    window::run(kind, move |win| app(win, |kept| Files::new(kept, place, choose).resume(&tabs, session, 0.0), |_| {}))
 }
 /// `ready` hears of the link once there is one.
 fn app(win: isize, make: impl FnOnce(&str) -> Files, ready: impl FnOnce(&Link<Msg>)) -> Box<dyn App> {

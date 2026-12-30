@@ -338,9 +338,10 @@ impl Host {
         h.ask_walls();
         Ok(h)
     }
-    /// Does Windows blur what is behind a window?
+    /// Does Windows blur what is behind the window? It would do so again with every frame of the screen, over as much of it as the
+    /// window covers. So that is only for those who ask for it, and the others get a picture that is blurred once.
     fn live(&self) -> bool {
-        util::system_look().transparency && util::win11() && matches!(self.cfg.look.glass, Glass::Live | Glass::Mixed)
+        self.cfg.look.live_windows && util::system_look().transparency && util::win11() && matches!(self.cfg.look.glass, Glass::Live | Glass::Mixed)
     }
     fn restyle(&mut self) -> Result<()> {
         self.pal = read_look(&self.cfg, self.accent);
@@ -378,7 +379,7 @@ impl Host {
         dirty();
         Ok(())
     }
-    /// The colour of the wallpaper and, where Windows does not blur, a picture of it.
+    /// The colour of the wallpaper and, unless what is behind the window shows through, a picture of it.
     fn ask_walls(&self) {
         let pictures = !self.live() && self.cfg.look.glass != Glass::Solid;
         let (tell, win) = (self.tell.clone(), self.win);
@@ -465,6 +466,9 @@ impl Host {
             self.cfg = Config::load(&crate::app::file("config.toml"));
             self.gfx.shared.set_family(&self.cfg.look.font);
             let _ = self.restyle();
+            if self.haze.is_empty() && !self.live() && self.cfg.look.glass != Glass::Solid {
+                self.ask_walls();
+            }
         }
     }
 

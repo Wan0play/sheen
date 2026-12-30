@@ -62,6 +62,7 @@ pub mod g {
     pub const POWER: char = '\u{E7E8}';
     pub const LEAF: char = '\u{EC0A}';
     pub const GLOBE: char = '\u{E774}';
+    pub const CLOUD: char = '\u{E753}';
     pub const CLOCK: char = '\u{E81C}';
     pub const WARN: char = '\u{E7BA}';
     pub const MIN: char = '\u{E921}';

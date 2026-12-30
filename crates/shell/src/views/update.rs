@@ -7,11 +7,14 @@ use sheen_compose::painter::Shared;
 use sheen_core::i18n::tr;
 use sheen_core::release::{Note, Release, Version};
 use sheen_core::{rect, Rect};
+use std::rc::Rc;
 
 const W: f32 = 440.0;
 const PAD: f32 = 22.0;
 const HEAD: f32 = 46.0;
 const FOOT: f32 = 38.0;
+/// The switch for updates that go in by themselves, with the space above it.
+const AUTO: f32 = 52.0;
 /// The notes scroll when there are more than fit in here.
 const NOTES: f32 = 280.0;
 
@@ -32,6 +35,14 @@ fn places<'a>(sh: &Shared, r: &'a Release, w: f32) -> (Vec<(&'a Note, Rect)>, f3
     });
     (list.collect(), y)
 }
+/// The switch is where people are when they think about updates. While one is going in there is nothing to decide.
+fn auto(st: &State) -> f32 {
+    if st.cfg.general.updates && !st.update.busy() {
+        AUTO
+    } else {
+        0.0
+    }
+}
 /// Room for what went wrong, if something did.
 fn trouble(st: &State, sh: &Shared, ctx: Ctx) -> f32 {
     match &st.update.stage {
@@ -44,7 +55,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx) -> (f32, f32) {
     let w = W.min(ctx.w - 24.0);
     let notes = st.update.release.as_ref().map_or(0.0, |r| places(sh, r, w - 2.0 * PAD).1);
     let notes = if notes > 0.0 { notes.min(NOTES) + 16.0 } else { 0.0 };
-    (w, (PAD + HEAD + notes + trouble(st, sh, ctx) + 18.0 + FOOT + PAD - 4.0).min(ctx.h - 24.0))
+    (w, (PAD + HEAD + notes + trouble(st, sh, ctx) + auto(st) + 18.0 + FOOT + PAD - 4.0).min(ctx.h - 24.0))
 }
 
 pub fn draw(ui: &mut Ui) {
@@ -71,6 +82,12 @@ pub fn draw(ui: &mut Ui) {
 
     let mut foot = a.cut_bottom(FOOT);
     a.cut_bottom(18.0);
+    if auto(st) > 0.0 {
+        let r = a.cut_bottom(AUTO).cut_bottom(40.0);
+        ui.p.fill(r, 12.0, c.card);
+        ui.text(tr("Install updates by itself"), rect(r.x + 14.0, r.y, (r.w - 76.0).max(0.0), r.h), 13.0, 400, c.text);
+        ui.toggle(r, 12.0, 12.0, st.cfg.general.install_updates, tr("Install updates by itself"), Act::Set(Rc::new(|c| c.general.install_updates ^= true)));
+    }
     if let Stage::Failed(e) = &u.stage {
         let r = a.cut_bottom(trouble(st, ui.p.shared(), ui.ctx).min((a.h - 40.0).max(0.0)));
         ui.para(e, rect(r.x, r.y + 16.0, r.w, (r.h - 16.0).max(0.0)), 12.5, c.bad);

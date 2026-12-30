@@ -40,7 +40,7 @@ const PAGES: &[(&str, &str, char)] = &[
 ];
 
 fn hit(title: &str, sub: &str, icon: IconRef, kind: &'static str, act: Act, score: i32) -> Hit {
-    Hit { title: title.into(), sub: sub.into(), icon, act, kind, more: vec![], score }
+    Hit { title: title.into(), sub: sub.into(), icon, act, kind, more: vec![], score, habit: String::new() }
 }
 
 pub fn app_hit(st: &State, id: &str, score: i32) -> Hit {
@@ -48,6 +48,7 @@ pub fn app_hit(st: &State, id: &str, score: i32) -> Hit {
     let game = id.starts_with("steam:");
     let mut h = hit(&st.app_name(id), "", IconRef::App(key), if game { tr("Game") } else { tr("App") }, Act::Launch(id.into()), score);
     h.more = with_app(st, id).concat();
+    h.habit = format!("app:{id}");
     h
 }
 /// Where the program of an app is.
@@ -332,12 +333,32 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             continue;
         }
         if let Some(s) = search::score(q, tr(name)).max(search::score(q, name)) {
-            v.push(hit(tr(name), sheen_core::APP, IconRef::Glyph(glyph), tr("Command"), act, s - 30));
+            // An Enter too many must not end the day, so what does that stays where it is.
+            let habit = if matches!(act, Act::Session(Session::Restart | Session::ShutDown | Session::SignOut)) { String::new() } else { format!("do:{name}") };
+            v.push(Hit { habit, ..hit(tr(name), sheen_core::APP, IconRef::Glyph(glyph), tr("Command"), act, s - 30) });
         }
     }
     for (name, url, glyph) in PAGES {
         if let Some(s) = search::score(q, tr(name)).max(search::score(q, name)) {
-            v.push(hit(tr(name), tr("Windows settings"), IconRef::Glyph(*glyph), tr("Settings"), Act::Url(url.to_string()), s - 45));
+            v.push(Hit { habit: format!("win:{url}"), ..hit(tr(name), tr("Windows settings"), IconRef::Glyph(*glyph), tr("Settings"), Act::Url(url.to_string()), s - 45) });
+        }
+    }
+    v.extend(crate::views::settings::for_start(q));
+    if q.chars().count() >= 4 && v.iter().all(|h| h.habit.is_empty() && h.score < 900) {
+        for a in &st.apps {
+            if let Some(s) = search::near(&q_folded, &a.name) {
+                v.push(app_hit(st, &a.id, s));
+            }
+        }
+        for (name, url, glyph) in PAGES {
+            if let Some(s) = search::near(&q_folded, tr(name)) {
+                v.push(Hit { habit: format!("win:{url}"), ..hit(tr(name), tr("Windows settings"), IconRef::Glyph(*glyph), tr("Settings"), Act::Url(url.to_string()), s - 10) });
+            }
+        }
+    }
+    if st.cfg.search.learn {
+        for h in v.iter_mut().filter(|h| !h.habit.is_empty()) {
+            h.score = st.habits.lift(&h.habit, q, h.score, st.now);
         }
     }
     for w in &st.wins {
@@ -390,6 +411,38 @@ mod tests {
         assert_eq!(results(&st, "ps")[0].title, "PowerShell");
         assert_eq!(results(&st, "msa")[0].title, "MySpecialApp");
         assert_eq!(results(&st, "zazolc")[0].title, "Zażółć");
+    }
+    #[test]
+    fn it_learns_what_is_picked_and_forgives_slips() {
+        let mut st = state();
+        for name in ["DaVinci Resolve", "Resource Monitor"] {
+            st.apps.push(sheen_platform::apps::App { id: name.into(), name: name.into(), folded: search::fold_name(name), ..Default::default() });
+        }
+        let first = |st: &State, q: &str| results(st, q)[0].title.clone();
+        assert_eq!(first(&st, "res"), "Resource Monitor");
+        st.habits.picked("app:DaVinci Resolve", "res", st.now);
+        assert_eq!(first(&st, "res"), "DaVinci Resolve");
+        st.cfg.search.learn = false;
+        assert_eq!(first(&st, "res"), "Resource Monitor");
+        assert_eq!(first(&st, "noteapd"), "Notepad");
+        assert_eq!(first(&st, "calcualtor"), "Calculator");
+        // A slip is only looked for when there is nothing else, and an answer is something else.
+        assert!(results(&st, "steam").iter().all(|h| h.title != "Stream"));
+        assert_eq!(first(&st, "1200/7*3").chars().next(), Some('5'));
+        // Nothing that ends the session can be learned.
+        assert!(results(&st, "shut").iter().chain(&results(&st, "restart")).filter(|h| matches!(h.act, Act::Session(_))).all(|h| h.habit.is_empty()));
+    }
+    #[test]
+    fn settings_of_our_own_are_found() {
+        let st = state();
+        let has = |q: &str, p: Page| results(&st, q).iter().any(|h| matches!(&h.act, Act::JumpSetting(x, _) if *x == p));
+        assert!(has("magnify", Page::Bar));
+        assert!(has("appearance", Page::Look));
+        assert!(has("tint", Page::Look));
+        assert!(!has("s", Page::Bar), "one letter would bring them all");
+        let ours = |q: &str| results(&st, q).iter().filter(|h| matches!(h.act, Act::JumpSetting(..))).count();
+        assert!(ours("clock") <= 3 && ours("notifications") <= 3);
+        assert_eq!(results(&st, "calculator")[0].title, "Calculator");
     }
     #[test]
     fn the_obvious_answer_comes_first() {

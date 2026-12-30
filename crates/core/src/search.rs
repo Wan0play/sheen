@@ -192,6 +192,43 @@ fn word_score(q: &[char], name: &str, fold_name_chars: bool, dp: &mut [i32]) -> 
     (None, i)
 }
 
+/// For when `score` finds nothing anywhere: `chorme` for Chrome, `phtosop` for Photoshop. Letters may be swapped, missing, wrong
+/// or one too many, once in a short word and twice in a long one. Lower than any proper match.
+pub fn near(folded_query: &str, name: &str) -> Option<i32> {
+    let mut worst = 0;
+    let name: Vec<char> = fold_str(name).chars().collect();
+    let mut any = false;
+    for word in folded_query.split_whitespace() {
+        any = true;
+        let q: Vec<char> = word.chars().take(32).collect();
+        let allowed = match q.len() {
+            0..=3 => 0,
+            4..=6 => 1,
+            _ => 2,
+        };
+        let starts = (0..name.len()).filter(|&i| name[i].is_alphanumeric() && (i == 0 || !name[i - 1].is_alphanumeric()));
+        worst = worst.max(starts.map(|i| slips(&q, &name[i..], allowed)).min().filter(|&d| d <= allowed)?);
+    }
+    any.then_some(190 - 50 * worst as i32 - (name.len() as i32 / 4).min(30))
+}
+/// How many slips of the fingers lie between `q` and the best beginning of `name`. Swapped neighbours are one.
+fn slips(q: &[char], name: &[char], allowed: usize) -> usize {
+    let name = &name[..name.len().min(q.len() + allowed)];
+    let mut before: Vec<usize> = vec![];
+    let mut last: Vec<usize> = (0..=name.len()).collect();
+    for i in 1..=q.len() {
+        let mut row = vec![i; name.len() + 1];
+        for j in 1..=name.len() {
+            row[j] = (last[j - 1] + (q[i - 1] != name[j - 1]) as usize).min(last[j] + 1).min(row[j - 1] + 1);
+            if i > 1 && j > 1 && q[i - 1] == name[j - 2] && q[i - 2] == name[j - 1] {
+                row[j] = row[j].min(before[j - 2] + 1);
+            }
+        }
+        (before, last) = (last, row);
+    }
+    last.into_iter().min().unwrap_or(q.len())
+}
+
 /// `yt lofi`, `!yt lofi`, `!g rust` and friends. Returns the label and the address.
 pub fn shortcut(query: &str) -> Option<(&'static str, String)> {
     let (key, rest) = query.trim().split_once(' ')?;
@@ -287,6 +324,30 @@ mod tests {
         assert!(score("needle", &long_name).is_some());
         let long_q = "x".repeat(300);
         assert!(score(&long_q, &long_q).is_some());
+    }
+    #[test]
+    fn slips_of_the_fingers() {
+        let find = |q: &str, names: &[&'static str]| names.iter().filter_map(|n| Some((near(&fold_str(q), n)?, *n))).max_by_key(|x| x.0).map(|x| x.1);
+        let apps = ["Google Chrome", "DaVinci Resolve", "Adobe Photoshop 2026", "Discord", "Steam", "Źródło", "Notepad", "7-Zip File Manager"];
+        for (q, name) in [
+            ("chorme", "Google Chrome"),
+            ("crome", "Google Chrome"),
+            ("resolev", "DaVinci Resolve"),
+            ("rezolve", "DaVinci Resolve"),
+            ("phtosop", "Adobe Photoshop 2026"),
+            ("disocrd", "Discord"),
+            ("staem", "Steam"),
+            ("zrolo", "Źródło"),
+            ("davnci resovle", "DaVinci Resolve"),
+        ] {
+            assert_eq!(find(q, &apps), Some(name), "{q}");
+        }
+        for q in ["", "stm", "xqzw", "weather", "calculator", "google drive"] {
+            assert_eq!(find(q, &apps), None, "{q}");
+        }
+        // Never above something that matches properly.
+        assert!(near("chorme", "Chrome").unwrap() < score("cre", "Chrome").unwrap());
+        assert!(near(&"x".repeat(5000), &"y".repeat(5000)).is_none());
     }
     #[test]
     fn urls_and_shortcuts() {
