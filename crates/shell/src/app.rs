@@ -3337,7 +3337,10 @@ impl App {
         if was == now {
             return;
         }
-        if was.general.replace_taskbar != now.general.replace_taskbar || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens {
+        // In the welcome the taskbar is asked about in so many words, so there is nothing to ask again.
+        let asked = sheen_core::in_store() && matches!(self.panel(), Some(What::Welcome(_)));
+        let moved = was.general.replace_taskbar != now.general.replace_taskbar || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens;
+        if moved && !asked {
             self.st.pending_revert = Some(PendingRevert { label: tr("Keep these changes?").into(), until: Instant::now() + Duration::from_secs(10), prev: was.clone() });
             self.later(Tick::Revert, 10_000);
         }
