@@ -363,7 +363,7 @@ impl App {
         let mut cfg = Config::load(&file("config.toml"));
         if sheen_core::in_store() && !cfg.general.welcomed {
             // Somebody from the Store sees what Sheen would replace, and says yes to it, before any of it happens.
-            cfg.general.replace_taskbar = false;
+            crate::views::welcome::take_taskbar(&mut cfg, false);
             cfg.general.take_keys(false);
         }
         let look = util::system_look();

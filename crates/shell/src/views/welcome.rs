@@ -2,7 +2,7 @@
 use super::topic;
 use crate::state::*;
 use crate::ui::*;
-use sheen_core::config::{Edge, General, Theme};
+use sheen_core::config::{Config, Edge, General, Hide, Theme};
 use sheen_core::i18n::tr;
 use sheen_core::{rect, Rect};
 use std::rc::Rc;
@@ -17,12 +17,20 @@ pub fn size(ctx: Ctx) -> (f32, f32) {
 fn asks(g: &General) -> bool {
     sheen_core::in_store() && !g.replace_taskbar && !g.takes_keys()
 }
+/// Take the place of the taskbar, or leave it alone. In the Store version, where that is a question, the bar waits at the
+/// top until then and makes way for windows, so that it covers neither the taskbar nor a title.
+pub fn take_taskbar(c: &mut Config, on: bool) {
+    c.general.replace_taskbar = on;
+    if sheen_core::in_store() {
+        (c.bar.edge, c.bar.hide) = if on { (Edge::Bottom, Hide::Never) } else { (Edge::Top, Hide::Covered) };
+    }
+}
 /// What the button on the right does, and Enter with it.
 pub fn onward(step: u8, g: &General) -> Act {
     match step {
         0 | 1 => Act::Open(What::Welcome(step + 1)),
         _ if asks(g) => Act::Set(Rc::new(|c| {
-            c.general.replace_taskbar = true;
+            take_taskbar(c, true);
             c.general.take_keys(true);
         })),
         _ => Act::Close,
@@ -72,10 +80,12 @@ pub fn draw(ui: &mut Ui, step: u8) {
                 &[(tr("Dark").into(), t == Theme::Dark, set(Theme::Dark)), (tr("Light").into(), t == Theme::Light, set(Theme::Light)), (tr("Like Windows").into(), t == Theme::Auto, set(Theme::Auto))],
             );
             a.cut_top(14.0);
-            ui.text(tr("Place on the screen"), a.cut_top(26.0), 12.5, 600, c.dim);
-            let e = st.cfg.bar.edge;
-            let set = |e: Edge| Act::Set(Rc::new(move |c| c.bar.edge = e));
-            ui.segments(a.cut_top(42.0), &[(tr("Bottom").into(), e == Edge::Bottom, set(Edge::Bottom)), (tr("Top").into(), e == Edge::Top, set(Edge::Top))]);
+            if !asks(&st.cfg.general) {
+                ui.text(tr("Place on the screen"), a.cut_top(26.0), 12.5, 600, c.dim);
+                let e = st.cfg.bar.edge;
+                let set = |e: Edge| Act::Set(Rc::new(move |c| c.bar.edge = e));
+                ui.segments(a.cut_top(42.0), &[(tr("Bottom").into(), e == Edge::Bottom, set(Edge::Bottom)), (tr("Top").into(), e == Edge::Top, set(Edge::Top))]);
+            }
             ui.button(foot.cut_right(110.0).inset(6.0, 0.0), None, tr("Back"), Kind::Quiet, Act::Open(What::Welcome(0)));
             ui.button(next, None, tr("Continue"), Kind::Primary, onward(1, &st.cfg.general));
         }
@@ -96,7 +106,10 @@ pub fn draw(ui: &mut Ui, step: u8) {
                 })
             };
             let rows: [Row; 3] = [
-                (tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), g.replace_taskbar, Act::Set(Rc::new(|c| c.general.replace_taskbar ^= true))),
+                (tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), g.replace_taskbar, {
+                    let on = !g.replace_taskbar;
+                    Act::Set(Rc::new(move |c| take_taskbar(c, on)))
+                }),
                 keys,
                 (tr("Start with Windows"), tr("Be there right after signing in"), st.autostart, Act::Autostart(!st.autostart)),
             ];
@@ -112,7 +125,7 @@ pub fn draw(ui: &mut Ui, step: u8) {
             ui.button(foot.cut_right(110.0).inset(6.0, 0.0), None, tr("Back"), Kind::Quiet, Act::Open(What::Welcome(1)));
             if asks(g) {
                 ui.button(foot.cut_right(110.0).inset(6.0, 0.0), None, tr("Not now"), Kind::Quiet, Act::Close);
-                ui.button(next, None, tr("Switch both on"), Kind::Primary, onward(2, g));
+                ui.button(next, None, tr("Use Sheen"), Kind::Primary, onward(2, g));
             } else {
                 ui.button(next, None, tr("Start"), Kind::Primary, onward(2, g));
             }
