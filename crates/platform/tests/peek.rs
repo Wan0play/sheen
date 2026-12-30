@@ -1,12 +1,13 @@
 //! A window behind another one is looked at in full, and the screen has to show it, and then the other one again.
-use sheen_platform::peek::Peek;
-use sheen_platform::util::id;
+use sheen_platform::peek::{self, Peek};
+use sheen_platform::util::{self, id};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const RED: COLORREF = COLORREF(0x0000ff);
@@ -54,6 +55,24 @@ fn seen(x: i32, y: i32, wanted: COLORREF) -> COLORREF {
     }
 }
 
+/// The switch of Windows, on for as long as the test runs. Servers have it off.
+struct Switch(Option<u32>);
+impl Switch {
+    fn on() -> Switch {
+        let was = util::reg_u32(HKEY_CURRENT_USER, peek::KEY, peek::SWITCH);
+        util::reg_set_u32(HKEY_CURRENT_USER, peek::KEY, peek::SWITCH, 1).expect("the switch of Windows");
+        Switch(was)
+    }
+}
+impl Drop for Switch {
+    fn drop(&mut self) {
+        match self.0 {
+            Some(v) => drop(util::reg_set_u32(HKEY_CURRENT_USER, peek::KEY, peek::SWITCH, v)),
+            None => util::reg_delete(HKEY_CURRENT_USER, peek::KEY, peek::SWITCH),
+        }
+    }
+}
+
 #[test]
 fn a_covered_window_is_shown_and_covered_again() -> Result<()> {
     unsafe {
@@ -67,6 +86,12 @@ fn a_covered_window_is_shown_and_covered_again() -> Result<()> {
 
         let mut p = Peek::default();
         assert!(p.end(), "nothing to end");
+        if !peek::allowed() {
+            assert!(!p.show(id(below), id(bar)), "Windows has it switched off");
+            assert_eq!(p.window(), None);
+        }
+        let _on = Switch::on();
+        assert!(peek::allowed());
         assert!(p.show(id(below), id(bar)), "Windows refused");
         assert_eq!(p.window(), Some(id(below)));
         assert_eq!(seen(300, 280, RED), RED, "the window behind it, in full");

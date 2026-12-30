@@ -1,16 +1,20 @@
 //! One window at its full size and in its place, while the others step back: what the taskbar of Windows shows when the
 //! pointer rests on a preview. The window manager does all of it, and nothing of ours is drawn or runs meanwhile.
-use crate::util::hwnd;
+use crate::util::{hwnd, reg_u32};
 use std::sync::OnceLock;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
 type Live = unsafe extern "system" fn(BOOL, HWND, HWND, u32, *const RECT) -> HRESULT;
 
 /// What it was asked for by: a preview of the taskbar.
 const PREVIEW: u32 = 3;
+/// The switch of Windows for it, for the current user.
+pub const KEY: &str = r"Software\Microsoft\Windows\DWM";
+pub const SWITCH: &str = "EnableAeroPeek";
 /// How often to try to end it before giving up.
 const TRIES: u8 = 10;
 
@@ -25,6 +29,10 @@ fn live() -> Option<Live> {
 }
 fn off() -> bool {
     live().is_none_or(|f| unsafe { f(false.into(), HWND::default(), HWND::default(), PREVIEW, std::ptr::null()) }.is_ok())
+}
+/// Whether Windows lets anyone do this: *Enable Peek* in its performance options. It refuses while that is off.
+pub fn allowed() -> bool {
+    reg_u32(HKEY_CURRENT_USER, KEY, SWITCH) != Some(0)
 }
 /// Bring everything back, whoever left it that way: one of us may have died in the middle of it.
 pub fn clear() {
