@@ -89,3 +89,15 @@ if ($part -eq 'moved') {
   [S]::Say('second screen at another scale')
   foreach ($r in 1..3) { [S]::Keys(0x5B, 0x10, 0x27); Start-Sleep 2; [S]::Say('Win+Shift+Right') }
 }
+
+if ($part -eq 'tall') {
+  $env:APP_TALL = '1'; own 'tall' ($s.mon.l + 60) ($s.mon.t + 60); $env:APP_TALL = ''
+  [S]::Say('an app whose own size is the whole screen, maximised')
+  down 'tall'; act 'tall'; [S]::Say('2.6.0: minimised and brought back')
+  Start-Process $sheen '--quit' -Wait; Start-Process "$root\newer\sheen.exe"; Start-Sleep 8
+  [S]::Say('now 2.7.0')
+  [void][S]::ShowWindow([S]::Find('try-tall'), 3); Start-Sleep 1
+  [S]::Say('maximised by hand')
+  $env:PATH = $env:PATH; Copy-Item "$root\newer\act.exe" "$root\sheen-fast\act.exe" -Force
+  down 'tall'; act 'tall'; [S]::Say('2.7.0: minimised and brought back')
+}
