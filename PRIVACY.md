@@ -12,6 +12,7 @@ Sheen takes the place of the taskbar, Start, File Explorer and Task Manager, so 
 - open windows and running programs, to list, preview, switch and close them
 - notifications, media playing, sound, network and battery, to show them on the bar
 - what you copy, for the list of copied things. Text that looks like a password or a code is hidden there and deleted again after a short time, and you can switch the list off
+- the keys you press, to answer shortcuts like the Windows key. If you make text snippets, the last few characters you typed are compared with their triggers. This happens in memory only, and nothing you type is stored or sent
 - to-dos, notes and settings you enter
 - the limits of AI tools you have installed, if you show that island. They are read from files these tools keep on your computer
 
