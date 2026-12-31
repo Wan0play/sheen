@@ -8,32 +8,56 @@ $env:SHEEN_HOME="C:\t\home"; mkdir C:\t\home,C:\t\out,C:\t\other -Force | Out-Nu
 Get-CimInstance Win32_OperatingSystem | % { Write-Host "$($_.Caption) $($_.Version)" }
 Start-Process $Exe; Start-Sleep 8
 [W]::Tops($null) | % { Write-Host "  top: $([W]::Say($_))" }
-function case($title,$name,$filter,$dir='C:\t\out'){
+
+function begin($how,$name,$dir,$filter,$log){
+  if($how -eq 'forms'){ return Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-NoProfile","-STA","-ExecutionPolicy","Bypass","-File","$PSScriptRoot\saver.ps1","-Name","`"$name`"","-Dir",$dir,"-Filter","`"$filter`"","-Log",$log }
+  if($how -like 'electron-*'){ $env:SAVER=($how.Substring(9),$name,$dir,$log) -join '|'; return Start-Process $electron -PassThru -ArgumentList "$PSScriptRoot\el" }
+  $exe=@{edge="${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe";chrome="$env:ProgramFiles\Google\Chrome\Application\chrome.exe"}[$how]
+  $u="C:\t\$how-profile"; mkdir "$u\Default" -Force | Out-Null
+  (@{download=@{prompt_for_download=$true;default_directory=$dir;directory_upgrade=$true}} | ConvertTo-Json) | Set-Content "$u\Default\Preferences"
+  return Start-Process $exe -PassThru -ArgumentList "--user-data-dir=$u","--no-first-run","--no-default-browser-check","--window-size=900,600","--window-position=20,20","`"file:///$($PSScriptRoot -replace '\\','/')/dl.html#$name`""
+}
+function case($title,$name,$filter,$dir='C:\t\out',$how='forms',$then=''){
   Write-Host "=== $title"
   $log="C:\t\log.txt"; Remove-Item $log -ea 0
-  $p=Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-NoProfile","-STA","-ExecutionPolicy","Bypass","-File","$PSScriptRoot\saver.ps1","-Name","`"$name`"","-Dir",$dir,"-Filter","`"$filter`"","-Log",$log
-  $a=[W]::WaitFor('SheenAsk',20000)
-  if($a -eq [IntPtr]::Zero){ Write-Host "NO SHEEN WINDOW"; [W]::Tops('#32770') | % { Write-Host "  $([W]::Say($_))"; Write-Host ([W]::Tree($_)) }; shot "none"; Stop-Process $p -Force -ea 0; return }
-  Start-Sleep 2; Write-Host "  asking: $([W]::Say($a))"
-  [W]::Tops('#32770') | % { Write-Host "  before: $([W]::Say($_))"; Write-Host ([W]::Tree($_)) }
+  $p=begin $how $name $dir $filter $log
+  $a=[W]::WaitFor('SheenAsk',15000)
+  if($a -eq [IntPtr]::Zero){ Write-Host "NO SHEEN WINDOW"; [W]::Tops('#32770') | % { Write-Host "  $([W]::Say($_))"; Write-Host ([W]::Tree($_)) }; shot ("none"+($title -replace '\W','')); Stop-Process $p -Force -ea 0; Get-Process msedge,chrome,electron -ea 0 | Stop-Process -Force -ea 0; return }
+  Start-Sleep -Milliseconds 1500; Write-Host "  asking: $([W]::Say($a))"
+  [W]::Tops('#32770') | % { Write-Host "  before: $([W]::Say($_))"; if($how -ne 'forms'){ Write-Host ([W]::Tree($_)) } }
+  if($then -eq 'sub'){ [W]::At($a,330,200,2); Start-Sleep 1 }
+  if($then -eq 'name'){ [W]::Click($a,700,24); Start-Sleep -Milliseconds 300; [System.Windows.Forms.SendKeys]::SendWait('^a'); [System.Windows.Forms.SendKeys]::SendWait('renamed'); Start-Sleep -Milliseconds 500 }
   shot ($title -replace '\W','')
   [W]::Click($a,62,24)
-  $t=Get-Date; $last=''
-  while(((Get-Date)-$t).TotalSeconds -lt 9 -and -not $p.HasExited){
-    $s=(([W]::Tops('#32770')+[W]::Tops('SheenAsk')) | % { [W]::Say($_) }) -join ' | '
+  $t=Get-Date; $last=''; $yes=$false
+  while(((Get-Date)-$t).TotalSeconds -lt 7 -and -not (Test-Path $log)){
+    $d=[W]::Tops('#32770')
+    $s=(($d+[W]::Tops('SheenAsk')) | % { [W]::Say($_) }) -join ' | '
     if($s -ne $last){ Write-Host ("  {0:n1}s {1}" -f ((Get-Date)-$t).TotalSeconds,$s); $last=$s }
+    if($then -eq 'yes' -and -not $yes){ foreach($x in $d){ if([W]::Title($x) -like 'Confirm*'){ $yes=$true; Start-Sleep 1; [System.Windows.Forms.SendKeys]::SendWait('%y') } } }
+    if($d.Count -eq 0 -and ((Get-Date)-$t).TotalSeconds -gt 2){ break }
     Start-Sleep -Milliseconds 60 }
+  Start-Sleep -Milliseconds 700
   [W]::Tops('#32770') | % { Write-Host "  LEFT: $([W]::Say($_))"; Write-Host ([W]::Tree($_)) }
-  if(-not $p.HasExited){ shot ("after"+($title -replace '\W','')) }
-  if(Test-Path $log){ Write-Host "  SAVED: $(Get-Content $log)" } else { Write-Host "  NOT SAVED" }
-  Get-ChildItem C:\t\out,C:\t\other -File | % { Write-Host "  file $($_.FullName) $($_.Length)" }
-  Stop-Process $p -Force -ea 0; Start-Sleep 1
+  if([W]::Tops('#32770').Count){ shot ("after"+($title -replace '\W','')) }
+  if(Test-Path $log){ Write-Host "  SAVED: $(Get-Content $log)" }
+  Get-ChildItem C:\t\out -File -Recurse | % { Write-Host "  file $($_.FullName) $($_.Length)" }
+  Stop-Process $p -Force -ea 0; Get-Process msedge,chrome,electron -ea 0 | Stop-Process -Force -ea 0; Start-Sleep 1
 }
+mkdir C:\t\out\sub -Force | Out-Null
+$electron=(Get-ChildItem C:\t\el\node_modules\electron\dist\electron.exe -ea 0).FullName
 $txt='Text (*.txt)|*.txt|All files (*.*)|*.*'
-case 'suggested name' 'report.txt' $txt
-case 'all files' 'notes.md' 'All files (*.*)|*.*'
-case 'markdown' 'plan.md' 'Markdown (*.md)|*.md'
+case 'warm up' 'warm.txt' $txt
+case 'forms, another folder' 'report.txt' $txt -then sub
+case 'forms, another name' 'report.txt' $txt -then name
 'old' | Set-Content C:\t\out\there.txt
-case 'overwrite' 'there.txt' $txt
-case 'no filter' 'data.json' ''
+case 'forms, overwrite' 'there.txt' $txt -then yes
+case 'edge' 'edge.md' -how edge
+case 'edge, another folder' 'edge2.md' -how edge -then sub
+case 'chrome' 'chrome.md' -how chrome
+case 'electron dialog' 'plan.md' -how electron-dialog
+case 'electron dialog, another folder' 'plan2.md' -how electron-dialog -then sub
+case 'electron no folder' 'bare.md' -how electron-bare
+case 'electron filters' 'filt.md' -how electron-filters -then name
+case 'electron download' 'down.md' -how electron-download
 Get-Content C:\t\home\crash.txt -ea 0

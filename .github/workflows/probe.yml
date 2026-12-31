@@ -19,4 +19,5 @@ jobs:
         run: |
           mkdir C:\t\app -Force | Out-Null
           gh release download v2.7.2 -p sheen.exe -D C:\t\app
+          mkdir C:\t\el -Force | Out-Null; Push-Location C:\t\el; npm init -y | Out-Null; npm install electron --no-audit --no-fund; Pop-Location
           ./tools/probe/e2e.ps1 -Exe C:\t\app\sheen.exe
