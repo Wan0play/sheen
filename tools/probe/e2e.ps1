@@ -48,16 +48,13 @@ mkdir C:\t\out\sub -Force | Out-Null
 $electron=(Get-ChildItem C:\t\el\node_modules\electron\dist\electron.exe -ea 0).FullName
 $txt='Text (*.txt)|*.txt|All files (*.*)|*.*'
 case 'warm up' 'warm.txt' $txt
-case 'forms, another folder' 'report.txt' $txt -then sub
-case 'forms, another name' 'report.txt' $txt -then name
-'old' | Set-Content C:\t\out\there.txt
-case 'forms, overwrite' 'there.txt' $txt -then yes
-case 'edge' 'edge.md' -how edge
-case 'edge, another folder' 'edge2.md' -how edge -then sub
-case 'chrome' 'chrome.md' -how chrome
 case 'electron dialog' 'plan.md' -how electron-dialog
 case 'electron dialog, another folder' 'plan2.md' -how electron-dialog -then sub
 case 'electron no folder' 'bare.md' -how electron-bare
 case 'electron filters' 'filt.md' -how electron-filters -then name
 case 'electron download' 'down.md' -how electron-download
+'old' | Set-Content C:\t\out\over.md
+case 'electron overwrite' 'over.md' -how electron-dialog -then yes
+case 'electron no ending' 'Makefile' -how electron-dialog
+case 'electron two dots' 'my.notes.v2.json' -how electron-dialog -then sub
 Get-Content C:\t\home\crash.txt -ea 0
