@@ -63,6 +63,7 @@ public static class W {
     if(way=="endok"){ S(c,0x14E,n,0); say(9); say(1); } if(way=="all"){ say(7); S(c,0x14E,n,0); say(9); say(1); say(8); } if(way=="keys"){ for(int i=0;i<n;i++){ S(c,0x100,0x28,0x1500001); S(c,0x101,0x28,0xC1500001); } } if(way=="focus keys"){ S(c,7,0,0); for(int i=0;i<n;i++){ S(c,0x100,0x28,0x1500001); } S(c,8,0,0); } if(way=="open keys enter"){ S(c,0x14F,1,0); for(int i=0;i<n;i++) S(c,0x100,0x28,0x1500001); S(c,0x100,0x0D,0x1C0001); S(c,0x14F,0,0); } }
   public static string Field(IntPtr d){ return Text(NameEdit(d)); }
   public static string Addr(IntPtr d){ string o=""; EnumChildWindows(d,(x,l)=>{ if(Class(x)=="ToolbarWindow32"&&GetDlgCtrlID(x)==0x3e9) o=Title(x); return true;},IntPtr.Zero); return o; }
+  public static void Spot(int x,int y){ SetCursorPos(x,y); Thread.Sleep(250); mouse_event(2,0,0,0,IntPtr.Zero); Thread.Sleep(60); mouse_event(4,0,0,0,IntPtr.Zero); }
   public static void Key(byte k){ keybd_event(k,0,0,IntPtr.Zero); Thread.Sleep(40); keybd_event(k,0,2,IntPtr.Zero); }
   public static void Shot(string f){ var b=System.Windows.Forms.Screen.PrimaryScreen.Bounds; using(var i=new Bitmap(b.Width,b.Height)) { using(var g=Graphics.FromImage(i)) g.CopyFromScreen(b.Location,Point.Empty,b.Size); var j=new Bitmap(i,new Size(b.Width*5/8,b.Height*5/8)); var c=Array.Find(ImageCodecInfo.GetImageEncoders(),x=>x.MimeType=="image/jpeg"); var p=new EncoderParameters(1); p.Param[0]=new EncoderParameter(System.Drawing.Imaging.Encoder.Quality,45L); j.Save(f,c,p);} }
 }

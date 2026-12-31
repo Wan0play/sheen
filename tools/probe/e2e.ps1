@@ -48,13 +48,15 @@ mkdir C:\t\out\sub -Force | Out-Null
 $electron=(Get-ChildItem C:\t\el\node_modules\electron\dist\electron.exe -ea 0).FullName
 $txt='Text (*.txt)|*.txt|All files (*.*)|*.*'
 case 'warm up' 'warm.txt' $txt
-case 'electron dialog' 'plan.md' -how electron-dialog
-case 'electron dialog, another folder' 'plan2.md' -how electron-dialog -then sub
-case 'electron no folder' 'bare.md' -how electron-bare
-case 'electron filters' 'filt.md' -how electron-filters -then name
-case 'electron download' 'down.md' -how electron-download
+case 'forms, another folder' 'report.txt' $txt -then sub
+case 'forms, another name' 'report2.txt' $txt -then name
+case 'forms, This PC' 'pc.txt' $txt '::{20D04FE0-3AEA-1069-A2D8-08002B30309D}'
+Remove-Item C:\t\out\renamed* -ea 0
+case 'electron, another folder' 'a.v2.json' -how electron-dialog -then sub
+case 'electron filters, another name' 'filt.md' -how electron-filters -then name
+case 'electron download, same' 'down.md' -how electron-download
+case 'chrome, same' 'chrome.md' -how chrome
 'old' | Set-Content C:\t\out\over.md
 case 'electron overwrite' 'over.md' -how electron-dialog -then yes
-case 'electron no ending' 'Makefile' -how electron-dialog
-case 'electron two dots' 'my.notes.v2.json' -how electron-dialog -then sub
 Get-Content C:\t\home\crash.txt -ea 0
+Get-ChildItem $env:USERPROFILE\Downloads -File | % { Write-Host "  downloads: $($_.Name)" }

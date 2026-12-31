@@ -4,26 +4,19 @@ on:
     branches: [claude/probe-save]
 permissions:
   contents: read
+  actions: read
 jobs:
-  new:
+  start:
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 7
-    steps:
-      - uses: actions/checkout@v7
-        with: { ref: claude/save-and-start }
-      - run: cargo test -p sheen-platform --locked --test asking -- --nocapture --test-threads 1
-  start:
-    runs-on: windows-latest
-    timeout-minutes: 5
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@v7
       - shell: powershell
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          mkdir C:\t\old -Force | Out-Null
           gh release download v2.7.2 -p sheen.exe -D C:\t\old
           ./tools/probe/start.ps1 -Exe C:\t\old\sheen.exe
