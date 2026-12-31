@@ -1,0 +1,22 @@
+name: probe-save
+on:
+  push:
+    branches: [claude/probe-save]
+permissions:
+  contents: read
+jobs:
+  e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - shell: powershell
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          mkdir C:\t\app -Force | Out-Null
+          gh release download v2.7.2 -p sheen.exe -D C:\t\app
+          ./tools/probe/e2e.ps1 -Exe C:\t\app\sheen.exe
