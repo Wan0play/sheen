@@ -16,17 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { ref: claude/save-and-start }
-      - run: cargo test -p sheen-platform --locked --test asking -- --nocapture --test-threads 1
-  entry:
-    runs-on: windows-latest
-    timeout-minutes: 3
-    steps:
-      - uses: actions/checkout@v7
-      - shell: powershell
-        env: { GH_TOKEN: "${{ github.token }}" }
-        run: |
-          gh release download v2.7.2 -p sheen.exe -D C:\t\old
-          ./tools/probe/entry.ps1 -Exe C:\t\old\sheen.exe
+      - run: cargo test -p sheen-platform --locked --test asking --test logon -- --nocapture --test-threads 1
   build:
     runs-on: windows-latest
     steps:
@@ -51,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        exe: [new, old]
+        exe: [new]
     runs-on: windows-latest
     timeout-minutes: 6
     steps:
@@ -63,3 +53,14 @@ jobs:
           gh run download ${{ github.run_id }} -n new -D C:\t\new
           gh release download v2.7.2 -p sheen.exe -D C:\t\old
           ./tools/probe/e2e.ps1 -Exe C:\t\${{ matrix.exe }}\sheen.exe
+  entry:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v7
+      - shell: powershell
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh run download ${{ github.run_id }} -n new -D C:\t\new
+          ./tools/probe/entry.ps1 -Exe C:\t\new\sheen.exe
