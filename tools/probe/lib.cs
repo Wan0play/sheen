@@ -34,6 +34,27 @@ public static class W {
   public static string Tree(IntPtr h){ var s=new StringBuilder(); EnumChildWindows(h,(c,l)=>{ var n=Class(c); if(n=="Edit"||n=="Button"||n.StartsWith("Combo")||n=="FloatNotifySink"||n=="Static"||n=="ToolbarWindow32") s.AppendLine("    "+n+" id="+GetDlgCtrlID(c).ToString("x")+" vis="+IsWindowVisible(c)+" en="+IsWindowEnabled(c)+" '"+Text(c)+"'"); return true;}, IntPtr.Zero); return s.ToString(); }
   public static void Click(IntPtr h,int fromRight,int fromBottom){ R r; GetWindowRect(h,out r); double k=GetDpiForWindow(h)/96.0; SetForegroundWindow(h); Thread.Sleep(200); SetCursorPos(r.r-(int)(fromRight*k), r.b-(int)(fromBottom*k)); Thread.Sleep(150); mouse_event(2,0,0,0,IntPtr.Zero); Thread.Sleep(60); mouse_event(4,0,0,0,IntPtr.Zero); }
   public static void At(IntPtr h,int x,int y,int n){ R r; GetWindowRect(h,out r); double k=GetDpiForWindow(h)/96.0; SetForegroundWindow(h); Thread.Sleep(200); SetCursorPos(r.l+(int)(x*k), r.t+(int)(y*k)); Thread.Sleep(150); for(int i=0;i<n;i++){ mouse_event(2,0,0,0,IntPtr.Zero); Thread.Sleep(40); mouse_event(4,0,0,0,IntPtr.Zero); Thread.Sleep(60);} }
+  [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr h);
+  [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h,int i,int v); [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h,int i);
+  [DllImport("user32.dll")] static extern bool SetLayeredWindowAttributes(IntPtr h, uint k, byte a, uint f);
+  public static void Hide(IntPtr h){ SetWindowLong(h,-20,GetWindowLong(h,-20)|0x80000); SetLayeredWindowAttributes(h,0,0,2); }
+  public static IntPtr NameEdit(IntPtr h){ var c=GetDlgItem(h,0x47c); IntPtr o=IntPtr.Zero; EnumChildWindows(c==IntPtr.Zero?h:c,(x,l)=>{ if(Class(x)=="Edit"&&IsWindowVisible(x)&&(c!=IntPtr.Zero||Class(GetParent(GetParent(x)))=="FloatNotifySink")){ o=x; return false;} return true;},IntPtr.Zero); return o; }
+  static void S(IntPtr h,uint m,long w,long l){ IntPtr r; SendMessageTimeout(h,m,(IntPtr)w,(IntPtr)l,2,2000,out r); }
+  [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW")] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint t, out IntPtr r);
+  static void T(IntPtr h,uint m,long w,string t){ IntPtr r; SendMessageTimeoutS(h,m,(IntPtr)w,t,2,2000,out r); }
+  public static string Way(IntPtr d,string way,string text){ var e=NameEdit(d); if(e==IntPtr.Zero) return "no edit"; var cb=GetParent(e); var sink=GetParent(cb); int id=GetDlgCtrlID(cb);
+    switch(way){
+      case "settext": T(e,0xC,0,text); break;
+      case "replace": S(e,0xB1,0,-1); T(e,0xC2,1,text); break;
+      case "settext+change": T(e,0xC,0,text); S(sink,0x111,(5<<16)|id,(long)cb); break;
+      case "settext+update+change": T(e,0xC,0,text); S(sink,0x111,(6<<16)|id,(long)cb); S(sink,0x111,(5<<16)|id,(long)cb); break;
+      case "settext+killfocus": T(e,0xC,0,text); S(sink,0x111,(4<<16)|id,(long)cb); break;
+      case "settext+modify": T(e,0xC,0,text); S(e,0xB9,1,0); break;
+      case "combo": T(cb,0xC,0,text); break;
+      case "chars": S(e,0xB1,0,-1); foreach(char c in text) S(e,0x102,c,1); break;
+      case "focus+settext": S(e,7,0,0); T(e,0xC,0,text); S(e,8,0,0); break;
+    }
+    var now=Text(e); PostMessage(d,0x111,(IntPtr)1,GetDlgItem(d,1)); return now; }
   public static void Key(byte k){ keybd_event(k,0,0,IntPtr.Zero); Thread.Sleep(40); keybd_event(k,0,2,IntPtr.Zero); }
   public static void Shot(string f){ var b=System.Windows.Forms.Screen.PrimaryScreen.Bounds; using(var i=new Bitmap(b.Width,b.Height)) { using(var g=Graphics.FromImage(i)) g.CopyFromScreen(b.Location,Point.Empty,b.Size); var j=new Bitmap(i,new Size(b.Width*5/8,b.Height*5/8)); var c=Array.Find(ImageCodecInfo.GetImageEncoders(),x=>x.MimeType=="image/jpeg"); var p=new EncoderParameters(1); p.Param[0]=new EncoderParameter(System.Drawing.Imaging.Encoder.Quality,45L); j.Save(f,c,p);} }
 }
