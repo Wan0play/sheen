@@ -9,26 +9,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, windows-11-arm]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v7
       - shell: powershell
-        run: ./tools/probe/ways.ps1
-  e2e:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, windows-11-arm]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - shell: powershell
-        env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          mkdir C:\t\app -Force | Out-Null
-          gh release download v2.7.2 -p sheen.exe -D C:\t\app
           mkdir C:\t\el -Force | Out-Null; Push-Location C:\t\el; npm init -y | Out-Null; npm install electron --no-audit --no-fund 2>&1 | Out-String; node node_modules/electron/install.js; Get-ChildItem node_modules/electron/dist -ea 0 | select -First 3 | Out-String; Pop-Location
-          ./tools/probe/e2e.ps1 -Exe C:\t\app\sheen.exe
+          ./tools/probe/ways.ps1

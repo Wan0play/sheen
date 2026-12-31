@@ -55,6 +55,12 @@ public static class W {
       case "focus+settext": S(e,7,0,0); T(e,0xC,0,text); S(e,8,0,0); break;
     }
     var now=Text(e); PostMessage(d,0x111,(IntPtr)1,GetDlgItem(d,1)); return now; }
+  public static void Put(IntPtr d,string text){ var e=NameEdit(d); S(e,0xB1,0,-1); T(e,0xC2,1,text); }
+  public static void Ok(IntPtr d){ PostMessage(d,0x111,(IntPtr)1,GetDlgItem(d,1)); }
+  public static IntPtr Kinds(IntPtr h){ var o=GetDlgItem(h,0x470); if(o!=IntPtr.Zero) return o; EnumChildWindows(h,(x,l)=>{ if(Class(x)=="ComboBox"&&IsWindowVisible(x)&&Class(GetParent(x))=="FloatNotifySink"){ bool ed=false; EnumChildWindows(x,(y,m)=>{ if(Class(y)=="Edit") ed=true; return true;},IntPtr.Zero); if(!ed){ o=x; return false;} } return true;},IntPtr.Zero); return o; }
+  public static void Kind(IntPtr d,int n){ var c=Kinds(d); S(c,0x14E,n,0); var p=GetParent(c); S(p,0x111,(1<<16)|GetDlgCtrlID(c),(long)c); }
+  public static string Field(IntPtr d){ return Text(NameEdit(d)); }
+  public static string Addr(IntPtr d){ string o=""; EnumChildWindows(d,(x,l)=>{ if(Class(x)=="ToolbarWindow32"&&GetDlgCtrlID(x)==0x3e9) o=Title(x); return true;},IntPtr.Zero); return o; }
   public static void Key(byte k){ keybd_event(k,0,0,IntPtr.Zero); Thread.Sleep(40); keybd_event(k,0,2,IntPtr.Zero); }
   public static void Shot(string f){ var b=System.Windows.Forms.Screen.PrimaryScreen.Bounds; using(var i=new Bitmap(b.Width,b.Height)) { using(var g=Graphics.FromImage(i)) g.CopyFromScreen(b.Location,Point.Empty,b.Size); var j=new Bitmap(i,new Size(b.Width*5/8,b.Height*5/8)); var c=Array.Find(ImageCodecInfo.GetImageEncoders(),x=>x.MimeType=="image/jpeg"); var p=new EncoderParameters(1); p.Param[0]=new EncoderParameter(System.Drawing.Imaging.Encoder.Quality,45L); j.Save(f,c,p);} }
 }
