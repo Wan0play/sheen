@@ -17,6 +17,16 @@ jobs:
       - uses: actions/checkout@v7
         with: { ref: claude/save-and-start }
       - run: cargo test -p sheen-platform --locked --test asking -- --nocapture --test-threads 1
+  entry:
+    runs-on: windows-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v7
+      - shell: powershell
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release download v2.7.2 -p sheen.exe -D C:\t\old
+          ./tools/probe/entry.ps1 -Exe C:\t\old\sheen.exe
   build:
     runs-on: windows-latest
     steps:
