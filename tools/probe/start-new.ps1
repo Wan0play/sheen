@@ -20,15 +20,18 @@ function shot($n){ [W]::Shot("$env:RUNNER_TEMP\$n.jpg"); Write-Host "PICTURE $n 
 function entry { "entry=$((Get-ItemProperty $run -ea 0).Sheen)" }
 New-Item $run -Force -ea 0 | Out-Null
 Copy-Item $Exe C:\t\app\sheen.exe -Force
-Write-Host "START $(entry) before"
-Start-Process C:\t\app\sheen.exe; Start-Sleep 23; shot 'offer'
-Write-Host "START $(entry) while it asks"
-[W]::Spot(660,737); Start-Sleep 2; shot 'clicked'
-Write-Host "START $(entry) after the click"
-signin 'after the click'
+Set-ItemProperty $run Sheen '"C:\t\app\sheen.exe"'
+signin 'switched on'
 Get-Process sheen -ea 0 | Stop-Process -Force; Start-Sleep 1
 Move-Item C:\t\app\sheen.exe C:\t\moved\sheen.exe -Force
 Start-Process C:\t\moved\sheen.exe; Start-Sleep 6; Write-Host "START $(entry) after a move, opened once by hand"
 signin 'after the move'
-Set-Content C:\t\moved\sheen.exe -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3`r`nHostUrl=https://github.com/`r`nAppZoneId=4"
-signin 'marked as a download, and let through by SmartScreen'
+Get-Process sheen -ea 0 | Stop-Process -Force; Start-Sleep 1
+& C:\t\moved\sheen.exe --elevated on --no-relaunch | Out-Null; Start-Sleep 3
+Write-Host "START task: $((Get-ScheduledTask Sheen).Actions[0].Execute) $(entry)"
+Move-Item C:\t\moved\sheen.exe C:\t\app\sheen.exe -Force
+Start-Process C:\t\app\sheen.exe; Start-Sleep 9
+Write-Host "START task after a move, opened once by hand: $((Get-ScheduledTask Sheen).Actions[0].Execute) $(entry)"
+Get-Process sheen -ea 0 | Stop-Process -Force; Start-Sleep 1
+Start-ScheduledTask Sheen; Start-Sleep 6; Write-Host "START task run: $((Get-Process sheen -ea 0).Count) processes"
+Get-Content $dir\crash.txt -ea 0

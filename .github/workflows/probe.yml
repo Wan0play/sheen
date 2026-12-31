@@ -6,17 +6,39 @@ permissions:
   contents: read
   actions: read
 jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: claude/save-and-start }
+      - run: cargo build --locked -p sheen-shell --profile fast
+      - uses: actions/upload-artifact@v4
+        with: { name: new, path: target/fast/sheen.exe, retention-days: 1 }
   start:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest]
-    runs-on: ${{ matrix.os }}
+    needs: build
+    runs-on: windows-latest
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@v7
       - shell: powershell
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
+          gh run download ${{ github.run_id }} -n new -D C:\t\new
+          ./tools/probe/start-new.ps1 -Exe C:\t\new\sheen.exe
+  e2e:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        exe: [new, old]
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v7
+      - shell: powershell
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          mkdir C:\t\el -Force | Out-Null; Push-Location C:\t\el; npm init -y | Out-Null; npm install electron --no-audit --no-fund 2>&1 | Out-String; node node_modules/electron/install.js; Pop-Location
+          gh run download ${{ github.run_id }} -n new -D C:\t\new
           gh release download v2.7.2 -p sheen.exe -D C:\t\old
-          ./tools/probe/start.ps1 -Exe C:\t\old\sheen.exe
+          ./tools/probe/e2e.ps1 -Exe C:\t\${{ matrix.exe }}\sheen.exe
