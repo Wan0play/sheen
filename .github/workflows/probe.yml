@@ -35,7 +35,7 @@ jobs:
           import re
           p='crates/platform/src/asking.rs'; s=open(p,encoding='utf8').read()
           s,n=re.subn(r'let typed = [^;]*;','let typed = false;',s); s,m=re.subn(r'if !kept && !type_in\(edit','if !type_in(edit',s); s,k=re.subn(r'let kept = match','let _kept = match',s)
-          s,j=re.subn(r'stays \|\| walk\(','stays && walk(',s); assert (n,m,k,j)==(1,1,1,1)
+          s,j=re.subn(r'stays \|\| walk\([^\n]*','stays',s); assert (n,m,k,j)==(1,1,1,1)
           open(p,'w',encoding='utf8').write(s)
           P
           echo "NOW AS IN 2.7.2"
