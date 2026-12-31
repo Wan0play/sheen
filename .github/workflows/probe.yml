@@ -6,6 +6,13 @@ permissions:
   contents: read
   actions: read
 jobs:
+  folders:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - shell: powershell
+        run: ./tools/probe/folders.ps1
   build:
     runs-on: windows-latest
     steps:
