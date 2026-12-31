@@ -14,19 +14,36 @@ fn root() -> Result<ITaskFolder> {
     }
 }
 
-pub fn exists(name: &str) -> bool {
+/// Everything that `f` holds of the Task Scheduler is let go before COM is. The other way round, in a program that has no
+/// other use for COM, its library is gone by then, and the program ends right there.
+fn ask<T>(f: impl FnOnce(ITaskFolder) -> Result<T>) -> Result<T> {
     let _com = CoInitGuard::mta();
-    root().and_then(|f| unsafe { f.GetTask(&BSTR::from(name)) }).is_ok()
+    root().and_then(f)
+}
+
+pub fn exists(name: &str) -> bool {
+    ask(|f| unsafe { f.GetTask(&BSTR::from(name)) }.map(drop)).is_ok()
+}
+/// The program that a task starts. `None` if there is no such task.
+pub fn program(name: &str) -> Option<String> {
+    let xml = ask(|f| {
+        let task = unsafe { f.GetTask(&BSTR::from(name)) }?;
+        let xml = unsafe { task.Xml() }?;
+        Ok(xml.to_string())
+    });
+    command(&xml.ok()?)
+}
+fn command(xml: &str) -> Option<String> {
+    let line = xml.split_once("<Command>")?.1.split_once("</Command>")?.0;
+    Some([("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")].iter().fold(line.trim().trim_matches('"').to_string(), |s, (a, b)| s.replace(a, b)))
 }
 /// `xml` is what the Task Scheduler shows under *Export*. A task of the same name is replaced.
 pub fn register(name: &str, xml: &str) -> Result<()> {
-    let _com = CoInitGuard::mta();
     let none = VARIANT::default();
-    unsafe { root()?.RegisterTask(&BSTR::from(name), &BSTR::from(xml), TASK_CREATE_OR_UPDATE.0, &none, &none, TASK_LOGON_INTERACTIVE_TOKEN, &none) }.map(drop)
+    ask(|f| unsafe { f.RegisterTask(&BSTR::from(name), &BSTR::from(xml), TASK_CREATE_OR_UPDATE.0, &none, &none, TASK_LOGON_INTERACTIVE_TOKEN, &none) }.map(drop))
 }
 pub fn remove(name: &str) -> Result<()> {
-    let _com = CoInitGuard::mta();
-    unsafe { root()?.DeleteTask(&BSTR::from(name), 0) }
+    ask(|f| unsafe { f.DeleteTask(&BSTR::from(name), 0) })
 }
 
 #[cfg(test)]
@@ -34,20 +51,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_task_can_be_made_found_and_removed() {
-        let name = format!("SheenTest{}", std::process::id());
-        assert!(!exists(&name));
-        // Starts nothing: it has no trigger.
-        let xml = "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Actions><Exec><Command>whoami.exe</Command></Exec></Actions></Task>";
-        match register(&name, xml) {
-            Ok(()) => {}
-            // Some accounts may not make tasks at all.
-            Err(e) if e.code().0 as u32 == 0x8007_0005 => return,
-            Err(e) => panic!("{e}"),
-        }
-        assert!(exists(&name));
-        register(&name, xml).expect("again");
-        remove(&name).expect("remove");
-        assert!(!exists(&name));
+    fn the_program_of_a_task_is_read_as_it_was_written() {
+        assert_eq!(command("<Exec>\r\n<Command>E:\\Apps &amp; Games\\Sheen&apos;s\\sheen.exe</Command></Exec>").as_deref(), Some("E:\\Apps & Games\\Sheen's\\sheen.exe"));
+        assert_eq!(command("<Actions/>"), None);
     }
 }

@@ -32,9 +32,21 @@ fn wrong(m: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, m.to_string())
 }
 
+/// The program that a line of Windows starts.
+fn started(line: &str) -> &Path {
+    let line = line.trim();
+    Path::new(line.strip_prefix('"').map_or(line, |l| l.split('"').next().unwrap_or(l)))
+}
+/// An entry whose program is gone starts nothing, so it does not count.
 pub fn autostart() -> bool {
     let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
-    !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()
+    !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|l| started(&l).is_file())
+}
+/// Somebody may move or rename the file after switching this on. Windows then finds nothing to start and says nothing about it.
+pub fn mend_autostart() {
+    if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|l| !started(&l).is_file()) {
+        let _ = util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()));
+    }
 }
 pub fn set_autostart(on: bool) -> Done {
     util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
@@ -194,9 +206,20 @@ pub(crate) fn build_elevated_task_xml(exe_path: &Path, user_id: &str) -> String 
     )
 }
 
-/// Whether the elevated logon scheduled task (`Sheen`) is registered.
+/// Whether the elevated logon scheduled task (`Sheen`) is registered, and still finds its program.
 pub fn elevated_task() -> bool {
-    logon::exists(ELEVATED_TASK)
+    logon::program(ELEVATED_TASK).is_some_and(|p| Path::new(&p).is_file())
+}
+/// The task may have lost its program too. Only an administrator can change it, so for anybody else the ordinary entry
+/// takes over. A task that finds nothing starts nothing, so the two never meet. `true` if there was something to mend.
+pub fn mend_elevated_task() -> bool {
+    if logon::program(ELEVATED_TASK).is_none_or(|p| Path::new(&p).is_file()) {
+        return false;
+    }
+    if logon::register(ELEVATED_TASK, &build_elevated_task_xml(&exe(), &current_user_id())).is_err() {
+        let _ = set_autostart(true);
+    }
+    true
 }
 
 /// Register or remove the elevated logon scheduled task (`HighestAvailable`) and optionally
@@ -284,7 +307,7 @@ pub fn install() -> Done {
         if debugger().is_some_and(|c| is_sheen_debugger(&c) && !matches_exe_debugger(&c, &to)) {
             run_elevated(&to, &format!("{EVERYWHERE} on"));
         }
-        if elevated_task() {
+        if logon::exists(ELEVATED_TASK) {
             run_elevated(&to, &format!("{ELEVATED} on --no-relaunch"));
         }
         Command::new(&to).spawn().map_err(wrong)?;
@@ -326,7 +349,7 @@ pub fn uninstall() -> Done {
         // Without this, Windows would look for a Task Manager that is gone.
         run_elevated(&exe(), &format!("{EVERYWHERE} off"));
     }
-    if elevated_task() {
+    if logon::exists(ELEVATED_TASK) {
         run_elevated(&exe(), &format!("{ELEVATED} off --no-relaunch"));
     }
     let _ = std::fs::remove_file(shortcut());
@@ -528,6 +551,13 @@ mod tests {
         assert!(!file.exists());
         assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_program_of_a_line_is_found_with_and_without_quotes() {
+        assert_eq!(started(r#""C:\My apps\sheen.exe""#), Path::new(r"C:\My apps\sheen.exe"));
+        assert_eq!(started(r#" "C:\My apps\sheen.exe" --try"#), Path::new(r"C:\My apps\sheen.exe"));
+        assert_eq!(started(r"D:\sheen.exe"), Path::new(r"D:\sheen.exe"));
     }
 
     #[test]
