@@ -16,5 +16,27 @@ jobs:
       - uses: actions/checkout@v7
       - shell: powershell
         run: |
-          mkdir C:\t\el -Force | Out-Null; Push-Location C:\t\el; npm init -y | Out-Null; npm install electron --no-audit --no-fund 2>&1 | Out-String; node node_modules/electron/install.js; Get-ChildItem node_modules/electron/dist -ea 0 | select -First 3 | Out-String; Pop-Location
           ./tools/probe/ways.ps1
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: claude/save-and-start }
+      - run: cargo test -p sheen-platform --locked --test asking -- --nocapture --test-threads 1
+      - if: always()
+        shell: bash
+        run: |
+          python - <<'P'
+          import re
+          p='crates/platform/src/asking.rs'; s=open(p,encoding='utf8').read()
+          s,n=re.subn(r'let typed = [^;]*;','let typed = false;',s); s,m=re.subn(r'if !kept && !type_in\(edit','if !type_in(edit',s); s,k=re.subn(r'let kept = match','let _kept = match',s)
+          s,j=re.subn(r'stays \|\| walk\(','stays && walk(',s); assert (n,m,k,j)==(1,1,1,1)
+          open(p,'w',encoding='utf8').write(s)
+          P
+          echo "NOW AS IN 2.7.2"
+          cargo test -p sheen-platform --locked --test asking -- --nocapture --test-threads 1 || true

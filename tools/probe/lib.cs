@@ -59,6 +59,8 @@ public static class W {
   public static void Ok(IntPtr d){ PostMessage(d,0x111,(IntPtr)1,GetDlgItem(d,1)); }
   public static IntPtr Kinds(IntPtr h){ var o=GetDlgItem(h,0x470); if(o!=IntPtr.Zero) return o; EnumChildWindows(h,(x,l)=>{ if(Class(x)=="ComboBox"&&IsWindowVisible(x)&&Class(GetParent(x))=="FloatNotifySink"){ bool ed=false; EnumChildWindows(x,(y,m)=>{ if(Class(y)=="Edit") ed=true; return true;},IntPtr.Zero); if(!ed){ o=x; return false;} } return true;},IntPtr.Zero); return o; }
   public static void Kind(IntPtr d,int n){ var c=Kinds(d); S(c,0x14E,n,0); var p=GetParent(c); S(p,0x111,(1<<16)|GetDlgCtrlID(c),(long)c); }
+  public static void KindWay(IntPtr d,int n,string way){ var c=Kinds(d); var p=GetParent(c); int id=GetDlgCtrlID(c); System.Action<int> say=code=>S(p,0x111,(code<<16)|id,(long)c);
+    if(way=="endok"){ S(c,0x14E,n,0); say(9); say(1); } if(way=="all"){ say(7); S(c,0x14E,n,0); say(9); say(1); say(8); } if(way=="keys"){ for(int i=0;i<n;i++){ S(c,0x100,0x28,0x1500001); S(c,0x101,0x28,0xC1500001); } } if(way=="focus keys"){ S(c,7,0,0); for(int i=0;i<n;i++){ S(c,0x100,0x28,0x1500001); } S(c,8,0,0); } if(way=="open keys enter"){ S(c,0x14F,1,0); for(int i=0;i<n;i++) S(c,0x100,0x28,0x1500001); S(c,0x100,0x0D,0x1C0001); S(c,0x14F,0,0); } }
   public static string Field(IntPtr d){ return Text(NameEdit(d)); }
   public static string Addr(IntPtr d){ string o=""; EnumChildWindows(d,(x,l)=>{ if(Class(x)=="ToolbarWindow32"&&GetDlgCtrlID(x)==0x3e9) o=Title(x); return true;},IntPtr.Zero); return o; }
   public static void Key(byte k){ keybd_event(k,0,0,IntPtr.Zero); Thread.Sleep(40); keybd_event(k,0,2,IntPtr.Zero); }

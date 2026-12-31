@@ -14,18 +14,9 @@ function try1($how,$name,$filter,$what,$do,$dir='C:\t\out'){
   Start-Sleep -Milliseconds 200
   $r= if(Test-Path $log){ Get-Content $log } else { "still open: $(([W]::Tops('#32770')|%{[W]::Title($_)}) -join ', ') field=$([W]::Field($d)) @ $([W]::Addr($d))" }
   Write-Host ("RESULT {0,-8} {1,-18} {2,-34} [{3}] {4}" -f $how,$name,$what,$before,$r)
-  Stop-Process $p -Force -ea 0; Get-Process electron -ea 0 | Stop-Process -Force -ea 0; Start-Sleep -Milliseconds 300; Remove-Item C:\t\out\*.*,C:\t\other\*.* -ea 0
+  Stop-Process $p -Force -ea 0; Get-Process electron -ea 0 | Stop-Process -Force -ea 0; Start-Sleep -Milliseconds 300; Get-ChildItem C:\t\out,C:\t\other -File | Remove-Item -ea 0
 }
-$ok={ param($d) [W]::Ok($d) }
-$full={ param($d) [W]::Put($d,'C:\t\other\'+[W]::Field($d)); [W]::Ok($d) }
-$walk={ param($d) $f=[W]::Field($d); [W]::Put($d,'C:\t\other'); [W]::Ok($d); foreach($i in 1..40){ Start-Sleep -Milliseconds 50; if([W]::Field($d) -ne 'C:\t\other'){ break } }; Write-Host "   walked after $($i*50) ms: '$([W]::Field($d))' @ $([W]::Addr($d))"; [W]::Ok($d) }
-$new={ param($d) [W]::Put($d,'C:\t\other\renamed'); [W]::Ok($d) }
-$kind={ param($d) [W]::Kind($d,1); Start-Sleep -Milliseconds 200; Write-Host "   after kind: '$([W]::Field($d))'"; [W]::Put($d,'C:\t\other\renamed'); [W]::Ok($d) }
-$kindok={ param($d) [W]::Kind($d,1); Start-Sleep -Milliseconds 200; [W]::Ok($d) }
-foreach($x in @(@('forms','a.v2.json',$all),@('forms','report.txt',$two),@('electron','a.v2.json','dialog'),@('electron','plan.md','filters'),@('electron','down.md','download'))){
-  foreach($y in @(@('ok only',$ok),@('full path, name as shown',$full),@('walk to the folder, then ok',$walk),@('full path, new name',$new))){ try1 $x[0] $x[1] $x[2] $y[0] $y[1] } }
-try1 forms 'report.txt' $two 'other kind, new name' $kind
-try1 forms 'report.txt' $two 'other kind' $kindok
-try1 forms '' $two 'no name suggested, new name' $new
-try1 forms '' $two 'no name suggested, as 2.7.2 does' { param($d) [void][W]::Way($d,'settext','C:\t\other\renamed.txt') }
-try1 electron 'my file.md' 'dialog' 'starts in This PC, as 2.7.2 does' { param($d) [void][W]::Way($d,'settext','C:\t\other\renamed.txt') } '::{20D04FE0-3AEA-1069-A2D8-08002B30309D}'
+foreach($k in 'endok','all','keys','focus keys','open keys enter'){
+  try1 forms 'report.txt' $two "kind by $k" { param($d) [W]::KindWay($d,1,$k); Start-Sleep -Milliseconds 300; Write-Host "   field after: $([W]::Field($d))"; [W]::Ok($d) }
+  try1 forms 'report.txt' $two "kind by $k, typed" { param($d) [W]::KindWay($d,1,$k); Start-Sleep -Milliseconds 300; [W]::Put($d,'C:\t\other\new.md'); [W]::Ok($d) }
+}
