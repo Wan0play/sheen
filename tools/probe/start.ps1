@@ -18,20 +18,25 @@ function signin($what){
 }
 function shot($n){ [W]::Shot("$env:RUNNER_TEMP\$n.jpg"); Write-Host "PICTURE $n $([Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:RUNNER_TEMP\$n.jpg")))" }
 function still($n){ Start-Sleep 10; Write-Host "START    ten seconds later: $((Get-Process sleep,sheen -ea 0 | % { "$($_.Id)" }) -join ' ') running, bar: $(([W]::Tops($null) | ? { [W]::Title($_) -like 'Sheen*' -or [W]::Class($_) -like 'Sheen*' } | % { [W]::Class($_) }) -join ' ')"; shot $n }
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+function press($names){ foreach($w in [W]::Tops('')){ try { $e=[Windows.Automation.AutomationElement]::FromHandle($w); foreach($n in $names){ $c=New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty),$n; $b=$e.FindFirst('Descendants',$c); if($b){ Write-Host "START     found '$n' in $([W]::Class($w)) '$([W]::Title($w))' pattern $($b.GetSupportedPatterns().ProgrammaticName -join ',')"; try { $b.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { $r=$b.Current.BoundingRectangle; [W]::Spot([int]($r.X+$r.Width/2),[int]($r.Y+$r.Height/2)) }; return $true } } } catch {} }; $false }
+function mark { "START     mark: "+((Get-Content C:\t\app\sheen.exe -Stream Zone.Identifier -ea 0) -join ' | ')+"  streams: "+((Get-Item C:\t\app\sheen.exe -Stream *).Stream -join ',') }
 New-Item $run -Force -ea 0 | Out-Null
+New-Item HKLM:\SOFTWARE\Policies\Microsoft\Windows\System -Force -ea 0 | Out-Null
+Set-ItemProperty HKLM:\SOFTWARE\Policies\Microsoft\Windows\System EnableSmartScreen 1 -Type DWord
+Set-ItemProperty HKLM:\SOFTWARE\Policies\Microsoft\Windows\System ShellSmartScreenLevel Warn
+Set-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer SmartScreenEnabled Warn
+Write-Host "START smartscreen.exe there: $(Test-Path C:\Windows\System32\smartscreen.exe)"
 Copy-Item $Exe C:\t\app\sheen.exe -Force
 Set-ItemProperty $run Sheen '"C:\t\app\sheen.exe"'
-signin 'plain'; still 'plain'
-Set-Content C:\t\app\sheen.exe -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3`r`nHostUrl=https://github.com/`r`nAppZoneId=4"
-signin 'download that SmartScreen let through'; shot 'letthrough'
-Get-Process sheen -ea 0 | Stop-Process -Force; Start-Sleep 1
-Set-Content C:\t\app\sheen.exe -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3`r`nHostUrl=https://github.com/"
-signin 'download as it came'; shot 'marked'
-Get-Process sheen -ea 0 | Stop-Process -Force; Start-Sleep 1; Remove-Item C:\t\app\sheen.exe -Stream Zone.Identifier
-& C:\t\app\sheen.exe --elevated on --no-relaunch | Out-Null; Start-Sleep 3
-Write-Host "START the task: entry=$((Get-ItemProperty $run -ea 0).Sheen)"
-Get-ScheduledTask Sheen -ea 0 | % { Write-Host "START   $($_.State) user=$($_.Principal.UserId) level=$($_.Principal.RunLevel) cmd=$($_.Actions[0].Execute) trigger=$($_.Triggers[0].UserId)" }
-Start-ScheduledTask Sheen; Start-Sleep 8; Write-Host "START   run: $((Get-Process sheen -ea 0).Count) processes, result $((Get-ScheduledTaskInfo Sheen).LastTaskResult)"
-Get-Process sheen -ea 0 | Stop-Process -Force; Start-Sleep 1
-Move-Item C:\t\app\sheen.exe C:\t\moved\sheen.exe -Force
-Start-ScheduledTask Sheen; Start-Sleep 5; Write-Host "START   moved, run: $((Get-Process sheen -ea 0).Count) processes, result $((Get-ScheduledTaskInfo Sheen).LastTaskResult)"
+Set-Content C:\t\app\sheen.exe -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3`r`nReferrerUrl=https://github.com/Wan0play/sheen/releases`r`nHostUrl=https://github.com/Wan0play/sheen/releases/download/v2.7.2/sheen.exe"
+Start-Process explorer C:\t\app\sheen.exe; Start-Sleep 10; shot 'byhand'
+Write-Host "START by hand, first: $((Get-Process sleep,sheen -ea 0).Count) processes"
+[W]::Tops('') | % { Write-Host "START     window $([W]::Say($_))" }
+[void](press @('More info')); Start-Sleep 2; [void](press @('Run anyway','Run')); Start-Sleep 6; shot 'runanyway'
+Write-Host "START by hand, after Run anyway: $((Get-Process sheen -ea 0).Count) processes"; mark
+signin 'after Run anyway'; shot 'signin'
+[W]::Tops('#32770') | % { Write-Host "START     dialog $([W]::Say($_))" }
+[void](press @('Cancel',"Don't run"))
+Get-Process sheen -ea 0 | Stop-Process -Force; Start-Sleep 2
+signin 'second sign-in'; mark
