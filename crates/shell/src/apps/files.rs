@@ -589,8 +589,8 @@ pub fn ask(dialog: isize) -> windows::core::Result<()> {
         asking::DialogKind::Save => WishKind::Save,
         asking::DialogKind::Folder => WishKind::Folder,
     };
-    let initial_folder = asked.folder;
-    let wish = Wish { many: asked.many, kinds: asked.kinds, kind: asked.kind, mode, name: asked.name };
+    let initial_folder = asked.folder.clone();
+    let wish = Wish { many: asked.many, kinds: asked.kinds.clone(), kind: asked.kind, mode, name: asked.name.clone() };
     let title = match mode {
         WishKind::Save => tr("Save file"),
         WishKind::Folder => tr("Choose a folder"),
@@ -631,7 +631,7 @@ pub fn ask(dialog: isize) -> windows::core::Result<()> {
     }
     let took = match ANSWER.lock().unwrap_or_else(|e| e.into_inner()).take() {
         _ if done.is_err() => false,
-        Some(Answer::Files(v)) => asking::answer(dialog, &v),
+        Some(Answer::Files(v)) => asking::answer(dialog, &asked, &v),
         Some(Answer::Windows) => false,
         None => asking::cancel(dialog),
     };

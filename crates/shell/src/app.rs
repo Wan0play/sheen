@@ -382,6 +382,16 @@ impl App {
         st.focus_dim_active = st.cfg.general.focus_dim;
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
+        if !run.trial && !run.hands_off {
+            crate::install::mend_autostart();
+            let link = link.clone();
+            // The Task Scheduler takes a moment to answer.
+            util::thread("mend", move || {
+                if crate::install::mend_elevated_task() {
+                    link.send(Msg::ElevatedMode(crate::install::elevated_task()));
+                }
+            });
+        }
         st.autostart = crate::install::autostart();
         if !run.trial {
             crate::install::forget_folders();

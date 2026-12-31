@@ -3,6 +3,16 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.7.3
+
+### Fixed
+
+- **Save saves where you say.** When another program asked where to save a file, Sheen's window opened, but Windows ignored the folder and the name chosen there. The file went to the folder and name the program had suggested, or the Save window of Windows came up as well. It happened with every program, since 2.0.0. If a saved file seems to be missing, look in the folder where that Save window first opened.
+- **Choosing a folder works in one go.** When a program asked for a folder, the one chosen in Sheen never reached it, and the window of Windows came up instead.
+- **The type of file you choose reaches the program too**, so an image editor hears it when you choose JPEG instead of PNG.
+- **Start with Windows survives a move.** If you moved or renamed `sheen.exe` after switching it on, Windows looked for it in the old place and started nothing, while the switch still said on. Opening Sheen once in its new place now puts that right. The same goes for *Run as administrator*.
+- **Run as administrator switches over fully again.** Since 2.7.1 the part of Sheen that turns it on or off ended halfway, so Sheen did not restart with its new rights, and Windows could start it twice when you signed in. Removing Sheen could stop halfway for the same reason.
+
 ## 2.7.2
 
 ### Fixed

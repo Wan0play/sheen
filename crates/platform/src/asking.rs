@@ -8,12 +8,15 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Common File Dialog control IDs (`ComboBoxEx32` filename/folder edit, filter kinds, `stc3` label, `SHBrowseForFolder` edit).
 const NAME: i32 = 0x47C;
 const KINDS: i32 = 0x470;
+/// The field of a dialog that asks for a folder. The one for files is there as well, but hidden, and nobody reads it.
+const FOLDER: i32 = 0x480;
 const LABEL: i32 = 0x442;
 const BROWSE_EDIT: i32 = 0x3744;
 
@@ -432,6 +435,12 @@ pub fn there(h: isize) -> bool {
 }
 
 fn resolve_name_edit(w: HWND, probe: &ChildProbe) -> Option<HWND> {
+    let seen = |n| child(w, n).filter(|c| unsafe { IsWindowVisible(*c).as_bool() });
+    if seen(NAME).is_none() {
+        if let Some(edit) = seen(FOLDER).filter(|c| class(*c) == "Edit") {
+            return Some(edit);
+        }
+    }
     if let Some(name) = child(w, NAME) {
         if let Some(edit) = send(name, WM_USER + 7, 0, 0).filter(|e| *e != 0).map(hwnd) {
             return Some(edit);
@@ -647,8 +656,91 @@ fn has_owned_popup(dialog: HWND) -> bool {
     st.found
 }
 
+/// Put `text` into a field the way typing does. The Save dialog of Windows 11 shows what `WM_SETTEXT` puts there, but goes on
+/// with the name and folder it had: only a change by hand makes its field tell it that there is something new.
+fn type_in(edit: HWND, text: &str) -> bool {
+    let t = HSTRING::from(text);
+    let there = || send(edit, WM_GETTEXTLENGTH, 0, 0) == Some(t.len() as isize);
+    let typed = send(edit, EM_SETSEL, 0, -1).is_some() && send(edit, EM_REPLACESEL, 1, t.as_ptr() as isize).is_some();
+    // A field may take less by hand than it can hold, which matters for the names of many files.
+    typed && there() || send(edit, WM_SETTEXT, 0, t.as_ptr() as isize).is_some()
+}
+
+/// The endings of a kind, such as `Pictures (*.png;*.jpg)`. Empty if it says none, or lets everything through.
+fn endings(kind: &str) -> Vec<String> {
+    let list = kind.rfind(')').and_then(|end| Some(&kind[kind[..end].rfind('(')? + 1..end])).unwrap_or_default();
+    list.split([';', ',']).filter_map(|p| p.trim().strip_prefix('*')).filter(|e| e.len() > 1 && *e != ".*").map(str::to_lowercase).collect()
+}
+/// Whether a file still has the name that the program suggested. Windows may not show the ending of that name, and Files
+/// adds the one of the kind that is on.
+fn kept_name(asked: &Asked, leaf: &str) -> bool {
+    !asked.name.is_empty() && leaf.strip_prefix(asked.name.as_str()).is_some_and(|more| more.is_empty() || asked.kinds.get(asked.kind).is_some_and(|k| endings(k).contains(&more.to_lowercase())))
+}
+/// The kind that belongs to a file, if that is not the one the dialog has on. Many programs write what the dialog names, not
+/// what the file is called.
+fn other_kind(asked: &Asked, leaf: &str) -> Option<usize> {
+    let end = format!(".{}", std::path::Path::new(leaf).extension()?.to_string_lossy().to_lowercase());
+    let now = endings(asked.kinds.get(asked.kind)?);
+    (!now.is_empty() && !now.contains(&end)).then(|| asked.kinds.iter().position(|k| endings(k).contains(&end))).flatten()
+}
+/// Choose a kind as a hand would. Setting it alone does not tell the dialog.
+fn choose_kind(list: HWND, n: usize) {
+    let Ok(parent) = (unsafe { GetParent(list) }) else { return };
+    let number = unsafe { GetDlgCtrlID(list) } as usize & 0xffff;
+    send(list, CB_SETCURSEL, n, 0);
+    for said in [CBN_SELENDOK, CBN_SELCHANGE] {
+        send(parent, WM_COMMAND, (said as usize) << 16 | number, id(list));
+    }
+}
+/// One folder can be written in several ways, with short names for example.
+fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+fn press_ok(w: HWND) {
+    let ok = child(w, IDOK.0).unwrap_or_default();
+    unsafe {
+        let _ = PostMessageW(Some(w), WM_COMMAND, WPARAM(IDOK.0 as usize), LPARAM(id(ok)));
+    }
+}
+/// Have a Save dialog go to another folder: with a folder in its field, *Save* opens that folder, and the name comes back.
+fn walk(h: isize, edit: HWND, folder: &str, name: &str) -> bool {
+    if !type_in(edit, folder) {
+        return false;
+    }
+    press_ok(hwnd(h));
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(15));
+        if !there(h) || has_owned_popup(hwnd(h)) {
+            return false;
+        }
+        if edit_text(edit) == name {
+            return true;
+        }
+    }
+    false
+}
+
+/// A dialog that asks for a folder first opens the one that was typed, and takes it only when it is told so again. Nothing
+/// is said again unless it is there, since it would take the folder it shows.
+fn arrived(h: isize, edit: HWND, folder: &str) -> bool {
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(3) && there(h) && !has_owned_popup(hwnd(h)) {
+        let shown = edit_text(edit);
+        let here = match probe_children(hwnd(h)).address_folder {
+            Some(at) => same_folder(std::path::Path::new(&at), std::path::Path::new(folder)),
+            None => !shown.is_empty(),
+        };
+        if here && shown != folder {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    false
+}
+
 /// Hand the files or folder over. `false` if the dialog did not take them; it is still open then.
-pub fn answer(h: isize, files: &[String]) -> bool {
+pub fn answer(h: isize, asked: &Asked, files: &[String]) -> bool {
     if files.is_empty() {
         return false;
     }
@@ -657,13 +749,28 @@ pub fn answer(h: isize, files: &[String]) -> bool {
     let Some(edit) = resolve_name_edit(w, &probe) else {
         return false;
     };
-    let text = HSTRING::from(line(files));
-    if send(edit, WM_SETTEXT, 0, text.as_ptr() as isize).is_none() {
+    // The dialog knows the whole name it suggested, but may show it without the ending, as Windows does with every file. Who
+    // keeps that name keeps the ending too, so then only the folder is told.
+    let path = std::path::Path::new(&files[0]);
+    let kept = match (path.parent(), path.file_name()) {
+        (Some(dir), Some(leaf)) if asked.mode == DialogKind::Save && kept_name(asked, &leaf.to_string_lossy()) => {
+            same_folder(dir, std::path::Path::new(&asked.folder)) || walk(h, edit, &dir.to_string_lossy(), &asked.name)
+        }
+        (_, Some(leaf)) if asked.mode == DialogKind::Save => {
+            if let (Some(n), Some(list)) = (other_kind(asked, &leaf.to_string_lossy()), child(w, KINDS).or(probe.float_kinds_combo)) {
+                choose_kind(list, n);
+            }
+            false
+        }
+        // It has this folder open already, and *Select folder* takes it.
+        _ => asked.mode == DialogKind::Folder && same_folder(path, std::path::Path::new(&asked.folder)),
+    };
+    if !kept && !type_in(edit, &line(files)) {
         return false;
     }
-    let ok = child(w, IDOK.0).unwrap_or_default();
-    unsafe {
-        let _ = PostMessageW(Some(w), WM_COMMAND, WPARAM(IDOK.0 as usize), LPARAM(id(ok)));
+    press_ok(w);
+    if asked.mode == DialogKind::Folder && !kept && arrived(h, edit, &files[0]) {
+        press_ok(w);
     }
     gone_or_popup(h, Duration::from_secs(3))
 }
@@ -746,6 +853,31 @@ mod tests {
     fn one_file_is_typed_bare_and_several_in_quotes() {
         assert_eq!(line(&["C:\\a b.txt".into()]), "C:\\a b.txt");
         assert_eq!(line(&["C:\\a b.txt".into(), "D:\\c.txt".into()]), "\"C:\\a b.txt\" \"D:\\c.txt\"");
+    }
+
+    #[test]
+    fn a_suggested_name_is_kept_with_or_without_the_ending_of_its_kind() {
+        let asked =
+            |name: &str, kind| Asked { kinds: vec!["Text (*.txt;*.log)".into(), "MD File".into(), "All files (*.*)".into()], kind, name: name.into(), mode: DialogKind::Save, ..Default::default() };
+        assert!(kept_name(&asked("report", 0), "report"));
+        assert!(kept_name(&asked("report", 0), "report.txt"));
+        assert!(kept_name(&asked("report", 0), "report.LOG"));
+        assert!(!kept_name(&asked("report", 0), "report.md"), "another kind");
+        assert!(!kept_name(&asked("report", 0), "report2.txt"));
+        assert!(kept_name(&asked("notes.v2", 1), "notes.v2"));
+        assert!(!kept_name(&asked("notes", 1), "notes.md"));
+        assert!(!kept_name(&asked("notes", 2), "notes.txt"));
+        assert!(!kept_name(&asked("", 2), "notes.txt"));
+    }
+
+    #[test]
+    fn a_name_of_another_kind_brings_that_kind() {
+        let asked = |kind| Asked { kinds: vec!["PNG (*.png)".into(), "JPEG (*.jpg;*.jpeg)".into(), "All files (*.*)".into()], kind, mode: DialogKind::Save, ..Default::default() };
+        assert_eq!(other_kind(&asked(0), "a.JPEG"), Some(1));
+        assert_eq!(other_kind(&asked(0), "a.png"), None);
+        assert_eq!(other_kind(&asked(0), "a.gif"), None);
+        assert_eq!(other_kind(&asked(0), "a"), None);
+        assert_eq!(other_kind(&asked(2), "a.jpg"), None, "anything goes already");
     }
 
     #[test]

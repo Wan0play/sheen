@@ -309,7 +309,9 @@ into it (`platform/asking.rs`):
 
 1. The dialog is made invisible as soon as it is shown, and `sheen --files --ask <window>` opens over the program.
 2. What is chosen is written into the line for the name, and the dialog is told that *Open* was pressed. So the program gets its files from
-   Windows as always, and Windows checks them.
+   Windows as always, and Windows checks them. It has to be written the way typing does it (`EM_REPLACESEL`): the Save dialog of Windows 11
+   shows what `WM_SETTEXT` puts there, but saves under the name and in the folder it had. A suggested name that was kept is not written at
+   all, because the dialog may show it without its ending; then only the folder is.
 3. If our window ends in any other way, the bar makes the dialog visible again. If the bar has ended too, its next start does it.
 
 A dialog with switches or lists of the program's own is left alone, because those would be lost.
