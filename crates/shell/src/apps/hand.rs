@@ -359,7 +359,7 @@ pub fn empty_bin(h: isize) {
 
 /// The format window of Windows. It asks for the details, warns, asks for an administrator where it needs one, and refuses the disk with
 /// Windows on it. Comes back when it is closed.
-pub fn format(h: isize, letter: char) {
+pub fn format_drive(h: isize, letter: char) {
     unsafe {
         SHFormatDrive(hwnd(h), letter as u32 - 'A' as u32, SHFMT_ID_DEFAULT, SHFMT_OPT_FULL);
     }

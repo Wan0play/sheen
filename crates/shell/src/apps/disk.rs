@@ -567,7 +567,7 @@ pub fn format(win: isize, path: &str, known: &str) -> std::result::Result<(), St
     crate::win::call(crate::win::Call::Leave);
     // Handles are closed on other threads.
     std::thread::sleep(std::time::Duration::from_millis(300));
-    super::hand::format(win, letter);
+    super::hand::format_drive(win, letter);
     super::window::tell_disk(letter, false);
     crate::win::call(crate::win::Call::Back);
     Ok(())
