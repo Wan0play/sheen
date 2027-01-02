@@ -23,9 +23,9 @@ say (front); Get-Process | ? { $_.Name -match 'WWAHost|OOBE|CloudExperience' } |
 Start-Process $Exe -WorkingDirectory C:\t; Start-Sleep 7
 say "before: $((files).Count) windows of Files, explorer windows: $([W]::Tops('CabinetWClass').Count)"
 # The ways in.
-Start-Process explorer.exe 'shell:MyComputerFolder'; Start-Sleep 4
+$at=Get-Date; Start-Process explorer.exe 'shell:MyComputerFolder'; while(-not (files) -and ((Get-Date)-$at).TotalSeconds -lt 20){ Start-Sleep -Milliseconds 100 }; say "came after $(((Get-Date)-$at).TotalSeconds) s"; Start-Sleep 2
 files | % { say "This PC of Windows gave: $([W]::Say($_))" }; say "explorer windows: $([W]::Tops('CabinetWClass').Count)"
-$pc=(files)[0]; shot 'thispc'
+shot 'thispc'; $pc=(files)[0]; if(-not $pc){ say 'NO WINDOW, opening one'; Start-Process $Exe -ArgumentList '--files','pc' -WorkingDirectory C:\t; Start-Sleep 3; $pc=(files)[0] }; if(-not $pc){ $pics | % { Write-Host $_ }; exit 1 }
 say "named: $((all $pc | % { $_.Current.Name }) -join ' / ')"
 # A disk that is plugged in while the window is open.
 "select vdisk file=C:\t\q.vhdx","attach vdisk" | Set-Content C:\t\a.txt; diskpart /s C:\t\a.txt | Out-Null

@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-11-arm]
+        os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -32,3 +32,10 @@ jobs:
         run: ./probe/tools/probe/disks.ps1
       - shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File probe/tools/probe/e2e.ps1 -Exe "$pwd\app\target\fast\sheen.exe"
+      - if: always()
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Drawing; $exe="$pwd\app\target\fast\sheen.exe"; mkdir C:\t\r -Force | Out-Null
+          $c=[Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | ? MimeType -eq 'image/jpeg'; $q=New-Object Drawing.Imaging.EncoderParameters 1; $q.Param[0]=New-Object Drawing.Imaging.EncoderParameter ([Drawing.Imaging.Encoder]::Quality),([long]70)
+          foreach($v in 'files-pc','files-format','files-format-page'){ foreach($k in 'dark','light','pl'){ $f="C:\t\r\$v.$k.png"; $more=@(if($k -ne 'dark'){$k}); Start-Process $exe -ArgumentList (@('--render',$v,$f)+$more) -Wait -WindowStyle Hidden
+            if(Test-Path $f){ $i=[Drawing.Image]::FromFile($f); $w=[Math]::Min(1000,$i.Width); $b=New-Object Drawing.Bitmap $i,(New-Object Drawing.Size $w,([int]($i.Height*$w/$i.Width))); $b.Save("$f.jpg",$c,$q); Write-Host "PICTURE $v-$k $([Convert]::ToBase64String([IO.File]::ReadAllBytes("$f.jpg")))" } else { Write-Host "no $v $k" } } }
