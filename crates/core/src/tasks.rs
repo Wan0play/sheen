@@ -19,6 +19,12 @@ pub fn stand_in(id: &str, files: bool, manager: bool) -> Option<&'static str> {
         None
     }
 }
+/// Whether this is *This PC*, the place with all the disks, by one of the names Windows has for it.
+pub fn is_pc(what: &str) -> bool {
+    let w = what.trim().trim_matches('"').to_lowercase();
+    let w = w.strip_prefix("shell:").unwrap_or(&w);
+    w == "mycomputerfolder" || w.trim_start_matches(':') == "{20d04fe0-3aea-1069-a2d8-08002b30309d}"
+}
 /// Pins with ours in place of those of Windows, each once.
 pub fn with_ours(pins: &[String], files: bool, manager: bool) -> Vec<String> {
     let mut out: Vec<String> = vec![];
@@ -342,6 +348,16 @@ mod tests {
         let pins = ["Chrome", EXPLORER, r"C:\Windows\System32\Taskmgr.exe", MANAGER].map(String::from);
         assert_eq!(with_ours(&pins, true, true), ["Chrome", FILES, MANAGER]);
         assert_eq!(with_ours(&pins, false, false), pins);
+    }
+    #[test]
+    fn this_pc_has_several_names() {
+        for w in ["shell:MyComputerFolder", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "shell:::{20d04fe0-3aea-1069-a2d8-08002b30309d}"] {
+            assert!(is_pc(w), "{w}");
+        }
+        // The bin, a telephone below This PC, and nothing at all.
+        for w in ["::{645FF040-5081-101B-9F08-00AA002F954E}", r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\?\usb#vid_04e8", r"C:\", "", "shell:"] {
+            assert!(!is_pc(w), "{w}");
+        }
     }
     #[test]
     fn mend_ignores_case_and_empty_shortcut_file() {

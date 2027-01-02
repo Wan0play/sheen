@@ -426,6 +426,22 @@ impl FilesApp {
                 let _ = sheen_core::store::write_atomic(&crate::app::file(TABS), s.as_bytes());
             }
             Ask::ClearClip => return Some(Box::new(|_| hand::clear_clip())),
+            Ask::Users(p) => util::thread("users", move || {
+                let u = disk::users(&p);
+                link.send(Msg::Users(p, u));
+            }),
+            Ask::PageFile => util::thread("page-file", || {
+                util::run("SystemPropertiesPerformance.exe", "", false);
+            }),
+            Ask::Format { path, volume } => {
+                // A window that closes meanwhile must not take the disk down halfway.
+                let busy = ops::Busy::new();
+                apart("format", move || {
+                    let error = disk::format(link.win, &path, &volume).err();
+                    drop(busy);
+                    link.send(Msg::Done { id: next_op_id(), made: vec![], undo: None, error });
+                });
+            }
         }
         None
     }
@@ -457,6 +473,9 @@ impl App for FilesApp {
     }
     fn errands(&mut self, _: isize, _: f64) -> Vec<Errand> {
         let mut out: Vec<Errand> = vec![];
+        if window::disks_changed() {
+            self.answer(Ask::Sides);
+        }
         for a in self.f.asks() {
             out.extend(self.answer(a));
         }
@@ -473,6 +492,17 @@ impl App for FilesApp {
         let to = at.and_then(|(x, y)| self.f.target(x, y, size));
         self.f.drop_over(to.clone());
         to
+    }
+    fn disk(&mut self, letter: char, leave: bool, now: f64) {
+        disk::keep_index(!leave);
+        if leave {
+            let root = format!("{letter}:\\");
+            self.f.leave(&root, now);
+            // A minimised window does not answer its own questions until it is back.
+            if self.watched.as_ref().is_some_and(|w| w.to_lowercase().starts_with(&root.to_lowercase())) {
+                (self.watch, self.watched) = (None, None);
+            }
+        }
     }
 }
 

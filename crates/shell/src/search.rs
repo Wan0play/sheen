@@ -312,8 +312,9 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             }
         }
     }
-    let commands: [(&'static str, char, Act); 14] = [
+    let commands: [(&'static str, char, Act); 15] = [
         ("Settings", g::SETTINGS, Act::Open(What::Settings(Page::Everyday))),
+        ("This PC", g::DISK, Act::Url("shell:MyComputerFolder".into())),
         ("Trim RAM", g::BOLT, Act::TrimRam),
         ("Lock", g::LOCK, Act::Session(Session::Lock)),
         ("Sleep", g::MOON, Act::Session(Session::Sleep)),
@@ -332,7 +333,9 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         if name == "Weather" && st.weather.is_none() {
             continue;
         }
-        if let Some(s) = search::score(q, tr(name)).max(search::score(q, name)) {
+        // What it was called for twenty years.
+        let before = if name == "This PC" { search::score(q, "My Computer") } else { None };
+        if let Some(s) = search::score(q, tr(name)).max(search::score(q, name)).max(before) {
             // An Enter too many must not end the day, so what does that stays where it is.
             let habit = if matches!(act, Act::Session(Session::Restart | Session::ShutDown | Session::SignOut)) { String::new() } else { format!("do:{name}") };
             v.push(Hit { habit, ..hit(tr(name), sheen_core::APP, IconRef::Glyph(glyph), tr("Command"), act, s - 30) });
@@ -448,6 +451,7 @@ mod tests {
     fn the_obvious_answer_comes_first() {
         let st = state();
         let first = |q: &str| results(&st, q)[0].title.clone();
+        assert_eq!((first("this pc"), first("my comp")), ("This PC".into(), "This PC".into()));
         assert_eq!(first("notep"), "Notepad");
         assert_eq!(first("2+2*3"), "8");
         assert_eq!(first("timer 10"), "Timer 10m");

@@ -246,6 +246,19 @@ without them. Sixteen small pictures are taken out of a film once the pointer ha
 where it can. At most three films are kept, for twenty seconds. The player shows its picture through the compositor, on a layer above the window, so
 nothing of ours is drawn for a frame of film; only its time line is, as often as it gets longer by a pixel. Nothing of it exists while no preview is open.
 
+## Formatting a drive
+
+Sheen erases nothing itself. `SHFormatDrive` opens the window Explorer opens, and that one knows the sizes and file systems, refuses the disk with
+Windows on it, warns, and sees to the rights. Code of our own for this would be a second place to get it wrong, in a program that virus scanners do not
+know yet. What Sheen adds comes before (`Files::draw_format`): which device it is, how full, and what is in the way.
+
+- A letter is not a disk. `platform/volume.rs` has the name Windows gives a volume and its serial number, and if that has changed since it was drawn,
+  nothing opens. Without such a name (`subst`, the network, made-up disks) nothing is offered.
+- A page file is asked for with `EnumPageFiles`, as Windows never lets go of one before a restart. Programs in the way are those that run from
+  the disk or have a folder at its top open; who has a file further down open is only known with administrator rights, so the list may be short.
+- Windows formats no disk that is in use, and would offer to tear it away from whoever uses it. So every window of Files leaves it first
+  (`window::tell_disk`), since watching a folder keeps it open, and the index over whole disks is dropped until the window is closed (`Call::Leave`).
+
 ## Things that change places
 
 `apps/flow.rs` remembers where each row was drawn. When the order changes, rows go from there to their new place, what is gone fades where it was, and

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sheen_core::edit::TextBox;
 use sheen_core::i18n::{tr, tr_ctx};
 use sheen_core::rename::{has_collisions, preview_batch_with_existing, CaseTransform, RenamePreview, RenameSpec};
+use sheen_core::tasks::is_pc;
 use sheen_core::trf;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -180,6 +181,32 @@ pub struct Drive {
     pub removable: bool,
     /// A telephone or camera, which only Windows' own window can show.
     pub foreign: bool,
+    /// There is a disk, but nothing on it that Windows can read.
+    pub blank: bool,
+    /// Which disk this is, as the next one can get the same letter. Empty where nothing can be formatted: in the network, and
+    /// where a program only makes up a disk.
+    pub volume: String,
+    /// What its maker calls it.
+    pub device: String,
+    /// Why it cannot be formatted after all.
+    pub needed: Option<Needed>,
+}
+/// What would be gone with a disk that is in use for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Needed {
+    Windows,
+    /// The folder of whoever is signed in.
+    User,
+    /// This program runs from it.
+    Us,
+}
+/// Who uses a disk just now.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Users {
+    /// Windows keeps its page file there, so it cannot let go of it.
+    pub pages: bool,
+    /// Programs with something open there, or running from it.
+    pub programs: Vec<String>,
 }
 /// What a picture shows and how large it should be.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -355,6 +382,15 @@ pub enum Ask {
     /// Bring a file here that is stored online.
     Fetch(String),
     ClearClip,
+    /// Who uses this disk.
+    Users(String),
+    /// The window of Windows where the page file is set up.
+    PageFile,
+    /// Open the format window of Windows for the disk with this path, if it is still the same one.
+    Format {
+        path: String,
+        volume: String,
+    },
     /// For the program that asked for files. The window closes then.
     Answer(Answer),
 }
@@ -472,6 +508,7 @@ pub enum Msg {
         sizes: Vec<(String, u64)>,
     },
     Lockers(String, Vec<LockerInfo>),
+    Users(String, Users),
     /// What the clipboard holds: whether files, and which of them were cut.
     Clip {
         files: bool,
@@ -629,6 +666,10 @@ enum Do {
     Reopen,
     KeepTabs,
     CloseOthers(usize),
+    /// Ask before the disk with this path is formatted.
+    Format(String),
+    PropertiesOf(String),
+    MoreOf(String),
 }
 
 struct Tab {
@@ -739,6 +780,14 @@ struct BatchRenameModal {
 }
 
 #[derive(Clone, Debug)]
+struct FormatModal {
+    drive: Drive,
+    /// Not known yet while this is `None`.
+    users: Option<Users>,
+    born: f64,
+}
+
+#[derive(Clone, Debug)]
 struct LockerModal {
     path: String,
     lockers: Vec<LockerInfo>,
@@ -806,6 +855,7 @@ pub struct Files {
     rename: Option<(String, bool)>,
     batch_rename: Option<BatchRenameModal>,
     locker_modal: Option<LockerModal>,
+    format_modal: Option<FormatModal>,
     dup_modal: Option<DupModal>,
     /// A name that was clicked alone waits to be renamed.
     slow: Option<(String, f64)>,
@@ -979,6 +1029,7 @@ impl Files {
             rename: None,
             batch_rename: None,
             locker_modal: None,
+            format_modal: None,
             dup_modal: None,
             slow: None,
             glance: None,
@@ -1923,6 +1974,11 @@ impl Files {
             Msg::Lockers(path, lockers) => {
                 self.locker_modal = Some(LockerModal { path, lockers, born: now, scroll: Scroll::default() });
             }
+            Msg::Users(path, users) => {
+                if let Some(m) = self.format_modal.as_mut().filter(|m| m.drive.path == path) {
+                    m.users = Some(users);
+                }
+            }
             Msg::Wish(w) => {
                 if w.mode == WishKind::Save {
                     let entry = self.mem.boxes.entry(id(SAVE_NAME)).or_default();
@@ -2035,6 +2091,7 @@ impl Files {
                     | Do::Paste
                     | Do::Undo
                     | Do::Redo
+                    | Do::Format(_)
             )
         {
             return;
@@ -2348,7 +2405,40 @@ impl Files {
                 self.active_pane = 0;
                 self.arrive_again();
             }
+            Do::Format(path) => {
+                if let Some(drive) = self.drives.iter().find(|d| d.path == path && !d.volume.is_empty()).cloned() {
+                    self.asks.push(Ask::Users(path));
+                    self.format_modal = Some(FormatModal { drive, users: None, born: now });
+                }
+            }
+            Do::PropertiesOf(path) => self.asks.push(Ask::Properties(vec![path])),
+            Do::MoreOf(path) => self.asks.push(Ask::More { dir: path.clone(), paths: vec![path], at: ui.i.mouse }),
             _ => {}
+        }
+    }
+    /// Nobody can format a disk while a window of ours has a folder of it open.
+    pub fn leave(&mut self, disk: &str, now: f64) {
+        let disk = disk.to_lowercase();
+        let on = |p: &str| p.to_lowercase().starts_with(&disk);
+        let there = |p: &Place| match p {
+            Place::Folder(f) => on(f),
+            Place::Archive { archive, .. } => on(archive),
+            _ => false,
+        };
+        if self.glance.as_ref().is_some_and(|(g, _)| matches!(g, GlanceTarget::Single(p) if on(p)) || matches!(g, GlanceTarget::Diff { .. })) {
+            (self.glance, self.pdf_glance) = (None, None);
+        }
+        let here = there(&self.t().place);
+        for n in 0..self.tabs.len() {
+            if there(&self.tabs[n].place) {
+                self.tabs[n] = Tab { loading: false, ..self.make_tab(Place::Pc, now) };
+            }
+        }
+        if self.right.as_ref().is_some_and(|t| there(&t.place)) {
+            self.right = Some(Tab { loading: false, ..self.make_tab(Place::Pc, now) });
+        }
+        if here {
+            self.arrive();
         }
     }
     fn request_checksums(&mut self, path: &str) {
@@ -2714,7 +2804,8 @@ impl Files {
         for p in &self.kept.pins {
             add(32.0, Place::Folder(p.clone()), SideRow::Item(name_of(p).into(), g::FOLDER));
         }
-        add(28.0, Place::Pc, SideRow::Head(tr("This PC")));
+        add(10.0, Place::Pc, SideRow::Head(""));
+        add(34.0, Place::Pc, SideRow::Item(tr("This PC").into(), g::PC));
         for (n, d) in self.drives.iter().enumerate() {
             add(if d.total > 0 { 44.0 } else { 32.0 }, if d.foreign { Place::Pc } else { Place::Folder(d.path.clone()) }, SideRow::Drive(n));
         }
@@ -2751,7 +2842,13 @@ impl Files {
             self.skims.retain(|s| i.now - s.last < films::KEPT);
             ui.again(first.max(i.now + 0.5));
         }
-        let above = self.menu.is_some() || self.glance.is_some() || self.conflict.is_some() || self.batch_rename.is_some() || self.locker_modal.is_some() || self.dup_modal.is_some();
+        let above = self.menu.is_some()
+            || self.format_modal.is_some()
+            || self.glance.is_some()
+            || self.conflict.is_some()
+            || self.batch_rename.is_some()
+            || self.locker_modal.is_some()
+            || self.dup_modal.is_some();
         // Fields are part of `mem`, which is away while we draw; what starts a rename puts it back by hand.
         ui.live = !above;
         if !above && self.right.is_some() && (i.press[0] || i.release[1]) {
@@ -2819,6 +2916,10 @@ impl Files {
         if self.dup_modal.is_some() {
             ui.live = self.menu.is_none();
             self.draw_duplicates(&mut ui, size);
+        }
+        if self.format_modal.is_some() {
+            ui.live = self.menu.is_none();
+            self.draw_format(&mut ui, size);
         }
         if let Some((mut m, of)) = self.menu.take() {
             ui.live = true;
@@ -3299,6 +3400,7 @@ impl Files {
                 let dir = self.t().place.path().map(str::to_string);
                 match s.to_lowercase().as_str() {
                     "" => {}
+                    low if low == "this pc" || low == tr("This PC").to_lowercase() || is_pc(low) => self.go(Place::Pc, now),
                     "cmd" | "powershell" | "pwsh" | "wt" => self.asks.extend(dir.map(|dir| Ask::Terminal { dir, admin: false })),
                     _ if s.starts_with("shell:") || s.contains("://") => self.asks.push(Ask::Foreign(s)),
                     _ => {
@@ -3629,7 +3731,9 @@ impl Files {
             if h.middle {
                 act = Some(Do::TabOf(p.clone()));
             }
-            if h.right {
+            if let (true, SideRow::Drive(k), false) = (h.right, row, *p == Place::Pc) {
+                self.menu_drive(*k, ui);
+            } else if h.right {
                 let mut m = vec![Item::new(g::FOLDER, tr("Open"), Do::Go(p.clone())), Item::new(g::ADD, tr("Open in a new tab"), Do::TabOf(p.clone()))];
                 if let Some(path) = p.path() {
                     if self.kept.pins.iter().any(|x| x == path) {
@@ -4726,6 +4830,17 @@ impl Files {
             self.act(d, ui);
         }
     }
+    fn menu_drive(&mut self, n: usize, ui: &mut Ui) {
+        let Some(d) = self.drives.get(n).filter(|d| !d.foreign) else { return };
+        let (to, path) = (Place::Folder(d.path.clone()), d.path.clone());
+        let mut m = vec![Item::new(g::FOLDER, tr("Open"), Do::Go(to.clone())), Item::new(g::ADD, tr("Open in a new tab"), Do::TabOf(to))];
+        if self.wish.is_none() && !d.volume.is_empty() {
+            m.push(Item::new(g::DRIVE, tr("Format…"), Do::Format(path.clone())).alarm().apart());
+        }
+        m.push(Item::new(g::INFO, tr("Properties"), Do::PropertiesOf(path.clone())).apart());
+        m.push(Item::new(g::MORE, tr("Show more options"), Do::MoreOf(path)));
+        self.menu = Some((Menu::new(ui.i.mouse, m, ui.i.now), "drive".into()));
+    }
     fn draw_pc(&mut self, ui: &mut Ui, r: Rect) {
         let t = ui.since(self.t().came, 0.30);
         ui.clip(r);
@@ -4780,6 +4895,8 @@ impl Files {
                 tr("Opens in Windows Explorer").to_string()
             } else if d.total > 0 {
                 trf!("{} free of {}", bytes(d.free), bytes(d.total))
+            } else if d.blank {
+                tr("Not formatted").into()
             } else {
                 tr("Empty").into()
             };
@@ -4787,9 +4904,14 @@ impl Files {
             if h.click {
                 if d.foreign {
                     self.asks.push(Ask::Foreign(d.path.clone()));
+                } else if d.blank && !d.volume.is_empty() && self.wish.is_none() {
+                    act = Some(Do::Format(d.path.clone()));
                 } else {
                     act = Some(Do::Go(Place::Folder(d.path.clone())));
                 }
+            }
+            if h.right {
+                self.menu_drive(n, ui);
             }
             if h.middle && !d.foreign {
                 act = Some(Do::TabOf(Place::Folder(d.path.clone())));
@@ -6117,6 +6239,101 @@ impl Files {
             self.locker_modal = None;
         } else {
             self.locker_modal = Some(modal);
+        }
+    }
+    /// What there is to know before a disk is formatted. Windows does it, in its own window, and asks once more.
+    fn draw_format(&mut self, ui: &mut Ui, size: (f32, f32)) {
+        let Some(m) = self.format_modal.clone() else { return };
+        if ui.i.keys.contains(&Key::Escape) {
+            self.format_modal = None;
+            return;
+        }
+        let d = &m.drive;
+        let users = m.users.clone().unwrap_or_default();
+        let stop = match d.needed {
+            Some(Needed::Windows) => Some(tr("Windows runs from this drive.")),
+            Some(Needed::User) => Some(tr("Your own folder is on this drive, and Windows needs it while you are signed in.")),
+            Some(Needed::Us) => Some(tr("Sheen runs from this drive. Move sheen.exe to another drive and start it from there first.")),
+            None if users.pages => {
+                Some(tr("Windows keeps its page file here, the part of its memory that is on a disk, so it cannot let go of this drive. Move the page file to another drive and restart the PC first."))
+            }
+            None => None,
+        };
+        let who =
+            if stop.is_none() && !users.programs.is_empty() { trf!("In use by: {}. Close that first, or Windows may refuse to format the drive.", users.programs.join(", ")) } else { String::new() };
+        let t = ui.since(m.born, 0.2);
+        ui.c.fill(rect(0.0, 0.0, size.0, size.1), 0.0, Color::BLACK.alpha(0.42 * t));
+        let w = (size.0 - 40.0).min(500.0);
+        // `wrap_lines` measures thin letters, and the thicker ones are a little wider.
+        let room = |weight: u16| if weight > 400 { (w - 48.0) / 1.07 } else { w - 48.0 };
+        let loss = if d.blank {
+            tr("Windows cannot read this drive. It may be new or damaged, or come from another system. If it may hold files that you need, do not format it.")
+        } else {
+            tr("Everything on this drive will be erased, and Ctrl+Z cannot bring it back.")
+        };
+        let next = tr("The format window of Windows opens next. Nothing is erased before you press Start there and confirm.");
+        let parts: Vec<(&str, u16, Color)> = match stop {
+            Some(s) => vec![(s, 400, ui.p.text)],
+            None => [(loss, 600, ui.p.bad), (who.as_str(), 500, ui.p.warn), (next, 400, ui.p.dim)].into_iter().filter(|p| !p.0.is_empty()).collect(),
+        };
+        let h = 18.0 + 28.0 + 10.0 + 62.0 + parts.iter().map(|p| 12.0 + wrap_lines(p.0, room(p.1), 13.0, ui).len() as f32 * 19.0).sum::<f32>() + 20.0 + 34.0 + 18.0;
+        let r = rect((size.0 - w) / 2.0, ((size.1 - h) / 2.0).max(8.0) + (1.0 - t) * 12.0, w, h);
+        ui.c.layer(t);
+        ui.float(r, 20.0);
+        let mut a = r.inset(24.0, 18.0);
+        let title = if stop.is_some() { trf!("Cannot format {}", d.name) } else { trf!("Format {}?", d.name) };
+        ui.say(&title, a.cut_top(28.0), 16.0, 600, ui.p.text);
+        a.cut_top(10.0);
+        // Which one it is, in more than its letter.
+        let card = a.cut_top(62.0);
+        ui.c.fill(card, 14.0, ui.p.well);
+        let mut q = card.inset(16.0, 0.0);
+        ui.c.icon(if d.removable { g::USB } else { g::DRIVE }, q.cut_left(24.0), 20.0, ui.p.text);
+        q.cut_left(14.0);
+        let device = if d.device.is_empty() { &d.name } else { &d.device };
+        ui.say(device, rect(q.x, card.y + 12.0, q.w, 20.0), 13.5, 600, ui.p.text);
+        let holds = if d.total > 0 {
+            trf!("{} of {} used", bytes(d.total.saturating_sub(d.free)), bytes(d.total))
+        } else if d.blank {
+            tr("Not formatted").to_string()
+        } else {
+            tr("Empty").to_string()
+        };
+        ui.say(&holds, rect(q.x, card.y + 32.0, q.w, 18.0), 12.5, 400, ui.p.dim);
+        for (s, weight, color) in parts {
+            a.cut_top(12.0);
+            for l in wrap_lines(s, room(weight), 13.0, ui) {
+                ui.say(l, a.cut_top(19.0), 13.0, weight, color);
+            }
+        }
+        a.cut_top(20.0);
+        let mut row = a.cut_top(34.0);
+        // The second half of a double click must not go on from here.
+        let ready = m.users.is_some() && ui.i.now - m.born > 0.4;
+        if m.users.is_some() && !ready {
+            ui.again(m.born + 0.41);
+        }
+        let mut done = ui.button("fm_no", row.cut_left(110.0), if stop.is_some() { tr("Close") } else { tr("Cancel") }, true, true);
+        if stop.is_none() {
+            let label = tr("Open the format window");
+            let bw = ui.width(label, 13.0, 600) + 36.0;
+            if ui.button("fm_go", row.cut_right(bw), label, false, ready) {
+                let (path, volume) = (d.path.clone(), d.volume.clone());
+                self.leave(&path, ui.i.now);
+                self.asks.push(Ask::Format { path, volume });
+                done = true;
+            }
+        } else if d.needed.is_none() {
+            let label = tr("Open the page file settings");
+            let bw = ui.width(label, 13.0, 600) + 36.0;
+            if ui.button("fm_page", row.cut_right(bw), label, false, ready) {
+                self.asks.push(Ask::PageFile);
+                done = true;
+            }
+        }
+        ui.c.unlayer();
+        if done || (ui.i.press[0] && !r.contains(ui.i.mouse.0, ui.i.mouse.1)) {
+            self.format_modal = None;
         }
     }
     fn draw_duplicates(&mut self, ui: &mut Ui, size: (f32, f32)) {

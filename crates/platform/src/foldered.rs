@@ -14,7 +14,7 @@ use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// A folder on a disk or in the network, and the first thing that is selected there.
+/// A folder on a disk or in the network, or *This PC*, and the first thing that is selected there.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shown {
     pub folder: String,
@@ -92,7 +92,9 @@ fn find(list: &IShellWindows, h: isize) -> Result<Option<Shown>> {
             if !url.to_string().to_lowercase().starts_with("file:") {
                 // No address yet, or something that is not a folder on a disk and never gets one.
                 let done = !browser.Busy()?.as_bool() && browser.ReadyState()? == READYSTATE_COMPLETE;
-                return if done { Ok(Some(Shown::default())) } else { Ok(None) };
+                let name = || -> Result<String> { Ok(browser.Document()?.cast::<IShellFolderViewDual>()?.Folder()?.cast::<Folder2>()?.Self_()?.Path()?.to_string()) };
+                // All the disks together are not on any of them, but Files has a page for that.
+                return if done { Ok(Some(Shown { folder: name().ok().filter(|n| sheen_core::tasks::is_pc(n)).unwrap_or_default(), selected: None })) } else { Ok(None) };
             }
             let mut b = [0u16; 2084];
             let mut n = b.len() as u32;

@@ -131,6 +131,8 @@ pub fn takes(what: &str, own: (bool, bool)) -> bool {
         open_tasks();
     } else if own.0 && what == "shell:RecycleBinFolder" {
         open_files("bin");
+    } else if own.0 && sheen_core::tasks::is_pc(what) {
+        open_files("pc");
     } else if own.0 && std::path::Path::new(what).is_absolute() && (std::path::Path::new(what).is_dir() || sheen_apps::pack::split_any_archive_path(what).is_some()) {
         open_files(what);
     } else {
@@ -143,6 +145,10 @@ pub fn takes(what: &str, own: (bool, bool)) -> bool {
 pub fn main(args: &[String]) -> Option<windows::core::Result<()>> {
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let _ = std::fs::create_dir_all(util::data_dir());
+    // Whoever started us may have been in a folder of some disk, and being in it keeps that disk from being taken out or formatted.
+    if matches!(arg(0), "--files" | "--tasks") {
+        let _ = std::env::set_current_dir(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\".into()));
+    }
     match arg(0) {
         "--files" if arg(1) == "--ask" => Some(ready(|| files::ask(arg(2).parse().unwrap_or(0)))),
         "--files" => {

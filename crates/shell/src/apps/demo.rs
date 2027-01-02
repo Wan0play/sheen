@@ -1,7 +1,7 @@
-//! Files and Task Manager with a made-up PC, for `--render`: `files`, `files-icons`, `files-look`, `files-film`, `files-online`, `tasks`, `tasks-speed`, `tasks-slow`.
+//! Files and Task Manager with a made-up PC, for `--render`: `files`, `files-icons`, `files-look`, `files-film`, `files-online`, `files-pc`, `files-format`, `files-format-page`, `tasks`, `tasks-speed`, `tasks-slow`.
 use super::disk;
 use super::ink::Ink;
-use sheen_apps::files::{Ask, Drive, Entry, Files, Msg, Place, Spot};
+use sheen_apps::files::{Ask, Drive, Entry, Files, Msg, Place, Spot, Users};
 use sheen_apps::films::Film;
 use sheen_apps::tasks as t;
 use sheen_apps::ui::{g, Input, Key};
@@ -42,6 +42,29 @@ pub fn picture(gfx: &Rc<Gfx>, pal: &Palette, name: &str, now: i64, scale: f32) -
                     // Once a space no longer belongs to the name that was typed.
                     ("files-look" | "files-film" | "files-online", 45) => i.keys.push(Key::Space),
                     _ => (i.mouse, i.ctrl) = ((1.0, 1.0), false),
+                }
+                f.frame(c, &i, pal, SIZE, scale, now);
+                i.settle();
+                i.now += 0.03;
+            })
+        }
+        "files-pc" | "files-format" | "files-format-page" => {
+            let mut f = files(now);
+            f.go(Place::Pc, 1.0);
+            let (asks, page) = (name != "files-pc", name == "files-format-page");
+            Box::new(move |c, n| {
+                for a in f.asks() {
+                    if let Ask::Users(p) = a {
+                        f.hear(Msg::Users(p, Users { pages: page, programs: vec!["Steam".into(), "OBS Studio".into()] }), i.now);
+                    }
+                }
+                match n {
+                    // The menu of the second disk, and the third thing in it.
+                    2 if asks => (i.mouse, i.release[1]) = ((720.0, 250.0), true),
+                    5..=7 if asks => i.keys.push(Key::Down),
+                    8 if asks => i.keys.push(Key::Enter),
+                    9.. => i.mouse = (1.0, 1.0),
+                    _ => {}
                 }
                 f.frame(c, &i, pal, SIZE, scale, now);
                 i.settle();
@@ -113,7 +136,7 @@ fn files(now: i64) -> Files {
     f.hear(
         Msg::Sides {
             spots: vec![spot("Desktop", g::DESKTOP), spot("Documents", g::FILE), spot("Downloads", g::DOWN), spot("Pictures", g::PICTURES)],
-            drives: vec![drive("Local Disk (C:)", "C:\\", 296, 953), drive("Media (E:)", "E:\\", 120, 1862)],
+            drives: vec![drive("Local Disk (C:)", "C:\\", 296, 953), Drive { volume: "e".into(), device: "Samsung SSD 870 EVO".into(), ..drive("Media (E:)", "E:\\", 120, 1862) }],
             recent: vec![],
             user: "Ada".into(),
         },

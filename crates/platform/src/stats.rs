@@ -403,6 +403,21 @@ pub fn drive_work(n: u32) -> Option<DISK_PERFORMANCE> {
     ask(&format!(r"\\.\PhysicalDrive{n}"), IOCTL_DISK_PERFORMANCE)
 }
 
+/// Every process there is just now.
+pub(crate) fn pids() -> Vec<u32> {
+    let mut out = vec![];
+    unsafe {
+        let Ok(s) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(s, &mut e).is_ok();
+        while more {
+            out.push(e.th32ProcessID);
+            more = Process32NextW(s, &mut e).is_ok();
+        }
+        let _ = CloseHandle(s);
+    }
+    out
+}
 /// The letters of the disks that are built in, or behave like it.
 pub(crate) fn fixed() -> Vec<char> {
     const FIXED: u32 = 3;

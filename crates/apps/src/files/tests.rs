@@ -2111,3 +2111,137 @@ fn it_can_be_heard_and_used_without_seeing_it() {
     r.frame();
     assert_eq!(r.f.t().place.path(), Some("E:\\a\\sub"));
 }
+
+fn drive(name: &str, path: &str, volume: &str) -> Drive {
+    Drive { name: name.into(), path: path.into(), free: 4 << 30, total: 16 << 30, volume: volume.into(), device: "Maker Stick".into(), ..Default::default() }
+}
+/// Files with four disks: that of Windows, a stick, one nobody has formatted yet, and one in the network.
+fn disks() -> Rig {
+    let mut r = Rig::new();
+    let drives = vec![
+        Drive { needed: Some(Needed::Windows), ..drive("Local Disk (C:)", "C:\\", "v1") },
+        drive("Media (E:)", "E:\\", "v2"),
+        Drive { blank: true, free: 0, total: 0, ..drive("Local Disk (R:)", "R:\\", "v3") },
+        drive("Server (N:)", "N:\\", ""),
+    ];
+    r.f.hear(Msg::Sides { spots: vec![], drives, recent: vec![], user: String::new() }, r.i.now);
+    r.i.heard = true;
+    r.frame();
+    r
+}
+impl Rig {
+    fn said(&self, name: &str) -> Option<crate::ui::Said> {
+        // What was drawn last is on top.
+        self.out.said.iter().rev().find(|s| s.name.starts_with(name)).cloned()
+    }
+    fn press(&mut self, name: &str) {
+        let s = self.said(name).unwrap_or_else(|| panic!("{name}: {:?}", self.out.said));
+        self.i.poke = Some((s.id, Poke::Press));
+        self.frame();
+        self.frame();
+    }
+    fn right(&mut self, name: &str) {
+        let s = self.said(name).unwrap_or_else(|| panic!("{name}: {:?}", self.out.said));
+        self.i.mouse = (s.r.cx(), s.r.cy());
+        self.i.release[1] = true;
+        self.frame();
+        self.frame();
+    }
+    fn formats(&mut self) -> Option<(String, String)> {
+        self.f.asks().into_iter().find_map(|a| if let Ask::Format { path, volume } = a { Some((path, volume)) } else { None })
+    }
+}
+#[test]
+fn this_pc_is_one_click_away_and_has_a_name() {
+    let mut r = disks();
+    r.press("This PC");
+    assert_eq!(r.f.t().place, Place::Pc);
+    for name in ["this pc", "shell:MyComputerFolder", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"] {
+        r.f.go(Place::Home, r.i.now);
+        r.ctrl(Key::Char('L'));
+        r.frame();
+        r.i.text = name.into();
+        r.frame();
+        r.key(Key::Enter);
+        assert_eq!(r.f.t().place, Place::Pc, "{name}");
+    }
+}
+#[test]
+fn a_disk_is_formatted_only_after_a_look_at_it() {
+    let mut r = disks();
+    r.press("This PC");
+    r.right("Media (E:)");
+    r.f.asks();
+    r.press("Format…");
+    assert_eq!(r.f.asks(), [Ask::Users("E:\\".into())], "nothing else has happened yet");
+    assert!(r.said("Open the format window").is_none(), "not before it is known who uses the disk");
+    r.f.hear(Msg::Users("E:\\".into(), Users { pages: false, programs: vec!["Steam".into()] }), r.i.now);
+    r.frame();
+    assert!(r.said("Open the format window").is_none(), "nor for the second half of a double click");
+    r.i.now += 1.0;
+    r.frame();
+    r.key(Key::Enter);
+    assert_eq!(r.formats(), None, "no key says yes");
+    r.press("Cancel");
+    assert!(r.f.format_modal.is_none() && r.formats().is_none());
+
+    r.right("Media (E:)");
+    r.press("Format…");
+    r.f.hear(Msg::Users("E:\\".into(), Users::default()), r.i.now);
+    r.i.now += 1.0;
+    r.frame();
+    r.press("Open the format window");
+    assert_eq!(r.formats(), Some(("E:\\".into(), "v2".into())));
+    assert!(r.f.format_modal.is_none());
+}
+#[test]
+fn what_has_to_stay_cannot_be_formatted() {
+    let mut r = disks();
+    r.press("This PC");
+    // Not in the network.
+    r.right("Server (N:)");
+    assert!(r.said("Properties").is_some() && r.said("Format…").is_none());
+    r.key(Key::Escape);
+    r.frame();
+    // Not where Windows is, nor where its page file is.
+    for (name, path, users, more) in [("Local Disk (C:)", "C:\\", Users::default(), false), ("Media (E:)", "E:\\", Users { pages: true, programs: vec![] }, true)] {
+        r.right(name);
+        r.press("Format…");
+        r.f.hear(Msg::Users(path.into(), users), r.i.now);
+        r.i.now += 1.0;
+        r.frame();
+        assert!(r.said("Open the format window").is_none(), "{name}");
+        assert_eq!(r.said("Open the page file settings").is_some(), more, "{name}");
+        r.press("Close");
+        assert_eq!(r.formats(), None);
+        assert!(r.f.format_modal.is_none());
+    }
+    // One that nobody can read yet says so, and a click offers it at once.
+    r.press("Local Disk (R:)");
+    assert!(r.f.format_modal.as_ref().is_some_and(|m| m.drive.blank));
+}
+#[test]
+fn a_window_that_chooses_files_formats_nothing() {
+    let mut r = disks();
+    r.f.wish = Some(Wish::default());
+    r.press("This PC");
+    r.right("Media (E:)");
+    assert!(r.said("Open in a new tab").is_some() && r.said("Format…").is_none());
+    r.key(Key::Escape);
+    r.frame();
+    r.press("Local Disk (R:)");
+    assert!(r.f.format_modal.is_none());
+}
+#[test]
+fn nothing_stays_open_on_a_disk_that_is_formatted() {
+    let mut r = disks();
+    r.f.add_tab(Place::Folder("C:\\x".into()), 1.0);
+    r.f.add_tab(Place::archive("E:\\a\\b.zip", ""), 1.0);
+    r.f.open_right_pane(Place::Folder("E:\\a\\sub".into()));
+    r.f.asks();
+    r.f.leave("E:\\", r.i.now);
+    assert_eq!(r.f.tabs.iter().map(|t| t.place.clone()).collect::<Vec<_>>(), [Place::Pc, Place::Folder("C:\\x".into()), Place::Pc]);
+    assert_eq!(r.f.right.as_ref().map(|t| t.place.clone()), Some(Place::Pc));
+    assert!(r.f.asks().contains(&Ask::Watch(None)));
+    r.frame();
+}

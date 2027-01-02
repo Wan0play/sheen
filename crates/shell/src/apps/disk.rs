@@ -1,5 +1,5 @@
 //! Looking at folders, drives and the bin. Everything here may take its time and runs on threads of its own.
-use sheen_apps::files::{Drive, Entry, Glance, Place, Spot};
+use sheen_apps::files::{Drive, Entry, Glance, Needed, Place, Spot, Users};
 use sheen_apps::pack;
 use sheen_apps::raw::{self, Binned};
 use sheen_apps::tags;
@@ -9,10 +9,11 @@ use sheen_core::i18n::tr;
 use sheen_core::trf;
 use sheen_platform::mft::MftIndex;
 use sheen_platform::util::{self, take};
+use sheen_platform::volume;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -533,6 +534,44 @@ pub fn spots() -> Vec<Spot> {
     }
     v
 }
+/// Why a disk has to stay as it is, as far as that can be known at once.
+fn needed(letter: char) -> Option<Needed> {
+    let on = |p: &Path| p.to_string_lossy().trim_start_matches(r"\\?\").chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&letter));
+    let var = |k: &str| std::env::var_os(k).is_some_and(|p| on(Path::new(&p)));
+    if var("SystemRoot") || var("ProgramFiles") || var("ProgramData") {
+        Some(Needed::Windows)
+    } else if var("USERPROFILE") {
+        Some(Needed::User)
+    } else if on(&util::data_dir()) || std::env::current_exe().is_ok_and(|p| on(&p)) {
+        Some(Needed::Us)
+    } else {
+        None
+    }
+}
+/// Who would keep Windows from formatting this disk.
+pub fn users(path: &str) -> Users {
+    let Some(letter) = path.chars().next() else { return Users::default() };
+    Users { pages: volume::has_page_file(letter), programs: volume::users(letter) }
+}
+/// Let Windows format a disk, in its own window, which asks for the details and once more before it erases anything. `known` is the
+/// disk that was on screen: another one may have its letter by now.
+pub fn format(win: isize, path: &str, known: &str) -> std::result::Result<(), String> {
+    let letter = path.chars().next().filter(char::is_ascii_alphabetic).ok_or_else(String::new)?.to_ascii_uppercase();
+    if volume::id(letter).as_deref() != Some(known) {
+        return Err(tr("This is no longer the same drive, so nothing was formatted").into());
+    }
+    if needed(letter).is_some() || streams(path) {
+        return Err(tr("This drive is in use and cannot be formatted").into());
+    }
+    super::window::tell_disk(letter, true);
+    crate::win::call(crate::win::Call::Leave);
+    // Handles are closed on other threads.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    super::hand::format_drive(win, letter);
+    super::window::tell_disk(letter, false);
+    crate::win::call(crate::win::Call::Back);
+    Ok(())
+}
 pub fn drives() -> Vec<Drive> {
     let mut out: Vec<Drive> = letters()
         .into_iter()
@@ -549,7 +588,10 @@ pub fn drives() -> Vec<Drive> {
                 DRIVE_CDROM => tr("Disc drive"),
                 _ => tr("Local Disk"),
             };
-            Drive { name: format!("{} ({l}:)", if label.is_empty() { plain } else { &label }), path, free, total, removable: t == DRIVE_REMOVABLE, foreign: false }
+            let disk = matches!(t, DRIVE_FIXED | DRIVE_REMOVABLE) && !streams(&path);
+            let volume = if disk { volume::id(l).unwrap_or_default() } else { String::new() };
+            let (blank, device, needed) = if volume.is_empty() { (false, String::new(), None) } else { (total == 0 && volume::blank(l), volume::device(l), needed(l)) };
+            Drive { name: format!("{} ({l}:)", if label.is_empty() { plain } else { &label }), path, free, total, removable: t == DRIVE_REMOVABLE, foreign: false, blank, volume, device, needed }
         })
         .collect();
     // Linux, where it is installed. Naming it does not start it.
@@ -571,9 +613,31 @@ pub fn recent() -> Vec<Entry> {
     sheen_platform::apps::recent(14).into_iter().filter_map(|(_, p)| one(&p)).collect()
 }
 
-fn mft_index() -> Option<&'static MftIndex> {
-    static MFT: OnceLock<Option<MftIndex>> = OnceLock::new();
-    MFT.get_or_init(|| MftIndex::try_start().ok()).as_ref()
+enum Index {
+    NotYet,
+    No,
+    Yes(Arc<MftIndex>),
+    /// It keeps every disk open, so there is none while one is formatted.
+    Away,
+}
+static INDEX: Mutex<Index> = Mutex::new(Index::NotYet);
+fn mft_index() -> Option<Arc<MftIndex>> {
+    let mut i = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Index::NotYet = *i {
+        *i = MftIndex::try_start().map_or(Index::No, |m| Index::Yes(Arc::new(m)));
+    }
+    match &*i {
+        Index::Yes(m) => Some(m.clone()),
+        _ => None,
+    }
+}
+pub fn keep_index(keep: bool) {
+    let mut i = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    match (&*i, keep) {
+        (Index::No, _) | (Index::NotYet | Index::Yes(_), true) => {}
+        (_, true) => *i = Index::NotYet,
+        (_, false) => *i = Index::Away,
+    }
 }
 
 fn search_foreign(archive: &Path, inner: &str, query: &str, go: &dyn Fn() -> bool) -> Vec<pack::ZipItem> {

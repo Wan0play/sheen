@@ -59,6 +59,15 @@ pub enum Ev {
 pub enum Call {
     Show = 1,
     Quit = 2,
+    /// Let go of every disk, because one is about to be formatted.
+    Leave = 3,
+    /// That is over.
+    Back = 4,
+}
+impl Call {
+    fn of(w: usize) -> Call {
+        [Call::Quit, Call::Leave, Call::Back].into_iter().find(|c| *c as usize == w).unwrap_or(Call::Show)
+    }
 }
 
 thread_local! {
@@ -270,7 +279,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             _ if m == shell && shell != 0 && w.0 == HSHELL_GETMINRECT as usize => return minimize_request(l),
             _ if m == shell && shell != 0 => push(Ev::Shell(w.0 as u32, l.0)),
             _ if m == explorer && explorer != 0 => push(Ev::Explorer),
-            _ if m == call && call != 0 => push(Ev::Call(if w.0 == Call::Quit as usize { Call::Quit } else { Call::Show })),
+            _ if m == call && call != 0 => push(Ev::Call(Call::of(w.0))),
             _ => return DefWindowProcW(h, m, w, l),
         }
         LRESULT(0)
