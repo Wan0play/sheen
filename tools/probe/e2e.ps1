@@ -10,12 +10,13 @@ function all($h){ $A::FromHandle($h).FindAll($T,[Windows.Automation.Condition]::
 function find($h,$name,$ms=4000){ $end=(Get-Date).AddMilliseconds($ms); do { $x=all $h | ? { $_.Current.Name -like "$name*" } | select -Last 1; if($x){ return $x }; Start-Sleep -Milliseconds 120 } while((Get-Date) -lt $end); say "NOT FOUND '$name' among: $((all $h | % { $_.Current.Name }) -join ' / ')" }
 function spot($x){ $r=$x.Current.BoundingRectangle; @([int]($r.X+$r.Width/2),[int]($r.Y+$r.Height/2)) }
 Add-Type 'using System; using System.Runtime.InteropServices; public static class M { [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y); [DllImport("user32.dll")] static extern void mouse_event(uint f,int x,int y,uint d,IntPtr e); public static void At(int x,int y,bool right){ SetCursorPos(x,y); System.Threading.Thread.Sleep(200); mouse_event(right?8u:2u,0,0,0,IntPtr.Zero); System.Threading.Thread.Sleep(60); mouse_event(right?16u:4u,0,0,0,IntPtr.Zero); System.Threading.Thread.Sleep(250); } }'
-function click($h,$name,[switch]$right){ $x=find $h $name; if($x){ [void][W]::SetForegroundWindow($h); Start-Sleep -Milliseconds 150; $p=spot $x; [M]::At($p[0],$p[1],[bool]$right) } }
+function click($h,$name,[switch]$right){ $x=find $h $name; if($x){ [W]::Key(0x12); [void][W]::SetForegroundWindow($h); if([W]::GetForegroundWindow() -ne $h){ [void][W]::PostMessage($h,0x112,[IntPtr]0xF020,[IntPtr]0); Start-Sleep -Milliseconds 400; [void][W]::PostMessage($h,0x112,[IntPtr]0xF120,[IntPtr]0); Start-Sleep -Milliseconds 700; $x=find $h $name }; Start-Sleep -Milliseconds 150; $p=spot $x; [M]::At($p[0],$p[1],[bool]$right) } }
 function files(){ [W]::Tops('SheenFiles') }
 function who($when){ say "handles on V: $when"; [H]::List('V') | % { say "   $_" } }
 who 'before Sheen'
-$env:SHEEN_HOME="C:\t\home"; mkdir C:\t\home -Force | Out-Null
-"[general]`nwelcomed = true`nupdates = false`ninstall_updates = false`nmft_search = true`n" | Set-Content C:\t\home\config.toml
+# Beside the program: what Explorer starts for us knows nothing of our variables.
+mkdir C:\t\app\data -Force | Out-Null; Copy-Item $Exe C:\t\app\sheen.exe; $Exe="C:\t\app\sheen.exe"
+"[general]`nwelcomed = true`nupdates = false`ninstall_updates = false`nmft_search = true`n" | Set-Content C:\t\app\data\config.toml
 # The first start of Windows 11 covers everything with its questions.
 $k='HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE'; New-Item $k -Force | Out-Null; Set-ItemProperty $k DisablePrivacyExperience 1 -Type DWord
 function front(){ $x=[W]::GetForegroundWindow(); $p=0; $y=Get-Process | ? { $_.MainWindowHandle -eq $x }; "front: $([W]::Say($x)) $($y.Name)" }
@@ -36,7 +37,7 @@ Start-Process $Exe -ArgumentList '--files','V:\' -WorkingDirectory V:\; Start-Sl
 Start-Process $Exe -ArgumentList '--files','V:\sub' -WorkingDirectory V:\; Start-Sleep 2; $w2=(files | ? { $_ -ne $pc -and $_ -ne $w1 })[0]
 say "others: $([W]::Title($w1)) , $([W]::Title($w2))"; [void][W]::PostMessage($w2,0x112,[IntPtr]0xF020,[IntPtr]0)
 who 'with Sheen and two windows in V:'
-function asks(){ [W]::Tops('#32770') }
+function asks(){ [W]::Tops('#32770') | ? { [W]::Title($_) -match '^Format' } }
 function format($l,$go){
   click $pc 'Throwaway' -right; shot "menu$go"; click $pc 'Format'; Start-Sleep 1; shot "card$go"
   say "card: $((all $pc | % { $_.Current.Name } | select -Last 3) -join ' / ')"
@@ -46,8 +47,8 @@ function format($l,$go){
   [void][W]::PostMessage($f,0x111,[IntPtr]1,[W]::GetDlgItem($f,1)); Start-Sleep 1
   $q=asks | ? { $_ -ne $f } | select -First 1; [void][W]::PostMessage($q,0x111,[IntPtr]1,[W]::GetDlgItem($q,1)); Start-Sleep 4
   shot "end$go"; $used=$false
-  asks | ? { $_ -ne $f } | % { say "said: $([W]::Say($_))"; $t=(find $_ 'This drive is in use' 300); if($t){ $script:inuse=$true; say "IN USE at $go"; who 'when in use'; [void][W]::PostMessage($_,0x111,[IntPtr]7,[IntPtr]0) } else { [void][W]::PostMessage($_,0x111,[IntPtr]2,[IntPtr]0) } }
-  Start-Sleep 1; for($i=0;$i -lt 6 -and (asks).Count;$i++){ asks | % { say "  closing $([W]::Say($_))"; [void][W]::PostMessage($_,0x111,[IntPtr]2,[IntPtr]0) }; Start-Sleep 1 }
+  asks | ? { $_ -ne $f } | % { say "said: $([W]::Say($_))"; $t=(find $_ 'This drive is in use' 300); if($t){ $script:inuse=$true; say "IN USE at $go"; who 'when in use'; [void][W]::PostMessage($_,0x466,[IntPtr]7,[IntPtr]0) } else { [void][W]::PostMessage($_,0x111,[IntPtr]2,[IntPtr]0) } }
+  Start-Sleep 1; for($i=0;$i -lt 6 -and (asks).Count;$i++){ asks | % { say "  closing $([W]::Say($_))"; [void][W]::PostMessage($_,0x466,[IntPtr]2,[IntPtr]0); [void][W]::PostMessage($_,0x111,[IntPtr]2,[IntPtr]0) }; Start-Sleep 1 }
   say "file left after ${go}: $(Test-Path V:\hello.txt)"
 }
 say ([D]::Facts('V')); format 'V' 1; say ([D]::Facts('V')); if($inuse){ $inuse=$false; say 'again with the other windows closed'; $w1,$w2 | % { [void][W]::PostMessage($_,0x10,[IntPtr]0,[IntPtr]0) }; Start-Sleep 2; format 'V' 2 }
@@ -65,7 +66,8 @@ click $pc 'Throwaway' -right; click $pc 'Format'; Start-Sleep 1; shot 'inuse'; c
 click $pc 'Plugged' -right; click $pc 'Format'; Start-Sleep 1
 "select vdisk file=C:\t\q.vhdx","detach vdisk","select vdisk file=C:\t\z.vhdx","attach vdisk" | Set-Content C:\t\a.txt; diskpart /s C:\t\a.txt | Out-Null; Start-Sleep 2
 say ([D]::Facts('Q')); click $pc 'Open the format window'; Start-Sleep 2; shot 'other'; say "windows of Windows: $([W]::Tops('#32770').Count)"; say ([D]::Facts('Q'))
-say "crash: $(Get-Content C:\t\home\crash.txt -ea 0)"
+say "crash: $(Get-Content C:\t\app\data\crash.txt -ea 0)"
 # At rest.
-Start-Sleep 3; $a=(Get-Process sheen | % { $_.TotalProcessorTime.TotalMilliseconds } | measure -Sum).Sum; Start-Sleep 5; $b=(Get-Process sheen | % { $_.TotalProcessorTime.TotalMilliseconds } | measure -Sum).Sum; say "processor time of all in 5 s: $($b-$a) ms"
+Start-Sleep 10; $a=@{}; Get-Process sheen | % { $a[$_.Id]=$_.TotalProcessorTime.TotalMilliseconds }; Start-Sleep 5
+Get-Process sheen | % { say "at rest, 5 s of $($_.Id) '$($_.MainWindowTitle)': $($_.TotalProcessorTime.TotalMilliseconds-$a[$_.Id]) ms" }; say "bar: $((Get-Process sheen | sort StartTime | select -First 1).Id)"
 & $Exe --quit; $pics | % { Write-Host $_ }
