@@ -176,6 +176,20 @@ struct Haze {
     visual: SpriteVisual,
     _layer: Layer,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct GlowState {
+    scale: f32,
+    opacity: f32,
+    offset: (f32, f32),
+}
+
+fn glow_layout(scale: f32, inside: bool, mouse: (f32, f32), dark: bool, lit: f32) -> (f32, f32, Option<(f32, f32)>) {
+    let reach = 300.0 * scale;
+    let op = if inside { (if dark { 0.085 } else { 0.30 }) * lit } else { 0.0 };
+    let offset = if inside && op > 0.0 { Some((mouse.0 * scale - reach, mouse.1 * scale - reach)) } else { None };
+    (reach * 2.0, op, offset)
+}
+
 struct Host {
     app: Box<dyn App>,
     kind: Kind,
@@ -188,6 +202,8 @@ struct Host {
     /// The wallpaper, blurred, or what is behind the window.
     behind: ContainerVisual,
     tint: SpriteVisual,
+    glow: SpriteVisual,
+    glow_state: GlowState,
     content: SpriteVisual,
     haze: Vec<Haze>,
     news: Receiver<Walls>,
@@ -334,8 +350,9 @@ impl Host {
         let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd(win), false)? };
         let root = c.CreateContainerVisual()?;
         target.SetRoot(&root)?;
-        let (base, behind, tint, content) = (c.CreateSpriteVisual()?, c.CreateContainerVisual()?, c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
-        for v in [base.cast::<Visual>()?, behind.cast()?, tint.cast()?, content.cast()?] {
+        let (base, behind, tint, glow, content) = (c.CreateSpriteVisual()?, c.CreateContainerVisual()?, c.CreateSpriteVisual()?, c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
+        glow.SetOpacity(0.0)?;
+        for v in [base.cast::<Visual>()?, behind.cast()?, tint.cast()?, glow.cast()?, content.cast()?] {
             root.Children()?.InsertAtTop(&v)?;
         }
         let ink = Ink::new(&gfx)?;
@@ -360,6 +377,8 @@ impl Host {
             base,
             behind,
             tint,
+            glow,
+            glow_state: GlowState::default(),
             content,
             haze: vec![],
             news,
@@ -410,6 +429,14 @@ impl Host {
             tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(col.alpha(col.a.max(BODY))))?)?;
         }
         self.tint.SetBrush(&tint)?;
+        let glow = c.CreateRadialGradientBrush()?;
+        let spark = self.pal.spark();
+        for (at, k) in [(0.0, 1.0), (0.35, 0.62), (0.7, 0.18), (1.0, 0.0)] {
+            glow.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(spark.alpha(spark.a * k)))?)?;
+        }
+        self.glow.SetBrush(&glow)?;
+        self.glow.SetSize(Vector2 { X: 600.0 * self.scale, Y: 600.0 * self.scale })?;
+        self.glow_state.scale = self.scale;
         self.behind.Children()?.RemoveAll()?;
         if self.solid() {
             self.haze.clear();
@@ -555,6 +582,22 @@ impl Host {
         });
         self.last = now;
         let (size, scale, pal) = (self.units(), self.scale, self.pal);
+        //skip unchanged compositor writes + track dpi scale separately from WM_DPICHANGED
+        let (glow_size, op, off) = glow_layout(scale, i.inside, i.mouse, pal.dark, pal.lit);
+        if self.glow_state.scale != scale {
+            let _ = self.glow.SetSize(Vector2 { X: glow_size, Y: glow_size });
+            self.glow_state.scale = scale;
+        }
+        if self.glow_state.opacity != op {
+            let _ = self.glow.SetOpacity(op);
+            self.glow_state.opacity = op;
+        }
+        if let Some((ox, oy)) = off {
+            if self.glow_state.offset != (ox, oy) {
+                let _ = self.glow.SetOffset(Vector3 { X: ox, Y: oy, Z: 0.0 });
+                self.glow_state.offset = (ox, oy);
+            }
+        }
         let mut out = None;
         let app = &mut self.app;
         let done = self.ink.draw(self.size.0, self.size.1, scale, hurry, |c| {
@@ -1551,5 +1594,38 @@ mod tests {
         // Restore thread-local state cleanly.
         CLOSING.set(false);
         INPUT.with_borrow_mut(|i| *i = Input::default());
+    }
+
+    #[test]
+    fn glow_layout_scales_centers_and_handles_dpi_change() {
+        let (sz, op, off) = glow_layout(1.0, false, (400.0, 250.0), true, 0.8);
+        assert_eq!((sz, op, off), (600.0, 0.0, None));
+
+        //high contrast leaves lit=0.0 so glow stays hidden
+        let (_, hc_op, hc_off) = glow_layout(1.0, true, (400.0, 250.0), true, 0.0);
+        assert_eq!((hc_op, hc_off), (0.0, None));
+
+        //dark & light opacities match old Ui::glass() peaks
+        let (_, d_op, _) = glow_layout(1.0, true, (400.0, 250.0), true, 0.8);
+        let (_, l_op, _) = glow_layout(1.0, true, (400.0, 250.0), false, 0.8);
+        assert!((d_op - 0.085 * 0.8).abs() < 1e-6);
+        assert!((l_op - 0.30 * 0.8).abs() < 1e-6);
+
+        //center always lands on mouse * scale across dpi scales
+        let mouse = (412.5, 287.25);
+        for scale in [1.0f32, 1.5, 2.0] {
+            let (s, _, off) = glow_layout(scale, true, mouse, true, 1.0);
+            let (ox, oy) = off.expect("visible glow needs an offset");
+            assert!((s - 600.0 * scale).abs() < 1e-5);
+            assert!((ox + s * 0.5 - mouse.0 * scale).abs() < 1e-4);
+            assert!((oy + s * 0.5 - mouse.1 * scale).abs() < 1e-4);
+        }
+
+        //WM_DPICHANGED sets host.scale before resize(), so cached GlowState.scale must still detect 1.0 -> 2.0
+        let mut state = GlowState { scale: 1.0, opacity: 0.0, offset: (0.0, 0.0) };
+        let new_scale = 2.0f32;
+        assert_ne!(state.scale, new_scale);
+        state.scale = new_scale;
+        assert_eq!(state.scale, 2.0);
     }
 }

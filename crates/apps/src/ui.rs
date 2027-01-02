@@ -454,10 +454,6 @@ impl<'a> Ui<'a> {
         let (up, low) = if self.p.dark { (0.105, 0.040) } else { (0.42, 0.16) };
         self.c.gradient(rect(0.0, 0.0, r.w, 20.0), q, &[(0.0, white(up)), (0.35, white(up * 0.38)), (1.0, white(0.0))], false);
         self.c.gradient(rect(0.0, r.h - 12.0, r.w, 12.0), q, &[(0.0, white(0.0)), (0.6, white(low * 0.35)), (1.0, white(low))], false);
-        if self.i.inside {
-            let c = self.p.spark().alpha(if self.p.dark { 0.085 } else { 0.30 } * self.p.lit);
-            self.c.light(r, q, self.i.mouse, 300.0, c, 0.0);
-        }
         if !self.i.maximized {
             self.c.rim(r, q, 1.0, &self.p.edge());
             self.lit(r, q, 0.9);
