@@ -2202,6 +2202,7 @@ fn what_has_to_stay_cannot_be_formatted() {
     r.right("Server (N:)");
     assert!(r.said("Properties").is_some() && r.said("Format…").is_none());
     r.key(Key::Escape);
+    r.frame();
     // Not where Windows is, nor where its page file is.
     for (name, path, users, more) in [("Local Disk (C:)", "C:\\", Users::default(), false), ("Media (E:)", "E:\\", Users { pages: true, programs: vec![] }, true)] {
         r.right(name);
@@ -2227,6 +2228,7 @@ fn a_window_that_chooses_files_formats_nothing() {
     r.right("Media (E:)");
     assert!(r.said("Open in a new tab").is_some() && r.said("Format…").is_none());
     r.key(Key::Escape);
+    r.frame();
     r.press("Local Disk (R:)");
     assert!(r.f.format_modal.is_none());
 }
