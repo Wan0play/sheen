@@ -6,14 +6,22 @@ permissions:
   contents: read
   actions: read
 jobs:
-  new:
+  facts:
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 7
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-        with: { ref: claude/save-and-start }
-      - run: cargo test -p sheen-platform --locked --test asking --test logon -- --nocapture --test-threads 1
+      - shell: pwsh
+        run: ./tools/probe/disks.ps1
+      - shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/probe/facts.ps1 -As admin
+      - shell: powershell
+        if: always()
+        run: |
+          runas /trustlevel:0x20000 "powershell -NoProfile -ExecutionPolicy Bypass -Command & '$pwd\tools\probe\facts.ps1' -As user *> C:\t\user.txt; 'done' > C:\t\user.done"
+          for($i=0;$i -lt 90 -and -not (Test-Path C:\t\user.done);$i++){ Start-Sleep 2 }
+          Get-Content C:\t\user.txt
