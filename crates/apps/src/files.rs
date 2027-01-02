@@ -6259,7 +6259,8 @@ impl Files {
             }
             None => None,
         };
-        let who = if stop.is_none() && !users.programs.is_empty() { trf!("In use by: {}. Close that first, or Windows cannot format the drive.", users.programs.join(", ")) } else { String::new() };
+        let who =
+            if stop.is_none() && !users.programs.is_empty() { trf!("In use by: {}. Close that first, or Windows may refuse to format the drive.", users.programs.join(", ")) } else { String::new() };
         let t = ui.since(m.born, 0.2);
         ui.c.fill(rect(0.0, 0.0, size.0, size.1), 0.0, Color::BLACK.alpha(0.42 * t));
         let w = (size.0 - 40.0).min(500.0);

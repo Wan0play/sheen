@@ -60,7 +60,7 @@ pub fn picture(gfx: &Rc<Gfx>, pal: &Palette, name: &str, now: i64, scale: f32) -
                 }
                 match n {
                     // The menu of the second disk, and the third thing in it.
-                    2 if asks => (i.mouse, i.release[1]) = ((640.0, 200.0), true),
+                    2 if asks => (i.mouse, i.release[1]) = ((720.0, 250.0), true),
                     5..=7 if asks => i.keys.push(Key::Down),
                     8 if asks => i.keys.push(Key::Enter),
                     9.. => i.mouse = (1.0, 1.0),
