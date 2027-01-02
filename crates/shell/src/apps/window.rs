@@ -49,6 +49,8 @@ pub trait App {
     }
     fn shown(&mut self, _on: bool) {}
     fn copy_data(&mut self, _dw_data: usize, _bytes: &[u8]) {}
+    /// A disk is about to be formatted and must not be in use (`true`), or that is over.
+    fn disk(&mut self, _letter: char, _leave: bool, _now: f64) {}
 }
 
 /// What makes one kind of window different from another.
@@ -241,6 +243,7 @@ thread_local! {
     /// The menu of Windows that is open just now and wants to hear about its own drawing.
     pub static MENU: RefCell<Option<windows::Win32::UI::Shell::IContextMenu2>> = const { RefCell::new(None) };
     static CLIPBOARD: Cell<bool> = const { Cell::new(true) };
+    static DISKS: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn dirty() {
@@ -249,6 +252,24 @@ pub fn dirty() {
 /// Whether the clipboard changed since the last time.
 pub fn clipboard_changed() -> bool {
     CLIPBOARD.replace(false)
+}
+/// Whether a disk was plugged in or taken out since the last time.
+pub fn disks_changed() -> bool {
+    DISKS.replace(false)
+}
+fn disk_message() -> u32 {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| unsafe { RegisterWindowMessageW(w!("SheenDisk")) })
+}
+/// Every window of Files hears that a disk is about to be formatted, or that this is over, and has acted on it when this returns.
+pub fn tell_disk(letter: char, leave: bool) {
+    for class in [w!("SheenFiles"), w!("SheenAsk")] {
+        let mut h = None;
+        while let Ok(next) = unsafe { FindWindowExW(None, h, class, None) } {
+            unsafe { SendMessageTimeoutW(next, disk_message(), WPARAM(letter as usize), LPARAM(leave as isize), SMTO_ABORTIFHUNG, 2000, None) };
+            h = Some(next);
+        }
+    }
 }
 pub fn wake(h: isize) {
     unsafe {
@@ -1160,6 +1181,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let _ = KillTimer(Some(h), DRAG_TIMER);
                 PostQuitMessage(0);
             }
+            // Windows tells every window about a disk that has a letter.
+            WM_DEVICECHANGE if matches!(w.0 as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) => {
+                let what = l.0 as *const DEV_BROADCAST_HDR;
+                if !what.is_null() && (*what).dbch_devicetype == DBT_DEVTYP_VOLUME && !CLOSING.get() {
+                    DISKS.set(true);
+                    dirty();
+                }
+                return LRESULT(1);
+            }
+            _ if m == disk_message() => {
+                if let Some(letter) = char::from_u32(w.0 as u32).filter(char::is_ascii_alphabetic) {
+                    with(|x| {
+                        let now = seconds(x);
+                        x.app.disk(letter, l.0 != 0, now);
+                    });
+                    dirty();
+                }
+            }
             _ => return default(),
         }
         LRESULT(0)
@@ -1292,6 +1331,7 @@ pub fn run(kind: Kind, app: impl FnOnce(isize) -> Box<dyn App>) -> Result<()> {
         let none = COLORREF(DWMWA_COLOR_NONE);
         let _ = DwmSetWindowAttribute(win, DWMWA_BORDER_COLOR, &none as *const _ as _, 4);
         sheen_platform::clipboard::watch(id(win));
+        let _ = ChangeWindowMessageFilterEx(win, disk_message(), MSGFLT_ALLOW, None);
         // Now our own idea of the frame counts.
         let _ = SetWindowPos(win, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         let made = app(id(win));

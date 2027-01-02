@@ -1251,6 +1251,13 @@ impl App {
             }
             Ev::Call(Call::Quit) => self.quit(),
             Ev::Call(Call::Show) => self.open(What::Settings(Page::Everyday), None, None),
+            // The search over whole disks keeps each of them open. Windows formats none that is.
+            Ev::Call(Call::Leave) => {
+                jobs::stop_mft();
+                self.st.mft_ready = false;
+            }
+            Ev::Call(Call::Back) if self.st.cfg.general.mft_search && !self.run.hands_off => jobs::start_mft(&self.link),
+            Ev::Call(Call::Back) => {}
             Ev::Drop(h, files, text) => self.dropped(h, files, text),
             Ev::Drag(h, at) => self.dragged(h, at),
             Ev::Ask(h, n, a) => self.asked(h, n, a),
@@ -2246,7 +2253,8 @@ impl App {
             let Some(s) = foldered::shown(h) else { return foldered::give_back(h) };
             let clean = sheen_apps::raw::display_path(&s.folder);
             let is_unc_server = clean.strip_prefix("\\\\").is_some_and(|r| !r.trim_end_matches('\\').contains('\\'));
-            let supported = is_unc_server || std::path::Path::new(&sheen_apps::raw::long_path(&clean)).is_dir() || sheen_apps::pack::split_any_archive_path(&clean).is_some();
+            let pc = sheen_core::tasks::is_pc(&s.folder);
+            let supported = pc || is_unc_server || std::path::Path::new(&sheen_apps::raw::long_path(&clean)).is_dir() || sheen_apps::pack::split_any_archive_path(&clean).is_some();
             if !supported {
                 return foldered::give_back(h);
             }
@@ -2257,6 +2265,7 @@ impl App {
                 return;
             }
             match &s.selected {
+                _ if pc => crate::apps::open_files("pc"),
                 Some(p) => crate::apps::show_in_files(p),
                 None => crate::apps::open_files(&s.folder),
             }

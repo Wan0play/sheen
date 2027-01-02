@@ -3,6 +3,22 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Sheen: what they will notice, in plain words.
 
+## 2.7.4
+
+### New
+
+- **This PC is one click away.** It is in the side of Files, above your drives, and Start finds it when you type *this pc*. When something opens This PC in Windows, such as the icon on the desktop, Files shows it instead, if folders open in Files.
+- **Format a drive.** Right-click a drive in This PC or in the side of Files and choose *Format…*. Sheen shows which drive it is, how much is on it and which programs are in the way. Then the format window of Windows opens, and nothing is erased before you press *Start* there and confirm.
+- **Drives have a menu**, also with their properties and everything Windows offers for them.
+- **Drives that were never formatted say so**, and a click on one offers to do it.
+
+### Fixed
+
+- **Sheen lets go of a drive before it is formatted.** An open folder, or the instant search when Sheen runs as administrator, could keep Windows from doing it.
+- **Drives show up when you plug them in** and go when you take them out. Until now, Files only noticed after a refresh.
+
+If Windows keeps its page file on a drive, or runs from it, Sheen says so instead of letting you try.
+
 ## 2.7.3
 
 ### Fixed
