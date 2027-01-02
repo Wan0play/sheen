@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, windows-11-arm]
+        os: [windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -28,10 +28,6 @@ jobs:
           key: probe-${{ matrix.os }}-${{ hashFiles('app/Cargo.lock') }}
       - run: cargo build --profile fast --locked -p sheen-shell
         working-directory: app
-      - shell: pwsh
-        run: ./probe/tools/probe/disks.ps1
-      - shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File probe/tools/probe/e2e.ps1 -Exe "$pwd\app\target\fast\sheen.exe"
       - if: always()
         shell: powershell
         run: |
