@@ -16,6 +16,10 @@ function who($when){ say "handles on V: $when"; [H]::List('V') | % { say "   $_"
 who 'before Sheen'
 $env:SHEEN_HOME="C:\t\home"; mkdir C:\t\home -Force | Out-Null
 "[general]`nwelcomed = true`nupdates = false`ninstall_updates = false`nmft_search = true`n" | Set-Content C:\t\home\config.toml
+# The first start of Windows 11 covers everything with its questions.
+$k='HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE'; New-Item $k -Force | Out-Null; Set-ItemProperty $k DisablePrivacyExperience 1 -Type DWord
+function front(){ $x=[W]::GetForegroundWindow(); $p=0; $y=Get-Process | ? { $_.MainWindowHandle -eq $x }; "front: $([W]::Say($x)) $($y.Name)" }
+say (front); Get-Process | ? { $_.Name -match 'WWAHost|OOBE|CloudExperience' } | % { say "in the way: $($_.Name) $($_.Id)"; Stop-Process $_ -Force -ea 0 }; Start-Sleep 2; say (front)
 Start-Process $Exe -WorkingDirectory C:\t; Start-Sleep 7
 say "before: $((files).Count) windows of Files, explorer windows: $([W]::Tops('CabinetWClass').Count)"
 # The ways in.
