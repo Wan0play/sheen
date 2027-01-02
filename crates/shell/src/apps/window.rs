@@ -188,6 +188,7 @@ struct Host {
     /// The wallpaper, blurred, or what is behind the window.
     behind: ContainerVisual,
     tint: SpriteVisual,
+    glow: SpriteVisual,
     content: SpriteVisual,
     haze: Vec<Haze>,
     news: Receiver<Walls>,
@@ -334,8 +335,9 @@ impl Host {
         let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd(win), false)? };
         let root = c.CreateContainerVisual()?;
         target.SetRoot(&root)?;
-        let (base, behind, tint, content) = (c.CreateSpriteVisual()?, c.CreateContainerVisual()?, c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
-        for v in [base.cast::<Visual>()?, behind.cast()?, tint.cast()?, content.cast()?] {
+        let (base, behind, tint, glow, content) = (c.CreateSpriteVisual()?, c.CreateContainerVisual()?, c.CreateSpriteVisual()?, c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
+        glow.SetOpacity(0.0)?;
+        for v in [base.cast::<Visual>()?, behind.cast()?, tint.cast()?, glow.cast()?, content.cast()?] {
             root.Children()?.InsertAtTop(&v)?;
         }
         let ink = Ink::new(&gfx)?;
@@ -360,6 +362,7 @@ impl Host {
             base,
             behind,
             tint,
+            glow,
             content,
             haze: vec![],
             news,
@@ -410,6 +413,13 @@ impl Host {
             tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(col.alpha(col.a.max(BODY))))?)?;
         }
         self.tint.SetBrush(&tint)?;
+        let glow = c.CreateRadialGradientBrush()?;
+        let spark = self.pal.spark();
+        for (at, k) in [(0.0, 1.0), (0.35, 0.62), (0.7, 0.18), (1.0, 0.0)] {
+            glow.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(spark.alpha(spark.a * k)))?)?;
+        }
+        self.glow.SetBrush(&glow)?;
+        self.glow.SetSize(Vector2 { X: 600.0 * self.scale, Y: 600.0 * self.scale })?;
         self.behind.Children()?.RemoveAll()?;
         if self.solid() {
             self.haze.clear();
@@ -493,6 +503,7 @@ impl Host {
         }
     }
     fn resize(&mut self) -> Result<()> {
+        let old_scale = self.scale;
         let mut r = RECT::default();
         unsafe {
             GetClientRect(hwnd(self.win), &mut r)?;
@@ -500,6 +511,9 @@ impl Host {
         }
         HITS.with_borrow_mut(|h| h.scale = self.scale);
         let size = (r.right.max(1) as u32, r.bottom.max(1) as u32);
+        if self.scale != old_scale {
+            self.glow.SetSize(Vector2 { X: 600.0 * self.scale, Y: 600.0 * self.scale })?;
+        }
         if size != self.size {
             self.size = size;
             let v = Vector2 { X: size.0 as f32, Y: size.1 as f32 };
@@ -555,6 +569,13 @@ impl Host {
         });
         self.last = now;
         let (size, scale, pal) = (self.units(), self.scale, self.pal);
+        //same compositor radial gradient glow as glass.rs/settings so DWM keeps it smooth
+        let reach = 300.0 * scale;
+        let op = if i.inside { (if pal.dark { 0.085 } else { 0.30 }) * pal.lit } else { 0.0 };
+        let _ = self.glow.SetOpacity(op);
+        if i.inside {
+            let _ = self.glow.SetOffset(Vector3 { X: i.mouse.0 * scale - reach, Y: i.mouse.1 * scale - reach, Z: 0.0 });
+        }
         let mut out = None;
         let app = &mut self.app;
         let done = self.ink.draw(self.size.0, self.size.1, scale, hurry, |c| {
