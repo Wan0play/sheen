@@ -19,8 +19,8 @@ jobs:
           reg add $k /v PromptOnSecureDesktop /t REG_DWORD /d 0 /f | Out-Null
           foreach($c in 5,0){ reg add $k /v ConsentPromptBehaviorAdmin /t REG_DWORD /d $c /f | Out-Null
             "powershell -NoProfile -ExecutionPolicy Bypass -File $pwd\tools\probe\rights.ps1 -Part $c > C:\t\m$c.txt 2>&1" | Set-Content C:\t\m$c.cmd
-            icacls C:\t /grant Everyone:F /T | Out-Null; if(-not ('L' -as [type])){ Add-Type -Path tools\probe\lua.cs }; [L]::Run("cmd.exe /c C:\t\m$c.cmd")
-            for($i=0;$i -lt 40 -and -not (Test-Path C:\t\medium$c.done);$i++){ Start-Sleep 1 }
-            Get-Content C:\t\m$c.txt; Get-Process consent -ea 0 | Stop-Process -Force -ea 0 }
+            icacls C:\t /grant Everyone:F /T | Out-Null; if(-not ('L' -as [type])){ Add-Type -Path tools\probe\lua.cs }; [L]::Desk(); [L]::Run("cmd.exe /c C:\t\m$c.cmd")
+            for($i=0;$i -lt 3 -and -not (Test-Path C:\t\medium$c.done);$i++){ Start-Sleep 1 }
+            Get-Content C:\t\m$c.txt -ea 0; Get-Process consent -ea 0 | Stop-Process -Force -ea 0 }
           Get-ChildItem C:\t\*.b64 | % { Write-Host ([IO.File]::ReadAllText($_.FullName)) }; exit 0
   #e2e
