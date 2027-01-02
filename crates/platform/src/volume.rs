@@ -82,7 +82,8 @@ pub fn has_page_file(letter: char) -> bool {
     let _ = unsafe { K32EnumPageFilesW(Some(each), &raw mut files as _) };
     let mut b = [0u16; 512];
     let n = unsafe { QueryDosDeviceW(&HSTRING::from(format!("{letter}:")), Some(&mut b)) };
-    files.iter().any(|f| is_on(f, letter, if n > 0 { &text(&b) } else { "" }))
+    let device = if n > 0 { text(&b) } else { String::new() };
+    files.iter().any(|f| is_on(f, letter, &device))
 }
 /// Windows names such a file by its letter or by the device behind it.
 fn is_on(file: &str, letter: char, device: &str) -> bool {
