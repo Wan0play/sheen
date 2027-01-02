@@ -6,24 +6,46 @@ permissions:
   contents: read
   actions: read
 jobs:
-  facts:
+  rights:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+      - shell: pwsh
+        run: ./tools/probe/disks.ps1 -Inside
+      - shell: powershell
+        run: |
+          $k='HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+          reg add $k /v PromptOnSecureDesktop /t REG_DWORD /d 0 /f | Out-Null
+          foreach($c in 5,0){ reg add $k /v ConsentPromptBehaviorAdmin /t REG_DWORD /d $c /f | Out-Null
+            "powershell -NoProfile -ExecutionPolicy Bypass -File $pwd\tools\probe\rights.ps1 -Part $c > C:\t\m$c.txt 2>&1" | Set-Content C:\t\m$c.cmd
+            explorer.exe C:\t\m$c.cmd
+            for($i=0;$i -lt 40 -and -not (Test-Path C:\t\medium$c.done);$i++){ Start-Sleep 1 }
+            Get-Content C:\t\m$c.txt; Get-Process consent -ea 0 | Stop-Process -Force -ea 0 }
+          Get-ChildItem C:\t\*.b64 | % { Write-Host ([IO.File]::ReadAllText($_.FullName)) }; exit 0
+  e2e:
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with: { path: probe }
+      - uses: actions/checkout@v7
+        with: { ref: claude/this-pc-and-format, path: app }
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/target
+          key: probe-${{ matrix.os }}-${{ hashFiles('app/Cargo.lock') }}
+      - run: cargo build --profile fast --locked -p sheen-shell
+        working-directory: app
       - shell: pwsh
-        run: ./tools/probe/disks.ps1
-      - name: What holds a drive
-        shell: powershell
-        run: |
-          reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System /v ConsentPromptBehaviorAdmin /t REG_DWORD /d 5 /f
-          reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System /v PromptOnSecureDesktop /t REG_DWORD /d 0 /f
-          runas /trustlevel:0x20000 "powershell -NoProfile -ExecutionPolicy Bypass -Command & '$pwd\tools\probe\inside.ps1' *> C:\t\user.txt; 'done' > C:\t\user.done"
-          for($i=0;$i -lt 60 -and -not (Test-Path C:\t\user.done);$i++){ Start-Sleep 2 }
-          Get-Content C:\t\user.txt
-          powershell -NoProfile -ExecutionPolicy Bypass -File tools/probe/use.ps1 -As admin
-          Get-ChildItem C:\t\*.b64 | % { Write-Host ([IO.File]::ReadAllText($_.FullName)) }
+        run: ./probe/tools/probe/disks.ps1
+      - shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File probe/tools/probe/e2e.ps1 -Exe "$pwd\app\target\fast\sheen.exe"

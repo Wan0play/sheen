@@ -1,62 +1,61 @@
 param($Exe)
 $ErrorActionPreference='Continue'
-Add-Type -Path "$PSScriptRoot\lib.cs" -ReferencedAssemblies System.Windows.Forms,System.Drawing
+function say($m){ Write-Host "e2e| $m" }
+Add-Type -Path "$PSScriptRoot\lib.cs","$PSScriptRoot\drive.cs","$PSScriptRoot\use.cs" -ReferencedAssemblies System.Windows.Forms,System.Drawing,System
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms
 [W]::Aware()
-function shot($n){ [W]::Shot("$env:RUNNER_TEMP\$n.jpg"); $b=[Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:RUNNER_TEMP\$n.jpg")); Write-Host "PICTURE $n $b" }
-$env:SHEEN_HOME="C:\t\home"; mkdir C:\t\home,C:\t\out,C:\t\other -Force | Out-Null
-"[general]`nwelcomed = true`nupdates = false`ninstall_updates = false`n" | Set-Content C:\t\home\config.toml
-Get-CimInstance Win32_OperatingSystem | % { Write-Host "$($_.Caption) $($_.Version)" }
-Start-Process $Exe; Start-Sleep 8
-[W]::Tops($null) | % { Write-Host "  top: $([W]::Say($_))" }
-
-function begin($how,$name,$dir,$filter,$log){
-  if($how -eq 'forms'){ return Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList "-NoProfile","-STA","-ExecutionPolicy","Bypass","-File","$PSScriptRoot\saver.ps1","-Name","`"$name`"","-Dir",$dir,"-Filter","`"$filter`"","-Log",$log }
-  if($how -like 'electron-*'){ $env:SAVER=($how.Substring(9),$name,$dir,$log) -join '|'; return Start-Process $electron -PassThru -ArgumentList "$PSScriptRoot\el" }
-  $exe=@{edge="${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe";chrome="$env:ProgramFiles\Google\Chrome\Application\chrome.exe"}[$how]
-  $u="C:\t\$how-profile"; mkdir "$u\Default" -Force | Out-Null
-  (@{download=@{prompt_for_download=$true;default_directory=$dir;directory_upgrade=$true}} | ConvertTo-Json) | Set-Content "$u\Default\Preferences"
-  return Start-Process $exe -PassThru -ArgumentList "--user-data-dir=$u","--no-first-run","--no-default-browser-check","--window-size=900,600","--window-position=20,20","`"file:///$($PSScriptRoot -replace '\\','/')/dl.html#$name`""
+$pics=@(); function shot($n){ $f="C:\t\e2e-$n.jpg"; [W]::Shot($f); $script:pics+="PICTURE e2e-$n "+[Convert]::ToBase64String([IO.File]::ReadAllBytes($f)) }
+$A=[Windows.Automation.AutomationElement]; $T=[Windows.Automation.TreeScope]::Descendants
+function all($h){ $A::FromHandle($h).FindAll($T,[Windows.Automation.Condition]::TrueCondition) }
+function find($h,$name,$ms=4000){ $end=(Get-Date).AddMilliseconds($ms); do { $x=all $h | ? { $_.Current.Name -like "$name*" } | select -Last 1; if($x){ return $x }; Start-Sleep -Milliseconds 120 } while((Get-Date) -lt $end); say "NOT FOUND '$name' among: $((all $h | % { $_.Current.Name }) -join ' / ')" }
+function spot($x){ $r=$x.Current.BoundingRectangle; @([int]($r.X+$r.Width/2),[int]($r.Y+$r.Height/2)) }
+Add-Type 'using System; using System.Runtime.InteropServices; public static class M { [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y); [DllImport("user32.dll")] static extern void mouse_event(uint f,int x,int y,uint d,IntPtr e); public static void At(int x,int y,bool right){ SetCursorPos(x,y); System.Threading.Thread.Sleep(200); mouse_event(right?8u:2u,0,0,0,IntPtr.Zero); System.Threading.Thread.Sleep(60); mouse_event(right?16u:4u,0,0,0,IntPtr.Zero); System.Threading.Thread.Sleep(250); } }'
+function click($h,$name,[switch]$right){ $x=find $h $name; if($x){ [void][W]::SetForegroundWindow($h); Start-Sleep -Milliseconds 150; $p=spot $x; [M]::At($p[0],$p[1],[bool]$right) } }
+function files(){ [W]::Tops('SheenFiles') }
+$env:SHEEN_HOME="C:\t\home"; mkdir C:\t\home -Force | Out-Null
+"[general]`nwelcomed = true`nupdates = false`ninstall_updates = false`nmft_search = true`n" | Set-Content C:\t\home\config.toml
+Start-Process $Exe -WorkingDirectory C:\t; Start-Sleep 7
+say "before: $((files).Count) windows of Files, explorer windows: $([W]::Tops('CabinetWClass').Count)"
+# The ways in.
+Start-Process explorer.exe 'shell:MyComputerFolder'; Start-Sleep 4
+files | % { say "This PC of Windows gave: $([W]::Say($_))" }; say "explorer windows: $([W]::Tops('CabinetWClass').Count)"
+$pc=(files)[0]; shot 'thispc'
+say "named: $((all $pc | % { $_.Current.Name }) -join ' / ')"
+# A disk that is plugged in while the window is open.
+"select vdisk file=C:\t\q.vhdx","attach vdisk" | Set-Content C:\t\a.txt; diskpart /s C:\t\a.txt | Out-Null
+say "plugged in: $([bool](find $pc 'Plugged' 6000))"
+# Two more windows, in folders of V:. One of them minimised.
+mkdir V:\sub -Force | Out-Null; 'hello' | Set-Content V:\hello.txt
+Start-Process $Exe -ArgumentList '--files','V:\' -WorkingDirectory V:\; Start-Sleep 2; $w1=(files | ? { $_ -ne $pc })[0]
+Start-Process $Exe -ArgumentList '--files','V:\sub' -WorkingDirectory V:\; Start-Sleep 2; $w2=(files | ? { $_ -ne $pc -and $_ -ne $w1 })[0]
+say "others: $([W]::Title($w1)) , $([W]::Title($w2))"; [void][W]::PostMessage($w2,0x112,[IntPtr]0xF020,[IntPtr]0)
+# Without letting go: what Windows says when a window of ours is there.
+function format($l,$go){
+  click $pc 'Throwaway' -right; shot "menu$go"; click $pc 'Format'; Start-Sleep 1; shot "card$go"
+  say "card: $((all $pc | % { $_.Current.Name } | select -Last 3) -join ' / ')"
+  click $pc 'Open the format window'; Start-Sleep 3
+  $f=[W]::Tops('#32770') | ? { [W]::Title($_) -match '^Format' } | select -First 1; say "window: $([W]::Say($f)), ours enabled: $([W]::IsWindowEnabled($pc))"; shot "windows$go"
+  say "others now: $([W]::Title($w1)) , $([W]::Title($w2))"
+  [void][W]::PostMessage($f,0x111,[IntPtr]1,[W]::GetDlgItem($f,1)); Start-Sleep 1
+  $q=[W]::Tops('#32770') | ? { $_ -ne $f } | select -First 1; [void][W]::PostMessage($q,0x111,[IntPtr]1,[W]::GetDlgItem($q,1)); Start-Sleep 5
+  shot "end$go"; [W]::Tops('#32770') | ? { $_ -ne $f } | % { say "said: $([W]::Say($_))"; Write-Host ([W]::Tree($_)) }
+  for($i=0;$i -lt 5 -and [W]::Tops('#32770').Count;$i++){ [W]::Tops('#32770') | % { [void][W]::PostMessage($_,0x111,[IntPtr]2,[IntPtr]0) }; Start-Sleep -Milliseconds 400 }
 }
-function case($title,$name,$filter,$dir='C:\t\out',$how='forms',$then=''){
-  Write-Host "=== $title"
-  $log="C:\t\log.txt"; Remove-Item $log -ea 0
-  $p=begin $how $name $dir $filter $log
-  $a=[W]::WaitFor('SheenAsk',15000)
-  if($a -eq [IntPtr]::Zero){ Write-Host "NO SHEEN WINDOW"; [W]::Tops('#32770') | % { Write-Host "  $([W]::Say($_))"; Write-Host ([W]::Tree($_)) }; shot ("none"+($title -replace '\W','')); Stop-Process $p -Force -ea 0; Get-Process msedge,chrome,electron -ea 0 | Stop-Process -Force -ea 0; return }
-  Start-Sleep -Milliseconds 1500; Write-Host "  asking: $([W]::Say($a))"
-  [W]::Tops('#32770') | % { Write-Host "  before: $([W]::Say($_))"; if($how -ne 'forms'){ Write-Host ([W]::Tree($_)) } }
-  if($then -eq 'sub'){ [W]::At($a,330,200,2); Start-Sleep 1 }
-  if($then -eq 'name'){ [W]::Click($a,700,24); Start-Sleep -Milliseconds 300; [System.Windows.Forms.SendKeys]::SendWait('^a'); [System.Windows.Forms.SendKeys]::SendWait('renamed'); Start-Sleep -Milliseconds 500 }
-  shot ($title -replace '\W','')
-  [W]::Click($a,62,24)
-  $t=Get-Date; $last=''; $yes=$false
-  while(((Get-Date)-$t).TotalSeconds -lt 7 -and -not (Test-Path $log)){
-    $d=[W]::Tops('#32770')
-    $s=(($d+[W]::Tops('SheenAsk')) | % { [W]::Say($_) }) -join ' | '
-    if($s -ne $last){ Write-Host ("  {0:n1}s {1}" -f ((Get-Date)-$t).TotalSeconds,$s); $last=$s }
-    if($then -eq 'yes' -and -not $yes){ foreach($x in $d){ if([W]::Title($x) -like 'Confirm*'){ $yes=$true; Start-Sleep 1; [System.Windows.Forms.SendKeys]::SendWait('%y') } } }
-    if($d.Count -eq 0 -and ((Get-Date)-$t).TotalSeconds -gt 2){ break }
-    Start-Sleep -Milliseconds 60 }
-  Start-Sleep -Milliseconds 700
-  [W]::Tops('#32770') | % { Write-Host "  LEFT: $([W]::Say($_))"; Write-Host ([W]::Tree($_)) }
-  if([W]::Tops('#32770').Count){ shot ("after"+($title -replace '\W','')) }
-  if(Test-Path $log){ Write-Host "  SAVED: $(Get-Content $log)" }
-  Get-ChildItem C:\t\out -File -Recurse | % { Write-Host "  file $($_.FullName) $($_.Length)" }
-  Stop-Process $p -Force -ea 0; Get-Process msedge,chrome,electron -ea 0 | Stop-Process -Force -ea 0; Start-Sleep 1
-}
-mkdir C:\t\out\sub -Force | Out-Null
-$electron=(Get-ChildItem C:\t\el\node_modules\electron\dist\electron.exe -ea 0).FullName
-$txt='Text (*.txt)|*.txt|All files (*.*)|*.*'
-case 'warm up' 'warm.txt' $txt
-case 'forms, another folder' 'report.txt' $txt -then sub
-case 'forms, another name' 'report2.txt' $txt -then name
-case 'forms, This PC' 'pc.txt' $txt '::{20D04FE0-3AEA-1069-A2D8-08002B30309D}'
-Remove-Item C:\t\out\renamed* -ea 0
-case 'electron, another folder' 'a.v2.json' -how electron-dialog -then sub
-case 'electron filters, another name' 'filt.md' -how electron-filters -then name
-case 'electron download, same' 'down.md' -how electron-download
-case 'chrome, same' 'chrome.md' -how chrome
-'old' | Set-Content C:\t\out\over.md
-case 'electron overwrite' 'over.md' -how electron-dialog -then yes
-Get-Content C:\t\home\crash.txt -ea 0
-Get-ChildItem $env:USERPROFILE\Downloads -File | % { Write-Host "  downloads: $($_.Name)" }
+say ([D]::Facts('V')); format 'V' 1; say ([D]::Facts('V')); say "file left: $(Test-Path V:\hello.txt)"
+Start-Sleep 1; say "ours enabled again: $([W]::IsWindowEnabled($pc))"
+# The page file.
+say "page file made: $([U]::Page('R:\pagefile.sys')) $([U]::Pages())"
+click $pc 'Raw' -right; click $pc 'Format'; Start-Sleep 1; shot 'page'; say "page card: $((all $pc | % { $_.Current.Name } | select -Last 3) -join ' / ')"; click $pc 'Close'
+# The disk with Windows.
+click $pc 'Windows (C:)' -right; click $pc 'Format'; Start-Sleep 1; shot 'system'; click $pc 'Close'
+# Somebody is in the way.
+$p=Start-Process cmd -PassThru -WorkingDirectory V:\ -WindowStyle Hidden -ArgumentList '/k'; Start-Sleep 1
+click $pc 'Throwaway' -right; click $pc 'Format'; Start-Sleep 1; shot 'inuse'; click $pc 'Cancel'; Stop-Process $p -Force
+# Another disk takes the letter while the card is open.
+click $pc 'Plugged' -right; click $pc 'Format'; Start-Sleep 1
+"select vdisk file=C:\t\q.vhdx","detach vdisk","select vdisk file=C:\t\z.vhdx","attach vdisk" | Set-Content C:\t\a.txt; diskpart /s C:\t\a.txt | Out-Null; Start-Sleep 2
+say ([D]::Facts('Q')); click $pc 'Open the format window'; Start-Sleep 2; shot 'other'; say "windows of Windows: $([W]::Tops('#32770').Count)"; say ([D]::Facts('Q'))
+say "crash: $(Get-Content C:\t\home\crash.txt -ea 0)"
+# At rest.
+Start-Sleep 3; $a=(Get-Process sheen | % { $_.TotalProcessorTime.TotalMilliseconds } | measure -Sum).Sum; Start-Sleep 5; $b=(Get-Process sheen | % { $_.TotalProcessorTime.TotalMilliseconds } | measure -Sum).Sum; say "processor time of all in 5 s: $($b-$a) ms"
+& $Exe --quit; $pics | % { Write-Host $_ }
